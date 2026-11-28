@@ -1,5 +1,5 @@
 //! m21 回归：OpenAPI 文档由 utoipa 从代码生成（不再是静态文件）。
-//! 断言：版本号取 Cargo 包版本（0.1.6，不再是过期静态文件的 0.1.0）；
+//! 断言：版本号取 Cargo 包版本（0.1.7，不再是过期静态文件的 0.1.0）；
 //! 核心路由全在文档里；参数无重复（显式 params + 宏自动探测不得叠加）。
 //! m-openapi（v0.1.6）：响应有 body schema（`Envelope_*`）、上传接口有
 //! multipart requestBody、鉴权 Cookie 有 securityScheme 与操作级引用。
@@ -120,7 +120,7 @@ fn assert_doc(doc: &Value) {
         env!("CARGO_PKG_VERSION"),
         "openapi version must follow the Cargo package version"
     );
-    assert_eq!(doc["info"]["version"].as_str().unwrap(), "0.1.6");
+    assert_eq!(doc["info"]["version"].as_str().unwrap(), "0.1.7");
     let paths = doc["paths"].as_object().expect("paths object");
     for p in CORE_PATHS {
         assert!(paths.contains_key(*p), "openapi paths missing {p}");
