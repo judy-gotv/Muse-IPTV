@@ -1,7 +1,8 @@
 //! Token 生成与哈希（§4.3 / §13）。
 //!
 //! - 明文格式 `tk_live_<32 hex>`（64 位熵以上，`rand` 密码学随机）。
-//! - DB 只存 SHA-256（`hash_token`），`token_prefix` 存明文前 8 位用于索引。
+//! - DB 只存 SHA-256（`hash_token`），`token_prefix` 存 `tk_live_` 之后的首 8 个
+//!   hex 字符用于索引/展示（N14；此前已入库的行全是常量 `"tk_live_"`，不迁移）。
 // 作者: Passwd Word
 
 use rand::RngCore;
@@ -23,9 +24,16 @@ pub fn hash_token(plain: &str) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// 明文前 8 位（`tk_live_` 之后的首 8 个 hex 字符取前 8 位整体，见 §6.2）。
+/// `tk_live_` 之后的首 8 个 hex 字符（N14：此前取的是含字面量在内的
+/// 前 8 位，恒为 `"tk_live_"`，无法区分 Token；见 §6.2）。
+/// 不以 `tk_live_` 开头的输入回退到前 8 位（旧行为）。
+/// 注意：此前已入库的行的 `token_prefix` 全是常量 `"tk_live_"`，不做
+/// 数据迁移——新 Token 起生效；限流 key 按用户出示的明文现算，立即生效。
 pub fn token_prefix(plain: &str) -> String {
-    plain.chars().take(8).collect()
+    match plain.strip_prefix(TOKEN_PREFIX_STR) {
+        Some(rest) => rest.chars().take(8).collect(),
+        None => plain.chars().take(8).collect(),
+    }
 }
 
 /// 生成 256 bit 会话 Cookie 值（§4.3：`iptv_portal_sid`，DB 只存哈希）。
@@ -56,6 +64,22 @@ mod tests {
         assert_eq!(h1, h2);
         assert_ne!(hash_token(&generate_token()), h1);
         assert_eq!(token_prefix(&t).len(), 8);
+    }
+
+    #[test]
+    fn token_prefix_skips_literal() {
+        // N14：前缀是 `tk_live_` 之后的首 8 个 hex 字符，不再恒为字面量。
+        let t = generate_token();
+        let prefix = token_prefix(&t);
+        assert_ne!(prefix, TOKEN_PREFIX_STR);
+        assert_eq!(
+            prefix,
+            &t[TOKEN_PREFIX_STR.len()..TOKEN_PREFIX_STR.len() + 8]
+        );
+        assert!(prefix.chars().all(|c| c.is_ascii_hexdigit()));
+        // 两个 Token 的前缀不同（可区分）；无此前缀的输入回退到前 8 位。
+        assert_ne!(token_prefix(&generate_token()), prefix);
+        assert_eq!(token_prefix("abcdefgh12345678"), "abcdefgh");
     }
 
     #[test]

@@ -36,6 +36,13 @@ pub fn verify_password(hash: &str, password: &str) -> bool {
         .is_ok()
 }
 
+/// N12：管理员登录时序拉平用的固定假哈希（Argon2id，`Argon2::default()`
+/// 参数；明文无人知道、永不用于登录，只烧时间）。
+/// 用户不存在时仍对它跑一次 `verify_password` 再返回 401，耗时与真实
+/// 校验同一量级，否则可用响应时间差枚举管理员用户名。
+pub const DUMMY_PASSWORD_HASH: &str =
+    "$argon2id$v=19$m=19456,t=2,p=1$yYwjos7APi/1yaj3RIGKoA$fD7OTeuU0u7scg5JWCBvM7uR8Vwl8aOVW3FN3LWCSY0";
+
 /// SHA-256 hex（Token / 会话哈希入库用，§4.3 / §13）。
 pub fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -204,9 +211,11 @@ impl RateLimiter {
     }
 
     /// 命中一次；超限返回 false。
+    /// N13：顺带清理过期条目（`retain` 窗口内），桶不再随不同 key 无界增长。
     pub fn check(&self, key: &str) -> bool {
         let mut buckets = self.buckets.lock().unwrap();
         let now = Instant::now();
+        buckets.retain(|_, (_, t)| now.duration_since(*t) <= self.window);
         let entry = buckets.entry(key.to_string()).or_insert((0, now));
         if now.duration_since(entry.1) > self.window {
             *entry = (1, now);
@@ -223,6 +232,12 @@ impl RateLimiter {
     pub fn reset(&self, key: &str) {
         let mut buckets = self.buckets.lock().unwrap();
         buckets.remove(key);
+    }
+
+    /// 仅测试用：当前桶数（N13 回归：过期桶须被 `check` 顺带清掉）。
+    #[cfg(test)]
+    pub(crate) fn bucket_count(&self) -> usize {
+        self.buckets.lock().unwrap().len()
     }
 }
 
@@ -275,6 +290,20 @@ mod tests {
         assert!(!rl.check("admin-login:alice:1.2.3.4"));
         rl.reset("admin-login:alice:1.2.3.4");
         assert!(rl.check("admin-login:alice:1.2.3.4"));
+        assert!(rl.check("admin-login:alice:1.2.3.4"));
+    }
+
+    #[test]
+    fn rate_limiter_prunes_expired_buckets() {
+        // N13：过期桶在下一次 `check` 时被顺带清掉，不随不同 key 无界增长。
+        let rl = RateLimiter::new(2, 1);
+        assert!(rl.check("admin-login:alice:1.2.3.4"));
+        assert!(rl.check("admin-login:bob:1.2.3.4"));
+        assert_eq!(rl.bucket_count(), 2);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert!(rl.check("admin-login:carol:1.2.3.4"));
+        assert_eq!(rl.bucket_count(), 1, "过期桶应被清掉，只剩新 key");
+        // 过期后旧 key 从 1 重新计数，不再被旧桶挡住。
         assert!(rl.check("admin-login:alice:1.2.3.4"));
     }
 }

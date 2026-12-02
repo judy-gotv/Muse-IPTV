@@ -268,7 +268,8 @@ fn default_max_quality() -> String {
 pub struct UserToken {
     pub id: i64,
     pub user_id: i64,
-    /// 明文前 8 位，用于索引与展示（§6.2 `token_prefix`）。
+    /// `tk_live_` 之后的首 8 个 hex 字符，用于索引与展示（§6.2 `token_prefix`；
+    /// N14：此前已入库的行全是常量 `"tk_live_"`，不迁移）。
     pub token_prefix: String,
     pub name: String,
     pub device_type: Option<String>,

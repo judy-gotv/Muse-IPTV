@@ -413,7 +413,7 @@ pub fn shell(props: leptos::config::LeptosOptions) -> impl IntoView {
                 <HydrationScripts options=props.clone()/>
                 <MetaTags/>
                 <link rel="stylesheet" href="/design.css"/>
-                <Title text="IPTV 管理后台"/>
+                <Title text=t_or("admin.title", "IPTV Admin")/>
             </head>
             <body
                 // m23 电视端 D-pad：只在 data-device="tv" 时由
@@ -1834,13 +1834,14 @@ fn AuditPage() -> impl IntoView {
 /// Token 创建都强制显式填值，无默认值 fallback 的调用点）、
 /// `single_ip_token_limit`（文档未定义它限制哪个操作）、`cdn_domain`
 /// （播放地址是带签名的相对路径，文档未定义 CDN 域名如何拼）。
-fn setting_status(key: &str) -> &'static str {
+/// A1：状态列走 FTL（`admin.setting-status-*`），不再写死中文。
+fn setting_status(key: &str) -> String {
     match key {
         "default_max_concurrent_sessions"
         | "default_max_bound_devices"
         | "single_ip_token_limit"
-        | "cdn_domain" => "预留（未接入）",
-        _ => "已接入",
+        | "cdn_domain" => t_or("admin.setting-status-reserved", "Reserved (not connected)"),
+        _ => t_or("admin.setting-status-connected", "Connected"),
     }
 }
 

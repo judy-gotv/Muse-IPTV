@@ -1,4 +1,5 @@
 # portal — zh-Hant-TW (开发文档 §12.3, key 用点分层级)
+portal-title = IPTV 播放平台
 portal-quota-used = 已使用 { $used } / { $max } 路
 portal-quota-remaining = 剩餘 { $count } 路
 portal-quota-exhausted = 並發已達上限，請先下線其他裝置

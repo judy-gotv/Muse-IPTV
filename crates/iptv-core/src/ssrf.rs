@@ -28,6 +28,10 @@ pub fn ip_is_blocked(ip: IpAddr) -> bool {
                 || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 基准测试 198.18.0.0/15
                 || o[0] >= 240 // 保留段 240.0.0.0/4
                 || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT 共享段 100.64.0.0/10
+                // N18：`0.0.0.0/8`（如 0.1.2.3；`is_unspecified` 只拦 0.0.0.0
+                // 本身）与 `192.0.0.0/24`（含 192.0.0.170/171 NAT64 知名地址）。
+                || o[0] == 0 // 0.0.0.0/8
+                || (o[0] == 192 && o[1] == 0) // 192.0.0.0/24
         }
         IpAddr::V6(v6) => {
             v6.is_loopback()
@@ -35,6 +39,9 @@ pub fn ip_is_blocked(ip: IpAddr) -> bool {
                 || v6.is_unique_local()
                 || v6.is_unicast_link_local()
                 || v6.is_multicast()
+                // N18：IPv6 文档段 2001:db8::/32（`is_documentation` 在
+                // v6 分支此前未调，手写段判断与 v4 分支保持一致）。
+                || (v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0db8)
         }
     }
 }
@@ -236,11 +243,18 @@ mod tests {
             "0.0.0.0",
             "224.0.0.1",
             "192.0.2.1",
+            // N18：0.0.0.0/8 与 192.0.0.0/24、IPv6 文档段。
+            "0.1.2.3",
+            "192.0.0.170",
+            "192.0.0.171",
+            "2001:db8::1",
+            "2001:db8:85a3::8a2e:370:7334",
         ] {
             assert!(ip_is_blocked(ip.parse().unwrap()), "{ip} should be blocked");
         }
         assert!(!ip_is_blocked("8.8.8.8".parse().unwrap()));
         assert!(!ip_is_blocked("1.1.1.1".parse().unwrap()));
+        assert!(!ip_is_blocked("2001:4860:4860::8888".parse().unwrap()));
     }
 
     #[test]

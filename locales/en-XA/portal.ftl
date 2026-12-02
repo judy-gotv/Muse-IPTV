@@ -1,4 +1,5 @@
 # portal — en (开发文档 §12.3, key 用点分层级)
+portal-title = ÎPŤV Pŀàŷḗř [~~~]
 portal-quota-used = { $used } øƒ { $max } şŧřḗàɱş îñ ŭşḗ [~~~]
 portal-quota-remaining = { $count } şŧřḗàɱş řḗɱàîñîñɠ [~~~]
 portal-quota-exhausted = Ƈøñƈŭřřḗñŧ şŧřḗàɱ ŀîɱîŧ řḗàƈĥḗď. Şŧøƥ àñøŧĥḗř ďḗṽîƈḗ àñď ŧřŷ àɠàîñ. [~~~]

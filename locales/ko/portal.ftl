@@ -1,4 +1,5 @@
 # portal — ko (开发文档 §12.3, key 用点分层级)
+portal-title = IPTV 플레이어
 portal-quota-used = { $max }개 중 { $used }개 사용 중
 portal-quota-remaining = { $count }개 남음
 portal-quota-exhausted = 동시 시청 한도에 도달했습니다. 다른 기기를 종료한 뒤 다시 시도하세요.

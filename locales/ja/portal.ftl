@@ -1,4 +1,5 @@
 # portal — ja (开发文档 §12.3, key 用点分层级)
+portal-title = IPTV プレイヤー
 portal-quota-used = { $max } 本中 { $used } 本を使用中
 portal-quota-remaining = 残り { $count } 本
 portal-quota-exhausted = 同時視聴の上限に達しました。他のデバイスを停止してから再試行してください。

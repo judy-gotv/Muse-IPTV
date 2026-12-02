@@ -136,6 +136,9 @@ pub async fn login(
         .await
         .map_err(ApiError::from)?;
     let Some((admin, password_hash, totp_secret)) = found else {
+        // N12：用户不存在也对固定假哈希跑一次校验再返回，拉平与“用户
+        // 存在”路径的耗时，否则可用响应时间差枚举管理员用户名。
+        let _ = verify_password(iptv_auth::DUMMY_PASSWORD_HASH, &req.password);
         return Err(ApiError::new(
             ErrorCode::AdminAuthFailed,
             "invalid username or password",
@@ -852,10 +855,12 @@ pub async fn create_source(
 ) -> ApiResult<PlaylistSource> {
     require(&admin, &[AdminRole::SuperAdmin], "create sources")?;
     if let Some(interval) = req.sync_interval_sec {
-        if interval < 300 {
+        // N10：同步周期上限 30 天（2592000 秒），超大值会在 `Duration::seconds`
+        // 换算时 panic；下限 300 秒不变。
+        if !(300..=2_592_000).contains(&interval) {
             return Err(ApiError::new(
                 ErrorCode::ValidationFailed,
-                "sync_interval_sec must be >= 300",
+                "sync_interval_sec must be between 300 and 2592000",
             ));
         }
     }
@@ -889,10 +894,11 @@ pub async fn update_source(
 ) -> ApiResult<PlaylistSource> {
     require(&admin, &[AdminRole::SuperAdmin], "update sources")?;
     if let Some(interval) = req.sync_interval_sec {
-        if interval < 300 {
+        // N10：同步周期上限 30 天（2592000 秒），下限 300 秒不变。
+        if !(300..=2_592_000).contains(&interval) {
             return Err(ApiError::new(
                 ErrorCode::ValidationFailed,
-                "sync_interval_sec must be >= 300",
+                "sync_interval_sec must be between 300 and 2592000",
             ));
         }
     }
@@ -1232,6 +1238,22 @@ pub(crate) async fn run_upload_task(
     let _ = tasks
         .update(&task_id, |p| p.source_id = Some(source.id))
         .await;
+    // N10：同步周期须能换算成 Duration——库里若是旧的超大值（限幅前写入），
+    // 任务直接失败写明原因，不 panic（后台任务 panic 会让任务永远卡在 running）。
+    let sync_interval = match Duration::try_seconds(source.sync_interval_sec) {
+        Some(d) => d,
+        None => {
+            let msg = format!(
+                "sync_interval_sec out of range: {}",
+                source.sync_interval_sec
+            );
+            retry_terminal_write("upload task fail: sync interval out of range", || async {
+                tasks.fail(&task_id, msg.clone()).await.map(|_| ())
+            })
+            .await;
+            return;
+        }
+    };
     // M-D（v0.1.6）：上传与 Worker 同步共用同一认领（`claim_source_sync`，
     // 与 Worker `sync_source` 同一个原子 UPDATE）。认领窗口只包住下面的
     // `upsert_channels`：解析（可能数分钟）与台标转存不占锁；认领成功后
@@ -1240,7 +1262,7 @@ pub(crate) async fn run_upload_task(
     // 未认领到说明 Worker 正在同步该源、或另一次上传在跑：任务直接失败，
     // 原因写进任务的 `error` 字段，不静默丢弃、不排队（排队会让任务长时
     // 间挂在 running，调用方无法区分卡住与进行中；重试由调用方发起）。
-    let next_sync_at = Utc::now() + Duration::seconds(source.sync_interval_sec);
+    let next_sync_at = Utc::now() + sync_interval;
     let claimed = match state.store.claim_source_sync(source.id, next_sync_at).await {
         Ok(c) => c,
         Err(e) => {
@@ -1275,12 +1297,7 @@ pub(crate) async fn run_upload_task(
             retry_terminal_write("update_source_sync ok", || async {
                 state
                     .store
-                    .update_source_sync(
-                        source.id,
-                        Utc::now() + Duration::seconds(source.sync_interval_sec),
-                        "ok",
-                        None,
-                    )
+                    .update_source_sync(source.id, Utc::now() + sync_interval, "ok", None)
                     .await
             })
             .await;
@@ -1292,7 +1309,7 @@ pub(crate) async fn run_upload_task(
                     .store
                     .update_source_sync(
                         source.id,
-                        Utc::now() + Duration::seconds(source.sync_interval_sec),
+                        Utc::now() + sync_interval,
                         "failed",
                         Some(&e.to_string()),
                     )
@@ -2218,11 +2235,21 @@ pub async fn export_audit(
 }
 
 /// CSV 字段转义：含逗号/引号/换行时加双引号，内部双引号加倍。
+/// N15：行首为 `= + - @ |` 或制表符/回车时先加前缀单引号（再走引号
+/// 转义），防 Excel/Sheets 公式注入。
 fn csv_field(s: &str) -> String {
+    let s = if matches!(
+        s.chars().next(),
+        Some('=') | Some('+') | Some('-') | Some('@') | Some('|') | Some('\t') | Some('\r')
+    ) {
+        format!("'{s}")
+    } else {
+        s.to_string()
+    };
     if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
-        s.to_string()
+        s
     }
 }
 
@@ -2264,6 +2291,25 @@ pub async fn update_settings(
                 ErrorCode::ValidationFailed,
                 format!("unknown setting: {k}"),
             ));
+        }
+        // N10：数值设置限幅——超限值直接 400，杜绝超大值写入后在各处
+        // `Duration::days/seconds` 换算时 panic（chrono 毫秒溢出即 panic）。
+        // 非整数值不参与限幅（读侧 `get_setting_i64` 会回退到默认值）。
+        if let Some(n) = v.as_i64() {
+            let range = match k.as_str() {
+                "portal_session_ttl_days" | "remember_device_ttl_days" => Some((1, 3650)),
+                "ticket_ttl_sec" => Some((10, 3600)),
+                "play_url_ttl_sec" => Some((60, 86400)),
+                _ => None,
+            };
+            if let Some((lo, hi)) = range {
+                if n < lo || n > hi {
+                    return Err(ApiError::new(
+                        ErrorCode::ValidationFailed,
+                        format!("{k} must be between {lo} and {hi}"),
+                    ));
+                }
+            }
         }
         state
             .store
@@ -2425,4 +2471,25 @@ pub async fn delete_i18n_override(
         .await
         .map_err(ApiError::from)?;
     ok(list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_field_escapes_formula_prefix() {
+        // N15：行首危险字符加前缀单引号，正常字段不动。
+        assert_eq!(csv_field("=2+5"), "'=2+5");
+        assert_eq!(csv_field("+2+5"), "'+2+5");
+        assert_eq!(csv_field("-2+5"), "'-2+5");
+        assert_eq!(csv_field("@SUM(A1:A2)"), "'@SUM(A1:A2)");
+        assert_eq!(csv_field("|calc"), "'|calc");
+        assert_eq!(csv_field("\t=2+5"), "'\t=2+5");
+        assert_eq!(csv_field("\r=2+5"), "\"'\r=2+5\"");
+        assert_eq!(csv_field("plain"), "plain");
+        assert_eq!(csv_field("a,b"), "\"a,b\"");
+        assert_eq!(csv_field("=a,b"), "\"'=a,b\"");
+        assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+    }
 }

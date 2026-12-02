@@ -619,6 +619,40 @@ impl Store {
         })
     }
 
+    /// N11：按 `list_channels_for_token` 的同一授权规则取单频道——
+    /// status='active' 且 visibility='public'、分组在 allowed_groups 内
+    /// （空 = 全部组）、id 不在 denied_channels 内；不符合返回 `None`
+    /// （EPG 接口据此返回空，不泄露频道是否存在）。
+    pub async fn get_channel_for_token(
+        &self,
+        token: &UserToken,
+        channel_id: i64,
+    ) -> anyhow::Result<Option<Channel>> {
+        let mut sql = format!(
+            "SELECT {CHANNEL_COLS} FROM channel WHERE id = ? AND status = 'active' AND visibility = 'public'"
+        );
+        if !token.allowed_groups.is_empty() {
+            push_in_list(
+                &mut sql,
+                " AND group_title IN (",
+                token.allowed_groups.len(),
+            );
+        }
+        if !token.denied_channels.is_empty() {
+            push_in_list(&mut sql, " AND id NOT IN (", token.denied_channels.len());
+        }
+        let sql = ph(&sql, self.dialect);
+        let mut q = sqlx::query(&sql).bind(channel_id);
+        for g in &token.allowed_groups {
+            q = q.bind(g);
+        }
+        for id in &token.denied_channels {
+            q = q.bind(*id);
+        }
+        let row = q.fetch_optional(&self.pool).await?;
+        row.map(|r| row_to_channel(&r)).transpose()
+    }
+
     /// 同步 upsert（§7.3）：tvg_id 优先匹配，无则按规范化 URL 匹配；
     /// `content_hash` 比对分新增 / 元数据变更 / URL 变更；订阅里消失的
     /// 按源的 `on_missing`（disable 默认 / delete）处理；

@@ -509,7 +509,7 @@ pub fn shell(props: leptos::config::LeptosOptions) -> impl IntoView {
                 <HydrationScripts options=props.clone()/>
                 <MetaTags/>
                 <link rel="stylesheet" href="/design.css"/>
-                <Title text="IPTV 播放平台"/>
+                <Title text=t_or("portal.title", "IPTV Player")/>
             </head>
             <body
                 // m23 电视端 D-pad：只在 data-device="tv" 时由

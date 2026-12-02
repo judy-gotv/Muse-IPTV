@@ -16,7 +16,10 @@
 //! 限流与播放 IP 统计才能看到真实 IP）。注意：客户端自带的 XFF 不可信
 //! （伪造首项可绕过按 IP 限流），网关默认**覆盖**为直连对端 IP；只有在
 //! 网关前面还有一层自己可信的反代（nginx/Caddy 已写好 XFF）时，才设
-//! `GATEWAY_TRUST_XFF=1` 改为追加。
+//! `GATEWAY_TRUST_XFF=1` 并把反代 IP 写进 `GATEWAY_TRUSTED_PROXIES`，
+//! 改为追加。**无剥离反代时开此开关等于放弃按 IP 限流**：只有前置反代
+//! 会剥离客户端伪造的 XFF 并写入真实 IP 时才能开；否则攻击者伪造的 XFF
+//! 首项会被 API 当作真实 IP。
 //! 同理网关把入站 `Host` 原样写进 `X-Forwarded-Host` 转发给上游：
 //! reqwest 按上游 URL 重写 Host（127.0.0.1:8080/18081/18082），API 的
 //! CSRF 中间件拿 X-Forwarded-Host 与浏览器 Origin 比对，否则所有带
@@ -24,7 +27,11 @@
 //!
 //! 环境变量：
 //! - `GATEWAY_BIND_ADDR`（默认 `0.0.0.0:8081`）：对外监听地址
-//! - `GATEWAY_TRUST_XFF`（默认 `0`）：为 `1` 时信任入站 XFF 并追加对端 IP
+//! - `GATEWAY_TRUST_XFF`（默认 `0`）：为 `1` 时信任入站 XFF 并追加对端 IP，
+//!   但只在对端 IP 属于 `GATEWAY_TRUSTED_PROXIES` 白名单时才追加
+//! - `GATEWAY_TRUSTED_PROXIES`（默认空）：逗号分隔的可信反代 IP 列表；
+//!   空 = 不信任任何入站 XFF，即开关开启后仍只写网关自己看到的对端 IP；
+//!   解析失败的条目忽略并记 warning
 //! - `IPTV_API_BASE`（默认 `http://127.0.0.1:8080`）
 //! - `IPTV_PORTAL_BASE`（默认 `http://127.0.0.1:18081`）
 //! - `IPTV_ADMIN_BASE`（默认 `http://127.0.0.1:18082`）
@@ -38,7 +45,10 @@ use axum::{
     routing::any,
     Router,
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 /// 逐跳头：不透传，由 reqwest / axum 各自重新生成。
 const HOP_BY_HOP: &[&str] = &[
@@ -111,6 +121,40 @@ struct Gate {
     admin: String,
     /// 是否信任入站 XFF（网关前有可信反代时才开，默认 false：直接覆盖）。
     trust_xff: bool,
+    /// N17：可信反代白名单（`GATEWAY_TRUSTED_PROXIES`）；只有对端 IP
+    /// 在此列时，`trust_xff` 才追加入站 XFF。空 = 不信任任何入站 XFF。
+    trusted_proxies: Vec<IpAddr>,
+}
+
+/// 解析 `GATEWAY_TRUSTED_PROXIES`（逗号分隔 IP）；解析失败的条目忽略并记 warning。
+fn parse_trusted_proxies(value: &str) -> Vec<IpAddr> {
+    value
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| match s.parse::<IpAddr>() {
+            Ok(ip) => Some(ip),
+            Err(_) => {
+                tracing::warn!("gateway: ignoring invalid GATEWAY_TRUSTED_PROXIES entry {s:?}");
+                None
+            }
+        })
+        .collect()
+}
+
+/// 把 IPv4-mapped IPv6（`::ffff:1.2.3.4`）归一化为 IPv4 再比较，
+/// 否则白名单里的 `127.0.0.1` 永远匹配不上 `::ffff:127.0.0.1`。
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    }
+}
+
+/// N17：对端 IP 是否在可信反代白名单内（纯函数，见文末测试）。
+fn peer_is_trusted(peer_ip: IpAddr, trusted: &[IpAddr]) -> bool {
+    let peer = normalize_ip(peer_ip);
+    trusted.iter().any(|t| normalize_ip(*t) == peer)
 }
 
 impl Gate {
@@ -243,9 +287,10 @@ async fn proxy(
         out = out.header(name, value);
     }
     // X-Forwarded-For：默认直接写成直连对端 IP（客户端自带的 XFF 不可信，
-    // 追加会让伪造的首项被 API 当作真实 IP，绕过按 IP 限流）；只有网关前面
-    // 还有一层可信反代（GATEWAY_TRUST_XFF=1）时才追加到入站 XFF 之后。
-    let xff = if gate.trust_xff {
+    // 追加会让伪造的首项被 API 当作真实 IP，绕过按 IP 限流）；只有同时满足
+    // `GATEWAY_TRUST_XFF=1` 且对端 IP 在 `GATEWAY_TRUSTED_PROXIES` 白名单内时，
+    // 才追加到入站 XFF 之后（空名单 = 不信任任何入站 XFF）。
+    let xff = if gate.trust_xff && peer_is_trusted(peer.ip(), &gate.trusted_proxies) {
         match incoming_xff {
             Some(prev) if !prev.trim().is_empty() => format!("{prev}, {}", peer.ip()),
             _ => peer.ip().to_string(),
@@ -333,7 +378,17 @@ async fn main() {
         trust_xff: std::env::var("GATEWAY_TRUST_XFF")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false),
+        trusted_proxies: parse_trusted_proxies(
+            &std::env::var("GATEWAY_TRUSTED_PROXIES").unwrap_or_default(),
+        ),
     });
+    // N17：trust 开关开了但白名单为空时，开关不起任何作用——明确告警，
+    // 避免以为已信任反代而实际仍在覆盖 XFF。
+    if gate.trust_xff && gate.trusted_proxies.is_empty() {
+        tracing::warn!(
+            "gateway: GATEWAY_TRUST_XFF=1 but GATEWAY_TRUSTED_PROXIES is empty: no inbound XFF is trusted"
+        );
+    }
     // 注意：`/{*rest}` 通配符不匹配裸根路径 `/`（axum 0.8 通配符要求
     // 至少一段），根路径必须单独注册，否则门户首页会落到 axum 的空 404。
     let app = Router::new()
@@ -453,5 +508,41 @@ mod tests {
         assert_eq!(route_for("/apiary", &h), Upstream::Portal);
         assert_eq!(route_for("/healthz2", &h), Upstream::Portal);
         assert_eq!(route_for("/p2/seg.ts", &h), Upstream::Portal);
+    }
+
+    #[test]
+    fn trusted_proxies_parse() {
+        // N17：逗号分隔、去空白、非法条目忽略、空串为空。
+        assert_eq!(
+            parse_trusted_proxies("127.0.0.1, 10.0.0.1"),
+            vec![
+                "127.0.0.1".parse::<IpAddr>().unwrap(),
+                "10.0.0.1".parse::<IpAddr>().unwrap(),
+            ]
+        );
+        assert_eq!(
+            parse_trusted_proxies("127.0.0.1, not-an-ip, ::1"),
+            vec![
+                "127.0.0.1".parse::<IpAddr>().unwrap(),
+                "::1".parse::<IpAddr>().unwrap(),
+            ]
+        );
+        assert!(parse_trusted_proxies("").is_empty());
+        assert!(parse_trusted_proxies(" , ").is_empty());
+    }
+
+    #[test]
+    fn peer_is_trusted_matches() {
+        // N17：精确匹配、IPv4-mapped IPv6 归一化、空名单一律不信任。
+        let trusted = parse_trusted_proxies("127.0.0.1, 2001:db8::1");
+        assert!(peer_is_trusted("127.0.0.1".parse().unwrap(), &trusted));
+        assert!(peer_is_trusted(
+            "::ffff:127.0.0.1".parse().unwrap(),
+            &trusted
+        ));
+        assert!(peer_is_trusted("2001:db8::1".parse().unwrap(), &trusted));
+        assert!(!peer_is_trusted("127.0.0.2".parse().unwrap(), &trusted));
+        assert!(!peer_is_trusted("10.0.0.1".parse().unwrap(), &trusted));
+        assert!(!peer_is_trusted("127.0.0.1".parse().unwrap(), &[]));
     }
 }

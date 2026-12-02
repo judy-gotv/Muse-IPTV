@@ -86,6 +86,11 @@ pub trait ChannelRepository: Send + Sync {
         q: &PageQuery,
         group: Option<&str>,
     ) -> anyhow::Result<Paged<Channel>>;
+    async fn get_channel_for_token(
+        &self,
+        token: &UserToken,
+        channel_id: i64,
+    ) -> anyhow::Result<Option<Channel>>;
     async fn upsert_channels(
         &self,
         source_id: i64,
@@ -323,6 +328,13 @@ impl ChannelRepository for Store {
         group: Option<&str>,
     ) -> anyhow::Result<Paged<Channel>> {
         self.list_channels_for_token(token, q, group).await
+    }
+    async fn get_channel_for_token(
+        &self,
+        token: &UserToken,
+        channel_id: i64,
+    ) -> anyhow::Result<Option<Channel>> {
+        self.get_channel_for_token(token, channel_id).await
     }
     async fn upsert_channels(
         &self,

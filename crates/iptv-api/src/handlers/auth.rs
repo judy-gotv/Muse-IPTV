@@ -54,7 +54,11 @@ async fn create_portal_session(
     } else {
         state.store.get_setting_i64("portal_session_ttl_days").await
     };
-    let expires_at = Utc::now() + Duration::days(days);
+    // N10：设置值须能换算成 Duration——库里若是旧的超大值（限幅前写入），
+    // 返回 500 而不是 panic（chrono `Duration::days` 毫秒溢出即 panic）。
+    let ttl = Duration::try_days(days)
+        .ok_or_else(|| ApiError::new(ErrorCode::Internal, "session ttl days out of range"))?;
+    let expires_at = Utc::now() + ttl;
     state
         .store
         .create_portal_session(token_id, device_id, &hash_bytes, ip, ua, expires_at)
@@ -69,6 +73,25 @@ fn json_response<T: serde::Serialize>(
     data: Envelope<T>,
 ) -> Response {
     (status, headers, Json(data)).into_response()
+}
+
+/// N16：票据 IP 前缀按 octet 边界匹配——`192.168.1` 匹配 `192.168.1.23`
+/// 但不匹配 `192.168.10.5`；完整 IP 须精确相等；前缀每段须为 0–255 的
+/// 十进制数，否则一律不匹配（fail closed）。此前用裸 `starts_with`，
+/// `203.0.113.7` 会误放 `203.0.113.72`。
+fn ip_prefix_matches(ip: &str, prefix: &str) -> bool {
+    let ip_parts: Vec<&str> = ip.split('.').collect();
+    if ip_parts.len() != 4 || !ip_parts.iter().all(|p| p.parse::<u8>().is_ok()) {
+        return false;
+    }
+    let prefix_parts: Vec<&str> = prefix.split('.').collect();
+    if prefix_parts.is_empty() || prefix_parts.len() > 4 {
+        return false;
+    }
+    prefix_parts
+        .iter()
+        .zip(ip_parts.iter())
+        .all(|(p, i)| !p.is_empty() && p.parse::<u8>().is_ok() && p == i)
 }
 
 /// POST /api/v1/auth/ticket-exchange（§4.3 流程图）。
@@ -107,7 +130,7 @@ pub async fn ticket_exchange(
         .ok_or_else(|| ApiError::new(ErrorCode::SessionExpired, "ticket invalid or expired"))?;
     // 可绑 IP 段：票据签发时若绑定了 IP 前缀，兑换 IP 必须匹配。
     if let Some(prefix) = &ticket.ip_prefix {
-        if !ip.starts_with(prefix.as_str()) {
+        if !ip_prefix_matches(&ip, prefix) {
             return Err(ApiError::new(
                 ErrorCode::SessionExpired,
                 "ticket ip mismatch",
@@ -345,4 +368,27 @@ pub async fn logout_all(
         h,
         Envelope::ok(json!({ "revoked": n })),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ip_prefix_matches_octet_boundary() {
+        // N16：按 octet 边界匹配，不再是裸 starts_with。
+        assert!(ip_prefix_matches("192.168.1.23", "192.168.1"));
+        assert!(ip_prefix_matches("192.168.1.23", "192.168.1.23"));
+        assert!(ip_prefix_matches("192.168.1.23", "192"));
+        assert!(!ip_prefix_matches("192.168.10.5", "192.168.1"));
+        assert!(!ip_prefix_matches("203.0.113.72", "203.0.113.7"));
+        assert!(!ip_prefix_matches("203.0.113.70", "203.0.113.7"));
+        assert!(!ip_prefix_matches("10.0.0.1", "192.168.1"));
+        // 非法前缀 / 非法 IP 一律不匹配（fail closed）。
+        assert!(!ip_prefix_matches("192.168.1.23", "192.168.1."));
+        assert!(!ip_prefix_matches("192.168.1.23", "192.168.999"));
+        assert!(!ip_prefix_matches("192.168.1.23", ""));
+        assert!(!ip_prefix_matches("2001:db8::1", "2001:db8"));
+        assert!(!ip_prefix_matches("not-an-ip", "192.168.1"));
+    }
 }

@@ -1,4 +1,5 @@
 # portal — en (开发文档 §12.3, key 用点分层级)
+portal-title = IPTV Player
 portal-quota-used = { $used } of { $max } streams in use
 portal-quota-remaining = { $count } streams remaining
 portal-quota-exhausted = Concurrent stream limit reached. Stop another device and try again.

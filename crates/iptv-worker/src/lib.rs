@@ -351,14 +351,19 @@ impl Worker {
         let Some(url) = source.url.clone() else {
             return Ok(()); // 本地上传源无 URL，不参与远程同步
         };
+        // N10：同步周期须能换算成 Duration——库里若是旧的超大值（限幅前写入），
+        // 返回错误而不是 panic（与 API 的 run_upload_task 同款防护）。
+        let interval = Duration::try_seconds(source.sync_interval_sec).ok_or_else(|| {
+            anyhow::anyhow!(
+                "sync_interval_sec out of range: {}",
+                source.sync_interval_sec
+            )
+        })?;
         let log_id = self.store.create_sync_log(source.id).await?;
         // 认领：原子置为 syncing（M6），认领失败说明另一实例正在同步。
         let claimed = self
             .store
-            .claim_source_sync(
-                source.id,
-                Utc::now() + Duration::seconds(source.sync_interval_sec),
-            )
+            .claim_source_sync(source.id, Utc::now() + interval)
             .await?;
         if !claimed {
             return Ok(());
@@ -371,12 +376,7 @@ impl Worker {
                     .finish_sync_log(log_id, "ok", added, updated, removed, None)
                     .await?;
                 self.store
-                    .update_source_sync(
-                        source.id,
-                        Utc::now() + Duration::seconds(source.sync_interval_sec),
-                        "ok",
-                        None,
-                    )
+                    .update_source_sync(source.id, Utc::now() + interval, "ok", None)
                     .await?;
             }
             Err(e) => {
@@ -591,7 +591,16 @@ impl Worker {
     /// （§6.3 / §16 验收；默认 90s，读系统设置）。
     pub async fn expire_stale_sessions(&self) -> anyhow::Result<()> {
         let timeout = self.store.get_setting_i64("session_timeout_sec").await;
-        let cutoff = Utc::now() - Duration::seconds(timeout.max(1));
+        // N10：设置值须能换算成 Duration——超大旧值回退到默认值并告警，
+        // 不 panic（本函数失败会连累整轮同步，故不用 Err 中断）。
+        let timeout_d = match Duration::try_seconds(timeout.max(1)) {
+            Some(d) => d,
+            None => {
+                tracing::warn!("session_timeout_sec out of range ({timeout}), using default 90s");
+                Duration::seconds(90)
+            }
+        };
+        let cutoff = Utc::now() - timeout_d;
         let n = self.store.expire_stale_sessions(cutoff).await?;
         if n > 0 {
             tracing::info!("expired {n} stale playback sessions");
@@ -602,7 +611,17 @@ impl Worker {
     /// 审计保留 `audit_retention_days`（§13；默认 180 天，读系统设置）。
     pub async fn cleanup_audit(&self) -> anyhow::Result<()> {
         let days = self.store.get_setting_i64("audit_retention_days").await;
-        let before = Utc::now() - Duration::days(days.max(1));
+        // N10：同上，超大旧值回退到默认值 180 天并告警，不 panic。
+        let days_d = match Duration::try_days(days.max(1)) {
+            Some(d) => d,
+            None => {
+                tracing::warn!(
+                    "audit_retention_days out of range ({days}), using default 180 days"
+                );
+                Duration::days(180)
+            }
+        };
+        let before = Utc::now() - days_d;
         let n = self.store.delete_old_audit(before).await?;
         if n > 0 {
             tracing::info!("cleaned {n} old audit rows");

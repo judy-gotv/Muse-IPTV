@@ -553,8 +553,17 @@ impl FromRequestParts<Arc<AppState>> for PortalAuth {
             .store
             .get_setting_i64("remember_device_ttl_days")
             .await;
-        let cap = session.created_at + chrono::Duration::days(cap_days.max(1));
-        let new_exp = (now + chrono::Duration::days(slide_days.max(1))).min(cap);
+        // N10：设置值须能换算成 Duration——库里若是旧的超大值（限幅前写入），
+        // 返回 500 而不是 panic（chrono `Duration::days` 毫秒溢出即 panic）。
+        let cap = session.created_at
+            + chrono::Duration::try_days(cap_days.max(1)).ok_or_else(|| {
+                ApiError::new(ErrorCode::Internal, "remember_device_ttl_days out of range")
+            })?;
+        let new_exp = (now
+            + chrono::Duration::try_days(slide_days.max(1)).ok_or_else(|| {
+                ApiError::new(ErrorCode::Internal, "portal_session_ttl_days out of range")
+            })?)
+        .min(cap);
         let _ = state
             .store
             .touch_portal_session(session.id, now, new_exp)
