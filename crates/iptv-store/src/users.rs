@@ -68,6 +68,19 @@ impl Store {
         row.map(|r| row_to_user(&r)).transpose()
     }
 
+    /// v0.1.10（问题 7）：按邮箱精确查找用户（大小写不敏感；注册查重用，
+    /// `email` 列无唯一约束，须代码预查；调用方先 trim）。
+    pub async fn find_user_by_email(&self, email: &str) -> anyhow::Result<Option<AppUser>> {
+        let row = sqlx::query(&ph(
+            &format!("SELECT {USER_COLS} FROM app_user WHERE LOWER(email) = LOWER(?)"),
+            self.dialect,
+        ))
+        .bind(email)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| row_to_user(&r)).transpose()
+    }
+
     pub async fn list_users(
         &self,
         q: &PageQuery,

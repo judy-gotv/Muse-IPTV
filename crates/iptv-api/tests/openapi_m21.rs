@@ -49,9 +49,12 @@ async fn setup() -> Fixture {
 const CORE_PATHS: &[&str] = &[
     "/api/v1/auth/ticket-exchange",
     "/api/v1/auth/token-login",
+    "/api/v1/auth/register",
+    "/api/v1/auth/register/status",
     "/api/v1/auth/logout",
     "/api/v1/auth/logout-all",
     "/api/v1/me",
+    "/api/v1/me/subscription.m3u",
     "/api/v1/me/usage",
     "/api/v1/me/devices",
     "/api/v1/me/devices/{session_id}",
@@ -75,6 +78,11 @@ const CORE_PATHS: &[&str] = &[
     "/api/v1/admin/tokens/{id}/revoke-sessions",
     "/api/v1/admin/channels",
     "/api/v1/admin/channels/{id}",
+    "/api/v1/admin/channels/{id}/endpoints",
+    "/api/v1/admin/channels/source-groups",
+    "/api/v1/admin/channels/batch-move",
+    "/api/v1/admin/channels/batch-delete",
+    "/api/v1/admin/channels/import-groups",
     "/api/v1/admin/sources",
     "/api/v1/admin/sources/{id}",
     "/api/v1/admin/sources/upload",
@@ -120,7 +128,7 @@ fn assert_doc(doc: &Value) {
         env!("CARGO_PKG_VERSION"),
         "openapi version must follow the Cargo package version"
     );
-    assert_eq!(doc["info"]["version"].as_str().unwrap(), "0.1.9");
+    assert_eq!(doc["info"]["version"].as_str().unwrap(), "0.1.10");
     let paths = doc["paths"].as_object().expect("paths object");
     for p in CORE_PATHS {
         assert!(paths.contains_key(*p), "openapi paths missing {p}");
@@ -267,6 +275,7 @@ fn assert_doc(doc: &Value) {
         "/metrics",
         "/api/v1/openapi.json",
         "/api/v1/admin/audit/export",
+        "/api/v1/me/subscription.m3u",
         "/p/{channel_id}.m3u8",
         "/p/seg",
     ];

@@ -16,3 +16,5 @@ errors-e50301 = 채널 소스를 사용할 수 없습니다
 errors-e50000 = 서버 내부 오류
 # N1: delete_plan 참조 시 인원수를 담은 409 문구($n은 해당 요금제를 사용하는 사용자 수)
 errors-plan-in-use = 요금제가 { $n }명의 사용자에게 사용 중입니다. 먼저 재배정하세요
+errors-registration-closed = 가입이 중단되었습니다
+errors-email-taken = 이 이메일은 이미 등록되었습니다

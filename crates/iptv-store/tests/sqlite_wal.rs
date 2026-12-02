@@ -163,6 +163,8 @@ async fn sqlite_busy_timeout_survives_long_write_lock() {
                 status: None,
                 visibility: None,
                 sort_weight: None,
+                play_url: None,
+                backup_url: None,
             },
         )
         .await
@@ -245,6 +247,8 @@ async fn sqlite_concurrent_upsert_and_patch_no_locked_errors() {
                 status: None,
                 visibility: None,
                 sort_weight: None,
+                play_url: None,
+                backup_url: None,
             };
             s.update_channel(id, &req).await.map(|c| c.is_some() as i64)
         }));

@@ -16,3 +16,5 @@ errors-e50301 = チャンネルのソースが利用できません
 errors-e50000 = サーバー内部エラー
 # N1：delete_plan 被引用時帯人数の 409 文案（$n は当該プランを使用中のユーザー数）
 errors-plan-in-use = プランは { $n } 人のユーザーに使用中です。先に再割り当てしてください
+errors-registration-closed = 登録は停止中です
+errors-email-taken = このメールアドレスは既に登録されています

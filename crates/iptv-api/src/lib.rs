@@ -749,6 +749,8 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
         // 门户鉴权（尚无会话）
         ("/api/v1/auth/ticket-exchange", "post") => ("Envelope_Value", NONE),
         ("/api/v1/auth/token-login", "post") => ("Envelope_Value", NONE),
+        ("/api/v1/auth/register", "post") => ("Envelope_RegisterResponse", NONE),
+        ("/api/v1/auth/register/status", "get") => ("Envelope_Value", NONE),
         // 门户（iptv_portal_sid）
         ("/api/v1/auth/logout", "post") => ("Envelope_Value", PORTAL),
         ("/api/v1/auth/logout-all", "post") => ("Envelope_Value", PORTAL),
@@ -785,8 +787,13 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
         ("/api/v1/admin/tokens/{id}/revoke-sessions", "post") => ("Envelope_Value", ADMIN),
         ("/api/v1/admin/channels", "get") => ("Envelope_Paged_Channel", ADMIN),
         ("/api/v1/admin/channels", "post") => ("Envelope_Channel", ADMIN),
+        ("/api/v1/admin/channels/source-groups", "get") => ("Envelope_Vec_SourceGroupCount", ADMIN),
+        ("/api/v1/admin/channels/batch-move", "post") => ("Envelope_BatchChannelsResult", ADMIN),
+        ("/api/v1/admin/channels/batch-delete", "post") => ("Envelope_BatchChannelsResult", ADMIN),
+        ("/api/v1/admin/channels/import-groups", "post") => ("Envelope_ImportGroupsResult", ADMIN),
         ("/api/v1/admin/channels/{id}", "patch") => ("Envelope_Channel", ADMIN),
         ("/api/v1/admin/channels/{id}", "delete") => ("Envelope_Value", ADMIN),
+        ("/api/v1/admin/channels/{id}/endpoints", "get") => ("Envelope_Vec_ChannelEndpoint", ADMIN),
         ("/api/v1/admin/sources", "get") => ("Envelope_Vec_PlaylistSource", ADMIN),
         ("/api/v1/admin/sources", "post") => ("Envelope_PlaylistSource", ADMIN),
         ("/api/v1/admin/sources/{id}", "patch") => ("Envelope_PlaylistSource", ADMIN),
@@ -841,9 +848,12 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
     paths(
         handlers::auth::ticket_exchange,
         handlers::auth::token_login,
+        handlers::auth::register,
+        handlers::auth::register_status,
         handlers::auth::logout,
         handlers::auth::logout_all,
         handlers::me::get_me,
+        handlers::me::subscription_m3u,
         handlers::me::get_usage,
         handlers::me::list_devices,
         handlers::me::kick_device,
@@ -874,6 +884,11 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
         handlers::admin::create_channel,
         handlers::admin::update_channel,
         handlers::admin::delete_channel,
+        handlers::admin::list_channel_endpoints,
+        handlers::admin::list_source_groups,
+        handlers::admin::batch_move_channels,
+        handlers::admin::batch_delete_channels,
+        handlers::admin::import_source_groups,
         handlers::admin::list_sources,
         handlers::admin::create_source,
         handlers::admin::update_source,
@@ -923,6 +938,7 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
     components(schemas(
         iptv_dto::TicketExchangeRequest,
         iptv_dto::TokenLoginRequest,
+        iptv_dto::RegisterRequest,
         iptv_dto::AdminLoginRequest,
         iptv_dto::CreateUserRequest,
         iptv_dto::UpdateUserRequest,
@@ -949,6 +965,9 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
         iptv_dto::UpsertEpgChannelMapRequest,
         iptv_dto::UploadM3uRequest,
         iptv_dto::UpdateSettingsRequest,
+        iptv_dto::BatchMoveChannelsRequest,
+        iptv_dto::BatchDeleteChannelsRequest,
+        iptv_dto::ImportGroupsRequest,
         // m-openapi：响应 DTO（`Envelope<T>` 的 `data` 与各 `ApiResult<T>`
         // 的具化都要 ToSchema；`OpenApiAddon` 把 200 响应指到下面的
         // `Envelope_*` 上）。
@@ -957,6 +976,10 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
         iptv_dto::CreateTokenResponse,
         iptv_dto::Channel,
         iptv_dto::ChannelGroup,
+        iptv_dto::ChannelEndpoint,
+        iptv_dto::SourceGroupCount,
+        iptv_dto::BatchChannelsResult,
+        iptv_dto::ImportGroupsResult,
         iptv_dto::PlaylistSource,
         iptv_dto::SyncDiff,
         iptv_dto::SyncLog,
@@ -1010,6 +1033,7 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
         iptv_dto::Envelope<iptv_dto::UploadTaskProgress>,
         iptv_dto::Envelope<iptv_dto::MeResponse>,
         iptv_dto::Envelope<iptv_dto::MeQuota>,
+        iptv_dto::RegisterResponse,
         iptv_dto::Envelope<Vec<iptv_dto::DeviceView>>,
         iptv_dto::Envelope<iptv_dto::Paged<iptv_dto::PlaybackEvent>>,
         iptv_dto::Envelope<Option<iptv_dto::MePlan>>,
@@ -1017,7 +1041,12 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
         iptv_dto::Envelope<Vec<iptv_dto::EpgProgram>>,
         iptv_dto::Envelope<iptv_dto::M3uImportReport>,
         iptv_dto::Envelope<Vec<iptv_dto::EpgChannelMap>>,
-        iptv_dto::Envelope<iptv_dto::EpgChannelMap>
+        iptv_dto::Envelope<iptv_dto::EpgChannelMap>,
+        iptv_dto::Envelope<iptv_dto::BatchChannelsResult>,
+        iptv_dto::Envelope<iptv_dto::ImportGroupsResult>,
+        iptv_dto::Envelope<Vec<iptv_dto::SourceGroupCount>>,
+        iptv_dto::Envelope<Vec<iptv_dto::ChannelEndpoint>>,
+        iptv_dto::Envelope<iptv_dto::RegisterResponse>
     )),
     modifiers(&OpenApiAddon),
     tags(
@@ -1094,10 +1123,16 @@ impl AppState {
                 post(handlers::auth::ticket_exchange),
             )
             .route("/auth/token-login", post(handlers::auth::token_login))
+            .route("/auth/register", post(handlers::auth::register))
+            .route(
+                "/auth/register/status",
+                get(handlers::auth::register_status),
+            )
             .route("/auth/logout", post(handlers::auth::logout))
             .route("/auth/logout-all", post(handlers::auth::logout_all))
             // §4.5 我的资料
             .route("/me", get(handlers::me::get_me))
+            .route("/me/subscription.m3u", get(handlers::me::subscription_m3u))
             .route("/me/usage", get(handlers::me::get_usage))
             .route("/me/devices", get(handlers::me::list_devices))
             .route(
@@ -1156,8 +1191,28 @@ impl AppState {
                 get(handlers::admin::list_channels).post(handlers::admin::create_channel),
             )
             .route(
+                "/admin/channels/source-groups",
+                get(handlers::admin::list_source_groups),
+            )
+            .route(
+                "/admin/channels/batch-move",
+                post(handlers::admin::batch_move_channels),
+            )
+            .route(
+                "/admin/channels/batch-delete",
+                post(handlers::admin::batch_delete_channels),
+            )
+            .route(
+                "/admin/channels/import-groups",
+                post(handlers::admin::import_source_groups),
+            )
+            .route(
                 "/admin/channels/{id}",
                 patch(handlers::admin::update_channel).delete(handlers::admin::delete_channel),
+            )
+            .route(
+                "/admin/channels/{id}/endpoints",
+                get(handlers::admin::list_channel_endpoints),
             )
             .route(
                 "/admin/sources",

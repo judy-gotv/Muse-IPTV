@@ -89,8 +89,13 @@ fn has_admin_cookie(headers: &header::HeaderMap) -> bool {
 /// 按请求路径决定分流目标（纯函数，见文末测试）。
 /// 注意边界：`/adminx`、`/apiary`、`/healthz2` 都不是后台/API 路径，
 /// 必须落到门户；`/p`、`/api` 这类无尾斜杠的裸前缀也归 API。
-/// `/api/v1/*` 归 API；其余 `/api/*` 是 Leptos server function
-/// （`/api/<名><hash>`），按管理员 Cookie 分流到后台/门户。
+/// `/api/v1/*` 归 API；Leptos server function 按前缀分流（问题 2，
+/// v0.1.10 方案 1）：门户的 server fn 用 `/api/p/*`，后台的用
+/// `/api/a/*`（`#[server(prefix = ...)]`），前缀即身份，不看 Cookie——
+/// 同一浏览器同时带 `iptv_admin_sid` 与 `iptv_portal_sid` 时，门户的
+/// server fn 请求不再被误送到后台（后台无此 fn 会返回 HTML 壳，门户
+/// WASM 反序列化失败）。旧的 `/api/<名><hash>` 路径（无前缀，历史
+/// 客户端/缓存）仍按管理员 Cookie 回退到后台/门户。
 fn route_for(path: &str, headers: &header::HeaderMap) -> Upstream {
     if path == "/admin" || path.starts_with("/admin/") {
         Upstream::Admin
@@ -103,6 +108,10 @@ fn route_for(path: &str, headers: &header::HeaderMap) -> Upstream {
         || path == "/metrics"
     {
         Upstream::Api
+    } else if path == "/api/p" || path.starts_with("/api/p/") {
+        Upstream::Portal
+    } else if path == "/api/a" || path.starts_with("/api/a/") {
+        Upstream::Admin
     } else if path.starts_with("/api/") {
         if has_admin_cookie(headers) {
             Upstream::Admin
@@ -466,8 +475,8 @@ mod tests {
 
     #[test]
     fn routes_server_fn_by_admin_cookie() {
-        // Leptos server function（/api/<名><hash>，无 /v1/）：带管理员
-        // 会话 Cookie 去后台，否则去门户；/api/v1/* 不受 Cookie 影响。
+        // 旧形态 Leptos server function（/api/<名><hash>，无 /v1/，无前缀）：
+        // 带管理员会话 Cookie 去后台，否则去门户；/api/v1/* 不受 Cookie 影响。
         let admin = headers_with_cookie("iptv_admin_sid=abc123; iptv_locale=zh-Hans-CN");
         let plain = no_headers();
         let portal_only = headers_with_cookie("iptv_portal_sid=xyz");
@@ -491,6 +500,34 @@ mod tests {
         // 空值 Cookie 不算管理员会话。
         let empty = headers_with_cookie("iptv_admin_sid=; iptv_locale=en");
         assert_eq!(route_for("/api/admin_overview1", &empty), Upstream::Portal);
+    }
+
+    #[test]
+    fn routes_server_fn_by_prefix() {
+        // 问题 2（v0.1.10 方案 1）：带前缀的 server fn 按前缀分流，不看
+        // Cookie。双 Cookie 会话里门户的 /api/p/* 必须回门户（不是后台）。
+        let both = headers_with_cookie("iptv_admin_sid=abc123; iptv_portal_sid=xyz");
+        let admin = headers_with_cookie("iptv_admin_sid=abc123");
+        let plain = no_headers();
+        assert_eq!(
+            route_for("/api/p/api_devices6854015780016577278", &both),
+            Upstream::Portal
+        );
+        assert_eq!(
+            route_for("/api/p/api_usage6854015780016577278", &admin),
+            Upstream::Portal
+        );
+        assert_eq!(
+            route_for("/api/a/admin_overview6854015780016577278", &both),
+            Upstream::Admin
+        );
+        assert_eq!(
+            route_for("/api/a/admin_users6854015780016577278", &plain),
+            Upstream::Admin
+        );
+        // 裸前缀本身也按前缀走。
+        assert_eq!(route_for("/api/p", &both), Upstream::Portal);
+        assert_eq!(route_for("/api/a", &plain), Upstream::Admin);
     }
 
     #[test]

@@ -94,6 +94,52 @@ impl Store {
         row_to_group(&row)
     }
 
+    /// v0.1.10（问题 5）：按名取分组，不存在才新建（新建时排序排到最后：
+    /// `sort_weight = MAX(sort_weight) + 1`）。`name` 有唯一约束，并发
+    /// 重建时插入失败即回查一次（第二方已建好就直接返回它）。
+    pub async fn ensure_group(&self, name: &str) -> anyhow::Result<ChannelGroup> {
+        let existing = sqlx::query(&ph(
+            &format!("SELECT {GROUP_COLS} FROM channel_group WHERE name = ?"),
+            self.dialect,
+        ))
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some(row) = existing {
+            return row_to_group(&row);
+        }
+        let weight: i64 = sqlx::query_scalar::<_, Option<i64>>(&ph(
+            "SELECT MAX(sort_weight) FROM channel_group",
+            self.dialect,
+        ))
+        .fetch_one(&self.pool)
+        .await?
+        .unwrap_or(-1)
+            + 1;
+        let inserted = self
+            .create_group(&CreateGroupRequest {
+                name: name.to_string(),
+                sort_weight: Some(weight as i32),
+                icon: None,
+                is_default: None,
+            })
+            .await;
+        match inserted {
+            Ok(g) => Ok(g),
+            Err(_) => {
+                // 并发下对方已建好（唯一约束冲突）：回查返回现有的。
+                let row = sqlx::query(&ph(
+                    &format!("SELECT {GROUP_COLS} FROM channel_group WHERE name = ?"),
+                    self.dialect,
+                ))
+                .bind(name)
+                .fetch_one(&self.pool)
+                .await?;
+                row_to_group(&row)
+            }
+        }
+    }
+
     pub async fn list_groups(&self) -> anyhow::Result<Vec<ChannelGroup>> {
         let rows = sqlx::query(&ph(
             &format!("SELECT {GROUP_COLS} FROM channel_group ORDER BY sort_weight ASC, id ASC"),

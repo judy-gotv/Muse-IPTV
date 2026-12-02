@@ -18,7 +18,7 @@ pub use logo_store::{
     mirror_logo_if_configured, upload_logo, S3Config, LOGO_MAX_BYTES, LOGO_MIRROR_PER_SYNC,
 };
 pub use normalize::{content_hash, normalize_play_url, strip_tracking_params};
-pub use play_url::{sign_play_url, verify_play_url};
+pub use play_url::{sign_play_url, sign_token_play_url, verify_play_url, verify_token_play_url};
 pub use policy::{authorize_channel, PlaybackDecision};
 pub use ssrf::{
     all_ips_public, check_url_allowed, ip_is_blocked, ips_overlap, is_private_host, pin_target,
@@ -62,6 +62,9 @@ pub fn default_settings() -> Vec<(String, serde_json::Value)> {
         ("remember_device_ttl_days".into(), serde_json::json!(90)),
         ("ticket_ttl_sec".into(), serde_json::json!(60)),
         ("audit_retention_days".into(), serde_json::json!(180)),
+        // v0.1.10（问题 7）：是否允许公开自助注册（默认开；后台系统设置页
+        // 有开关，`update_settings` 只允许本表里的键，见该 handler）。
+        ("allow_public_registration".into(), serde_json::json!(true)),
         // `max_upload_mb` 已废弃：本地 M3U 上传不限大小（用户 2026-11-25
         // 批准，与 §7.1 的 20 MB 相悖），V4 迁移删已有行，这里不再列出。
     ]

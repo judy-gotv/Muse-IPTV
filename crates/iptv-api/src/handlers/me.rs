@@ -5,9 +5,11 @@
 
 use crate::{masked, ok, ApiError, ApiResult, AppState, PortalAuth};
 use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::Response;
 use axum::Json;
 use chrono::Utc;
+use iptv_core::sign_token_play_url;
 use iptv_dto::{
     Channel, DeviceView, MePlan, MeQuota, MeResponse, MeSettingsPatch, MeToken, MeUser, PageQuery,
     Paged, PlaybackEvent,
@@ -50,6 +52,37 @@ async fn load_token(
         })
 }
 
+/// 对外 origin（订阅 URL / M3U 台地址用，v0.1.10 问题 1）。
+///
+/// 优先 `X-Forwarded-Host`（网关覆盖写入浏览器看到的入站 Host），否则
+/// `Host`；scheme 取 `X-Forwarded-Proto`（网关缺省写 `http`，外层 TLS
+/// 反代会透传 `https`），非法值回退 `http`。两者都没有时（直接调 handler
+/// 的单测）回退配置的 `portal_base_url`。
+/// 注意：该值只影响展示给 Token 本人的订阅地址，不做鉴权依据——订阅
+/// M3U 端点本身仍需门户会话，台地址仍是带时效签名的 `/p` 地址。
+pub fn public_origin(state: &AppState, headers: &HeaderMap) -> String {
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string());
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s == "http" || s == "https")
+        .unwrap_or_else(|| "http".to_string());
+    match host {
+        Some(h) => format!("{scheme}://{h}"),
+        None => state
+            .config
+            .portal_base_url
+            .trim_end_matches('/')
+            .to_string(),
+    }
+}
+
 /// GET /api/v1/me（§4.5 响应示例逐字段对应）。
 #[utoipa::path(
     get,
@@ -57,7 +90,11 @@ async fn load_token(
     tag = "me",
     responses((status = 200, description = "我的资料聚合（MeResponse，§4.5 示例）"))
 )]
-pub async fn get_me(State(state): State<Arc<AppState>>, auth: PortalAuth) -> ApiResult<MeResponse> {
+pub async fn get_me(
+    State(state): State<Arc<AppState>>,
+    auth: PortalAuth,
+    headers: HeaderMap,
+) -> ApiResult<MeResponse> {
     let token = load_token(&state, &auth).await?;
     let user = state
         .store
@@ -112,7 +149,104 @@ pub async fn get_me(State(state): State<Arc<AppState>>, auth: PortalAuth) -> Api
         plan,
         allowed_groups: token.allowed_groups.clone(),
         features: token.features.clone(),
+        subscription_url: format!(
+            "{}/api/v1/me/subscription.m3u",
+            public_origin(&state, &headers)
+        ),
     })
+}
+
+/// GET /api/v1/me/subscription.m3u（v0.1.10，问题 1）。
+///
+/// 门户鉴权，返回该 Token 允许频道的 M3U 播放列表（`#EXTM3U`，每台一行
+/// `#EXTINF` + 地址）。文档 §4.1/§4.5 未规定订阅 URL 形态，按文档精神
+/// 新增：台地址走 `/p` 代理，但不用播放会话签名（静态文件无法携带
+/// 300s 会话签名），改用 Token 绑定签名（`iptv-core::sign_token_play_url`，
+/// 与会话签名同一 HMAC 原语、消息域 `tk|` 前缀隔离，不可互认）；签名
+/// 有效期取 Token 到期与 7 天的较小值，过期后重新从 `/me` 复制即可。
+/// 台数与 `list_channels_for_token` 一致（同款分组/拉黑过滤），无频道
+/// 时返回只有 `#EXTM3U` 头的空列表。`Content-Type` 为 M3U，`no-store`
+///（内含时效签名地址）。
+#[utoipa::path(get, path = "/api/v1/me/subscription.m3u", tag = "me", responses((status = 200, description = "该 Token 允许频道的 M3U 播放列表（text/plain）")))]
+pub async fn subscription_m3u(
+    State(state): State<Arc<AppState>>,
+    auth: PortalAuth,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let token = load_token(&state, &auth).await?;
+    let now = Utc::now();
+    // 签名有效期：Token 到期与 7 天取较小值（Token 永不过期时取 7 天）。
+    let exp = token
+        .expires_at
+        .map(|e| e.timestamp())
+        .unwrap_or(now.timestamp() + 7 * 86400)
+        .min(now.timestamp() + 7 * 86400);
+    // 翻页取全量（服务端 page_size clamp 到 100，见 list_channels_for_token）。
+    let mut channels: Vec<Channel> = Vec::new();
+    let mut page: u32 = 1;
+    loop {
+        let paged = state
+            .store
+            .list_channels_for_token(
+                &token,
+                &PageQuery {
+                    page,
+                    page_size: 100,
+                    q: None,
+                },
+                None,
+            )
+            .await
+            .map_err(ApiError::from)?;
+        let total = paged.total;
+        let got = paged.items.len();
+        channels.extend(paged.items);
+        if got < 100 || channels.len() as u64 >= total {
+            break;
+        }
+        page += 1;
+    }
+    let origin = public_origin(&state, &headers);
+    let mut out = String::from("#EXTM3U\n");
+    for ch in channels {
+        let name = ch.display_name.clone().unwrap_or_else(|| ch.name.clone());
+        let url = format!(
+            "{}{}",
+            origin,
+            sign_token_play_url(
+                state.config.play_secret.as_bytes(),
+                &format!("/p/{}.m3u8", ch.id),
+                token.id,
+                ch.id,
+                exp,
+            )
+        );
+        out.push_str(&format!(
+            "#EXTINF:-1 tvg-id=\"{}\" tvg-name=\"{}\" group-title=\"{}\",{}\n{}\n",
+            m3u_attr(&ch.tvg_id.clone().unwrap_or_default()),
+            m3u_attr(&name),
+            m3u_attr(&ch.group_title.clone().unwrap_or_default()),
+            m3u_title(&name),
+            url,
+        ));
+    }
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-mpegurl")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(axum::body::Body::from(out))
+        .unwrap())
+}
+
+/// M3U 属性值转义：去引号与换行（属性在双引号内，换行会断行）。
+fn m3u_attr(s: &str) -> String {
+    s.replace(['"', '\r', '\n'], "")
+}
+
+/// M3U 标题（`#EXTINF` 逗号之后的部分）：只去换行，逗号保留（播放器按
+/// 第一个逗号切分标题，标题内逗号无歧义）。
+fn m3u_title(s: &str) -> String {
+    s.replace(['\r', '\n'], "")
 }
 
 /// GET /api/v1/me/usage：并发额度与占用。

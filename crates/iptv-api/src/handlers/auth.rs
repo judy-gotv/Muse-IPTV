@@ -7,15 +7,18 @@
 //! 会话 Cookie `iptv_portal_sid`：256 bit 随机串，DB 只存哈希（§4.3）。
 // 作者: Passwd Word
 
-use crate::{ApiError, AppState, PortalAuth};
+use crate::{ok, ApiError, ApiResult, AppState, PortalAuth};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{Duration, Utc};
 use iptv_auth::sha256_hex;
-use iptv_core::{generate_session_value, hash_token};
-use iptv_dto::{Envelope, ErrorCode, TicketExchangeRequest, TokenLoginRequest};
+use iptv_core::{generate_session_value, generate_token, hash_token, token_prefix};
+use iptv_dto::{
+    CreateTokenRequest, CreateUserRequest, Envelope, ErrorCode, RegisterRequest, RegisterResponse,
+    TicketExchangeRequest, TokenFeatures, TokenLoginRequest,
+};
 use iptv_store::NewAuditLog;
 use serde_json::json;
 use std::sync::Arc;
@@ -291,6 +294,169 @@ pub async fn token_login(
         h,
         Envelope::ok(json!({ "token_id": token.id })),
     ))
+}
+
+/// POST /api/v1/auth/register（问题 7，自助注册，公开接口）。
+/// 限流：复用登录限流桶（复合 key `register:{ip}` 5 次/分钟 + IP 聚合桶
+/// 30 次/分钟）；成功不重置——每次成功都是一个新账号，重置会让攻击者
+/// 无限注册。开关关时 403（`errors.registration-closed`）；邮箱重复时
+/// 409（`errors.email-taken`），不是 500。
+/// 成功：建用户（启用、无套餐、语言跟随请求）+ 建 Token（名同用户名、
+/// `android_tv`、并发/绑定数取系统设置默认值、不过期、允许分组为空即
+/// 不限），随后签发登录票据，返回票据链接直接进 /me。
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/register",
+    tag = "auth",
+    request_body = RegisterRequest,
+    responses(
+        (status = 200, description = "注册成功（RegisterResponse，含票据链接）"),
+        (status = 403, description = "注册已关闭（40300）"),
+        (status = 409, description = "邮箱已被注册（40900）"),
+        (status = 429, description = "限流（42903）")
+    )
+)]
+pub async fn register(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterRequest>,
+) -> ApiResult<RegisterResponse> {
+    // m25：拿不到客户端 IP 时无法按 IP 限流，直接拒绝，不落 "unknown" 桶。
+    let Some(ip) = crate::client_ip(&headers, Some(peer)) else {
+        return Err(ApiError::new(
+            ErrorCode::RateLimited,
+            "client ip unavailable",
+        ));
+    };
+    if !crate::check_login_limit(&state, &ip, &format!("register:{ip}")) {
+        return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+    }
+    if !state
+        .store
+        .get_setting_bool("allow_public_registration")
+        .await
+    {
+        return Err(ApiError::with_key(
+            ErrorCode::Forbidden,
+            "errors.registration-closed",
+            "registration closed",
+            vec![],
+        ));
+    }
+    let display_name = req.display_name.trim().to_string();
+    if display_name.is_empty() || display_name.len() > 200 {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "display_name required",
+        ));
+    }
+    let email = req
+        .email
+        .as_ref()
+        .map(|e| e.trim().to_string())
+        .filter(|e| !e.is_empty());
+    if let Some(e) = &email {
+        if !e.contains('@') {
+            return Err(ApiError::new(ErrorCode::ValidationFailed, "email invalid"));
+        }
+        if state
+            .store
+            .find_user_by_email(e)
+            .await
+            .map_err(ApiError::from)?
+            .is_some()
+        {
+            return Err(ApiError::with_key(
+                ErrorCode::Conflict,
+                "errors.email-taken",
+                "email already registered",
+                vec![],
+            ));
+        }
+    }
+    let phone = req
+        .phone
+        .as_ref()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+    let locale = req
+        .locale
+        .as_deref()
+        .and_then(iptv_i18n::normalize_locale)
+        .unwrap_or_else(|| iptv_i18n::DEFAULT_LOCALE.to_string());
+    let user = state
+        .store
+        .create_user(&CreateUserRequest {
+            display_name: display_name.clone(),
+            email,
+            phone,
+            plan_id: None,
+            locale: Some(locale.clone()),
+            remark: None,
+            expires_at: None,
+        })
+        .await
+        .map_err(ApiError::from)?;
+    let plain = generate_token();
+    let hash = hash_token(&plain);
+    let prefix = token_prefix(&plain);
+    let token = state
+        .store
+        .create_token(
+            user.id,
+            &prefix,
+            &hash,
+            &CreateTokenRequest {
+                user_id: user.id,
+                name: display_name,
+                device_type: Some("android_tv".to_string()),
+                max_concurrent_sessions: state
+                    .store
+                    .get_setting_i64("default_max_concurrent_sessions")
+                    .await
+                    .clamp(1, i64::from(i32::MAX)) as i32,
+                max_bound_devices: state
+                    .store
+                    .get_setting_i64("default_max_bound_devices")
+                    .await
+                    .clamp(1, i64::from(i32::MAX)) as i32,
+                expires_at: None,
+                locale: Some(locale),
+                allowed_groups: vec![],
+                denied_channels: vec![],
+                features: TokenFeatures::default(),
+            },
+        )
+        .await
+        .map_err(ApiError::from)?;
+    // M1：票据有效期读系统设置 `ticket_ttl_sec`（默认 60s）。
+    let ticket_ttl = state.store.get_setting_i64("ticket_ttl_sec").await;
+    let ticket = state
+        .tickets
+        .issue(
+            token.id,
+            None,
+            std::time::Duration::from_secs(ticket_ttl.max(1) as u64),
+        )
+        .await
+        .map_err(ApiError::from)?;
+    let portal_url = format!(
+        "{}/t/{ticket}",
+        state.config.portal_base_url.trim_end_matches('/')
+    );
+    ok(RegisterResponse { portal_url })
+}
+
+/// GET /api/v1/auth/register/status（问题 7，公开、无鉴权、不限流）：
+/// 注册开关是否开着（门户首页据此决定是否显示注册入口）。
+#[utoipa::path(get, path = "/api/v1/auth/register/status", tag = "auth", responses((status = 200, description = "注册开关状态（{open: bool}）")))]
+pub async fn register_status(State(state): State<Arc<AppState>>) -> ApiResult<serde_json::Value> {
+    let open = state
+        .store
+        .get_setting_bool("allow_public_registration")
+        .await;
+    ok(serde_json::json!({ "open": open }))
 }
 
 /// POST /api/v1/auth/logout（§4.3：退出当前设备）。

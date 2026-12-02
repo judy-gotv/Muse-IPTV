@@ -48,6 +48,19 @@ impl Store {
             .unwrap_or(0)
     }
 
+    /// 布尔设置：读不到或类型不对时用 `iptv_core::default_setting()` 兜底，
+    /// 再没有则用 false（调用方应保证键在默认表里）。
+    pub async fn get_setting_bool(&self, key: &str) -> bool {
+        if let Ok(Some(v)) = self.get_setting(key).await {
+            if let Some(b) = v.as_bool() {
+                return b;
+            }
+        }
+        iptv_core::default_setting(key)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
     /// 字符串设置：读不到时用默认值兜底。
     pub async fn get_setting_string(&self, key: &str) -> String {
         if let Ok(Some(v)) = self.get_setting(key).await {

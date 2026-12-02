@@ -220,6 +220,63 @@ async fn save_sync_diff_tx(
     Ok(())
 }
 
+/// v0.1.10（问题 5）：批量选择器的绑定值（`i64` 供 id/source_id 用，
+/// `String` 供 group_title/LIKE 模式用；顺序与 SQL 里的 `?` 一致）。
+#[derive(Clone)]
+enum BatchBind {
+    I(i64),
+    S(String),
+}
+
+type AnyQuery<'q> = sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>>;
+
+fn bind_batch_filter<'q>(mut q: AnyQuery<'q>, binds: Vec<BatchBind>) -> AnyQuery<'q> {
+    for b in binds {
+        q = match b {
+            BatchBind::I(v) => q.bind(v),
+            BatchBind::S(v) => q.bind(v),
+        };
+    }
+    q
+}
+
+/// v0.1.10（问题 5）：批量选择器的 WHERE 片段——`channel_ids` 非空时
+/// 按 id 列表（指定某台，可跨页勾选），否则按过滤器（`group_title` 指定
+/// 某个分组、`source_id` 限定某源、`q` 关键词，与 `list_channels` 同款
+/// LIKE）。返回片段与绑定值（顺序与 `?` 一致）。
+/// 注意：调用方必须保证至少一个选择器非空；全空时返回的 `1 = 1` 会匹配
+/// 全表，`batch_move/delete_channels` 会先拦下（见各自的守卫）。
+fn batch_filter_sql(
+    ids: &[i64],
+    group: &Option<String>,
+    source_id: &Option<i64>,
+    q: &Option<String>,
+) -> (String, Vec<BatchBind>) {
+    let mut sql = String::from("1 = 1");
+    let mut binds = Vec::new();
+    if !ids.is_empty() {
+        push_in_list(&mut sql, " AND id IN (", ids.len());
+        for id in ids {
+            binds.push(BatchBind::I(*id));
+        }
+        return (sql, binds);
+    }
+    if let Some(g) = group.as_ref().filter(|g| !g.trim().is_empty()) {
+        sql.push_str(" AND group_title = ?");
+        binds.push(BatchBind::S(g.clone()));
+    }
+    if let Some(sid) = source_id {
+        sql.push_str(" AND source_id = ?");
+        binds.push(BatchBind::I(*sid));
+    }
+    if let Some(pat) = like_pattern(q) {
+        sql.push_str(" AND (name LIKE ? OR tvg_id LIKE ?)");
+        binds.push(BatchBind::S(pat.clone()));
+        binds.push(BatchBind::S(pat));
+    }
+    (sql, binds)
+}
+
 impl Store {
     async fn insert_endpoint(
         &self,
@@ -457,6 +514,112 @@ impl Store {
             .await?
             .rows_affected();
         Ok(n > 0)
+    }
+
+    /// v0.1.10（问题 5）：某订阅源里 distinct 的 `group-title` 及每组台数
+    ///（从已入库的该源频道统计；未分组（NULL/空串）的不算一组，不出现）。
+    /// 按台数降序、同台数按组名升序。
+    pub async fn list_source_groups(
+        &self,
+        source_id: i64,
+    ) -> anyhow::Result<Vec<SourceGroupCount>> {
+        let rows = sqlx::query(&ph(
+            "SELECT group_title, COUNT(*) AS n FROM channel WHERE source_id = ? AND group_title IS NOT NULL AND group_title <> '' GROUP BY group_title ORDER BY n DESC, group_title ASC",
+            self.dialect,
+        ))
+        .bind(source_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            out.push(SourceGroupCount {
+                group_title: r_string(r, "group_title")?,
+                count: r_i64(r, "n")? as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    /// v0.1.10（问题 5）：把一批频道划到目标分组。选择器二选一——
+    /// `channel_ids`（指定某台，可跨页勾选）或过滤器（`group_title` 指定
+    /// 某个分组、`source_id` 限定某源、`q` 关键词，与列表查询同款 LIKE）；
+    /// 过滤器在服务端执行（7000+ 台、100/页，只处理当前页不够）。
+    /// 调用方保证至少一个选择器非空且 `target_group` 非空（API 层校验）。
+    pub async fn batch_move_channels(&self, req: &BatchMoveChannelsRequest) -> anyhow::Result<u64> {
+        if req.channel_ids.is_empty()
+            && req.group_title.as_ref().is_none_or(|g| g.trim().is_empty())
+            && req.source_id.is_none()
+            && req.q.as_ref().is_none_or(|v| v.trim().is_empty())
+        {
+            anyhow::bail!("batch selector required");
+        }
+        let (where_sql, binds) =
+            batch_filter_sql(&req.channel_ids, &req.group_title, &req.source_id, &req.q);
+        let raw = format!("UPDATE channel SET group_title = ?, updated_at = ? WHERE {where_sql}");
+        let sql = ph(&raw, self.dialect);
+        let mut q = sqlx::query(&sql)
+            .bind(req.target_group.clone())
+            .bind(epoch(Utc::now()));
+        q = bind_batch_filter(q, binds);
+        Ok(q.execute(&self.pool).await?.rows_affected() as u64)
+    }
+
+    /// v0.1.10（问题 5）：批量删除频道（与批量划分组同款选择器）。
+    /// 先删这些频道的端点行，再删频道行（与单条 `delete_channel` 同顺序）。
+    pub async fn batch_delete_channels(
+        &self,
+        req: &BatchDeleteChannelsRequest,
+    ) -> anyhow::Result<u64> {
+        if req.channel_ids.is_empty()
+            && req.group_title.as_ref().is_none_or(|g| g.trim().is_empty())
+            && req.source_id.is_none()
+            && req.q.as_ref().is_none_or(|v| v.trim().is_empty())
+        {
+            anyhow::bail!("batch selector required");
+        }
+        let (where_sql, binds) =
+            batch_filter_sql(&req.channel_ids, &req.group_title, &req.source_id, &req.q);
+        let raw = format!(
+            "DELETE FROM channel_endpoint WHERE channel_id IN (SELECT id FROM channel WHERE {where_sql})"
+        );
+        let ep_sql = ph(&raw, self.dialect);
+        let mut q = sqlx::query(&ep_sql);
+        q = bind_batch_filter(q, binds.clone());
+        q.execute(&self.pool).await?;
+        let raw = format!("DELETE FROM channel WHERE {where_sql}");
+        let sql = ph(&raw, self.dialect);
+        let mut q = sqlx::query(&sql);
+        q = bind_batch_filter(q, binds);
+        Ok(q.execute(&self.pool).await?.rows_affected() as u64)
+    }
+
+    /// v0.1.10（问题 5）：整组替换某频道的播放端点（行内编辑改主/备地址用）。
+    /// 先删该频道全部端点，再插主地址（`is_primary`、priority 0），备用地址
+    /// 非空且与主地址不同时再插一条（priority 1）。调用方已校验主地址非空。
+    pub async fn replace_channel_endpoints(
+        &self,
+        channel_id: i64,
+        play_url: &str,
+        backup_url: Option<&str>,
+    ) -> anyhow::Result<()> {
+        sqlx::query(&ph(
+            "DELETE FROM channel_endpoint WHERE channel_id = ?",
+            self.dialect,
+        ))
+        .bind(channel_id)
+        .execute(&self.pool)
+        .await?;
+        let proto = protocol_for(play_url, None);
+        self.insert_endpoint(channel_id, play_url, &proto, true, 0)
+            .await?;
+        if let Some(backup) = backup_url.filter(|b| !b.trim().is_empty()) {
+            if backup != play_url {
+                let bproto = protocol_for(backup, None);
+                self.insert_endpoint(channel_id, backup, &bproto, false, 1)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     /// 健康探测写回（§7.3 第 7 步）：记录探测时间与是否可用。
@@ -1375,6 +1538,8 @@ mod tests {
             status: None,
             visibility: None,
             sort_weight: Some(sort_weight),
+            play_url: None,
+            backup_url: None,
         }
     }
 
@@ -1564,6 +1729,8 @@ mod tests {
             status: Some(ChannelStatus::Disabled),
             visibility: None,
             sort_weight: None,
+            play_url: None,
+            backup_url: None,
         };
         s.update_channel(id, &req).await.unwrap();
         assert_eq!(
@@ -1633,6 +1800,8 @@ mod tests {
                 status: Some(ChannelStatus::Disabled),
                 visibility: None,
                 sort_weight: None,
+                play_url: None,
+                backup_url: None,
             };
             let _ = s.update_channel(target_id, &req).await;
         });

@@ -22,7 +22,12 @@ chrono = { workspace = true }
 fluent-bundle = { workspace = true }
 # B4：WASM 侧只用这三个（hydrate 入口 + 读 document.cookie / navigator.language）。
 wasm-bindgen = { workspace = true }
-web-sys = { workspace = true }
+# v0.1.10（问题 1）：复制按钮用 `js_sys::Reflect` 动态调
+# `document.execCommand("copy")`（web-sys 0.3.107 已移除该绑定）。
+js-sys = { workspace = true }
+# v0.1.10（问题 1）：/me 订阅地址复制按钮要选中只读输入框
+#（HtmlInputElement::select），在 workspace 的 web-sys 特性之外追加。
+web-sys = { workspace = true, features = ["HtmlInputElement"] }
 console_error_panic_hook = { workspace = true, optional = true }
 # B4：服务端专属依赖，只在 ssr 特性下启用。cargo-leptos 构建 WASM lib 时
 # 只开 hydrate（+ --no-default-features），这些依赖不参与 wasm32 编译，

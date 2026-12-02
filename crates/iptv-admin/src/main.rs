@@ -19,7 +19,7 @@
 // 作者: Passwd Word
 
 use axum::{
-    extract::{Form, Multipart, Path, Query, Request},
+    extract::{Form, Multipart, Path, Query, RawForm, Request},
     http::{header, HeaderMap, Method, StatusCode},
     middleware::Next,
     response::{Html, IntoResponse, Json, Redirect, Response},
@@ -66,7 +66,11 @@ async fn main() {
         .route("/admin/tokens/{id}/update", post(update_token))
         .route("/admin/tokens/{id}/delete", post(delete_token))
         .route("/admin/channels", post(create_channel))
+        .route("/admin/channels/{id}/update", post(update_channel))
         .route("/admin/channels/{id}/delete", post(delete_channel))
+        .route("/admin/channels/batch-move", post(batch_move_channels))
+        .route("/admin/channels/batch-delete", post(batch_delete_channels))
+        .route("/admin/channels/import-groups", post(import_groups))
         .route("/admin/sources", post(create_source))
         .route("/admin/sources/upload", post(upload_m3u))
         // M16：上传进度查询代理（浏览器轮询用，见 upload_task_status）。
@@ -92,6 +96,10 @@ async fn main() {
         .route("/admin/admins/{id}/delete", post(delete_admin))
         .route("/admin/admins/{id}/reset-totp", post(reset_admin_totp))
         .route("/admin/settings", post(update_settings))
+        .route(
+            "/admin/settings/registration",
+            post(update_registration_toggle),
+        )
         .route("/admin/i18n-overrides", post(upsert_i18n_override))
         .route("/admin/i18n-overrides/delete", post(delete_i18n_override))
         .leptos_routes(&leptos_options, routes, {
@@ -411,13 +419,93 @@ fn opt_str(s: &Option<String>) -> Option<String> {
     s.as_ref().filter(|v| !v.trim().is_empty()).cloned()
 }
 
-fn split_csv(s: &Option<String>) -> Vec<String> {
-    s.as_deref()
-        .unwrap_or("")
-        .split(',')
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .collect()
+/// 多值表单解析（v0.1.10 修复，问题 4/5/6 的 BFF 表单都走这里）：
+/// axum `Form<T>` 背后的 `serde_urlencoded` 无法把重复键（如复选框组
+/// `allowed_groups=A&allowed_groups=B`）反序列化为 `Vec<T>`——
+/// `MapDeserializer` 把重复键当重复字段，且首个值是单个字符串，
+/// `Vec` 字段直接报 422（端到端实测）。含多值字段的表单统一用
+/// `RawForm` + `FormPairs` 取键；全不勾时字段缺失 → `all` 返回空
+/// Vec（= 清空限制），与后端“空 = 不限”语义一致。
+struct FormPairs(Vec<(String, String)>);
+
+impl FormPairs {
+    fn parse(raw: &str) -> Self {
+        Self(serde_urlencoded::from_str::<Vec<(String, String)>>(raw).unwrap_or_default())
+    }
+    /// 首个值（单值字段）。
+    fn one(&self, key: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+    /// 全部值（多值字段，重复键按出现顺序收集）。
+    fn all(&self, key: &str) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+    /// 空串按缺失处理（与 `opt_str` 同款）。
+    fn opt(&self, key: &str) -> Option<String> {
+        self.one(key)
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| v.to_string())
+    }
+    fn req_i64(&self, key: &str) -> Option<i64> {
+        self.one(key).and_then(|v| v.parse().ok())
+    }
+    fn req_i32(&self, key: &str) -> Option<i32> {
+        self.one(key).and_then(|v| v.parse().ok())
+    }
+    fn all_i64(&self, key: &str) -> Vec<i64> {
+        self.all(key)
+            .into_iter()
+            .filter_map(|v| v.parse().ok())
+            .collect()
+    }
+}
+
+/// 表单必填字段缺失/非法时的统一错误结果（供 `ok_redirect` 走 `?error=` 回列表页）。
+fn form_parse_error() -> BackendResult {
+    BackendResult {
+        ok: false,
+        data: serde_json::Value::Null,
+        set_cookie: None,
+        error: Some("invalid form".to_string()),
+    }
+}
+
+/// 到期时间解析（问题 3，v0.1.10）：表单提交的 `expires_at` 有两种形态，
+/// 统一换算成 UTC 的 RFC3339 字符串再发给后端 API：
+/// - RFC3339（含时区后缀，如 `2027-06-01T04:00:00Z`）：浏览器端 JS
+///   换算后的形态，直接透传；
+/// - 裸 `YYYY-MM-DDTHH:MM[:SS]`（无时区）：无 JS 时（或 JS 换算失败时）
+///   的回退形态。`datetime-local` 的值是浏览器本地时间，没有时区；
+///   不要把它当 UTC 存，也不要猜服务器时区——按展示时区
+///   `DEFAULT_TIMEZONE`（Asia/Taipei，与列表 `fmt_dt` 的显示时区一致）
+///   解析为 UTC。JS 换算与本回退用同一时区时列表显示一致
+///   （浏览器本地 12:00 → 04:00 UTC → 列表显示 12:00）。
+///
+/// 空串 → `None`（= 永不过期）。两档都解析失败时原样返回，交给后端
+/// API 报 422（走现有错误页）。
+fn parse_expires_at(s: &Option<String>) -> Option<String> {
+    let v = opt_str(s)?;
+    if v.parse::<chrono::DateTime<chrono::Utc>>().is_ok() {
+        return Some(v);
+    }
+    use chrono::TimeZone;
+    let tz = iptv_i18n::I18n::parse_timezone(iptv_i18n::DEFAULT_TIMEZONE);
+    for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&v, fmt) {
+            return Some(tz.from_local_datetime(&naive).single().map_or_else(
+                || naive.and_utc().to_rfc3339(),
+                |dt| dt.with_timezone(&chrono::Utc).to_rfc3339(),
+            ));
+        }
+    }
+    Some(v)
 }
 
 /// 从请求头 Cookie 读 `iptv_locale`，非法/缺失时回退 `DEFAULT_LOCALE`（m13）。
@@ -751,7 +839,7 @@ async fn update_user(
         "remark": opt_str(&f.remark),
         "plan_id": f.plan_id.and_then(|v| v.parse::<i64>().ok()),
         "status": opt_str(&f.status),
-        "expires_at": opt_str(&f.expires_at),
+        "expires_at": parse_expires_at(&f.expires_at),
     });
     let r = backend_json(
         reqwest::Method::PATCH,
@@ -780,7 +868,10 @@ async fn delete_user(headers: HeaderMap, Path(id): Path<i64>) -> (HeaderMap, Red
     ok_redirect("/admin/users", &r, &headers)
 }
 
-#[derive(Deserialize)]
+/// Token 创建表单（问题 4）：`allowed_groups` 是复选框组多值提交
+/// （`allowed_groups=体育&allowed_groups=新闻`），`Form<T>` 无法解析
+/// 重复键（见 `FormPairs`），故用 `from_pairs` 从 `RawForm` 取键；
+/// 必填字段缺失/非法时返回 `None`，调用方按表单不完整处理。
 struct TokenForm {
     user_id: i64,
     name: String,
@@ -789,22 +880,54 @@ struct TokenForm {
     max_bound_devices: i32,
     expires_at: Option<String>,
     locale: Option<String>,
-    allowed_groups: Option<String>,
+    allowed_groups: Vec<String>,
     max_quality: Option<String>,
     catchup: Option<String>,
     recording: Option<String>,
 }
 
-async fn create_token(headers: HeaderMap, Form(f): Form<TokenForm>) -> Html<String> {
+impl TokenForm {
+    fn from_pairs(p: &FormPairs) -> Option<Self> {
+        Some(Self {
+            user_id: p.req_i64("user_id")?,
+            name: p.one("name")?.to_string(),
+            device_type: p.opt("device_type"),
+            max_concurrent_sessions: p.req_i32("max_concurrent_sessions")?,
+            max_bound_devices: p.req_i32("max_bound_devices")?,
+            expires_at: p.opt("expires_at"),
+            locale: p.opt("locale"),
+            allowed_groups: p.all("allowed_groups"),
+            max_quality: p.opt("max_quality"),
+            catchup: p.opt("catchup"),
+            recording: p.opt("recording"),
+        })
+    }
+}
+
+async fn create_token(headers: HeaderMap, RawForm(raw): RawForm) -> Html<String> {
+    let locale = locale_from_headers(&headers);
+    let Some(f) = TokenForm::from_pairs(&FormPairs::parse(&String::from_utf8_lossy(&raw))) else {
+        return error_page(
+            &locale,
+            &t_or(
+                &locale,
+                "admin.onetime-error-create-token-failed",
+                "Failed to create token",
+            ),
+            "/admin/tokens",
+            "common.back",
+            "Back",
+        );
+    };
     let body = serde_json::json!({
         "user_id": f.user_id,
         "name": f.name,
         "device_type": opt_str(&f.device_type),
         "max_concurrent_sessions": f.max_concurrent_sessions,
         "max_bound_devices": f.max_bound_devices,
-        "expires_at": opt_str(&f.expires_at),
+        "expires_at": parse_expires_at(&f.expires_at),
         "locale": opt_str(&f.locale),
-        "allowed_groups": split_csv(&f.allowed_groups),
+        "allowed_groups": f.allowed_groups,
         "denied_channels": [],
         "features": {
             "catchup": f.catchup.as_deref() == Some("true"),
@@ -872,28 +995,43 @@ async fn create_token(headers: HeaderMap, Form(f): Form<TokenForm>) -> Html<Stri
 }
 
 /// M19b：行内编辑表单提交 → PATCH /api/v1/admin/tokens/{id}。
-#[derive(Deserialize)]
+/// Token 编辑表单：同 `TokenForm`，`allowed_groups` 多值走 `RawForm`
+///（见 `FormPairs`）；全不勾时字段缺失 → 空 Vec → 后端按“清空限制”处理。
 struct TokenUpdateForm {
     name: Option<String>,
     max_concurrent_sessions: Option<String>,
     max_bound_devices: Option<String>,
     status: Option<String>,
     expires_at: Option<String>,
-    allowed_groups: Option<String>,
+    allowed_groups: Vec<String>,
+}
+
+impl TokenUpdateForm {
+    fn from_pairs(p: &FormPairs) -> Self {
+        Self {
+            name: p.opt("name"),
+            max_concurrent_sessions: p.opt("max_concurrent_sessions"),
+            max_bound_devices: p.opt("max_bound_devices"),
+            status: p.opt("status"),
+            expires_at: p.opt("expires_at"),
+            allowed_groups: p.all("allowed_groups"),
+        }
+    }
 }
 
 async fn update_token(
     headers: HeaderMap,
     Path(id): Path<i64>,
-    Form(f): Form<TokenUpdateForm>,
+    RawForm(raw): RawForm,
 ) -> (HeaderMap, Redirect) {
+    let f = TokenUpdateForm::from_pairs(&FormPairs::parse(&String::from_utf8_lossy(&raw)));
     let body = serde_json::json!({
         "name": opt_str(&f.name),
         "max_concurrent_sessions": f.max_concurrent_sessions.and_then(|v| v.parse::<i32>().ok()),
         "max_bound_devices": f.max_bound_devices.and_then(|v| v.parse::<i32>().ok()),
         "status": opt_str(&f.status),
-        "expires_at": opt_str(&f.expires_at),
-        "allowed_groups": split_csv(&f.allowed_groups),
+        "expires_at": parse_expires_at(&f.expires_at),
+        "allowed_groups": f.allowed_groups,
     });
     let r = backend_json(
         reqwest::Method::PATCH,
@@ -1097,6 +1235,208 @@ async fn delete_channel(headers: HeaderMap, Path(id): Path<i64>) -> (HeaderMap, 
         reqwest::Method::DELETE,
         &format!("/api/v1/admin/channels/{id}"),
         None,
+        admin_sid(&headers).as_deref(),
+        forwarded_for(&headers).as_deref(),
+        csrf_token(&headers).as_deref(),
+        &headers,
+    )
+    .await;
+    ok_redirect("/admin/channels", &r, &headers)
+}
+
+/// v0.1.10（问题 5 新版）：行内编辑表单提交 → PATCH /api/v1/admin/channels/{id}。
+/// 字段：名称、分组、播放链接、备用链接、状态。
+/// `group_title` 不能用 `opt_str`：选“无分组”时提交空串，空串必须原样
+/// 透传（`Some("")` = 清空分组；`None` 在后端是“不改”，清不掉）。
+/// `play_url` 用 `opt_str`（空串 = 不改；主地址不允许清空，后端空串报 422）。
+/// `backup_url` 空串原样透传 `Some("")`（= 清掉备用地址），缺失 = 不改。
+/// `status` 用 `opt_str`（空串 = 不改；值由下拉限定为 `active` / `disabled`）。
+#[derive(Deserialize)]
+struct ChannelUpdateForm {
+    name: Option<String>,
+    group_title: Option<String>,
+    play_url: Option<String>,
+    backup_url: Option<String>,
+    status: Option<String>,
+}
+
+async fn update_channel(
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(f): Form<ChannelUpdateForm>,
+) -> (HeaderMap, Redirect) {
+    let body = serde_json::json!({
+        "name": opt_str(&f.name),
+        "group_title": f.group_title.as_ref().map(|v| v.trim().to_string()),
+        "play_url": opt_str(&f.play_url),
+        "backup_url": f.backup_url.as_ref().map(|v| v.trim().to_string()),
+        "status": opt_str(&f.status),
+    });
+    let r = backend_json(
+        reqwest::Method::PATCH,
+        &format!("/api/v1/admin/channels/{id}"),
+        Some(body),
+        admin_sid(&headers).as_deref(),
+        forwarded_for(&headers).as_deref(),
+        csrf_token(&headers).as_deref(),
+        &headers,
+    )
+    .await;
+    ok_redirect("/admin/channels", &r, &headers)
+}
+
+/// v0.1.10（问题 5）：批量划组 / 批量删除。
+/// `scope=filtered` 时按筛选条件（group/q）在服务端执行（表有 7000+ 台，
+/// 只处理当前页的勾选不够）；否则按勾选的 `channel_ids`（可跨页勾选）。
+/// 两档互斥：按 ids 时不发 group/q（否则勾选为空会误动整组），按筛选时
+/// 不发 ids。重定向回频道页时保留 group/q 参数。
+/// `channel_ids` 是行复选框多值提交，走 `RawForm`（见 `FormPairs`）。
+struct ChannelBatchForm {
+    target_group: Option<String>,
+    scope: Option<String>,
+    channel_ids: Vec<i64>,
+    group: Option<String>,
+    q: Option<String>,
+}
+
+impl ChannelBatchForm {
+    fn from_pairs(p: &FormPairs) -> Self {
+        Self {
+            target_group: p.opt("target_group"),
+            scope: p.opt("scope"),
+            channel_ids: p.all_i64("channel_ids"),
+            group: p.opt("group"),
+            q: p.opt("q"),
+        }
+    }
+}
+
+fn batch_query_suffix(f: &ChannelBatchForm) -> String {
+    let mut parts = Vec::new();
+    if let Some(g) = opt_str(&f.group) {
+        parts.push(format!("group={}", pct_encode(&g)));
+    }
+    if let Some(q) = opt_str(&f.q) {
+        parts.push(format!("q={}", pct_encode(&q)));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", parts.join("&"))
+    }
+}
+
+async fn batch_move_channels(headers: HeaderMap, RawForm(raw): RawForm) -> (HeaderMap, Redirect) {
+    let f = ChannelBatchForm::from_pairs(&FormPairs::parse(&String::from_utf8_lossy(&raw)));
+    let filtered = f.scope.as_deref() == Some("filtered");
+    let (channel_ids, group_title, q) = if filtered {
+        (Vec::new(), opt_str(&f.group), opt_str(&f.q))
+    } else {
+        (f.channel_ids.clone(), None, None)
+    };
+    let body = serde_json::json!({
+        "channel_ids": channel_ids,
+        "group_title": group_title,
+        "q": q,
+        "target_group": f.target_group.as_ref().map(|v| v.trim().to_string()),
+    });
+    let r = backend_json(
+        reqwest::Method::POST,
+        "/api/v1/admin/channels/batch-move",
+        Some(body),
+        admin_sid(&headers).as_deref(),
+        forwarded_for(&headers).as_deref(),
+        csrf_token(&headers).as_deref(),
+        &headers,
+    )
+    .await;
+    ok_redirect(
+        &format!("/admin/channels{}", batch_query_suffix(&f)),
+        &r,
+        &headers,
+    )
+}
+
+async fn batch_delete_channels(headers: HeaderMap, RawForm(raw): RawForm) -> (HeaderMap, Redirect) {
+    let f = ChannelBatchForm::from_pairs(&FormPairs::parse(&String::from_utf8_lossy(&raw)));
+    let filtered = f.scope.as_deref() == Some("filtered");
+    let (channel_ids, group_title, q) = if filtered {
+        (Vec::new(), opt_str(&f.group), opt_str(&f.q))
+    } else {
+        (f.channel_ids.clone(), None, None)
+    };
+    let body = serde_json::json!({
+        "channel_ids": channel_ids,
+        "group_title": group_title,
+        "q": q,
+    });
+    let r = backend_json(
+        reqwest::Method::POST,
+        "/api/v1/admin/channels/batch-delete",
+        Some(body),
+        admin_sid(&headers).as_deref(),
+        forwarded_for(&headers).as_deref(),
+        csrf_token(&headers).as_deref(),
+        &headers,
+    )
+    .await;
+    ok_redirect(
+        &format!("/admin/channels{}", batch_query_suffix(&f)),
+        &r,
+        &headers,
+    )
+}
+
+/// v0.1.10（问题 5）：从订阅导入分组。
+/// 表单每行三件套（按文档顺序提交，重复字段名按顺序收集）：隐藏字段
+/// `all_groups`（全部行源分组名）、复选框 `groups`（勾选的源分组名）、
+/// 下拉 `targets`（每行目标分组，空串 = 同名）。按 `all_groups[i]` ↔
+/// `targets[i]` 配对，只保留勾选的组发给后端。
+/// 三个字段都是重复键多值提交，走 `RawForm`（见 `FormPairs`）。
+struct ImportGroupsForm {
+    source_id: i64,
+    all_groups: Vec<String>,
+    groups: Vec<String>,
+    targets: Vec<String>,
+}
+
+impl ImportGroupsForm {
+    fn from_pairs(p: &FormPairs) -> Option<Self> {
+        Some(Self {
+            source_id: p.req_i64("source_id")?,
+            all_groups: p.all("all_groups"),
+            groups: p.all("groups"),
+            targets: p.all("targets"),
+        })
+    }
+}
+
+async fn import_groups(headers: HeaderMap, RawForm(raw): RawForm) -> (HeaderMap, Redirect) {
+    let Some(f) = ImportGroupsForm::from_pairs(&FormPairs::parse(&String::from_utf8_lossy(&raw)))
+    else {
+        return ok_redirect("/admin/channels", &form_parse_error(), &headers);
+    };
+    let selected: std::collections::HashSet<&str> = f.groups.iter().map(String::as_str).collect();
+    let groups: Vec<serde_json::Value> = f
+        .all_groups
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| selected.contains(g.as_str()))
+        .map(|(i, g)| {
+            serde_json::json!({
+                "source_group": g,
+                "target_group": f.targets.get(i).cloned().unwrap_or_default(),
+            })
+        })
+        .collect();
+    let body = serde_json::json!({
+        "source_id": f.source_id,
+        "groups": groups,
+    });
+    let r = backend_json(
+        reqwest::Method::POST,
+        "/api/v1/admin/channels/import-groups",
+        Some(body),
         admin_sid(&headers).as_deref(),
         forwarded_for(&headers).as_deref(),
         csrf_token(&headers).as_deref(),
@@ -1660,23 +2000,41 @@ async fn delete_epg_channel_map(headers: HeaderMap, Path(id): Path<i64>) -> (Hea
     ok_redirect("/admin/epg", &r, &headers)
 }
 
-#[derive(Deserialize)]
+/// 套餐创建表单（问题 6）：`channel_groups` 下拉多选提交，走 `RawForm`
+///（见 `FormPairs`）。
 struct PlanForm {
     name: String,
     max_concurrent_sessions: i32,
     max_bound_devices: i32,
-    channel_groups: Option<String>,
+    channel_groups: Vec<String>,
     duration_days: i32,
     price_cents: i64,
     currency: Option<String>,
 }
 
-async fn create_plan(headers: HeaderMap, Form(f): Form<PlanForm>) -> (HeaderMap, Redirect) {
+impl PlanForm {
+    fn from_pairs(p: &FormPairs) -> Option<Self> {
+        Some(Self {
+            name: p.one("name")?.to_string(),
+            max_concurrent_sessions: p.req_i32("max_concurrent_sessions")?,
+            max_bound_devices: p.req_i32("max_bound_devices")?,
+            channel_groups: p.all("channel_groups"),
+            duration_days: p.req_i32("duration_days")?,
+            price_cents: p.req_i64("price_cents")?,
+            currency: p.opt("currency"),
+        })
+    }
+}
+
+async fn create_plan(headers: HeaderMap, RawForm(raw): RawForm) -> (HeaderMap, Redirect) {
+    let Some(f) = PlanForm::from_pairs(&FormPairs::parse(&String::from_utf8_lossy(&raw))) else {
+        return ok_redirect("/admin/plans", &form_parse_error(), &headers);
+    };
     let body = serde_json::json!({
         "name": f.name,
         "max_concurrent_sessions": f.max_concurrent_sessions,
         "max_bound_devices": f.max_bound_devices,
-        "channel_groups": split_csv(&f.channel_groups),
+        "channel_groups": f.channel_groups,
         "duration_days": f.duration_days,
         "price_cents": f.price_cents,
         "currency": opt_str(&f.currency),
@@ -1879,27 +2237,43 @@ async fn reset_admin_totp(headers: HeaderMap, Path(id): Path<i64>) -> Html<Strin
 }
 
 /// M19d：行内编辑表单提交 → PATCH /api/v1/admin/plans/{id}。
-#[derive(Deserialize)]
+/// 套餐编辑表单：同 `PlanForm`，`channel_groups` 多值走 `RawForm`
+///（见 `FormPairs`）；全不勾时为空 Vec = 清空限制。
 struct PlanUpdateForm {
     name: Option<String>,
     max_concurrent_sessions: Option<String>,
     max_bound_devices: Option<String>,
-    channel_groups: Option<String>,
+    channel_groups: Vec<String>,
     duration_days: Option<String>,
     price_cents: Option<String>,
     currency: Option<String>,
 }
 
+impl PlanUpdateForm {
+    fn from_pairs(p: &FormPairs) -> Self {
+        Self {
+            name: p.opt("name"),
+            max_concurrent_sessions: p.opt("max_concurrent_sessions"),
+            max_bound_devices: p.opt("max_bound_devices"),
+            channel_groups: p.all("channel_groups"),
+            duration_days: p.opt("duration_days"),
+            price_cents: p.opt("price_cents"),
+            currency: p.opt("currency"),
+        }
+    }
+}
+
 async fn update_plan(
     headers: HeaderMap,
     Path(id): Path<i64>,
-    Form(f): Form<PlanUpdateForm>,
+    RawForm(raw): RawForm,
 ) -> (HeaderMap, Redirect) {
+    let f = PlanUpdateForm::from_pairs(&FormPairs::parse(&String::from_utf8_lossy(&raw)));
     let body = serde_json::json!({
         "name": opt_str(&f.name),
         "max_concurrent_sessions": f.max_concurrent_sessions.and_then(|v| v.parse::<i32>().ok()),
         "max_bound_devices": f.max_bound_devices.and_then(|v| v.parse::<i32>().ok()),
-        "channel_groups": split_csv(&f.channel_groups),
+        "channel_groups": f.channel_groups,
         "duration_days": f.duration_days.and_then(|v| v.parse::<i32>().ok()),
         "price_cents": f.price_cents.and_then(|v| v.parse::<i64>().ok()),
         "currency": opt_str(&f.currency),
@@ -1941,6 +2315,33 @@ async fn update_settings(headers: HeaderMap, Form(f): Form<SettingForm>) -> (Hea
     let value: serde_json::Value =
         serde_json::from_str(&f.value).unwrap_or_else(|_| serde_json::json!(f.value));
     let body = serde_json::json!({ f.key: value });
+    let r = backend_json(
+        reqwest::Method::PATCH,
+        "/api/v1/admin/settings",
+        Some(body),
+        admin_sid(&headers).as_deref(),
+        forwarded_for(&headers).as_deref(),
+        csrf_token(&headers).as_deref(),
+        &headers,
+    )
+    .await;
+    ok_redirect("/admin/settings", &r, &headers)
+}
+
+/// v0.1.10（问题 7）：注册开关——`Toggle` 未勾选时不提交该字段，
+/// 按关处理（`== Some("true")` 为开，否则关；与 `SourceUpdateForm.enabled`
+/// 的注释模式同款：未勾选即不提交）。
+#[derive(Deserialize)]
+struct RegistrationToggleForm {
+    allow_public_registration: Option<String>,
+}
+
+async fn update_registration_toggle(
+    headers: HeaderMap,
+    Form(f): Form<RegistrationToggleForm>,
+) -> (HeaderMap, Redirect) {
+    let open = f.allow_public_registration.as_deref() == Some("true");
+    let body = serde_json::json!({ "allow_public_registration": open });
     let r = backend_json(
         reqwest::Method::PATCH,
         "/api/v1/admin/settings",

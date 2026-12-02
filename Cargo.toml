@@ -25,7 +25,7 @@ members = [
 exclude = ["deploy/tauri-shell"]
 
 [workspace.package]
-version = "0.1.9"
+version = "0.1.10"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -98,6 +98,8 @@ leptos_router = { version = "0.8" }
 # B4：hydrate 入口与 WASM 侧 Cookie/语言读取（portal/admin 的 lib 用）。
 wasm-bindgen = "0.2"
 js-sys = "0.3"
+# v0.1.10：后台 BFF 多值表单解析（RawForm + 手工取键，见 main.rs 的 FormPairs）。
+serde_urlencoded = "0.7"
 # m16：播放器接 hls.js（MSE）需 HtmlMediaElement::can_play_type 与
 # HtmlVideoElement（NodeRef<leptos::html::Video> 的 Output）。
 web-sys = { version = "0.3", features = ["Window", "Document", "HtmlDocument", "Navigator", "HtmlMediaElement", "HtmlVideoElement"] }

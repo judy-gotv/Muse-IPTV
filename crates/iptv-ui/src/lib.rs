@@ -170,8 +170,17 @@ pub fn QuotaRing(quota: MeQuota) -> impl IntoView {
                 <div>{used_text}</div>
                 <div style="color:var(--c-label-secondary)">{remaining_text}</div>
                 <div style="margin-top:8px">
-                    {format!("{} / {}", quota.bound_devices, quota.max_bound_devices)}
-                    <span style="color:var(--c-label-secondary)">" bound devices"</span>
+                    {t_args_or(
+                        "portal.bound-devices",
+                        &[
+                            ("bound", quota.bound_devices.to_string()),
+                            ("max", quota.max_bound_devices.to_string()),
+                        ],
+                        format!(
+                            "{} / {} bound devices",
+                            quota.bound_devices, quota.max_bound_devices
+                        ),
+                    )}
                 </div>
                 {exhausted.then(|| view! {
                     <div style="margin-top:8px">

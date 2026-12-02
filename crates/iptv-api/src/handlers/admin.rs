@@ -16,14 +16,16 @@ use iptv_core::{
     LOGO_MIRROR_PER_SYNC,
 };
 use iptv_dto::{
-    AdminLoginRequest, AdminRole, AdminUser, AppUser, AuditLog, Channel, ChannelGroup,
+    AdminLoginRequest, AdminRole, AdminUser, AppUser, AuditLog, BatchChannelsResult,
+    BatchDeleteChannelsRequest, BatchMoveChannelsRequest, Channel, ChannelEndpoint, ChannelGroup,
     CreateAdminRequest, CreateAdminResponse, CreateChannelRequest, CreateEpgSourceRequest,
     CreateGroupRequest, CreatePlanRequest, CreateSourceRequest, CreateTokenRequest,
-    CreateTokenResponse, CreateUserRequest, EpgSource, ErrorCode, PageQuery, Paged, Plan,
-    PlaylistSource, StatsOverview, SyncDiff, SyncLog, SystemSetting, UpdateAdminRequest,
-    UpdateChannelRequest, UpdateEpgSourceRequest, UpdateGroupRequest, UpdatePlanRequest,
-    UpdateSettingsRequest, UpdateSourceRequest, UpdateTokenRequest, UpdateUserRequest,
-    UploadM3uRequest, UploadTaskCreated, UploadTaskProgress, UploadTaskStatus, UserToken,
+    CreateTokenResponse, CreateUserRequest, EpgSource, ErrorCode, ImportGroupsRequest,
+    ImportGroupsResult, PageQuery, Paged, Plan, PlaylistSource, SourceGroupCount, StatsOverview,
+    SyncDiff, SyncLog, SystemSetting, UpdateAdminRequest, UpdateChannelRequest,
+    UpdateEpgSourceRequest, UpdateGroupRequest, UpdatePlanRequest, UpdateSettingsRequest,
+    UpdateSourceRequest, UpdateTokenRequest, UpdateUserRequest, UploadM3uRequest,
+    UploadTaskCreated, UploadTaskProgress, UploadTaskStatus, UserToken,
 };
 use iptv_store::NewAuditLog;
 use std::future::Future;
@@ -680,15 +682,46 @@ pub async fn revoke_token_sessions(
 // 频道（§5.1 / §3.2）
 // ---------------------------------------------------------------------------
 
-#[utoipa::path(get, path = "/api/v1/admin/channels", tag = "admin", params(PageQuery), responses((status = 200, description = "频道列表，Paged<Channel>")))]
+/// v0.1.10（问题 5）：后台频道列表查询——分页/关键词（`PageQuery` 同款
+/// 默认值）+ 按分组筛选（`group`，与 `group_title` 精确相等；空串 = 不筛选）。
+#[derive(Debug, serde::Deserialize, utoipa::IntoParams)]
+pub struct AdminChannelListQuery {
+    #[serde(default = "default_page_one")]
+    pub page: u32,
+    #[serde(default = "default_page_size_twenty")]
+    pub page_size: u32,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+fn default_page_one() -> u32 {
+    1
+}
+
+fn default_page_size_twenty() -> u32 {
+    20
+}
+
+#[utoipa::path(get, path = "/api/v1/admin/channels", tag = "admin", params(AdminChannelListQuery), responses((status = 200, description = "频道列表，Paged<Channel>")))]
 pub async fn list_channels(
     State(state): State<Arc<AppState>>,
     _admin: AdminAuth,
-    Query(page): Query<PageQuery>,
+    Query(list): Query<AdminChannelListQuery>,
 ) -> ApiResult<Paged<Channel>> {
+    let group = list.group.as_deref().filter(|g| !g.trim().is_empty());
     let channels = state
         .store
-        .list_channels(&page, None, None)
+        .list_channels(
+            &PageQuery {
+                page: list.page,
+                page_size: list.page_size,
+                q: list.q,
+            },
+            group,
+            None,
+        )
         .await
         .map_err(ApiError::from)?;
     ok(channels)
@@ -772,6 +805,55 @@ pub async fn update_channel(
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "channel not found"))?;
+    // v0.1.10（问题 5）：改主/备播放地址——端点在独立的 `channel_endpoint`
+    // 表，`UpdateChannelRequest.play_url`/`backup_url` 在此处理（`None` =
+    // 不改；主地址空串 = 422；备用地址空串 = 清掉备用地址）。整组端点一起
+    // 替换：未提供的那一端沿用旧值（先读旧端点再拼新值）。
+    if req.play_url.is_some() || req.backup_url.is_some() {
+        if req.play_url.as_ref().is_some_and(|u| u.trim().is_empty()) {
+            return Err(ApiError::new(
+                ErrorCode::ValidationFailed,
+                "play_url required",
+            ));
+        }
+        let old_eps = state
+            .store
+            .list_endpoints(id)
+            .await
+            .map_err(ApiError::from)?;
+        let old_primary = old_eps
+            .iter()
+            .find(|e| e.is_primary)
+            .or_else(|| old_eps.first())
+            .map(|e| e.url.clone());
+        let old_backup = old_eps
+            .iter()
+            .find(|e| !e.is_primary)
+            .map(|e| e.url.clone());
+        let new_play = req
+            .play_url
+            .as_ref()
+            .map(|u| u.trim().to_string())
+            .or(old_primary);
+        let new_backup = match &req.backup_url {
+            Some(b) if b.trim().is_empty() => None,
+            Some(b) => Some(b.trim().to_string()),
+            None => old_backup,
+        };
+        if let Some(play) = new_play {
+            state
+                .store
+                .replace_channel_endpoints(id, &play, new_backup.as_deref())
+                .await
+                .map_err(ApiError::from)?;
+            channel = state
+                .store
+                .get_channel(id)
+                .await
+                .map_err(ApiError::from)?
+                .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "channel not found"))?;
+        }
+    }
     // m9：本次改了台标且配了对象存储时转存；失败保留直链，不影响更新。
     // 只在 logo_url 本次被改写时转存，避免改名等无关更新重复下载。
     let logo_changed = req
@@ -828,6 +910,248 @@ pub async fn delete_channel(
     )
     .await;
     ok(serde_json::json!({ "deleted": true }))
+}
+
+/// v0.1.10（问题 5）：某频道的播放端点（主/备地址，行内编辑表单预填用；
+/// 主地址不走 `Channel` 透传，门户侧看不到上游直链，见 `update_channel`）。
+#[utoipa::path(get, path = "/api/v1/admin/channels/{id}/endpoints", tag = "admin", responses((status = 200, description = "播放端点（ChannelEndpoint[]）")))]
+pub async fn list_channel_endpoints(
+    State(state): State<Arc<AppState>>,
+    _admin: AdminAuth,
+    Path(id): Path<i64>,
+) -> ApiResult<Vec<ChannelEndpoint>> {
+    state
+        .store
+        .get_channel(id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "channel not found"))?;
+    let endpoints = state
+        .store
+        .list_endpoints(id)
+        .await
+        .map_err(ApiError::from)?;
+    ok(endpoints)
+}
+
+/// v0.1.10（问题 5）：某订阅源里 distinct 的 `group-title` 及每组台数
+///（从已入库的该源频道统计；源不存在 404；源未同步过时返回空列表，
+/// 前端提示先去订阅源页同步）。
+#[derive(Debug, serde::Deserialize, utoipa::IntoParams)]
+pub struct SourceGroupsQuery {
+    pub source_id: i64,
+}
+
+#[utoipa::path(get, path = "/api/v1/admin/channels/source-groups", tag = "admin", params(SourceGroupsQuery), responses((status = 200, description = "源内分组统计（SourceGroupCount[]）")))]
+pub async fn list_source_groups(
+    State(state): State<Arc<AppState>>,
+    _admin: AdminAuth,
+    Query(q): Query<SourceGroupsQuery>,
+) -> ApiResult<Vec<SourceGroupCount>> {
+    state
+        .store
+        .get_source(q.source_id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "source not found"))?;
+    let groups = state
+        .store
+        .list_source_groups(q.source_id)
+        .await
+        .map_err(ApiError::from)?;
+    ok(groups)
+}
+
+/// v0.1.10（问题 5）：批量划分组。选择器二选一（见
+/// `BatchMoveChannelsRequest`）；`target_group` 必填非空。
+/// 至少一个选择器非空，否则 422（防空选择器误动全表，store 层另有守卫）。
+#[utoipa::path(post, path = "/api/v1/admin/channels/batch-move", tag = "admin", request_body = BatchMoveChannelsRequest, responses((status = 200, description = "实际划动的台数（BatchChannelsResult）")))]
+pub async fn batch_move_channels(
+    State(state): State<Arc<AppState>>,
+    admin: AdminAuth,
+    headers: HeaderMap,
+    Json(req): Json<BatchMoveChannelsRequest>,
+) -> ApiResult<BatchChannelsResult> {
+    require(
+        &admin,
+        &[AdminRole::SuperAdmin, AdminRole::Operator],
+        "update channels",
+    )?;
+    if req.target_group.trim().is_empty() {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "target_group required",
+        ));
+    }
+    validate_batch_selector(&req.channel_ids, &req.group_title, &req.source_id, &req.q)?;
+    let affected = state
+        .store
+        .batch_move_channels(&req)
+        .await
+        .map_err(ApiError::from)?;
+    audit(
+        &state,
+        &admin,
+        "channel.batch_move",
+        "channel",
+        "batch",
+        None,
+        Some(serde_json::json!({ "affected": affected, "target_group": req.target_group })),
+        ip_of(&headers).as_deref(),
+    )
+    .await;
+    ok(BatchChannelsResult { affected })
+}
+
+/// v0.1.10（问题 5）：批量删除（与批量划分组同款选择器）。
+#[utoipa::path(post, path = "/api/v1/admin/channels/batch-delete", tag = "admin", request_body = BatchDeleteChannelsRequest, responses((status = 200, description = "实际删除的台数（BatchChannelsResult）")))]
+pub async fn batch_delete_channels(
+    State(state): State<Arc<AppState>>,
+    admin: AdminAuth,
+    headers: HeaderMap,
+    Json(req): Json<BatchDeleteChannelsRequest>,
+) -> ApiResult<BatchChannelsResult> {
+    require(
+        &admin,
+        &[AdminRole::SuperAdmin, AdminRole::Operator],
+        "delete channels",
+    )?;
+    validate_batch_selector(&req.channel_ids, &req.group_title, &req.source_id, &req.q)?;
+    let affected = state
+        .store
+        .batch_delete_channels(&req)
+        .await
+        .map_err(ApiError::from)?;
+    audit(
+        &state,
+        &admin,
+        "channel.batch_delete",
+        "channel",
+        "batch",
+        None,
+        Some(serde_json::json!({ "affected": affected })),
+        ip_of(&headers).as_deref(),
+    )
+    .await;
+    ok(BatchChannelsResult { affected })
+}
+
+/// 批量选择器校验（问题 5）：`channel_ids` 与过滤器至少其一非空，
+/// 否则 422（空选择器在 store 层会匹配全表，两处都拦）。
+fn validate_batch_selector(
+    channel_ids: &[i64],
+    group_title: &Option<String>,
+    source_id: &Option<i64>,
+    q: &Option<String>,
+) -> Result<(), ApiError> {
+    if channel_ids.is_empty()
+        && group_title.as_ref().is_none_or(|g| g.trim().is_empty())
+        && source_id.is_none()
+        && q.as_ref().is_none_or(|v| v.trim().is_empty())
+    {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "batch selector required",
+        ));
+    }
+    Ok(())
+}
+
+/// v0.1.10（问题 5）：从订阅导入分组。逐个所选源分组做两件事：
+/// (a) 目标分组名写入分组表（不存在才新建，`ensure_group`，排序往后排）；
+/// (b) 该源下 `group_title` 等于源分组名的台批量划到目标分组。
+/// `target_group` 为空时按同名处理。返回新进分组表的名字、总划动台数、
+/// 每组划动台数。
+#[utoipa::path(post, path = "/api/v1/admin/channels/import-groups", tag = "admin", request_body = ImportGroupsRequest, responses((status = 200, description = "导入结果（ImportGroupsResult）")))]
+pub async fn import_source_groups(
+    State(state): State<Arc<AppState>>,
+    admin: AdminAuth,
+    headers: HeaderMap,
+    Json(req): Json<ImportGroupsRequest>,
+) -> ApiResult<ImportGroupsResult> {
+    require(
+        &admin,
+        &[AdminRole::SuperAdmin, AdminRole::Operator],
+        "update channels",
+    )?;
+    if req.groups.is_empty() {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "groups required",
+        ));
+    }
+    state
+        .store
+        .get_source(req.source_id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "source not found"))?;
+    let mut existing: std::collections::HashSet<String> = state
+        .store
+        .list_groups()
+        .await
+        .map_err(ApiError::from)?
+        .into_iter()
+        .map(|g| g.name)
+        .collect();
+    let mut created_groups = Vec::new();
+    let mut moved = 0u64;
+    let mut per_group = Vec::new();
+    for item in &req.groups {
+        let source_group = item.source_group.trim().to_string();
+        if source_group.is_empty() {
+            return Err(ApiError::new(
+                ErrorCode::ValidationFailed,
+                "source_group required",
+            ));
+        }
+        let target = if item.target_group.trim().is_empty() {
+            source_group.clone()
+        } else {
+            item.target_group.trim().to_string()
+        };
+        if !existing.contains(&target) {
+            state
+                .store
+                .ensure_group(&target)
+                .await
+                .map_err(ApiError::from)?;
+            existing.insert(target.clone());
+            created_groups.push(target.clone());
+        }
+        let n = state
+            .store
+            .batch_move_channels(&BatchMoveChannelsRequest {
+                channel_ids: vec![],
+                group_title: Some(source_group.clone()),
+                source_id: Some(req.source_id),
+                q: None,
+                target_group: target,
+            })
+            .await
+            .map_err(ApiError::from)?;
+        moved += n;
+        per_group.push(SourceGroupCount {
+            group_title: source_group,
+            count: n,
+        });
+    }
+    audit(
+        &state,
+        &admin,
+        "channel.import_groups",
+        "channel",
+        &req.source_id.to_string(),
+        None,
+        Some(serde_json::json!({ "created_groups": created_groups, "moved": moved })),
+        ip_of(&headers).as_deref(),
+    )
+    .await;
+    ok(ImportGroupsResult {
+        created_groups,
+        moved,
+        per_group,
+    })
 }
 
 // ---------------------------------------------------------------------------

@@ -398,10 +398,87 @@ pub struct UpdateChannelRequest {
     pub status: Option<ChannelStatus>,
     pub visibility: Option<String>,
     pub sort_weight: Option<i32>,
+    /// v0.1.10（问题 5）：改主播放地址（`None` = 不改；空串 = 422）。
+    /// 与 `backup_url` 一起出现时整组端点一起替换（见 API 的
+    /// `update_channel` 注释）。
+    #[serde(default)]
+    pub play_url: Option<String>,
+    /// v0.1.10（问题 5）：改备用地址（`None` = 不改；空串 = 清掉备用地址）。
+    #[serde(default)]
+    pub backup_url: Option<String>,
+}
+
+/// v0.1.10（问题 5）：某订阅源里一个 `group-title` 的台数。
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SourceGroupCount {
+    pub group_title: String,
+    pub count: u64,
+}
+
+/// v0.1.10（问题 5）：批量划分组的筛选条件——`channel_ids`（指定某台，
+/// 可跨页勾选）与过滤器（`group_title` 指定某个分组，`source_id` 限定
+/// 某源，`q` 关键词）二选一；两者都给时以 `channel_ids` 为准。
+/// 过滤器在服务端执行（表有 7000+ 台，分页 100/页，只处理当前页不够）。
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct BatchMoveChannelsRequest {
+    #[serde(default)]
+    pub channel_ids: Vec<i64>,
+    #[serde(default)]
+    pub group_title: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<i64>,
+    #[serde(default)]
+    pub q: Option<String>,
+    pub target_group: String,
+}
+
+/// v0.1.10（问题 5）：批量删除的筛选条件（与批量划分组同款选择器，
+/// 无 `target_group`）。
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct BatchDeleteChannelsRequest {
+    #[serde(default)]
+    pub channel_ids: Vec<i64>,
+    #[serde(default)]
+    pub group_title: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<i64>,
+    #[serde(default)]
+    pub q: Option<String>,
+}
+
+/// v0.1.10（问题 5）：批量操作结果（实际改动/删除的台数）。
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct BatchChannelsResult {
+    pub affected: u64,
+}
+
+/// v0.1.10（问题 5）：从订阅导入分组时，一个源分组到目标分组的映射
+///（`target_group` 为空时后端按同名处理，BFF 侧已默认填同名）。
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ImportGroupItem {
+    pub source_group: String,
+    #[serde(default)]
+    pub target_group: String,
+}
+
+/// v0.1.10（问题 5）：从订阅导入分组的请求。
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ImportGroupsRequest {
+    pub source_id: i64,
+    pub groups: Vec<ImportGroupItem>,
+}
+
+/// v0.1.10（问题 5）：从订阅导入分组的结果——新进分组表的名字、
+/// 实际划动的总台数、每组划动的台数（`group_title` 为源分组名）。
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ImportGroupsResult {
+    pub created_groups: Vec<String>,
+    pub moved: u64,
+    pub per_group: Vec<SourceGroupCount>,
 }
 
 /// 播放地址（主/备/多协议，§9 `channel_endpoint`）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ChannelEndpoint {
     pub id: i64,
     pub channel_id: i64,
@@ -631,6 +708,10 @@ pub struct MeResponse {
     pub plan: Option<MePlan>,
     pub allowed_groups: Vec<String>,
     pub features: TokenFeatures,
+    /// v0.1.10（问题 1）：该 Token 的订阅地址（M3U 播放列表绝对地址，
+    /// `GET /api/v1/me/subscription.m3u`；`#[serde(default)]` 兼容旧响应）。
+    #[serde(default)]
+    pub subscription_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -677,6 +758,26 @@ pub struct TokenLoginRequest {
     pub device_fingerprint: String,
     #[serde(default)]
     pub remember_device: bool,
+}
+
+/// v0.1.10（问题 7）：自助注册请求——显示名必填，邮箱/电话可选，
+/// 语言可选（非法时回退默认语言）。
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct RegisterRequest {
+    pub display_name: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub phone: Option<String>,
+    #[serde(default)]
+    pub locale: Option<String>,
+}
+
+/// v0.1.10（问题 7）：注册成功——直接返回登录票据链接（进 /me，
+/// 不用等管理员手动建 Token）。
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct RegisterResponse {
+    pub portal_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -889,6 +990,9 @@ pub struct UpdateSettingsRequest {
     pub ticket_ttl_sec: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_retention_days: Option<i64>,
+    /// v0.1.10（问题 7）：是否允许公开自助注册（默认开）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_public_registration: Option<bool>,
     /// 未知键（flatten）：只用于在 handler 里报 422，schema 上体现为
     /// additionalProperties。
     #[serde(default, flatten)]

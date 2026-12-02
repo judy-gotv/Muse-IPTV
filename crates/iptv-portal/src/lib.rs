@@ -145,6 +145,42 @@ fn parts_forwarded_for() -> Option<String> {
         })
 }
 
+/// 请求上下文里的原始 Host（v0.1.10，问题 1）：网关写好的
+/// `X-Forwarded-Host`（浏览器看到的网关地址），直连时取 `Host`。
+/// 调 API 时原样转发，API 才能按浏览器看到的地址拼订阅 URL；不转发
+/// 时 API 只看到内网 `127.0.0.1:8080`，拼出的订阅地址无法在外网用。
+#[cfg(feature = "ssr")]
+fn parts_forwarded_host() -> Option<String> {
+    let parts = use_context::<axum::http::request::Parts>()?;
+    parts
+        .headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            parts
+                .headers
+                .get(axum::http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// 请求上下文里的 `X-Forwarded-Proto`（网关缺省写 `http`，外层 TLS
+/// 反代会透传 `https`），调 API 时原样转发，供订阅 URL 拼 scheme。
+#[cfg(feature = "ssr")]
+fn parts_forwarded_proto() -> Option<String> {
+    let parts = use_context::<axum::http::request::Parts>()?;
+    parts
+        .headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 #[cfg(feature = "ssr")]
 fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -189,6 +225,13 @@ async fn api_get<T: DeserializeOwned>(
     }
     if let Some(xff) = parts_forwarded_for() {
         req = req.header("X-Forwarded-For", xff);
+    }
+    // v0.1.10（问题 1）：转发原始 Host / Proto，API 拼订阅 URL 用。
+    if let Some(xfh) = parts_forwarded_host() {
+        req = req.header("X-Forwarded-Host", xfh);
+    }
+    if let Some(xfp) = parts_forwarded_proto() {
+        req = req.header("X-Forwarded-Proto", xfp);
     }
     let res = req.send().await.map_err(|e| e.to_string())?;
     let set_cookie = res
@@ -247,6 +290,13 @@ async fn api_post<B: Serialize, T: DeserializeOwned>(
     if let Some(xff) = parts_forwarded_for() {
         req = req.header("X-Forwarded-For", xff);
     }
+    // v0.1.10（问题 1）：转发原始 Host / Proto（与 api_get 同款）。
+    if let Some(xfh) = parts_forwarded_host() {
+        req = req.header("X-Forwarded-Host", xfh);
+    }
+    if let Some(xfp) = parts_forwarded_proto() {
+        req = req.header("X-Forwarded-Proto", xfp);
+    }
     let res = req.send().await.map_err(|e| e.to_string())?;
     let set_cookie = res
         .headers()
@@ -302,7 +352,7 @@ fn device_fingerprint() -> String {
 // Server functions（SSR 数据获取，§4.5 / §4.6）
 // ---------------------------------------------------------------------------
 
-#[server]
+#[server(prefix = "/api/p")]
 pub async fn api_me() -> Result<Option<MeResponse>, ServerFnError> {
     api_get::<MeResponse>("/api/v1/me", portal_sid().as_deref())
         .await
@@ -310,7 +360,23 @@ pub async fn api_me() -> Result<Option<MeResponse>, ServerFnError> {
         .map_err(ServerFnError::new)
 }
 
-#[server]
+/// v0.1.10（问题 7）：注册开关是否开着（公开端点，无需会话；门户首页
+/// 据此决定是否显示注册入口）。后端不可达时按关处理（fail closed：
+/// 入口隐藏，注册页同样显示已关闭）。
+#[derive(serde::Deserialize)]
+struct RegisterStatusData {
+    open: bool,
+}
+
+#[server(prefix = "/api/p")]
+pub async fn portal_registration_open() -> Result<bool, ServerFnError> {
+    match api_get::<RegisterStatusData>("/api/v1/auth/register/status", None).await {
+        Ok((data, _)) => Ok(data.map(|d| d.open).unwrap_or(false)),
+        Err(_) => Ok(false),
+    }
+}
+
+#[server(prefix = "/api/p")]
 pub async fn api_usage() -> Result<Option<MeQuota>, ServerFnError> {
     api_get::<MeQuota>("/api/v1/me/usage", portal_sid().as_deref())
         .await
@@ -318,7 +384,7 @@ pub async fn api_usage() -> Result<Option<MeQuota>, ServerFnError> {
         .map_err(ServerFnError::new)
 }
 
-#[server]
+#[server(prefix = "/api/p")]
 pub async fn api_devices() -> Result<Option<Vec<DeviceView>>, ServerFnError> {
     api_get::<Vec<DeviceView>>("/api/v1/me/devices", portal_sid().as_deref())
         .await
@@ -326,7 +392,7 @@ pub async fn api_devices() -> Result<Option<Vec<DeviceView>>, ServerFnError> {
         .map_err(ServerFnError::new)
 }
 
-#[server]
+#[server(prefix = "/api/p")]
 pub async fn api_channels_with_now(
     q: Option<String>,
     group: Option<String>,
@@ -359,7 +425,7 @@ pub async fn api_channels_with_now(
     Ok(Some((page, now_programs)))
 }
 
-#[server]
+#[server(prefix = "/api/p")]
 pub async fn api_history() -> Result<Option<Paged<PlaybackEvent>>, ServerFnError> {
     api_get::<Paged<PlaybackEvent>>(
         "/api/v1/me/history?page=1&page_size=50",
@@ -370,7 +436,7 @@ pub async fn api_history() -> Result<Option<Paged<PlaybackEvent>>, ServerFnError
     .map_err(ServerFnError::new)
 }
 
-#[server]
+#[server(prefix = "/api/p")]
 pub async fn api_plan() -> Result<Option<MePlan>, ServerFnError> {
     api_get::<Option<MePlan>>("/api/v1/me/plan", portal_sid().as_deref())
         .await
@@ -379,7 +445,7 @@ pub async fn api_plan() -> Result<Option<MePlan>, ServerFnError> {
 }
 
 /// 播放页数据：频道（从授权列表里找）+ 开始播放（扣并发，§6.4）+ EPG。
-#[server]
+#[server(prefix = "/api/p")]
 pub async fn api_watch_data(
     channel_id: i64,
     quality: Option<String>,
@@ -416,7 +482,7 @@ pub async fn api_watch_data(
 }
 
 /// 释放播放会话（Player 5 次重连失败后调用，§4.6）。
-#[server]
+#[server(prefix = "/api/p")]
 pub async fn api_stop_playback(session_uid: String) -> Result<(), ServerFnError> {
     let body = serde_json::json!({ "session_uid": session_uid });
     api_post::<_, serde_json::Value>("/api/v1/playback/stop", &body, portal_sid().as_deref())
@@ -426,7 +492,7 @@ pub async fn api_stop_playback(session_uid: String) -> Result<(), ServerFnError>
 }
 
 /// 票据兑换（§4.3）：成功后转发会话 Cookie 并 302 到干净 URL `/me`。
-#[server]
+#[server(prefix = "/api/p")]
 pub async fn api_ticket_exchange(ticket: String) -> Result<bool, ServerFnError> {
     let body = serde_json::json!({
         "ticket": ticket,
@@ -544,6 +610,7 @@ pub fn App() -> impl IntoView {
             <TvRemoteHint is_tv=is_tv/>
             <Routes fallback=|| view! { <NotFoundPage/> }>
                 <Route path=path!("/") view=LandingPage/>
+                <Route path=path!("/register") view=RegisterPage/>
                 <Route path=path!("/t/:ticket") view=TicketPage/>
                 <Route path=path!("/me") view=MePage/>
                 <Route path=path!("/me/devices") view=DevicesPage/>
@@ -645,6 +712,9 @@ fn LoadingSkeleton() -> impl IntoView {
 fn LandingPage() -> impl IntoView {
     let query = use_query_map();
     let error = move || query.get().get("error").unwrap_or_default();
+    // v0.1.10（问题 7）：注册入口只在开关开时显示。
+    let reg_open =
+        Resource::new_blocking(|| (), |_| async move { portal_registration_open().await });
     view! {
         <Toolbar title=t_or("common.app-name", "IPTV Platform")>
             <LanguageSwitcher redirect_to="/"/>
@@ -666,10 +736,59 @@ fn LandingPage() -> impl IntoView {
                     </div>
                     <button class="btn btn-filled" type="submit" style="width:100%">{t_or("common.login", "Sign in")}</button>
                 </form>
+                <Suspense fallback=LoadingSkeleton>
+                    {move || reg_open.get().map(|res| match res {
+                        Ok(true) => view! { <p><a href="/register">{t_or("portal.register", "Register")}</a></p> }.into_any(),
+                        _ => view! { "" }.into_any(),
+                    })}
+                </Suspense>
                 <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">
                     {t_or("portal.ticket-hint", "Got a login link like /t/…? Just open it — the ticket is single-use and valid for 60 seconds.")}
                 </p>
                 <p><a href="/help">{t_or("common.nav-help", "Help")}</a></p>
+            </div>
+        </div>
+    }
+}
+
+/// v0.1.10（问题 7）：自助注册页。开关关时显示“注册已关闭”
+///（`portal.register-closed`），不开表单；开关开时显示表单
+///（显示名必填 + 邮箱/电话可选），提交到 BFF `POST /register`。
+#[component]
+fn RegisterPage() -> impl IntoView {
+    let query = use_query_map();
+    let error = move || query.get().get("error").unwrap_or_default();
+    let reg_open =
+        Resource::new_blocking(|| (), |_| async move { portal_registration_open().await });
+    view! {
+        <Toolbar title=t_or("portal.register", "Register")>
+            <LanguageSwitcher redirect_to="/register"/>
+        </Toolbar>
+        <div class="page">
+            <div class="card glass" style="max-width:560px;margin:0 auto">
+                <h1 style="font-size:var(--text-title1);margin-top:0">{t_or("portal.register", "Register")}</h1>
+                {move || {
+                    let e = error();
+                    if e.is_empty() { view! { "" }.into_any() } else {
+                        view! { <div class="notice notice-error" role="alert">{e}</div> }.into_any()
+                    }
+                }}
+                <Suspense fallback=LoadingSkeleton>
+                    {move || reg_open.get().map(|res| match res {
+                        Ok(true) => view! {
+                            <form method="post" action="/register">
+                                <TextField label=t_or("portal.display-name", "Display name") name="display_name" required=true/>
+                                <TextField label=t_or("common.email", "Email") name="email" input_type="email"/>
+                                <TextField label=t_or("common.phone", "Phone") name="phone"/>
+                                <button class="btn btn-filled" type="submit" style="width:100%">{t_or("portal.register", "Register")}</button>
+                            </form>
+                            <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("portal.register-hint", "Registering creates your account and a Token — you'll be signed straight in, no admin step needed.")}</p>
+                        }.into_any(),
+                        Ok(false) => view! { <div class="notice" role="alert">{t_or("portal.register-closed", "Registration is closed")}</div> }.into_any(),
+                        Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                    })}
+                </Suspense>
+                <p><a href="/">{t_or("common.back", "Back")}</a></p>
             </div>
         </div>
     }
@@ -708,17 +827,49 @@ fn TicketPage() -> impl IntoView {
 #[component]
 fn MePage() -> impl IntoView {
     let me = Resource::new_blocking(|| (), |_| async move { api_me().await });
+    // 订阅地址复制：只读输入 + 选中后 `execCommand("copy")`（部署是明文
+    // HTTP 公网 IP，非安全上下文，`navigator.clipboard` 不可用，故用此
+    // 兼容做法；复制成功后按钮文案切换为“已复制”）。
+    let url_ref = NodeRef::<leptos::html::Input>::new();
+    let copied = RwSignal::new(false);
+    let on_copy = move |_| {
+        #[cfg(not(feature = "ssr"))]
+        {
+            use wasm_bindgen::JsCast;
+            if let Some(input) = url_ref.get() {
+                input.select();
+                // web-sys 0.3.107 已移除 `Document::exec_command` 绑定，
+                // 用 `js_sys::Reflect` 动态调 `document.execCommand("copy")`。
+                let ok = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| {
+                        js_sys::Reflect::get(&d, &wasm_bindgen::JsValue::from_str("execCommand"))
+                            .ok()
+                            .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+                            .and_then(|f| {
+                                f.call1(&d, &wasm_bindgen::JsValue::from_str("copy")).ok()
+                            })
+                            .and_then(|v| v.as_bool())
+                    })
+                    .unwrap_or(false);
+                copied.set(ok);
+            }
+        }
+        #[cfg(feature = "ssr")]
+        let _ = (url_ref, copied);
+    };
     view! {
         <PortalLayout title=t_or("common.nav-me", "My Profile") active="me">
             <Suspense fallback=LoadingSkeleton>
                 {move || me.get().map(|res| match res {
                     Ok(Some(m)) => {
-                        let expires = m.token.expires_at.map(fmt_dt).unwrap_or_else(|| "—".to_string());
+                        let expires = m.token.expires_at.map(fmt_dt).unwrap_or_else(|| t_or("portal.never-expires", "Never expires"));
                         let plan_line = match &m.plan {
                             Some(p) => format!("{} · {}", p.name, p.expires_at.map(fmt_dt).unwrap_or_default()),
                             None => t_or("portal.no-plan", "No plan"),
                         };
                         let groups: Vec<(String, String)> = m.allowed_groups.iter().map(|g| (g.clone(), g.clone())).collect();
+                        let subscription_url = m.subscription_url.clone();
                         view! {
                             <div class="card glass">
                                 <h2 style="margin-top:0">{m.user.display_name.clone()}</h2>
@@ -727,12 +878,20 @@ fn MePage() -> impl IntoView {
                                     <Badge text=m.token.name.clone() tone=BadgeTone::Accent/>
                                     " "
                                     {match m.token.status {
-                                        iptv_dto::TokenStatus::Active => view! { <Badge text="active" tone=BadgeTone::Success/> }.into_any(),
+                                        iptv_dto::TokenStatus::Active => view! { <Badge text=t_or("common.status-active", "Active") tone=BadgeTone::Success/> }.into_any(),
                                         _ => view! { <Badge text=t_or("portal.token-expired", "Token expired") tone=BadgeTone::Destructive/> }.into_any(),
                                     }}
                                 </p>
                                 <p>{t_args_or_portal_expires(m.token.days_remaining)}</p>
                                 <p style="color:var(--c-label-secondary)">{format!("{} · {}", m.token.device_type.clone().unwrap_or_default(), expires)}</p>
+                            </div>
+                            <div class="card">
+                                <h3 style="margin-top:0">{t_or("portal.subscription-title", "Subscription URL")}</h3>
+                                <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("portal.subscription-hint", "Paste this URL into your player to get your channel list.")}</p>
+                                <div style="display:flex;gap:8px">
+                                    <input class="textfield mono" readonly value=subscription_url node_ref=url_ref style="flex:1;min-width:0"/>
+                                    <button class="btn btn-tinted" type="button" on:click=on_copy>{move || if copied.get() { t_or("portal.copied", "Copied") } else { t_or("portal.copy", "Copy") }}</button>
+                                </div>
                             </div>
                             <div class="card">
                                 <h3 style="margin-top:0">{t_or("portal.quota-title", "Concurrent quota")}</h3>
@@ -742,14 +901,14 @@ fn MePage() -> impl IntoView {
                             <div class="card">
                                 <h3 style="margin-top:0">{t_or("portal.allowed-groups", "Allowed groups")}</h3>
                                 {if groups.is_empty() {
-                                    view! { <EmptyState title=t_or("portal.no-channels", "No channels available") icon="▤">{view! { <></> }}</EmptyState> }.into_any()
+                                    view! { <EmptyState title=t_or("portal.no-groups-set", "No allowed groups set") icon="▤">{view! { <></> }}</EmptyState> }.into_any()
                                 } else {
                                     view! { <SegmentedControl options=groups selected=m.allowed_groups.first().cloned().unwrap_or_default() link_base="/channels?group="/> }.into_any()
                                 }}
                                 <p style="margin-top:12px">
-                                    "catchup: " {if m.features.catchup { "✓" } else { "✗" }}
-                                    " · recording: " {if m.features.recording { "✓" } else { "✗" }}
-                                    " · max quality: " {m.features.max_quality.clone()}
+                                    {t_or("common.catchup", "Catchup")}{": "}{if m.features.catchup { "✓" } else { "✗" }}
+                                    {" · "}{t_or("common.recording", "Recording")}{": "}{if m.features.recording { "✓" } else { "✗" }}
+                                    {" · "}{t_or("common.max-quality", "Max quality")}{": "}{m.features.max_quality.clone()}
                                 </p>
                             </div>
                         }.into_any()
@@ -764,7 +923,12 @@ fn MePage() -> impl IntoView {
 
 /// 会话到期文案：走 Fluent 复数选择（`portal.session-expires-in`），缺 key
 /// 时由 `t_args_or` 的英文兜底承接，不在代码里另写英文分支。
+/// `days_remaining == i64::MAX` 表示无到期（`UserToken::days_remaining`），
+/// 此时显示“永不过期”，不得把天数本身打出来（问题 1 顺带修）。
 fn t_args_or_portal_expires(days: i64) -> String {
+    if days == i64::MAX {
+        return t_or("portal.never-expires", "Never expires");
+    }
     t_args_or(
         "portal.session-expires-in",
         &[("days", days.to_string())],

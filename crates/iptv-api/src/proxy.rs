@@ -11,14 +11,24 @@ use crate::{ApiError, AppState};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::Response;
-use iptv_core::{pin_target, resolve_checked_ip, resolve_segment_ip, verify_play_url};
+use iptv_core::{
+    authorize_channel, pin_target, resolve_checked_ip, resolve_segment_ip, verify_play_url,
+    verify_token_play_url,
+};
 use serde::Deserialize;
 use std::sync::Arc;
 
+/// v0.1.10（问题 1）：`/p` 支持两种鉴权，二选一——
+/// - 会话模式（既有）：`session` = 播放会话 uid，签名由 `/playback/start` 签发；
+/// - Token 模式（订阅 M3U）：`tk` = Token id，签名由 `GET /api/v1/me/subscription.m3u`
+///   按 Token 签发（`sign_token_play_url`）。两者缺一不可，`session` 优先。
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct PlayQuery {
     pub exp: i64,
-    pub session: String,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub tk: Option<i64>,
     pub sig: String,
 }
 
@@ -26,17 +36,29 @@ pub struct PlayQuery {
 pub struct SegQuery {
     pub u: String,
     pub exp: i64,
-    pub session: String,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub tk: Option<i64>,
+    /// Token 模式下的频道 id（会话模式从会话记录取，见 `proxy_segment`）。
+    #[serde(default)]
+    pub ch: Option<i64>,
     pub sig: String,
 }
 
-fn verify(state: &AppState, channel_id: i64, q: &PlayQuery) -> Result<(), ApiError> {
+fn verify_session(
+    state: &AppState,
+    channel_id: i64,
+    exp: i64,
+    session_uid: &str,
+    sig: &str,
+) -> Result<(), ApiError> {
     let ok = verify_play_url(
         state.config.play_secret.as_bytes(),
-        &q.session,
+        session_uid,
         channel_id,
-        q.exp,
-        &q.sig,
+        exp,
+        sig,
         chrono::Utc::now().timestamp(),
     );
     if !ok {
@@ -46,6 +68,80 @@ fn verify(state: &AppState, channel_id: i64, q: &PlayQuery) -> Result<(), ApiErr
         ));
     }
     Ok(())
+}
+
+/// Token 模式鉴权（v0.1.10，问题 1）：验 Token 签名 → Token 存在且可用
+/// → 该频道在 Token 授权内（`authorize_channel`：状态/到期/拉黑/分组）。
+/// 返回 Token（调用方不再需要播放会话）。
+async fn verify_token(
+    state: &Arc<AppState>,
+    token_id: i64,
+    channel_id: i64,
+    exp: i64,
+    sig: &str,
+) -> Result<iptv_dto::UserToken, ApiError> {
+    let ok = verify_token_play_url(
+        state.config.play_secret.as_bytes(),
+        token_id,
+        channel_id,
+        exp,
+        sig,
+        chrono::Utc::now().timestamp(),
+    );
+    if !ok {
+        return Err(ApiError::new(
+            iptv_dto::ErrorCode::SessionExpired,
+            "invalid or expired play url",
+        ));
+    }
+    let token = state
+        .store
+        .get_token(token_id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| {
+            ApiError::new(
+                iptv_dto::ErrorCode::TokenDisabledOrExpired,
+                "token not found",
+            )
+        })?;
+    let channel = state
+        .store
+        .get_channel(channel_id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::new(iptv_dto::ErrorCode::NotFound, "channel not found"))?;
+    authorize_channel(&token, &channel, None, chrono::Utc::now()).map_err(ApiError::from_core)?;
+    Ok(token)
+}
+
+/// 清单鉴权：会话模式走既有逻辑（验签 + 会话 active + 频道一致）；
+/// Token 模式走 `verify_token`。`session` 与 `tk` 都没有时直接拒。
+async fn auth_for_manifest(
+    state: &Arc<AppState>,
+    channel_id: i64,
+    q: &PlayQuery,
+) -> Result<(), ApiError> {
+    if let Some(session_uid) = &q.session {
+        verify_session(state, channel_id, q.exp, session_uid, &q.sig)?;
+        // m7：会话 stop/过期后，签名剩余有效期内的清单地址须失效。
+        let session = require_active_session(state, session_uid).await?;
+        if session.channel_id != channel_id {
+            return Err(ApiError::new(
+                iptv_dto::ErrorCode::SessionExpired,
+                "playback session channel mismatch",
+            ));
+        }
+        return Ok(());
+    }
+    if let Some(token_id) = q.tk {
+        verify_token(state, token_id, channel_id, q.exp, &q.sig).await?;
+        return Ok(());
+    }
+    Err(ApiError::new(
+        iptv_dto::ErrorCode::SessionExpired,
+        "missing play auth",
+    ))
 }
 
 /// m7：播放会话须仍是 active——签名本身 300s 有效，stop 后若不查状态，
@@ -111,15 +207,7 @@ pub async fn proxy_manifest(
         .strip_suffix(".m3u8")
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| ApiError::new(iptv_dto::ErrorCode::NotFound, "bad manifest path"))?;
-    verify(&state, channel_id, &q)?;
-    // m7：会话 stop/过期后，签名剩余有效期内的清单地址须失效。
-    let session = require_active_session(&state, &q.session).await?;
-    if session.channel_id != channel_id {
-        return Err(ApiError::new(
-            iptv_dto::ErrorCode::SessionExpired,
-            "playback session channel mismatch",
-        ));
-    }
+    auth_for_manifest(&state, channel_id, &q).await?;
     let upstream = primary_url(&state, channel_id).await?;
     let resp = fetch_checked(&upstream).await?;
     // M4：流式读、边读边累计上限（20 MB），超限立即断流，不先整包进内存。
@@ -127,7 +215,7 @@ pub async fn proxy_manifest(
     let body = String::from_utf8_lossy(&bytes).into_owned();
     let base = reqwest::Url::parse(&upstream)
         .map_err(|_| ApiError::new(iptv_dto::ErrorCode::SourceUnavailable, "bad upstream url"))?;
-    let rewritten = rewrite_manifest(&body, &base, &q);
+    let rewritten = rewrite_manifest(&body, &base, &q, channel_id);
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
@@ -211,19 +299,20 @@ async fn read_capped(resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, A
     Ok(buf)
 }
 
-/// 把 manifest 里的相对 URI 改写为 `/p/seg` 代理地址（带同一签名）。
-fn rewrite_manifest(body: &str, base: &reqwest::Url, q: &PlayQuery) -> String {
+/// 把 manifest 里的相对 URI 改写为 `/p/seg` 代理地址（带同一签名；
+/// Token 模式额外带 `ch`，分片端才知道是哪个频道）。
+fn rewrite_manifest(body: &str, base: &reqwest::Url, q: &PlayQuery, channel_id: i64) -> String {
     let mut out = String::new();
     for line in body.lines() {
         if line.starts_with('#') {
             // #EXT-X-KEY 等行内的 URI="..." 也要改写。
             if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
                 out.push_str("#EXT-X-KEY:");
-                out.push_str(&rewrite_key_line(rest, base, q));
+                out.push_str(&rewrite_key_line(rest, base, q, channel_id));
                 out.push('\n');
             } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
                 out.push_str("#EXT-X-MAP:");
-                out.push_str(&rewrite_key_line(rest, base, q));
+                out.push_str(&rewrite_key_line(rest, base, q, channel_id));
                 out.push('\n');
             } else {
                 out.push_str(line);
@@ -240,13 +329,13 @@ fn rewrite_manifest(body: &str, base: &reqwest::Url, q: &PlayQuery) -> String {
             .join(trimmed)
             .map(|u| u.to_string())
             .unwrap_or_else(|_| trimmed.to_string());
-        out.push_str(&seg_url(&abs, q));
+        out.push_str(&seg_url(&abs, q, channel_id));
         out.push('\n');
     }
     out
 }
 
-fn rewrite_key_line(rest: &str, base: &reqwest::Url, q: &PlayQuery) -> String {
+fn rewrite_key_line(rest: &str, base: &reqwest::Url, q: &PlayQuery, channel_id: i64) -> String {
     // URI="..." 形式
     if let Some(start) = rest.find("URI=\"") {
         let after = &rest[start + 5..];
@@ -259,7 +348,7 @@ fn rewrite_key_line(rest: &str, base: &reqwest::Url, q: &PlayQuery) -> String {
             return format!(
                 "{}URI=\"{}\"{}",
                 &rest[..start],
-                seg_url(&abs, q),
+                seg_url(&abs, q, channel_id),
                 &after[end + 1..]
             );
         }
@@ -267,36 +356,58 @@ fn rewrite_key_line(rest: &str, base: &reqwest::Url, q: &PlayQuery) -> String {
     rest.to_string()
 }
 
-fn seg_url(abs: &str, q: &PlayQuery) -> String {
+fn seg_url(abs: &str, q: &PlayQuery, channel_id: i64) -> String {
     use url::form_urlencoded;
     let u: String = form_urlencoded::byte_serialize(abs.as_bytes()).collect();
-    format!(
-        "/p/seg?u={u}&exp={}&session={}&sig={}",
-        q.exp, q.session, q.sig
-    )
+    if let Some(session) = &q.session {
+        format!(
+            "/p/seg?u={u}&exp={}&session={}&sig={}",
+            q.exp, session, q.sig
+        )
+    } else if let Some(tk) = q.tk {
+        format!(
+            "/p/seg?u={u}&exp={}&tk={}&sig={}&ch={}",
+            q.exp, tk, q.sig, channel_id
+        )
+    } else {
+        // 不可达：调用方已鉴权（`auth_for_manifest` 要求二选一）；兜底
+        // 拼无鉴权地址，分片端验签会失败。
+        format!("/p/seg?u={u}&exp={}&sig={}", q.exp, q.sig)
+    }
 }
 
-/// GET /p/seg?u=...&exp&session&sig
+/// GET /p/seg?u=...&exp&session&sig（v0.1.10：Token 模式为
+/// `?u=...&exp&tk&sig&ch`，见 `PlayQuery`）。
 #[utoipa::path(get, path = "/p/seg", tag = "playback", params(SegQuery), responses((status = 200, description = "签名分片代理（Range 透传，SSRF 校验）")))]
 pub async fn proxy_segment(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
     Query(q): Query<SegQuery>,
 ) -> Result<Response, ApiError> {
-    // session_uid 里的 channel_id 无法从签名反推：验签时用 session 对应的播放会话查 channel。
-    // m7：先查会话状态（stop/过期后分片地址立即失效），再验签名。
-    let session = require_active_session(&state, &q.session).await?;
-    let pq = PlayQuery {
-        exp: q.exp,
-        session: q.session.clone(),
-        sig: q.sig.clone(),
+    // 频道 id 来源：会话模式从播放会话记录取（session_uid 里无法反推），
+    // Token 模式从 `ch` 参数取（签名已绑定该频道，换 ch 验签即失败）。
+    // m7：会话模式先查会话状态（stop/过期后分片地址立即失效），再验签名。
+    let channel_id = if let Some(session_uid) = &q.session {
+        let session = require_active_session(&state, session_uid).await?;
+        verify_session(&state, session.channel_id, q.exp, session_uid, &q.sig)?;
+        session.channel_id
+    } else if let Some(token_id) = q.tk {
+        let ch = q.ch.ok_or_else(|| {
+            ApiError::new(iptv_dto::ErrorCode::SessionExpired, "missing channel id")
+        })?;
+        verify_token(&state, token_id, ch, q.exp, &q.sig).await?;
+        ch
+    } else {
+        return Err(ApiError::new(
+            iptv_dto::ErrorCode::SessionExpired,
+            "missing play auth",
+        ));
     };
-    verify(&state, session.channel_id, &pq)?;
     // SSRF 校验（§13/M17③）：目标 host、scheme、端口必须与频道主地址
     // 一致（只比 host 时，http↔https 或非标端口可绕过）；再把 host 解析
     // 成 IP 比对（见 `check_segment_target`），只比字符串会被 DNS 重绑定
     // 绕过（同一主机名在清单拉取时解析到公网、拉分片时解析到内网）。
-    let upstream = primary_url(&state, session.channel_id).await?;
+    let upstream = primary_url(&state, channel_id).await?;
     let upstream_url = reqwest::Url::parse(&upstream)
         .map_err(|_| ApiError::new(iptv_dto::ErrorCode::SourceUnavailable, "bad upstream url"))?;
     let target = reqwest::Url::parse(&q.u)

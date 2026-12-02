@@ -16,3 +16,5 @@ errors-e50301 = 頻道來源不可用
 errors-e50000 = 伺服器內部錯誤
 # N1：delete_plan 被引用時帶人數的 409 文案（$n 為引用該套餐的使用者數）
 errors-plan-in-use = 方案正被 { $n } 位使用者使用，請先重新指派
+errors-registration-closed = 註冊已關閉
+errors-email-taken = 該電子郵件已被註冊

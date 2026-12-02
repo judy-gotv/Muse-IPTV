@@ -22,7 +22,12 @@ chrono = { workspace = true }
 fluent-bundle = { workspace = true }
 # B4：WASM 侧只用这三个（hydrate 入口 + 读 document.cookie / navigator.language）。
 wasm-bindgen = { workspace = true }
-web-sys = { workspace = true }
+# v0.1.10（问题 3）：datetime-local 提交换算用 `js_sys::Date`（浏览器本地时间 ↔ UTC）。
+js-sys = { workspace = true }
+# v0.1.10（问题 3）：`expires_submit_handler` 要操作表单/输入框
+#（HtmlFormElement / HtmlInputElement / SubmitEvent 等），在 workspace
+# 的 web-sys 特性之外追加（只影响本包）。
+web-sys = { workspace = true, features = ["HtmlFormElement", "HtmlInputElement", "HtmlElement", "Element", "Event", "SubmitEvent"] }
 console_error_panic_hook = { workspace = true, optional = true }
 # B4：服务端专属依赖，只在 ssr 特性下启用。cargo-leptos 构建 WASM lib 时
 # 只开 hydrate（+ --no-default-features），这些依赖不参与 wasm32 编译，
@@ -40,6 +45,8 @@ tracing-subscriber = { workspace = true, optional = true }
 dotenvy = { workspace = true, optional = true }
 # m22：启动时读库装入 i18n 覆盖（与 API main.rs 同款），仅 ssr 用。
 iptv-store = { path = "../iptv-store", optional = true }
+# v0.1.10：多值表单解析（RawForm + FormPairs，仅 ssr 的 main.rs 用）。
+serde_urlencoded = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
@@ -60,6 +67,7 @@ ssr = [
     "dep:leptos_axum",
     "dep:rand",
     "dep:reqwest",
+    "dep:serde_urlencoded",
     "dep:tokio",
     "dep:tracing",
     "dep:tracing-subscriber",

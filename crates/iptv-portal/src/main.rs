@@ -51,6 +51,7 @@ async fn main() {
         .route("/vendor/hls.min.js", get(hls_vendor_js))
         .route("/healthz", get(|| async { "ok" }))
         .route("/login", post(login))
+        .route("/register", post(register))
         .route("/logout", post(logout))
         .route("/logout-all", post(logout_all))
         .route("/locale", post(set_locale))
@@ -458,6 +459,42 @@ async fn login(headers: HeaderMap, Form(form): Form<LoginForm>) -> (HeaderMap, R
         return redirect_with_cookies(&format!("/?error={}", pct_encode(&e)), &cookies);
     }
     redirect_with_cookies("/me", &cookies)
+}
+
+/// v0.1.10（问题 7）：POST /register——自助注册。成功时后端返回票据
+/// 链接 `portal_url`，直接重定向过去（票据兑换后进 /me）；失败回
+/// `/register?error=...`。语言取当前 locale（`locale_from_headers`）。
+#[derive(Deserialize)]
+struct RegisterForm {
+    display_name: String,
+    email: Option<String>,
+    phone: Option<String>,
+}
+
+async fn register(headers: HeaderMap, Form(form): Form<RegisterForm>) -> (HeaderMap, Redirect) {
+    let locale = locale_from_headers(&headers);
+    let body = serde_json::json!({
+        "display_name": form.display_name.trim(),
+        "email": form.email.as_ref().map(|e| e.trim().to_string()).filter(|e| !e.is_empty()),
+        "phone": form.phone.as_ref().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()),
+        "locale": locale,
+    });
+    let (_status, data, _set_cookie) = backend_post("/api/v1/auth/register", body, &headers).await;
+    // 成功：data 是 `{portal_url}`；失败：data 是 `{error}`。
+    if let Some(url) = data
+        .as_ref()
+        .and_then(|d| d.get("portal_url"))
+        .and_then(|u| u.as_str())
+    {
+        return redirect_with_cookies(url, &[]);
+    }
+    let e = data
+        .as_ref()
+        .and_then(|d| d.get("error"))
+        .and_then(|e| e.as_str())
+        .unwrap_or("error")
+        .to_string();
+    redirect_with_cookies(&format!("/register?error={}", pct_encode(&e)), &[])
 }
 
 /// POST /logout：调后端退出并清除会话 Cookie。
