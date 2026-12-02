@@ -214,18 +214,24 @@ async fn csrf_middleware(req: Request, next: Next) -> Response {
                 return (StatusCode::FORBIDDEN, "cross-site write rejected").into_response();
             }
             if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+                // v0.1.9：页面带 `<meta name="referrer" content="no-referrer"/>` 时，
+                // Chrome 在表单 POST 里发 `Origin: null`（不透明源，无 host 信息）；
+                // "null" 无 "://" 故 origin_host 为空，不能按失配拒——按无 Origin 处理。
                 let origin_host = origin.split("://").nth(1).unwrap_or("");
-                let host_ok = headers
-                    .get("x-forwarded-host")
-                    .and_then(|v| v.to_str().ok())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.trim())
-                    .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()))
-                    .is_some_and(|host| {
-                        origin_host.trim_end_matches('/') == host.trim_end_matches('/')
-                    });
-                if !host_ok {
-                    return (StatusCode::FORBIDDEN, "cross-site write rejected").into_response();
+                if !origin_host.is_empty() {
+                    let host_ok = headers
+                        .get("x-forwarded-host")
+                        .and_then(|v| v.to_str().ok())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.trim())
+                        .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()))
+                        .is_some_and(|host| {
+                            origin_host.trim_end_matches('/') == host.trim_end_matches('/')
+                        });
+                    if !host_ok {
+                        return (StatusCode::FORBIDDEN, "cross-site write rejected")
+                            .into_response();
+                    }
                 }
             }
         }

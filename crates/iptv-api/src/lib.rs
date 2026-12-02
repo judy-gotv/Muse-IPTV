@@ -330,22 +330,29 @@ fn csrf_check(headers: &HeaderMap, method: &Method) -> bool {
     }
     // 3. Origin 兜底：有 Origin 时必须同源；无 Origin 的放行（服务端调用）。
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        // v0.1.9：页面带 `<meta name="referrer" content="no-referrer"/>` 时，
+        // Chrome 在表单 POST 里发 `Origin: null`（不透明源，无 host 信息）；
+        // "null" 无 "://" 故 origin_host 为空，不能按失配拒——按无 Origin 处理。
         let origin_host = origin.split("://").nth(1).unwrap_or("");
-        // 经网关来的请求：reqwest 按上游 URL 把 Host 重写成内网
-        // 地址（127.0.0.1:8080），与浏览器 Origin 里的网关地址
-        // 必然失配；网关会把入站 Host 原样写进 X-Forwarded-Host
-        // （覆盖写入，客户端自带的值不可信），优先用它比对。
-        // 直连 API 时没有 XFH，退回 Host。
-        // 信任前提：API 只绑本机（:8080 不对外），唯一入口是网关。
-        let host_ok = headers
-            .get("x-forwarded-host")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.trim())
-            .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()))
-            .is_some_and(|host| origin_host.trim_end_matches('/') == host.trim_end_matches('/'));
-        if !host_ok {
-            return false;
+        if !origin_host.is_empty() {
+            // 经网关来的请求：reqwest 按上游 URL 把 Host 重写成内网
+            // 地址（127.0.0.1:8080），与浏览器 Origin 里的网关地址
+            // 必然失配；网关会把入站 Host 原样写进 X-Forwarded-Host
+            // （覆盖写入，客户端自带的值不可信），优先用它比对。
+            // 直连 API 时没有 XFH，退回 Host。
+            // 信任前提：API 只绑本机（:8080 不对外），唯一入口是网关。
+            let host_ok = headers
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim())
+                .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()))
+                .is_some_and(|host| {
+                    origin_host.trim_end_matches('/') == host.trim_end_matches('/')
+                });
+            if !host_ok {
+                return false;
+            }
         }
     }
     true
@@ -1367,6 +1374,18 @@ mod csrf_tests {
             ("sec-fetch-site", "cross-site"),
         ]);
         assert!(!csrf_check(&h, &Method::POST));
+    }
+
+    #[test]
+    fn origin_null_passes_without_token() {
+        // v0.1.9：页面带 no-referrer meta 时 Chrome 发 `Origin: null`
+        // （不透明源，无 host 信息），按无 Origin 处理，不应按失配拒。
+        let h = headers(&[
+            ("cookie", "iptv_portal_sid=abc"),
+            ("origin", "null"),
+            ("x-forwarded-host", "127.0.0.1:8081"),
+        ]);
+        assert!(csrf_check(&h, &Method::POST));
     }
 
     #[test]

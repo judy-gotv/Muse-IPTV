@@ -571,6 +571,10 @@ fn AdminLayout(
 
 #[component]
 fn LoginPrompt() -> impl IntoView {
+    // v0.1.9：未登录的 SSR 直接跳登录页，不再渲染带侧边栏的空页；
+    // 组件本身继续渲染，作为客户端水合/跳转后的兜底。
+    #[cfg(feature = "ssr")]
+    leptos_axum::redirect("/admin/login");
     view! {
         <EmptyState title=t_or("errors.e40102", "Admin sign-in failed") icon="⚿">
             <a class="btn btn-filled" href="/admin/login">{t_or("common.login", "Sign in")}</a>
