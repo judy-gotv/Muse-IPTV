@@ -161,7 +161,7 @@ impl Store {
         })
     }
 
-    /// 按方言依次执行内嵌的 V1–V10 迁移（`migrations/{dialect}/`）。
+    /// 按方言依次执行内嵌的 V1–V11 迁移（`migrations/{dialect}/`）。
     /// 幂等：V1 用 `CREATE TABLE IF NOT EXISTS` + `CREATE INDEX IF NOT EXISTS`
     /// （MySQL 不支持索引的 `IF NOT EXISTS` 语法，见 `exec_script` 的
     /// 重复索引容忍），V2 种子用各方言的忽略冲突写法，V5 是单条 UPDATE，
@@ -181,6 +181,7 @@ impl Store {
                 include_str!("../../../migrations/postgres/V8__upload_tasks.sql"),
                 include_str!("../../../migrations/postgres/V9__sync_diff.sql"),
                 include_str!("../../../migrations/postgres/V10__points.sql"),
+                include_str!("../../../migrations/postgres/V11__points_settings.sql"),
             ],
             Dialect::MySql => &[
                 include_str!("../../../migrations/mysql/V1__init.sql"),
@@ -195,6 +196,7 @@ impl Store {
                 include_str!("../../../migrations/mysql/V8__upload_tasks.sql"),
                 include_str!("../../../migrations/mysql/V9__sync_diff.sql"),
                 include_str!("../../../migrations/mysql/V10__points.sql"),
+                include_str!("../../../migrations/mysql/V11__points_settings.sql"),
             ],
             Dialect::Sqlite => &[
                 include_str!("../../../migrations/sqlite/V1__init.sql"),
@@ -209,6 +211,7 @@ impl Store {
                 include_str!("../../../migrations/sqlite/V8__upload_tasks.sql"),
                 include_str!("../../../migrations/sqlite/V9__sync_diff.sql"),
                 include_str!("../../../migrations/sqlite/V10__points.sql"),
+                include_str!("../../../migrations/sqlite/V11__points_settings.sql"),
             ],
         };
         if self.dialect == Dialect::Sqlite {

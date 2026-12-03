@@ -16,6 +16,8 @@ INSERT IGNORE INTO system_setting (setting_key, setting_value, updated_at) VALUE
 INSERT IGNORE INTO system_setting (setting_key, setting_value, updated_at) VALUES ('ticket_ttl_sec', '60', 0);
 INSERT IGNORE INTO system_setting (setting_key, setting_value, updated_at) VALUES ('audit_retention_days', '180', 0);
 INSERT IGNORE INTO system_setting (setting_key, setting_value, updated_at) VALUES ('allow_public_registration', 'true', 0);
+INSERT IGNORE INTO system_setting (setting_key, setting_value, updated_at) VALUES ('default_registration_points', '500', 0);
+INSERT IGNORE INTO system_setting (setting_key, setting_value, updated_at) VALUES ('points_cost_per_playback', '1', 0);
 
 INSERT IGNORE INTO channel_group (name, sort_weight, is_default) VALUES ('央视', 10, 1);
 INSERT IGNORE INTO channel_group (name, sort_weight, is_default) VALUES ('卫视', 20, 0);
