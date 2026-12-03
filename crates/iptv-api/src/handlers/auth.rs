@@ -385,6 +385,13 @@ pub async fn register(
         .as_deref()
         .and_then(iptv_i18n::normalize_locale)
         .unwrap_or_else(|| iptv_i18n::DEFAULT_LOCALE.to_string());
+    // v0.1.11：新注册按 `default_registration_points` 设置发分（默认
+    // 500）；只有新注册给，存量用户不补（迁移默认值 0）。
+    let registration_points = state
+        .store
+        .get_setting_i64("default_registration_points")
+        .await
+        .max(0);
     let user = state
         .store
         .create_user(&CreateUserRequest {
@@ -392,6 +399,7 @@ pub async fn register(
             email,
             phone,
             plan_id: None,
+            points_balance: Some(registration_points),
             locale: Some(locale.clone()),
             remark: None,
             expires_at: None,

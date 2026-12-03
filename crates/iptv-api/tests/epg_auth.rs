@@ -51,6 +51,7 @@ fn user_req(name: &str) -> CreateUserRequest {
         locale: Some("zh-Hans-CN".to_string()),
         remark: None,
         expires_at: None,
+        points_balance: None,
     }
 }
 

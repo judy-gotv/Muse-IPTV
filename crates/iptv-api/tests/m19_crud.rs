@@ -75,6 +75,7 @@ fn user_req(name: &str) -> CreateUserRequest {
         locale: Some("zh-Hans-CN".to_string()),
         remark: None,
         expires_at: None,
+        points_balance: None,
     }
 }
 
@@ -124,6 +125,7 @@ async fn m19a_delete_user_disables_tokens_and_revokes_sessions() {
                 theme: None,
                 remark: Some("改过备注".to_string()),
                 expires_at: None,
+                points_balance: None,
             }),
         )
         .await

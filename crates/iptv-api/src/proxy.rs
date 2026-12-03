@@ -15,6 +15,8 @@ use iptv_core::{
     authorize_channel, pin_target, resolve_checked_ip, resolve_segment_ip, verify_play_url,
     verify_token_play_url,
 };
+use iptv_dto::ErrorCode;
+use iptv_store::NewAuditLog;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -376,6 +378,71 @@ fn seg_url(abs: &str, q: &PlayQuery, channel_id: i64) -> String {
     }
 }
 
+/// v0.1.11（扣费时机 A）：首个分片送达时扣费。
+///
+/// 调用点是上游分片已取到（`fetch_segment_checked` 成功且状态 2xx）
+/// 之后、把流交给客户端之前：上游取失败不扣、没出画面不扣。
+/// 每路只扣一次（`point_charge` 占位去重；占位成功才扣，扣减失败
+/// 时删占位并断流，见 `iptv-store/src/points.rs`）。
+/// 返回 `Ok(true)` = 本次扣了费，`Ok(false)` = 本路已扣过（不重复扣）。
+/// 审计失败不影响已扣费的播放（`let _ =` 吞掉；actor 用 token 标识，
+/// 门户侧无管理员身份，见 `logout-all` 同款）。
+async fn charge_first_segment(
+    state: &Arc<AppState>,
+    scope_key: &str,
+    token_id: i64,
+    user_id: i64,
+    channel_id: i64,
+    headers: &axum::http::HeaderMap,
+) -> Result<bool, ApiError> {
+    let cost = state
+        .store
+        .get_setting_i64("points_cost_per_playback")
+        .await
+        .max(0);
+    if cost <= 0 {
+        return Ok(false);
+    }
+    let claimed = state
+        .store
+        .claim_point_charge(scope_key, user_id, cost)
+        .await
+        .map_err(ApiError::from)?;
+    if !claimed {
+        return Ok(false);
+    }
+    let deducted = state
+        .store
+        .deduct_points(user_id, cost)
+        .await
+        .map_err(ApiError::from)?;
+    if !deducted {
+        let _ = state.store.release_point_charge(scope_key).await;
+        return Err(ApiError::new(
+            ErrorCode::InsufficientPoints,
+            "insufficient points",
+        ));
+    }
+    let _ = state
+        .store
+        .write_audit(&NewAuditLog {
+            actor: format!("token:{token_id}"),
+            actor_role: Some("portal".to_string()),
+            action: "points.charge".to_string(),
+            object_type: "user".to_string(),
+            object_id: user_id.to_string(),
+            before_json: None,
+            after_json: Some(serde_json::json!({
+                "amount": cost,
+                "scope_key": scope_key,
+                "channel_id": channel_id,
+            })),
+            ip_address: crate::client_ip(headers, None),
+        })
+        .await;
+    Ok(true)
+}
+
 /// GET /p/seg?u=...&exp&session&sig（v0.1.10：Token 模式为
 /// `?u=...&exp&tk&sig&ch`，见 `PlayQuery`）。
 #[utoipa::path(get, path = "/p/seg", tag = "playback", params(SegQuery), responses((status = 200, description = "签名分片代理（Range 透传，SSRF 校验）")))]
@@ -387,16 +454,41 @@ pub async fn proxy_segment(
     // 频道 id 来源：会话模式从播放会话记录取（session_uid 里无法反推），
     // Token 模式从 `ch` 参数取（签名已绑定该频道，换 ch 验签即失败）。
     // m7：会话模式先查会话状态（stop/过期后分片地址立即失效），再验签名。
-    let channel_id = if let Some(session_uid) = &q.session {
+    // v0.1.11：同时取扣费身份——会话模式按会话去重
+    // （`session:<session_uid>`），Token 模式按签名有效期去重
+    // （`tk:<token_id>:ch:<channel_id>:exp:<exp>`；第三方播放器无
+    // 会话概念，同一组签名地址算一路）。
+    let (channel_id, token_id, user_id, scope_key) = if let Some(session_uid) = &q.session {
         let session = require_active_session(&state, session_uid).await?;
         verify_session(&state, session.channel_id, q.exp, session_uid, &q.sig)?;
-        session.channel_id
+        let token = state
+            .store
+            .get_token(session.token_id)
+            .await
+            .map_err(ApiError::from)?
+            .ok_or_else(|| {
+                ApiError::new(
+                    iptv_dto::ErrorCode::TokenDisabledOrExpired,
+                    "token not found",
+                )
+            })?;
+        (
+            session.channel_id,
+            session.token_id,
+            token.user_id,
+            format!("session:{session_uid}"),
+        )
     } else if let Some(token_id) = q.tk {
         let ch = q.ch.ok_or_else(|| {
             ApiError::new(iptv_dto::ErrorCode::SessionExpired, "missing channel id")
         })?;
-        verify_token(&state, token_id, ch, q.exp, &q.sig).await?;
-        ch
+        let token = verify_token(&state, token_id, ch, q.exp, &q.sig).await?;
+        (
+            ch,
+            token_id,
+            token.user_id,
+            format!("tk:{token_id}:ch:{ch}:exp:{}", q.exp),
+        )
     } else {
         return Err(ApiError::new(
             iptv_dto::ErrorCode::SessionExpired,
@@ -415,6 +507,11 @@ pub async fn proxy_segment(
     check_segment_target(&upstream_url, &target).await?;
     let range = headers.get(header::RANGE).cloned();
     let resp = fetch_segment_checked(&upstream_url, target, range).await?;
+    // v0.1.11（扣费时机 A）：上游分片已取到且状态 2xx 才扣（取失败/
+    // 非 2xx 不扣、没出画面不扣）；每路只扣一次，余额不足断流（40201）。
+    if resp.status().is_success() {
+        charge_first_segment(&state, &scope_key, token_id, user_id, channel_id, &headers).await?;
+    }
     let status = resp.status();
     let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
     let content_length = resp.headers().get(header::CONTENT_LENGTH).cloned();

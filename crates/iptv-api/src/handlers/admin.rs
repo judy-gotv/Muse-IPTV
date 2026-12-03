@@ -20,12 +20,12 @@ use iptv_dto::{
     BatchDeleteChannelsRequest, BatchMoveChannelsRequest, Channel, ChannelEndpoint, ChannelGroup,
     CreateAdminRequest, CreateAdminResponse, CreateChannelRequest, CreateEpgSourceRequest,
     CreateGroupRequest, CreatePlanRequest, CreateSourceRequest, CreateTokenRequest,
-    CreateTokenResponse, CreateUserRequest, EpgSource, ErrorCode, ImportGroupsRequest,
-    ImportGroupsResult, PageQuery, Paged, Plan, PlaylistSource, SourceGroupCount, StatsOverview,
-    SyncDiff, SyncLog, SystemSetting, UpdateAdminRequest, UpdateChannelRequest,
-    UpdateEpgSourceRequest, UpdateGroupRequest, UpdatePlanRequest, UpdateSettingsRequest,
-    UpdateSourceRequest, UpdateTokenRequest, UpdateUserRequest, UploadM3uRequest,
-    UploadTaskCreated, UploadTaskProgress, UploadTaskStatus, UserToken,
+    CreateTokenResponse, CreateUserRequest, DistributePointsRequest, EpgSource, ErrorCode,
+    ImportGroupsRequest, ImportGroupsResult, PageQuery, Paged, Plan, PlaylistSource,
+    SourceGroupCount, StatsOverview, SyncDiff, SyncLog, SystemSetting, UpdateAdminRequest,
+    UpdateChannelRequest, UpdateEpgSourceRequest, UpdateGroupRequest, UpdatePlanRequest,
+    UpdateSettingsRequest, UpdateSourceRequest, UpdateTokenRequest, UpdateUserRequest,
+    UploadM3uRequest, UploadTaskCreated, UploadTaskProgress, UploadTaskStatus, UserToken,
 };
 use iptv_store::NewAuditLog;
 use std::future::Future;
@@ -276,6 +276,15 @@ pub async fn create_user(
             "display_name required",
         ));
     }
+    // v0.1.11：积分余额不能为负（管理员建用户默认 0，除非明确设置）。
+    if let Some(p) = req.points_balance {
+        if p < 0 {
+            return Err(ApiError::new(
+                ErrorCode::ValidationFailed,
+                "points_balance must be >= 0",
+            ));
+        }
+    }
     let user = state
         .store
         .create_user(&req)
@@ -323,6 +332,15 @@ pub async fn update_user(
         &[AdminRole::SuperAdmin, AdminRole::Operator],
         "update users",
     )?;
+    // v0.1.11：积分余额不能为负（绝对值设定）。
+    if let Some(p) = req.points_balance {
+        if p < 0 {
+            return Err(ApiError::new(
+                ErrorCode::ValidationFailed,
+                "points_balance must be >= 0",
+            ));
+        }
+    }
     let before = state.store.get_user(id).await.map_err(ApiError::from)?;
     let user = state
         .store
@@ -383,6 +401,43 @@ pub async fn delete_user(
     )
     .await;
     ok(serde_json::json!({ "deleted": true }))
+}
+
+/// POST /api/v1/admin/users/points/distribute（v0.1.11）：批量分发积分——
+/// 给全部用户各加 `amount` 点（不是只当前页；单用户加减改余额走
+/// `PATCH /api/v1/admin/users/{id}` 的 `points_balance` 绝对值设定）。
+/// 仅 SuperAdmin；`amount` 必须 > 0。返回 `{distributed_to, amount}`。
+#[utoipa::path(post, path = "/api/v1/admin/users/points/distribute", tag = "admin", request_body = DistributePointsRequest, responses((status = 200, description = "批量分发积分（{distributed_to, amount}）")))]
+pub async fn distribute_points(
+    State(state): State<Arc<AppState>>,
+    admin: AdminAuth,
+    headers: HeaderMap,
+    Json(req): Json<DistributePointsRequest>,
+) -> ApiResult<serde_json::Value> {
+    require(&admin, &[AdminRole::SuperAdmin], "distribute points")?;
+    if req.amount <= 0 {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "amount must be > 0",
+        ));
+    }
+    let n = state
+        .store
+        .distribute_points(req.amount)
+        .await
+        .map_err(ApiError::from)?;
+    audit(
+        &state,
+        &admin,
+        "points.distribute",
+        "user",
+        "all",
+        None,
+        Some(serde_json::json!({ "amount": req.amount, "distributed_to": n })),
+        ip_of(&headers).as_deref(),
+    )
+    .await;
+    ok(serde_json::json!({ "distributed_to": n, "amount": req.amount }))
 }
 
 // ---------------------------------------------------------------------------
@@ -2624,6 +2679,10 @@ pub async fn update_settings(
                 "portal_session_ttl_days" | "remember_device_ttl_days" => Some((1, 3650)),
                 "ticket_ttl_sec" => Some((10, 3600)),
                 "play_url_ttl_sec" => Some((60, 86400)),
+                // v0.1.11：积分系统——新注册默认发分 0..=1_000_000 点，
+                // 每次播放消耗 0..=10_000 点（0 = 不扣费）。
+                "default_registration_points" => Some((0, 1_000_000)),
+                "points_cost_per_playback" => Some((0, 10_000)),
                 _ => None,
             };
             if let Some((lo, hi)) = range {

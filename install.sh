@@ -295,6 +295,15 @@ for b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
   [ -f "$PKG_DIR/$b" ] || { echo "错误：Release 包 $FILE 里没有 $b（该版本太旧，不含单端口网关），请用更新的版本。"; exit 1; }
 done
 BIN_DIR="$PREFIX/bin"
+# v0.1.11：升级时先停服务再覆盖二进制——直接 cp 运行中的二进制会报
+# Text file busy（2026-12-03 实测 5 个全失败）。只停升级路径
+# （INSTALLED=1），首次安装不动；--no-service 时不由脚本接管服务，
+# 也不停（用户自行管理）；无 systemctl 时不处理。脚本末尾的
+# restart_services 会用新二进制把服务拉起来（改端口/升级后调用）。
+if [ "$INSTALLED" = "1" ] && [ "$NO_SERVICE" = "0" ] && [ "$OS_ID" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
+  echo "升级：先停止五个服务再覆盖二进制…"
+  systemctl stop muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || sudo systemctl stop muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || echo "警告：服务停止失败，覆盖二进制可能报 Text file busy"
+fi
 if [ -w "$BIN_DIR" ]; then
   INSTALL_BIN="$BIN_DIR"
 else

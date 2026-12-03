@@ -884,6 +884,8 @@ fn MePage() -> impl IntoView {
                                 </p>
                                 <p>{t_args_or_portal_expires(m.token.days_remaining)}</p>
                                 <p style="color:var(--c-label-secondary)">{format!("{} · {}", m.token.device_type.clone().unwrap_or_default(), expires)}</p>
+                                // v0.1.11：积分余额（每次播放扣 1 点；0 点无法开始播放）。
+                                <p>{t_args_or("portal.points-balance", &[("points", m.points_balance.to_string())], format!("Points balance: {}", m.points_balance))}</p>
                             </div>
                             <div class="card">
                                 <h3 style="margin-top:0">{t_or("portal.subscription-title", "Subscription URL")}</h3>

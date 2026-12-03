@@ -184,6 +184,7 @@ async fn dyn_user_token_plan_group_crud() {
             locale: None,
             remark: None,
             expires_at: None,
+            points_balance: None,
         })
         .await
         .unwrap();

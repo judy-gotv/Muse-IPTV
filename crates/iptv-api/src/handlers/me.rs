@@ -153,6 +153,8 @@ pub async fn get_me(
             "{}/api/v1/me/subscription.m3u",
             public_origin(&state, &headers)
         ),
+        // v0.1.11：积分余额（点数）。
+        points_balance: user.points_balance,
     })
 }
 
@@ -420,6 +422,7 @@ pub async fn patch_settings(
                     theme,
                     remark: None,
                     expires_at: None,
+                    points_balance: None,
                 },
             )
             .await

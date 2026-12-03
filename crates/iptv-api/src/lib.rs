@@ -779,6 +779,8 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
         ("/api/v1/admin/users/{id}", "get") => ("Envelope_AppUser", ADMIN),
         ("/api/v1/admin/users/{id}", "patch") => ("Envelope_AppUser", ADMIN),
         ("/api/v1/admin/users/{id}", "delete") => ("Envelope_Value", ADMIN),
+        // v0.1.11：批量分发积分（给全部用户各加 N 点）。
+        ("/api/v1/admin/users/points/distribute", "post") => ("Envelope_Value", ADMIN),
         ("/api/v1/admin/tokens", "get") => ("Envelope_Paged_UserToken", ADMIN),
         ("/api/v1/admin/tokens", "post") => ("Envelope_CreateTokenResponse", ADMIN),
         ("/api/v1/admin/tokens/{id}", "patch") => ("Envelope_UserToken", ADMIN),
@@ -1163,6 +1165,11 @@ impl AppState {
             .route(
                 "/admin/users",
                 get(handlers::admin::list_users).post(handlers::admin::create_user),
+            )
+            // v0.1.11：批量分发积分（静态段优先于 `{id}`，无冲突）。
+            .route(
+                "/admin/users/points/distribute",
+                post(handlers::admin::distribute_points),
             )
             .route(
                 "/admin/users/{id}",

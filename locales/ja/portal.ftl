@@ -26,6 +26,7 @@ portal-quota-title = 同時視聴枠
 portal-player-retry = 再試行
 portal-player-retrying = 再接続中…{ $n } 回目の試行、{ $secs } 秒後に再試行します
 portal-player-hls-auto = 自動
+portal-points-balance = ポイント残高：{ $points } ポイント
 portal-allowed-groups = 許可されたグループ
 portal-subscription-title = 購読 URL
 portal-subscription-hint = この URL をプレイヤーに貼り付けると、チャンネル一覧を取得できます。

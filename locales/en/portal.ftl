@@ -26,6 +26,7 @@ portal-quota-title = Concurrent quota
 portal-player-retry = Retry
 portal-player-retrying = Reconnecting… attempt { $n }, retry in { $secs }s
 portal-player-hls-auto = Auto
+portal-points-balance = Points balance: { $points } points
 portal-allowed-groups = Allowed groups
 portal-subscription-title = Subscription URL
 portal-subscription-hint = Paste this URL into your player to get your channel list.

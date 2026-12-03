@@ -4,6 +4,7 @@ errors-e40001 = 驗證失敗
 errors-e40100 = 未授權
 errors-e40101 = 會話已過期，請重新登入
 errors-e40102 = 管理員登入失敗
+errors-e40201 = 積分不足，無法播放
 errors-e40300 = 沒有權限
 errors-e40301 = 沒有該頻道的權限
 errors-e40302 = Token 已停用或過期

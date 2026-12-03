@@ -26,6 +26,7 @@ portal-quota-title = 並發額度
 portal-player-retry = 重試
 portal-player-retrying = 重新連線中…第 { $n } 次嘗試，{ $secs } 秒後重試
 portal-player-hls-auto = 自動
+portal-points-balance = 積分餘額：{ $points } 點
 portal-allowed-groups = 允許的分組
 portal-subscription-title = 訂閱地址
 portal-subscription-hint = 把這個地址貼到播放器裡，即可取得你的頻道清單。

@@ -26,6 +26,7 @@ portal-quota-title = 并发额度
 portal-player-retry = 重试
 portal-player-retrying = 正在重新连接…第 { $n } 次尝试，{ $secs } 秒后重试
 portal-player-hls-auto = 自动
+portal-points-balance = 积分余额：{ $points } 点
 portal-allowed-groups = 允许的分组
 portal-subscription-title = 订阅地址
 portal-subscription-hint = 把这个地址粘贴到播放器里，即可获取你的频道列表。

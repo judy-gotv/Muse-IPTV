@@ -44,6 +44,27 @@ pub async fn start(
     // 1-3 步：Token + 频道鉴权 + 清晰度上限（纯规则，见 iptv-core）。
     let decision = authorize_channel(&token, &channel, req.quality.as_deref(), Utc::now())
         .map_err(ApiError::from_core)?;
+    // v0.1.11（扣费时机 A）：开始播放只查余额、不扣——余额 < 单次费用
+    // 直接拒绝（40201）；扣费发生在首个分片真正送达时（见 proxy.rs）。
+    let cost = state
+        .store
+        .get_setting_i64("points_cost_per_playback")
+        .await
+        .max(0);
+    if cost > 0 {
+        let user = state
+            .store
+            .get_user(token.user_id)
+            .await
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "user not found"))?;
+        if user.points_balance < cost {
+            return Err(ApiError::new(
+                ErrorCode::InsufficientPoints,
+                "insufficient points",
+            ));
+        }
+    }
     // 4 步：Redis Lua 原子扣减。
     let uid = session_uid();
     let outcome = state

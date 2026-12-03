@@ -26,6 +26,7 @@ portal-quota-title = 동시 시청 할당량
 portal-player-retry = 다시 시도
 portal-player-retrying = 다시 연결하는 중… { $n }번째 시도, { $secs }초 후 다시 시도합니다
 portal-player-hls-auto = 자동
+portal-points-balance = 포인트 잔액: { $points } 포인트
 portal-allowed-groups = 허용된 그룹
 portal-subscription-title = 구독 URL
 portal-subscription-hint = 이 주소를 플레이어에 붙여넣으면 채널 목록을 가져올 수 있습니다.

@@ -43,6 +43,7 @@ fn user_req(name: &str) -> CreateUserRequest {
         locale: Some("zh-Hant-TW".to_string()),
         remark: None,
         expires_at: None,
+        points_balance: None,
     }
 }
 
@@ -161,6 +162,7 @@ async fn user_and_token_roundtrip() {
                 theme: None,
                 remark: None,
                 expires_at: None,
+                points_balance: None,
             },
         )
         .await
@@ -933,6 +935,7 @@ async fn v6_user_theme_persists_and_setting_updated_at_rewritten() {
                 theme: Some("dark".to_string()),
                 remark: None,
                 expires_at: None,
+                points_balance: None,
             },
         )
         .await

@@ -19,6 +19,8 @@ pub(crate) fn row_to_user(row: &AnyRow) -> anyhow::Result<AppUser> {
         theme: r_opt_string(row, "theme")?.unwrap_or_else(|| "system".to_string()),
         remark: r_opt_string(row, "remark")?,
         expires_at: r_opt_ts(row, "expires_at")?,
+        // v0.1.11：V10 之前建的库跑完迁移后才有该列；容忍缺失，缺失按 0。
+        points_balance: r_opt_i64(row, "points_balance")?.unwrap_or(0),
         created_at: r_ts(row, "created_at")?,
         updated_at: r_ts(row, "updated_at")?,
     })
@@ -32,14 +34,14 @@ pub(crate) fn status_str(s: &UserStatus) -> &'static str {
     }
 }
 
-const USER_COLS: &str = "id, display_name, email, phone, plan_id, status, locale, theme, remark, expires_at, created_at, updated_at";
+const USER_COLS: &str = "id, display_name, email, phone, plan_id, status, locale, theme, remark, expires_at, points_balance, created_at, updated_at";
 
 impl Store {
     pub async fn create_user(&self, req: &CreateUserRequest) -> anyhow::Result<AppUser> {
         let now = Utc::now();
         let id = insert_id!(
             self,
-            "INSERT INTO app_user (display_name, email, phone, plan_id, status, locale, theme, remark, expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO app_user (display_name, email, phone, plan_id, status, locale, theme, remark, expires_at, points_balance, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             &req.display_name,
             req.email.clone(),
             req.phone.clone(),
@@ -49,6 +51,9 @@ impl Store {
             "system",
             req.remark.clone(),
             req.expires_at.map(epoch),
+            // v0.1.11：不给即 0（管理员建用户默认 0；自助注册由 handler
+            // 按 `default_registration_points` 设置填）。
+            req.points_balance.unwrap_or(0),
             epoch(now),
             epoch(now)
         )?;
@@ -180,8 +185,9 @@ impl Store {
         let theme = req.theme.clone().unwrap_or(cur.theme);
         let remark = req.remark.clone().or(cur.remark);
         let expires_at = req.expires_at.or(cur.expires_at);
+        let points_balance = req.points_balance.unwrap_or(cur.points_balance);
         sqlx::query(
-            &ph("UPDATE app_user SET display_name = ?, email = ?, phone = ?, plan_id = ?, status = ?, locale = ?, theme = ?, remark = ?, expires_at = ?, updated_at = ? WHERE id = ?", self.dialect),
+            &ph("UPDATE app_user SET display_name = ?, email = ?, phone = ?, plan_id = ?, status = ?, locale = ?, theme = ?, remark = ?, expires_at = ?, points_balance = ?, updated_at = ? WHERE id = ?", self.dialect),
         )
         .bind(display_name)
         .bind(email)
@@ -192,6 +198,7 @@ impl Store {
         .bind(theme)
         .bind(remark)
         .bind(expires_at.map(epoch))
+        .bind(points_balance)
         .bind(epoch(now))
         .bind(id)
         .execute(&self.pool)

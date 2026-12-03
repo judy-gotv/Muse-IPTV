@@ -65,6 +65,10 @@ pub fn default_settings() -> Vec<(String, serde_json::Value)> {
         // v0.1.10（问题 7）：是否允许公开自助注册（默认开；后台系统设置页
         // 有开关，`update_settings` 只允许本表里的键，见该 handler）。
         ("allow_public_registration".into(), serde_json::json!(true)),
+        // v0.1.11：积分系统——新注册默认发分 500 点（只有新注册给，
+        // 存量不补）；每次播放消耗 1 点（扣费时机 A：首个分片送达时扣）。
+        ("default_registration_points".into(), serde_json::json!(500)),
+        ("points_cost_per_playback".into(), serde_json::json!(1)),
         // `max_upload_mb` 已废弃：本地 M3U 上传不限大小（用户 2026-11-25
         // 批准，与 §7.1 的 20 MB 相悖），V4 迁移删已有行，这里不再列出。
     ]

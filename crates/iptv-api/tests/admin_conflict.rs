@@ -262,6 +262,7 @@ async fn four_missing_audits_are_written() {
             locale: None,
             remark: None,
             expires_at: None,
+            points_balance: None,
         })
         .await
         .unwrap();
@@ -360,6 +361,7 @@ async fn support_role_sees_masked_token_prefix() {
             locale: None,
             remark: None,
             expires_at: None,
+            points_balance: None,
         })
         .await
         .unwrap();

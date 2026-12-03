@@ -1175,6 +1175,20 @@ fn UsersPage() -> impl IntoView {
                                 </select>
                             </div>
                             <TextField label=t_or("common.remark", "Remark") name="remark"/>
+                            // v0.1.11：新建用户时明确设置的初始积分（留空即 0；
+                            // 自助注册按 `default_registration_points` 设置发分）。
+                            <TextField label=t_or("admin.points-balance", "Points balance") name="points_balance" input_type="number"/>
+                        </div>
+                        <button class="btn btn-filled" type="submit">{t_or("common.save", "Save")}</button>
+                    </form>
+                </div>
+                // v0.1.11：批量分发积分——给全部用户各加指定点数（不是只当前页）。
+                <div class="card">
+                    <h3 style="margin-top:0">{t_or("admin.points-distribute", "Distribute points to all users")}</h3>
+                    <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("admin.points-distribute-hint", "Add the given points to every user (not just the current page).")}</p>
+                    <form method="post" action="/admin/users/points/distribute">
+                        <div class="form-grid">
+                            <TextField label=t_or("admin.points-amount", "Points to distribute") name="amount" input_type="number" required=true/>
                         </div>
                         <button class="btn btn-filled" type="submit">{t_or("common.save", "Save")}</button>
                     </form>
@@ -1190,7 +1204,7 @@ fn UsersPage() -> impl IntoView {
                             view! {
                                 <div class="table-wrap">
                                     <table class="admin-table">
-                                        <thead><tr><th>{t_or("common.id", "ID")}</th><th>{t_or("common.name", "Name")}</th><th>{t_or("common.email", "Email")}</th><th>{t_or("common.status", "Status")}</th><th>{t_or("common.locale", "Locale")}</th><th>{t_or("common.expires", "Expires")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
+                                        <thead><tr><th>{t_or("common.id", "ID")}</th><th>{t_or("common.name", "Name")}</th><th>{t_or("common.email", "Email")}</th><th>{t_or("admin.points-balance", "Points balance")}</th><th>{t_or("common.status", "Status")}</th><th>{t_or("common.locale", "Locale")}</th><th>{t_or("common.expires", "Expires")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
                                         <tbody>
                                             {paged.items.into_iter().map(|u| {
                                                 let uid = u.id;
@@ -1199,12 +1213,15 @@ fn UsersPage() -> impl IntoView {
                                                 let plan_id = u.plan_id;
                                                 let expires_at = u.expires_at.map(|d| d.to_rfc3339());
                                                 let status = u.status.clone();
+                                                // v0.1.11：积分余额（编辑表单里改绝对值，保存即落库）。
+                                                let points_balance = u.points_balance;
                                                 let plans_list = plans.get().and_then(|r| r.ok()).flatten().unwrap_or_default();
                                                 view! {
                                                     <tr>
                                                         <td>{u.id}</td>
                                                         <td>{u.display_name}</td>
                                                         <td>{u.email.unwrap_or_default()}</td>
+                                                        <td>{points_balance}</td>
                                                         <td>{status_label(&format!("{:?}", u.status))}</td>
                                                         <td>{iptv_i18n::locale_display_name(&u.locale)}</td>
                                                         <td>{u.expires_at.map(fmt_dt).unwrap_or_default()}</td>
@@ -1217,6 +1234,7 @@ fn UsersPage() -> impl IntoView {
                                                                             <div class="form-grid">
                                                                                 <div class="field"><label>{t_or("portal.display-name", "Display name")}</label><input class="textfield" name="display_name" value=display_name/></div>
                                                                                 <div class="field"><label>{t_or("common.remark", "Remark")}</label><input class="textfield" name="remark" value=remark/></div>
+                                                                                <div class="field"><label>{t_or("admin.points-balance", "Points balance")}</label><input class="textfield" type="number" name="points_balance" value=points_balance.to_string()/></div>
                                                                                 <PlanSelect plans=plans_list current=plan_id id=format!("plan-select-{uid}")/>
                                                                                 <div class="field"><label>{t_or("common.status", "Status")}</label><select name="status" class="textfield"><option value="active" selected=status == UserStatus::Active>{status_label("Active")}</option><option value="suspended" selected=status == UserStatus::Suspended>{status_label("Suspended")}</option><option value="expired" selected=status == UserStatus::Expired>{status_label("Expired")}</option></select></div>
                                                                                 <ExpiresAtField initial_rfc3339=expires_at.clone().unwrap_or_default()/>

@@ -71,6 +71,7 @@ async fn make_user_token(
             locale: Some("zh-Hans-CN".to_string()),
             remark: None,
             expires_at: None,
+            points_balance: None,
         })
         .await
         .unwrap();

@@ -95,6 +95,9 @@ pub enum ErrorCode {
     DeviceLimitReached = 42902,
     /// 通用限流
     RateLimited = 42903,
+    /// v0.1.11：积分不足，无法开始播放（扣费时机 A：首个分片送达时
+    /// 余额 < `points_cost_per_playback` 即断流）。
+    InsufficientPoints = 40201,
     /// §6.4：频道源不可用
     SourceUnavailable = 50301,
     Internal = 50000,
@@ -119,6 +122,7 @@ impl ErrorCode {
             ErrorCode::ConcurrentLimitReached
             | ErrorCode::DeviceLimitReached
             | ErrorCode::RateLimited => 429,
+            ErrorCode::InsufficientPoints => 402,
             ErrorCode::SourceUnavailable => 503,
             ErrorCode::Internal => 500,
         }
@@ -176,6 +180,10 @@ pub struct AppUser {
     pub theme: String,
     pub remark: Option<String>,
     pub expires_at: Option<DateTime<Utc>>,
+    /// v0.1.11：积分余额（点数）；存量行 0，新注册按
+    /// `default_registration_points` 设置发分。
+    #[serde(default)]
+    pub points_balance: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -186,6 +194,11 @@ pub struct CreateUserRequest {
     pub email: Option<String>,
     pub phone: Option<String>,
     pub plan_id: Option<i64>,
+    /// v0.1.11：建用户时明确设置的初始积分；不给即 0（管理员后台
+    /// 建用户默认 0；自助注册由服务端按 `default_registration_points`
+    /// 设置填，不走此字段的缺省语义）。
+    #[serde(default)]
+    pub points_balance: Option<i64>,
     pub locale: Option<String>,
     pub remark: Option<String>,
     pub expires_at: Option<DateTime<Utc>>,
@@ -202,6 +215,15 @@ pub struct UpdateUserRequest {
     pub theme: Option<String>,
     pub remark: Option<String>,
     pub expires_at: Option<DateTime<Utc>>,
+    /// v0.1.11：管理员改余额（绝对值；给了就覆盖原值）。
+    pub points_balance: Option<i64>,
+}
+
+/// v0.1.11：批量分发积分请求——给全部用户各加 `amount` 点（不是只
+/// 当前页）；`amount` 必须 > 0。
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct DistributePointsRequest {
+    pub amount: i64,
 }
 
 /// 套餐（§3.2 / §5.1 plans）。
@@ -712,6 +734,9 @@ pub struct MeResponse {
     /// `GET /api/v1/me/subscription.m3u`；`#[serde(default)]` 兼容旧响应）。
     #[serde(default)]
     pub subscription_url: String,
+    /// v0.1.11：该 Token 所属用户的积分余额（点数）。
+    #[serde(default)]
+    pub points_balance: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -993,6 +1018,12 @@ pub struct UpdateSettingsRequest {
     /// v0.1.10（问题 7）：是否允许公开自助注册（默认开）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_public_registration: Option<bool>,
+    /// v0.1.11：新注册默认发分（默认 500；只有新注册给，存量不补）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_registration_points: Option<i64>,
+    /// v0.1.11：每次播放消耗点数（默认 1；扣费时机 A：首个分片送达时扣）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points_cost_per_playback: Option<i64>,
     /// 未知键（flatten）：只用于在 handler 里报 422，schema 上体现为
     /// additionalProperties。
     #[serde(default, flatten)]

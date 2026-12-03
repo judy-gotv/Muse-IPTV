@@ -60,6 +60,8 @@ async fn main() {
         .route("/admin/users", post(create_user))
         .route("/admin/users/{id}/update", post(update_user))
         .route("/admin/users/{id}/delete", post(delete_user))
+        // v0.1.11：批量分发积分（给全部用户各加指定点数）。
+        .route("/admin/users/points/distribute", post(distribute_points))
         .route("/admin/tokens", post(create_token))
         .route("/admin/tokens/{id}/ticket", post(create_login_ticket))
         .route("/admin/tokens/{id}/revoke", post(revoke_token_sessions))
@@ -794,6 +796,8 @@ struct UserForm {
     plan_id: Option<String>,
     locale: Option<String>,
     remark: Option<String>,
+    // v0.1.11：新建用户时明确设置的初始积分（留空即 0）。
+    points_balance: Option<String>,
 }
 
 async fn create_user(headers: HeaderMap, Form(f): Form<UserForm>) -> (HeaderMap, Redirect) {
@@ -804,6 +808,7 @@ async fn create_user(headers: HeaderMap, Form(f): Form<UserForm>) -> (HeaderMap,
         "plan_id": f.plan_id.and_then(|v| v.parse::<i64>().ok()),
         "locale": opt_str(&f.locale),
         "remark": opt_str(&f.remark),
+        "points_balance": f.points_balance.as_deref().and_then(|v| v.trim().parse::<i64>().ok()),
     });
     let r = backend_json(
         reqwest::Method::POST,
@@ -827,6 +832,8 @@ struct UserUpdateForm {
     plan_id: Option<String>,
     status: Option<String>,
     expires_at: Option<String>,
+    // v0.1.11：改余额（绝对值；空串即不改）。
+    points_balance: Option<String>,
 }
 
 async fn update_user(
@@ -840,6 +847,7 @@ async fn update_user(
         "plan_id": f.plan_id.and_then(|v| v.parse::<i64>().ok()),
         "status": opt_str(&f.status),
         "expires_at": parse_expires_at(&f.expires_at),
+        "points_balance": f.points_balance.as_deref().and_then(|v| v.trim().parse::<i64>().ok()),
     });
     let r = backend_json(
         reqwest::Method::PATCH,
@@ -859,6 +867,33 @@ async fn delete_user(headers: HeaderMap, Path(id): Path<i64>) -> (HeaderMap, Red
         reqwest::Method::DELETE,
         &format!("/api/v1/admin/users/{id}"),
         None,
+        admin_sid(&headers).as_deref(),
+        forwarded_for(&headers).as_deref(),
+        csrf_token(&headers).as_deref(),
+        &headers,
+    )
+    .await;
+    ok_redirect("/admin/users", &r, &headers)
+}
+
+/// v0.1.11：批量分发积分表单 → POST /api/v1/admin/users/points/distribute
+///（给全部用户各加指定点数；空串/非法值按后端 400 走 `?error=`）。
+#[derive(Deserialize)]
+struct DistributePointsForm {
+    amount: Option<String>,
+}
+
+async fn distribute_points(
+    headers: HeaderMap,
+    Form(f): Form<DistributePointsForm>,
+) -> (HeaderMap, Redirect) {
+    let body = serde_json::json!({
+        "amount": f.amount.as_deref().and_then(|v| v.trim().parse::<i64>().ok()),
+    });
+    let r = backend_json(
+        reqwest::Method::POST,
+        "/api/v1/admin/users/points/distribute",
+        Some(body),
         admin_sid(&headers).as_deref(),
         forwarded_for(&headers).as_deref(),
         csrf_token(&headers).as_deref(),

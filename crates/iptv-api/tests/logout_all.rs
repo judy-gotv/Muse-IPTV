@@ -67,6 +67,7 @@ async fn logout_all_revokes_every_session_including_current() {
             locale: Some("zh-Hans-CN".to_string()),
             remark: None,
             expires_at: None,
+            points_balance: None,
         })
         .await
         .unwrap();
@@ -152,6 +153,7 @@ async fn bound_device_relogin_exempt_from_device_cap() {
             locale: Some("zh-Hans-CN".to_string()),
             remark: None,
             expires_at: None,
+            points_balance: None,
         })
         .await
         .unwrap();

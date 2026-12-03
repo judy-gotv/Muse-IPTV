@@ -4,6 +4,7 @@ errors-e40001 = Validation failed
 errors-e40100 = Unauthorized
 errors-e40101 = Session expired, please sign in again
 errors-e40102 = Admin sign-in failed
+errors-e40201 = Insufficient points to play
 errors-e40300 = Forbidden
 errors-e40301 = No permission for this channel
 errors-e40302 = Token disabled or expired
