@@ -33,7 +33,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
-          outputs: type=image,name=ghcr.io/judy-gotv/muse-iptv,push-by-digest=true,name-canonical=true
+          outputs: type=image,name=ghcr.io/judy-gotv/muse-iptv,push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=amd64
           cache-to: type=gha,mode=max,scope=amd64
 
@@ -56,7 +56,7 @@ jobs:
         with:
           context: .
           platforms: linux/arm64
-          outputs: type=image,name=ghcr.io/judy-gotv/muse-iptv,push-by-digest=true,name-canonical=true
+          outputs: type=image,name=ghcr.io/judy-gotv/muse-iptv,push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=arm64
           cache-to: type=gha,mode=max,scope=arm64
 
