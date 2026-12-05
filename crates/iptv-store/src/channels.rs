@@ -887,15 +887,15 @@ impl Store {
         let dialect = self.dialect;
         if dialect == Dialect::Sqlite {
             let mut conn = self.pool.acquire().await?;
-            sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+            (&mut *conn).execute("BEGIN IMMEDIATE").await?;
             let r = save_sync_diff_tx(&mut conn, dialect, source_id, &diff, now).await;
             match r {
                 Ok(()) => {
-                    sqlx::query("COMMIT").execute(&mut *conn).await?;
+                    (&mut *conn).execute("COMMIT").await?;
                     Ok(())
                 }
                 Err(e) => {
-                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    let _ = (&mut *conn).execute("ROLLBACK").await;
                     Err(e)
                 }
             }
@@ -1046,17 +1046,17 @@ impl Store {
             // 后串行进事务。手动 BEGIN/COMMIT/ROLLBACK 在同一池连接上做；
             // 任何 `?` 返回都走 ROLLBACK 分支，不留半开事务。
             let mut conn = self.pool.acquire().await?;
-            sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+            (&mut *conn).execute("BEGIN IMMEDIATE").await?;
             let r = self
                 .apply_upsert_batch_tx(source, chunk, now, snap, seen_keys, outcome, &mut conn)
                 .await;
             match r {
                 Ok(()) => {
-                    sqlx::query("COMMIT").execute(&mut *conn).await?;
+                    (&mut *conn).execute("COMMIT").await?;
                     Ok(())
                 }
                 Err(e) => {
-                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    let _ = (&mut *conn).execute("ROLLBACK").await;
                     Err(e)
                 }
             }
@@ -1327,16 +1327,16 @@ impl Store {
             // 块间释放写锁；端点删 + 频道删/禁在同一事务内。
             if dialect == Dialect::Sqlite {
                 let mut conn = self.pool.acquire().await?;
-                sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+                (&mut *conn).execute("BEGIN IMMEDIATE").await?;
                 let r = self
                     .apply_missing_chunk_tx(&ids, delete, now, &mut conn)
                     .await;
                 match r {
                     Ok(()) => {
-                        sqlx::query("COMMIT").execute(&mut *conn).await?;
+                        (&mut *conn).execute("COMMIT").await?;
                     }
                     Err(e) => {
-                        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                        let _ = (&mut *conn).execute("ROLLBACK").await;
                         return Err(e);
                     }
                 }

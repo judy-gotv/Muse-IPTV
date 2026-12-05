@@ -129,7 +129,7 @@ fn assert_doc(doc: &Value) {
         env!("CARGO_PKG_VERSION"),
         "openapi version must follow the Cargo package version"
     );
-    assert_eq!(doc["info"]["version"].as_str().unwrap(), "0.1.14");
+    assert_eq!(doc["info"]["version"].as_str().unwrap(), "0.1.15");
     let paths = doc["paths"].as_object().expect("paths object");
     for p in CORE_PATHS {
         assert!(paths.contains_key(*p), "openapi paths missing {p}");

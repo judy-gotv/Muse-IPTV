@@ -174,15 +174,15 @@ impl Store {
         .await;
         match result {
             Ok(ChargeOutcome::InsufficientPoints) => {
-                sqlx::query("ROLLBACK").execute(&mut *conn).await?;
+                (&mut *conn).execute("ROLLBACK").await?;
                 Ok(ChargeOutcome::InsufficientPoints)
             }
             Ok(outcome) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                (&mut *conn).execute("COMMIT").await?;
                 Ok(outcome)
             }
             Err(e) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                let _ = (&mut *conn).execute("ROLLBACK").await;
                 if is_unique_violation_error(&e) {
                     // 租约行锁之外的唯一冲突（同 scope 凭据已被并发写入）：
                     // 回读租约，已扣则放行，未扣则报余额不足语义由调用方重试。

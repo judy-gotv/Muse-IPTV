@@ -233,11 +233,11 @@ impl Store {
         .await;
         match result {
             Ok(lease) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                (&mut *conn).execute("COMMIT").await?;
                 Ok(lease)
             }
             Err(e) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                let _ = (&mut *conn).execute("ROLLBACK").await;
                 // PG/MySQL 并发首建同一 lease_key 时唯一冲突：回读现有租约
                 // 并续接，避免并发清单建出两个实例。
                 if is_unique_violation_error(&e) {
@@ -313,7 +313,16 @@ impl Store {
         now: DateTime<Utc>,
     ) -> anyhow::Result<bool> {
         let cutoff = epoch(now) - PLAYBACK_IDLE_WINDOW_SECS;
-        let n = sqlx::query(&ph(
+        // 不用 UPDATE 的 rows_affected 判存活：MySQL 默认只数真正改动
+        // 的行，同一秒内 heartbeat 写入相同时间戳时返回 0，会把活租约
+        // 误判为已失效。先查状态，再无条件刷新活动时间。
+        let Some(lease) = self.get_playback_lease(instance_uid).await? else {
+            return Ok(false);
+        };
+        if lease.status != "active" || epoch(lease.last_activity_at) < cutoff {
+            return Ok(false);
+        }
+        sqlx::query(&ph(
             "UPDATE playback_lease SET last_activity_at = ?, updated_at = ? WHERE instance_uid = ? AND status = 'active' AND last_activity_at >= ?",
             self.dialect,
         ))
@@ -322,19 +331,16 @@ impl Store {
         .bind(instance_uid)
         .bind(cutoff)
         .execute(&self.pool)
-        .await?
-        .rows_affected();
-        if n > 0 {
-            sqlx::query(&ph(
-                "UPDATE playback_session SET last_heartbeat_at = ? WHERE session_uid = ? AND status = 'active'",
-                self.dialect,
-            ))
-            .bind(epoch(now))
-            .bind(instance_uid)
-            .execute(&self.pool)
-            .await?;
-        }
-        Ok(n > 0)
+        .await?;
+        sqlx::query(&ph(
+            "UPDATE playback_session SET last_heartbeat_at = ? WHERE session_uid = ? AND status = 'active'",
+            self.dialect,
+        ))
+        .bind(epoch(now))
+        .bind(instance_uid)
+        .execute(&self.pool)
+        .await?;
+        Ok(true)
     }
 
     pub async fn get_playback_session(
@@ -436,11 +442,11 @@ impl Store {
         .await;
         match result {
             Ok(v) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                (&mut *conn).execute("COMMIT").await?;
                 Ok(v)
             }
             Err(e) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                let _ = (&mut *conn).execute("ROLLBACK").await;
                 Err(e)
             }
         }

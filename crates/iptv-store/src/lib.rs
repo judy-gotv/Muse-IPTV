@@ -33,6 +33,7 @@
 use chrono::{DateTime, Utc};
 use iptv_dto::*;
 use sqlx::any::AnyRow;
+pub(crate) use sqlx::Executor;
 use sqlx::{AnyPool, Row};
 use std::collections::HashMap;
 
@@ -337,7 +338,7 @@ impl Store {
             .execute(&mut *conn)
             .await?;
         let result = async {
-            sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+            (&mut *conn).execute("BEGIN IMMEDIATE").await?;
             for table in tables {
                 let create_sql: String = sqlx::query_scalar(&ph(
                     "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -391,12 +392,12 @@ impl Store {
                     sqlx::query(&index_sql).execute(&mut *conn).await?;
                 }
             }
-            sqlx::query("COMMIT").execute(&mut *conn).await?;
+            (&mut *conn).execute("COMMIT").await?;
             Ok::<(), anyhow::Error>(())
         }
         .await;
         if result.is_err() {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            let _ = (&mut *conn).execute("ROLLBACK").await;
         }
         let _ = sqlx::query("PRAGMA foreign_keys = ON")
             .execute(&mut *conn)
@@ -488,7 +489,11 @@ pub(crate) async fn begin_write_tx(
     } else {
         "BEGIN"
     };
-    sqlx::query(sql).execute(&mut **conn).await?;
+    // 事务控制语句必须用 Executor::execute(&str) 走文本协议：
+    // MySQL 预处理协议不支持 BEGIN/COMMIT/ROLLBACK（1295 HY000），
+    // 而 sqlx::query(...) 即使无绑定参数也走预处理。所有 COMMIT/
+    // ROLLBACK 站点同理，不得改回 sqlx::query。
+    (&mut **conn).execute(sql).await?;
     Ok(())
 }
 
