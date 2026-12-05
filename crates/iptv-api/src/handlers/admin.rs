@@ -11,21 +11,18 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{Duration, Utc};
 use iptv_auth::{generate_totp_secret, hash_password, verify_password, Totp};
-use iptv_core::{
-    generate_token, hash_token, mirror_logo_if_configured, token_prefix, S3Config,
-    LOGO_MIRROR_PER_SYNC,
-};
+use iptv_core::{mirror_logo_if_configured, S3Config, LOGO_MIRROR_PER_SYNC};
 use iptv_dto::{
     AdminLoginRequest, AdminRole, AdminUser, AppUser, AuditLog, BatchChannelsResult,
     BatchDeleteChannelsRequest, BatchMoveChannelsRequest, Channel, ChannelEndpoint, ChannelGroup,
     CreateAdminRequest, CreateAdminResponse, CreateChannelRequest, CreateEpgSourceRequest,
-    CreateGroupRequest, CreatePlanRequest, CreateSourceRequest, CreateTokenRequest,
-    CreateTokenResponse, CreateUserRequest, DistributePointsRequest, EpgSource, ErrorCode,
-    ImportGroupsRequest, ImportGroupsResult, PageQuery, Paged, Plan, PlaylistSource,
-    SourceGroupCount, StatsOverview, SyncDiff, SyncLog, SystemSetting, UpdateAdminRequest,
+    CreateGroupRequest, CreatePlanRequest, CreateSourceRequest, CreateUserRequest,
+    DistributePointsRequest, EpgSource, ErrorCode, ImportGroupsRequest, ImportGroupsResult,
+    PageQuery, Paged, Plan, PlaylistSource, ResetUserPasswordRequest, SourceGroupCount,
+    StatsOverview, SubscriptionTokenResponse, SyncDiff, SyncLog, SystemSetting, UpdateAdminRequest,
     UpdateChannelRequest, UpdateEpgSourceRequest, UpdateGroupRequest, UpdatePlanRequest,
-    UpdateSettingsRequest, UpdateSourceRequest, UpdateTokenRequest, UpdateUserRequest,
-    UploadM3uRequest, UploadTaskCreated, UploadTaskProgress, UploadTaskStatus, UserToken,
+    UpdateSettingsRequest, UpdateSourceRequest, UpdateUserRequest, UploadM3uRequest,
+    UploadTaskCreated, UploadTaskProgress, UploadTaskStatus,
 };
 use iptv_store::NewAuditLog;
 use std::future::Future;
@@ -270,12 +267,82 @@ pub async fn create_user(
         &[AdminRole::SuperAdmin, AdminRole::Operator],
         "create users",
     )?;
-    if req.display_name.trim().is_empty() {
+    let username = req
+        .username
+        .as_deref()
+        .map(iptv_core::normalize_username)
+        .filter(|v| !v.is_empty());
+    if let Some(username) = &username {
+        if !iptv_core::validate_username(username) {
+            return Err(ApiError::with_key(
+                ErrorCode::UnprocessableEntity,
+                "errors.username-invalid",
+                "username invalid",
+                vec![],
+            ));
+        }
+        if state
+            .store
+            .find_user_by_username(username)
+            .await
+            .map_err(ApiError::from)?
+            .is_some()
+        {
+            return Err(ApiError::with_key(
+                ErrorCode::Conflict,
+                "errors.username-taken",
+                "username already registered",
+                vec![],
+            ));
+        }
+    }
+    if req.display_name.trim().is_empty() && username.is_none() {
         return Err(ApiError::new(
             ErrorCode::ValidationFailed,
             "display_name required",
         ));
     }
+    if let Some(email) = req.email.as_deref().filter(|e| !e.trim().is_empty()) {
+        if !email.contains('@') {
+            return Err(ApiError::new(ErrorCode::ValidationFailed, "email invalid"));
+        }
+        if state
+            .store
+            .email_exists(email, None)
+            .await
+            .map_err(ApiError::from)?
+        {
+            return Err(ApiError::with_key(
+                ErrorCode::Conflict,
+                "errors.email-taken",
+                "email already registered",
+                vec![],
+            ));
+        }
+    }
+    let password_hash = match req.password.as_deref().filter(|p| !p.is_empty()) {
+        Some(password) => {
+            if password.chars().count() < 8 {
+                return Err(ApiError::with_key(
+                    ErrorCode::UnprocessableEntity,
+                    "errors.password-too-short",
+                    "password must be at least 8 characters",
+                    vec![],
+                ));
+            }
+            Some(
+                hash_password(password)
+                    .map_err(|_| ApiError::new(ErrorCode::Internal, "password hash failed"))?,
+            )
+        }
+        None => None,
+    };
+    let mut req = req;
+    req.username = username;
+    if req.display_name.trim().is_empty() {
+        req.display_name = req.username.clone().unwrap_or_default();
+    }
+    req.password = None;
     // v0.1.11：积分余额不能为负（管理员建用户默认 0，除非明确设置）。
     if let Some(p) = req.points_balance {
         if p < 0 {
@@ -287,7 +354,7 @@ pub async fn create_user(
     }
     let user = state
         .store
-        .create_user(&req)
+        .create_user(&req, password_hash.as_deref())
         .await
         .map_err(ApiError::from)?;
     audit(
@@ -341,6 +408,50 @@ pub async fn update_user(
             ));
         }
     }
+    if let Some(username) = req.username.as_deref().filter(|v| !v.trim().is_empty()) {
+        let username = iptv_core::normalize_username(username);
+        if !iptv_core::validate_username(&username) {
+            return Err(ApiError::with_key(
+                ErrorCode::UnprocessableEntity,
+                "errors.username-invalid",
+                "username invalid",
+                vec![],
+            ));
+        }
+        if let Some(existing) = state
+            .store
+            .find_user_by_username(&username)
+            .await
+            .map_err(ApiError::from)?
+        {
+            if existing.user.id != id {
+                return Err(ApiError::with_key(
+                    ErrorCode::Conflict,
+                    "errors.username-taken",
+                    "username already registered",
+                    vec![],
+                ));
+            }
+        }
+    }
+    if let Some(email) = req.email.as_deref().filter(|e| !e.trim().is_empty()) {
+        if !email.contains('@') {
+            return Err(ApiError::new(ErrorCode::ValidationFailed, "email invalid"));
+        }
+        if state
+            .store
+            .email_exists(email, Some(id))
+            .await
+            .map_err(ApiError::from)?
+        {
+            return Err(ApiError::with_key(
+                ErrorCode::Conflict,
+                "errors.email-taken",
+                "email already registered",
+                vec![],
+            ));
+        }
+    }
     let before = state.store.get_user(id).await.map_err(ApiError::from)?;
     let user = state
         .store
@@ -362,8 +473,8 @@ pub async fn update_user(
     ok(user)
 }
 
-/// DELETE /api/v1/admin/users/{id}（M19a）：删用户——先释放其全部 Token
-/// 的播放会话并吊销门户会话、禁用 Token（store 层），再删用户行。
+/// DELETE /api/v1/admin/users/{id}：删用户——store 层先吊销门户会话、
+/// 结束播放实例，再删用户行。
 #[utoipa::path(delete, path = "/api/v1/admin/users/{id}", tag = "admin", responses((status = 200, description = "ok")))]
 pub async fn delete_user(
     State(state): State<Arc<AppState>>,
@@ -377,14 +488,6 @@ pub async fn delete_user(
         "delete users",
     )?;
     let before = state.store.get_user(id).await.map_err(ApiError::from)?;
-    let tokens = state
-        .store
-        .list_tokens(Some(id), None, &PageQuery::default())
-        .await
-        .map_err(ApiError::from)?;
-    for t in &tokens.items {
-        let _ = revoke_token_sessions_inner(&state, t.id).await;
-    }
     let deleted = state.store.delete_user(id).await.map_err(ApiError::from)?;
     if !deleted {
         return Err(ApiError::new(ErrorCode::NotFound, "user not found"));
@@ -441,103 +544,120 @@ pub async fn distribute_points(
 }
 
 // ---------------------------------------------------------------------------
-// Token（§5.2）
+// 用户密码与订阅 Token 管理（v0.1.14；明文绝不进审计）
 // ---------------------------------------------------------------------------
 
-#[utoipa::path(get, path = "/api/v1/admin/tokens", tag = "admin", params(PageQuery), responses((status = 200, description = "Token 列表，Paged<UserToken>")))]
-pub async fn list_tokens(
-    State(state): State<Arc<AppState>>,
-    admin: AdminAuth,
-    Query(page): Query<PageQuery>,
-) -> ApiResult<Paged<UserToken>> {
-    let mut tokens = state
-        .store
-        .list_tokens(None, None, &page)
-        .await
-        .map_err(ApiError::from)?;
-    // m4/m26：只读与客服角色看 Token 须脱敏（§5.3“读（脱敏）”）：
-    // token_prefix 只留前 4 位，其余打码（明文与哈希本就不在列表里）。
-    if matches!(admin.role, AdminRole::Readonly | AdminRole::Support) {
-        for t in &mut tokens.items {
-            let p = &t.token_prefix;
-            t.token_prefix = if p.len() > 4 {
-                format!("{}****", &p[..4])
-            } else {
-                "****".to_string()
-            };
-        }
-    }
-    ok(tokens)
-}
-
-#[utoipa::path(post, path = "/api/v1/admin/tokens", tag = "admin", request_body = CreateTokenRequest, responses((status = 200, description = "创建 Token（明文只返回一次），CreateTokenResponse")))]
-pub async fn create_token(
+/// POST /api/v1/admin/users/{id}/password/reset：管理员重置用户密码。
+#[utoipa::path(post, path = "/api/v1/admin/users/{id}/password/reset", tag = "admin", request_body = ResetUserPasswordRequest, responses((status = 200, description = "重置成功")))]
+pub async fn reset_user_password(
     State(state): State<Arc<AppState>>,
     admin: AdminAuth,
     headers: HeaderMap,
-    Json(req): Json<CreateTokenRequest>,
-) -> ApiResult<CreateTokenResponse> {
+    Path(id): Path<i64>,
+    Json(req): Json<ResetUserPasswordRequest>,
+) -> ApiResult<serde_json::Value> {
     require(
         &admin,
         &[AdminRole::SuperAdmin, AdminRole::Operator],
-        "create tokens",
+        "reset user passwords",
     )?;
-    if req.max_concurrent_sessions < 1 || req.max_bound_devices < 1 {
-        return Err(ApiError::new(
-            ErrorCode::ValidationFailed,
-            "max_concurrent_sessions and max_bound_devices must be >= 1",
+    if req.password.chars().count() < 8 {
+        return Err(ApiError::with_key(
+            ErrorCode::UnprocessableEntity,
+            "errors.password-too-short",
+            "password must be at least 8 characters",
+            vec![],
         ));
     }
-    let _ = state
+    if state
         .store
-        .get_user(req.user_id)
+        .get_user(id)
         .await
         .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "user not found"))?;
-    let plain = generate_token();
-    let hash = hash_token(&plain);
-    let prefix = token_prefix(&plain);
-    let token = state
+        .is_none()
+    {
+        return Err(ApiError::new(ErrorCode::NotFound, "user not found"));
+    }
+    let password_hash = hash_password(&req.password)
+        .map_err(|_| ApiError::new(ErrorCode::Internal, "password hash failed"))?;
+    state
         .store
-        .create_token(req.user_id, &prefix, &hash, &req)
+        .set_user_password_hash(id, &password_hash)
         .await
         .map_err(ApiError::from)?;
     audit(
         &state,
         &admin,
-        "token.create",
-        "token",
-        &token.id.to_string(),
+        "user.password_reset",
+        "user",
+        &id.to_string(),
         None,
-        Some(serde_json::to_value(&token).unwrap_or_default()),
+        None,
         ip_of(&headers).as_deref(),
     )
     .await;
-    // 登录票据 + 二维码（§5.2：portal_url 与 qr_png）。
-    // M1：票据有效期读系统设置 `ticket_ttl_sec`（默认 60s）。
-    let ticket_ttl = state.store.get_setting_i64("ticket_ttl_sec").await;
-    let ticket = state
-        .tickets
-        .issue(
-            token.id,
-            None,
-            std::time::Duration::from_secs(ticket_ttl.max(1) as u64),
-        )
-        .await
-        .map_err(ApiError::from)?;
-    let portal_url = format!(
-        "{}/t/{ticket}",
-        state.config.portal_base_url.trim_end_matches('/')
-    );
-    let qr_png = make_qr_png(&portal_url);
-    ok(CreateTokenResponse {
-        id: token.id,
-        token: plain,
-        portal_url,
-        qr_png,
-    })
+    ok(serde_json::json!({ "updated": true }))
 }
 
+/// GET /api/v1/admin/users/{id}/subscription-token：有权限管理员查看
+/// 订阅 Token。列表只脱敏；本接口仅 SuperAdmin/Operator。
+#[utoipa::path(get, path = "/api/v1/admin/users/{id}/subscription-token", tag = "admin", responses((status = 200, description = "订阅 Token 与订阅地址")))]
+pub async fn get_user_subscription_token(
+    State(state): State<Arc<AppState>>,
+    admin: AdminAuth,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<SubscriptionTokenResponse> {
+    require(
+        &admin,
+        &[AdminRole::SuperAdmin, AdminRole::Operator],
+        "view subscription tokens",
+    )?;
+    let account = state
+        .store
+        .get_user_account(id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "user not found"))?;
+    ok(super::me::subscription_response(&state, &headers, &account))
+}
+
+/// POST /api/v1/admin/users/{id}/subscription-token/reset：随机重置。
+#[utoipa::path(post, path = "/api/v1/admin/users/{id}/subscription-token/reset", tag = "admin", responses((status = 200, description = "重置后的订阅 Token 与订阅地址")))]
+pub async fn reset_user_subscription_token(
+    State(state): State<Arc<AppState>>,
+    admin: AdminAuth,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<SubscriptionTokenResponse> {
+    require(
+        &admin,
+        &[AdminRole::SuperAdmin, AdminRole::Operator],
+        "reset subscription tokens",
+    )?;
+    let account = state
+        .store
+        .reset_subscription_token(id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "user not found"))?;
+    audit(
+        &state,
+        &admin,
+        "user.subscription_token_reset",
+        "user",
+        &id.to_string(),
+        None,
+        Some(serde_json::json!({
+            "subscription_token_version": account.user.subscription_token_version
+        })),
+        ip_of(&headers).as_deref(),
+    )
+    .await;
+    ok(super::me::subscription_response(&state, &headers, &account))
+}
+
+/// TOTP 配给二维码（管理员双因素认证用）。
 fn make_qr_png(url: &str) -> String {
     use qrcode::QrCode;
     let code = match QrCode::new(url.as_bytes()) {
@@ -558,187 +678,7 @@ fn make_qr_png(url: &str) -> String {
     )
 }
 
-#[utoipa::path(patch, path = "/api/v1/admin/tokens/{id}", tag = "admin", request_body = UpdateTokenRequest, responses((status = 200, description = "更新 Token（UserToken）")))]
-pub async fn update_token(
-    State(state): State<Arc<AppState>>,
-    admin: AdminAuth,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-    Json(req): Json<UpdateTokenRequest>,
-) -> ApiResult<UserToken> {
-    require(
-        &admin,
-        &[AdminRole::SuperAdmin, AdminRole::Operator],
-        "update tokens",
-    )?;
-    let before = state.store.get_token(id).await.map_err(ApiError::from)?;
-    let token = state
-        .store
-        .update_token(id, &req)
-        .await
-        .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "token not found"))?;
-    audit(
-        &state,
-        &admin,
-        "token.update",
-        "token",
-        &id.to_string(),
-        before.map(|t| serde_json::to_value(t).unwrap_or_default()),
-        Some(serde_json::to_value(&token).unwrap_or_default()),
-        ip_of(&headers).as_deref(),
-    )
-    .await;
-    ok(token)
-}
-
-/// DELETE /api/v1/admin/tokens/{id}（M19b）：删 Token——先释放其播放会话
-/// 并吊销门户会话，再删 Token 行。
-#[utoipa::path(delete, path = "/api/v1/admin/tokens/{id}", tag = "admin", responses((status = 200, description = "ok")))]
-pub async fn delete_token(
-    State(state): State<Arc<AppState>>,
-    admin: AdminAuth,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> ApiResult<serde_json::Value> {
-    require(
-        &admin,
-        &[AdminRole::SuperAdmin, AdminRole::Operator],
-        "delete tokens",
-    )?;
-    let before = state.store.get_token(id).await.map_err(ApiError::from)?;
-    let _ = revoke_token_sessions_inner(&state, id).await;
-    let deleted = state.store.delete_token(id).await.map_err(ApiError::from)?;
-    if !deleted {
-        return Err(ApiError::new(ErrorCode::NotFound, "token not found"));
-    }
-    audit(
-        &state,
-        &admin,
-        "token.delete",
-        "token",
-        &id.to_string(),
-        before.map(|t| serde_json::to_value(t).unwrap_or_default()),
-        None,
-        ip_of(&headers).as_deref(),
-    )
-    .await;
-    ok(serde_json::json!({ "deleted": true }))
-}
-
-/// POST /api/v1/admin/tokens/{id}/login-ticket：生成一次性登录链接/二维码。
-#[utoipa::path(post, path = "/api/v1/admin/tokens/{id}/login-ticket", tag = "admin", responses((status = 200, description = "ticket + portal_url + qr_png")))]
-pub async fn create_login_ticket(
-    State(state): State<Arc<AppState>>,
-    admin: AdminAuth,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> ApiResult<serde_json::Value> {
-    require(
-        &admin,
-        &[AdminRole::SuperAdmin, AdminRole::Operator],
-        "create login tickets",
-    )?;
-    let _ = state
-        .store
-        .get_token(id)
-        .await
-        .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "token not found"))?;
-    let ticket_ttl = state.store.get_setting_i64("ticket_ttl_sec").await;
-    let ticket = state
-        .tickets
-        .issue(
-            id,
-            None,
-            std::time::Duration::from_secs(ticket_ttl.max(1) as u64),
-        )
-        .await
-        .map_err(ApiError::from)?;
-    let portal_url = format!(
-        "{}/t/{ticket}",
-        state.config.portal_base_url.trim_end_matches('/')
-    );
-    // M20：签发票据是写操作，写审计（票据明文不进审计快照；库里只存其 SHA-256 哈希）。
-    audit(
-        &state,
-        &admin,
-        "token.login_ticket",
-        "token",
-        &id.to_string(),
-        None,
-        Some(serde_json::json!({"issued": true})),
-        ip_of(&headers).as_deref(),
-    )
-    .await;
-    ok(
-        serde_json::json!({ "ticket": ticket, "portal_url": portal_url, "qr_png": make_qr_png(&portal_url), "expires_in_sec": ticket_ttl }),
-    )
-}
-
-/// 吊销一个 Token 的全部会话并释放播放并发额度（M19a/b 与
-/// `revoke_token_sessions` 共用）：先吊销门户会话，再释放 limiter 额度并
-/// 收尾播放会话。
-async fn revoke_token_sessions_inner(
-    state: &Arc<AppState>,
-    token_id: i64,
-) -> Result<u64, ApiError> {
-    let n = state
-        .store
-        .revoke_all_portal_sessions(token_id, None)
-        .await
-        .map_err(ApiError::from)?;
-    for s in state
-        .store
-        .active_sessions_for_token(token_id)
-        .await
-        .map_err(ApiError::from)?
-    {
-        let _ = state.limiter.release(token_id, &s.session_uid).await;
-        let _ = state
-            .store
-            .end_session(&s.session_uid, Utc::now(), "revoked")
-            .await;
-    }
-    Ok(n)
-}
-
-/// POST /api/v1/admin/tokens/{id}/revoke-sessions：吊销该 Token 全部会话。
-#[utoipa::path(post, path = "/api/v1/admin/tokens/{id}/revoke-sessions", tag = "admin", responses((status = 200, description = "revoked 计数")))]
-pub async fn revoke_token_sessions(
-    State(state): State<Arc<AppState>>,
-    admin: AdminAuth,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> ApiResult<serde_json::Value> {
-    if !admin.role.can_kick_session() {
-        return Err(ApiError::new(
-            ErrorCode::Forbidden,
-            "cannot revoke sessions",
-        ));
-    }
-    let n = revoke_token_sessions_inner(&state, id).await?;
-    // M20：吊销会话是写操作，写审计。
-    audit(
-        &state,
-        &admin,
-        "token.revoke_sessions",
-        "token",
-        &id.to_string(),
-        None,
-        Some(serde_json::json!({"revoked": n})),
-        ip_of(&headers).as_deref(),
-    )
-    .await;
-    ok(serde_json::json!({ "revoked": n }))
-}
-
-// ---------------------------------------------------------------------------
-// 频道（§5.1 / §3.2）
-// ---------------------------------------------------------------------------
-
-/// v0.1.10（问题 5）：后台频道列表查询——分页/关键词（`PageQuery` 同款
-/// 默认值）+ 按分组筛选（`group`，与 `group_title` 精确相等；空串 = 不筛选）。
+/// 后台频道列表查询：分页/关键词 + 按实际分组筛选。
 #[derive(Debug, serde::Deserialize, utoipa::IntoParams)]
 pub struct AdminChannelListQuery {
     #[serde(default = "default_page_one")]
@@ -2121,13 +2061,9 @@ pub async fn kick_session(
     };
     // M20：踢会话是写操作，写审计（before 为踢前的会话快照）。
     let before = serde_json::to_value(&session).unwrap_or_default();
-    let _ = state
-        .limiter
-        .release(session.token_id, &session.session_uid)
-        .await;
     state
         .store
-        .end_session(&session.session_uid, Utc::now(), "kicked")
+        .end_session_admin(&session.session_uid, Utc::now())
         .await
         .map_err(ApiError::from)?;
     audit(
@@ -2677,7 +2613,6 @@ pub async fn update_settings(
         if let Some(n) = v.as_i64() {
             let range = match k.as_str() {
                 "portal_session_ttl_days" | "remember_device_ttl_days" => Some((1, 3650)),
-                "ticket_ttl_sec" => Some((10, 3600)),
                 "play_url_ttl_sec" => Some((60, 86400)),
                 // v0.1.11：积分系统——新注册默认发分 0..=1_000_000 点，
                 // 每次播放消耗 0..=10_000 点（0 = 不扣费）。
@@ -2699,13 +2634,6 @@ pub async fn update_settings(
             .set_setting(k, v)
             .await
             .map_err(ApiError::from)?;
-        // M1：会话超时改了立即同步到并发限制器（其余键在下次读取时生效，
-        // 设置读有 60 秒缓存）。
-        if k == "session_timeout_sec" {
-            if let Some(n) = v.as_i64() {
-                state.limiter.set_ttl_sec(n);
-            }
-        }
     }
     audit(
         &state,

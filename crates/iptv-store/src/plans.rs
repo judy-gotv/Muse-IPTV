@@ -1,4 +1,5 @@
-//! 套餐与频道分组（`plan` / `channel_group`，开发文档 §3.2 / §5.1）。
+//! 套餐与频道分组（`plan` / `channel_group`）。v0.1.14 套餐只作
+//! 展示/计费信息，不拦截播放；旧额度列保留在历史表结构中但运行时不读写。
 // 作者: Passwd Word
 
 use super::*;
@@ -7,9 +8,6 @@ pub(crate) fn row_to_plan(row: &AnyRow) -> anyhow::Result<Plan> {
     Ok(Plan {
         id: r_i64(row, "id")?,
         name: r_string(row, "name")?,
-        max_concurrent_sessions: r_i64(row, "max_concurrent_sessions")? as i32,
-        max_bound_devices: r_i64(row, "max_bound_devices")? as i32,
-        channel_groups: str_list(&r_json(row, "channel_groups")),
         duration_days: r_i64(row, "duration_days")? as i32,
         price_cents: r_i64(row, "price_cents")?,
         currency: r_string(row, "currency")?,
@@ -27,7 +25,7 @@ pub(crate) fn row_to_group(row: &AnyRow) -> anyhow::Result<ChannelGroup> {
     })
 }
 
-const PLAN_COLS: &str = "id, name, max_concurrent_sessions, max_bound_devices, channel_groups, duration_days, price_cents, currency, created_at";
+const PLAN_COLS: &str = "id, name, duration_days, price_cents, currency, created_at";
 const GROUP_COLS: &str = "id, name, sort_weight, icon, is_default";
 
 impl Store {
@@ -35,11 +33,8 @@ impl Store {
         let now = Utc::now();
         let id = insert_id!(
             self,
-            "INSERT INTO plan (name, max_concurrent_sessions, max_bound_devices, channel_groups, duration_days, price_cents, currency, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO plan (name, duration_days, price_cents, currency, created_at) VALUES (?, ?, ?, ?, ?)",
             &req.name,
-            i64::from(req.max_concurrent_sessions),
-            i64::from(req.max_bound_devices),
-            json_text(&serde_json::json!(req.channel_groups)),
             i64::from(req.duration_days),
             req.price_cents,
             req.currency.clone().unwrap_or_else(|| "CNY".to_string()),
@@ -175,21 +170,13 @@ impl Store {
             return Ok(None);
         };
         let name = req.name.clone().unwrap_or(cur.name);
-        let max_sessions = req
-            .max_concurrent_sessions
-            .unwrap_or(cur.max_concurrent_sessions);
-        let max_devices = req.max_bound_devices.unwrap_or(cur.max_bound_devices);
-        let groups = req.channel_groups.clone().unwrap_or(cur.channel_groups);
         let duration = req.duration_days.unwrap_or(cur.duration_days);
         let price = req.price_cents.unwrap_or(cur.price_cents);
         let currency = req.currency.clone().unwrap_or(cur.currency);
         sqlx::query(
-            &ph("UPDATE plan SET name = ?, max_concurrent_sessions = ?, max_bound_devices = ?, channel_groups = ?, duration_days = ?, price_cents = ?, currency = ? WHERE id = ?", self.dialect),
+            &ph("UPDATE plan SET name = ?, duration_days = ?, price_cents = ?, currency = ? WHERE id = ?", self.dialect),
         )
         .bind(name)
-        .bind(i64::from(max_sessions))
-        .bind(i64::from(max_devices))
-        .bind(json_text(&serde_json::json!(groups)))
         .bind(i64::from(duration))
         .bind(price)
         .bind(currency)

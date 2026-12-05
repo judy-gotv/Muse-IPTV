@@ -679,59 +679,26 @@ impl Store {
         Ok(out)
     }
 
-    /// 门户频道列表：仅 `active` 且 `public` 的频道；按 Token 的
-    /// `allowed_groups` 过滤分组，排除 `denied_channels`。
-    /// `allowed_groups` 为空 = 全部组放行（与 iptv-core::authorize_channel
-    /// 一致）。
-    pub async fn list_channels_for_token(
+    /// 门户频道列表：全部 `active` 且 `public` 频道；分组只按实际
+    /// `group_title` 筛选，不做套餐/分组授权。
+    pub async fn list_public_channels(
         &self,
-        token: &UserToken,
         q: &PageQuery,
         group: Option<&str>,
     ) -> anyhow::Result<Paged<Channel>> {
         let (limit, offset) = page_bounds(q);
         let pat = like_pattern(&q.q);
-        // 不用 sqlx::QueryBuilder：Any 的 push_bind 在 PG 下仍写 `?`
-        // （见 lib.rs `ph`），这里手拼字符串 + `ph()` + 按顺序 `.bind()`。
-        // count 与 list 两条 SQL 的条件顺序一致，绑定顺序也一致。
         let mut count_sql = String::from(
             "SELECT COUNT(*) FROM channel WHERE status = 'active' AND visibility = 'public'",
         );
         let mut list_sql = format!(
             "SELECT {CHANNEL_COLS} FROM channel WHERE status = 'active' AND visibility = 'public'"
         );
-        // 空 allowed_groups = 全部组（与 iptv-core::authorize_channel 一致；
-        // 之前这里空列表直接返回 0 条，与播放鉴权放行矛盾）。
-        if !token.allowed_groups.is_empty() {
-            push_in_list(
-                &mut count_sql,
-                " AND group_title IN (",
-                token.allowed_groups.len(),
-            );
-            push_in_list(
-                &mut list_sql,
-                " AND group_title IN (",
-                token.allowed_groups.len(),
-            );
-        }
-        if !token.denied_channels.is_empty() {
-            push_in_list(
-                &mut count_sql,
-                " AND id NOT IN (",
-                token.denied_channels.len(),
-            );
-            push_in_list(
-                &mut list_sql,
-                " AND id NOT IN (",
-                token.denied_channels.len(),
-            );
-        }
         if group.is_some() {
             count_sql.push_str(" AND group_title = ?");
             list_sql.push_str(" AND group_title = ?");
         }
         if pat.is_some() {
-            // 搜索同时匹配原始名与译名（§12.7：channel_i18n 有译名时也命中）。
             count_sql.push_str(
                 " AND (name LIKE ? OR tvg_id LIKE ? OR id IN (SELECT channel_id FROM channel_i18n WHERE name LIKE ?))",
             );
@@ -741,12 +708,6 @@ impl Store {
         }
         let count_sql = ph(&count_sql, self.dialect);
         let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
-        for g in &token.allowed_groups {
-            cq = cq.bind(g);
-        }
-        for id in &token.denied_channels {
-            cq = cq.bind(*id);
-        }
         if let Some(g) = group {
             cq = cq.bind(g);
         }
@@ -757,12 +718,6 @@ impl Store {
         list_sql.push_str(" ORDER BY sort_weight DESC, id ASC LIMIT ? OFFSET ?");
         let list_sql = ph(&list_sql, self.dialect);
         let mut lq = sqlx::query(&list_sql);
-        for g in &token.allowed_groups {
-            lq = lq.bind(g);
-        }
-        for id in &token.denied_channels {
-            lq = lq.bind(*id);
-        }
         if let Some(g) = group {
             lq = lq.bind(g);
         }
@@ -782,37 +737,41 @@ impl Store {
         })
     }
 
-    /// N11：按 `list_channels_for_token` 的同一授权规则取单频道——
-    /// status='active' 且 visibility='public'、分组在 allowed_groups 内
-    /// （空 = 全部组）、id 不在 denied_channels 内；不符合返回 `None`
-    /// （EPG 接口据此返回空，不泄露频道是否存在）。
-    pub async fn get_channel_for_token(
-        &self,
-        token: &UserToken,
-        channel_id: i64,
-    ) -> anyhow::Result<Option<Channel>> {
-        let mut sql = format!(
-            "SELECT {CHANNEL_COLS} FROM channel WHERE id = ? AND status = 'active' AND visibility = 'public'"
-        );
-        if !token.allowed_groups.is_empty() {
-            push_in_list(
-                &mut sql,
-                " AND group_title IN (",
-                token.allowed_groups.len(),
-            );
+    /// 订阅全量频道：全部 active/public，一次取回（7000+ 台不分页循环）。
+    pub async fn list_all_public_channels(&self) -> anyhow::Result<Vec<Channel>> {
+        let rows = sqlx::query(&format!(
+            "SELECT {CHANNEL_COLS} FROM channel WHERE status = 'active' AND visibility = 'public' ORDER BY sort_weight DESC, id ASC"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            out.push(row_to_channel(r)?);
         }
-        if !token.denied_channels.is_empty() {
-            push_in_list(&mut sql, " AND id NOT IN (", token.denied_channels.len());
-        }
-        let sql = ph(&sql, self.dialect);
-        let mut q = sqlx::query(&sql).bind(channel_id);
-        for g in &token.allowed_groups {
-            q = q.bind(g);
-        }
-        for id in &token.denied_channels {
-            q = q.bind(*id);
-        }
-        let row = q.fetch_optional(&self.pool).await?;
+        Ok(out)
+    }
+
+    /// 公开频道实际存在的分组（频道页筛选，不是授权分组）。
+    pub async fn list_public_channel_groups(&self) -> anyhow::Result<Vec<String>> {
+        let rows: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT DISTINCT group_title FROM channel WHERE status = 'active' AND visibility = 'public' AND group_title IS NOT NULL AND group_title <> '' ORDER BY group_title ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().flatten().collect())
+    }
+
+    /// 单个公开频道；非 active/public 返回 None，不泄露是否存在。
+    pub async fn get_public_channel(&self, channel_id: i64) -> anyhow::Result<Option<Channel>> {
+        let row = sqlx::query(&ph(
+            &format!(
+                "SELECT {CHANNEL_COLS} FROM channel WHERE id = ? AND status = 'active' AND visibility = 'public'"
+            ),
+            self.dialect,
+        ))
+        .bind(channel_id)
+        .fetch_optional(&self.pool)
+        .await?;
         row.map(|r| row_to_channel(&r)).transpose()
     }
 

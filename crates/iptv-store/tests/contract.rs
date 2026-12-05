@@ -3,46 +3,14 @@
 //! job 触发（DATABASE_URL 由 job 注入）；本地跑：
 //!   DATABASE_URL=postgres://iptv:iptv@127.0.0.1:5432/iptv cargo test -p iptv-store --test contract
 //!
-//! 单个测试内顺序执行（多测试并行会共享同一库，互相干扰）。
+//! v0.1.14 覆盖账号、订阅 Token、公开频道、用户绑定播放租约与首分片
+//! 积分扣费。单个测试内顺序执行（多测试并行会共享同一库，互相干扰）。
 // 作者: Passwd Word
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use iptv_dto::{
-    CreateChannelRequest, CreateSourceRequest, CreateTokenRequest, CreateUserRequest, OnMissing,
-    PageQuery, TokenFeatures,
+    CreateChannelRequest, CreateSourceRequest, CreateUserRequest, OnMissing, PageQuery,
 };
-use iptv_store::Store;
-
-fn user_req(name: &str) -> CreateUserRequest {
-    CreateUserRequest {
-        display_name: name.to_string(),
-        email: Some(format!("{name}@example.com")),
-        phone: None,
-        plan_id: None,
-        locale: Some("zh-Hant-TW".to_string()),
-        remark: None,
-        expires_at: None,
-        points_balance: None,
-    }
-}
-
-fn token_req(user_id: i64, groups: &[&str]) -> CreateTokenRequest {
-    CreateTokenRequest {
-        user_id,
-        name: "客厅电视".to_string(),
-        device_type: Some("android_tv".to_string()),
-        max_concurrent_sessions: 2,
-        max_bound_devices: 3,
-        expires_at: Some(Utc::now() + Duration::days(365)),
-        locale: Some("zh-Hant-TW".to_string()),
-        allowed_groups: groups.iter().map(|s| s.to_string()).collect(),
-        denied_channels: vec![],
-        features: TokenFeatures {
-            catchup: true,
-            recording: false,
-            max_quality: "1080p".to_string(),
-        },
-    }
-}
+use iptv_store::{ChargeOutcome, Store};
 
 fn channel_req(name: &str, group: &str, url: &str) -> CreateChannelRequest {
     CreateChannelRequest {
@@ -69,28 +37,79 @@ async fn contract_core() {
     };
     let store = Store::connect(&url).await.expect("connect");
     store.migrate().await.expect("migrate");
+    // 契约库可能被重复使用；唯一后缀避免 username/email/tvg 撞键。
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let username = format!("contract{suffix}");
 
-    // 用户 + Token 往返。
-    let user = store.create_user(&user_req("contract")).await.unwrap();
-    let token = store
-        .create_token(user.id, "tk_live_", &[7u8; 32], &token_req(user.id, &[]))
+    // 账号 + 订阅 Token 往返：列表视图脱敏，内部账号视图才有明文。
+    let user = store
+        .create_user(
+            &CreateUserRequest {
+                username: Some(username.clone()),
+                password: None,
+                display_name: "Contract User".to_string(),
+                email: Some(format!("{username}@example.com")),
+                phone: None,
+                plan_id: None,
+                locale: Some("zh-Hans-CN".to_string()),
+                remark: None,
+                expires_at: None,
+                points_balance: Some(2),
+            },
+            Some("argon2id-contract-hash"),
+        )
         .await
         .unwrap();
+    assert_eq!(user.username.as_deref(), Some(username.as_str()));
+    assert!(user.has_password);
+    assert!(!user.account_setup_required);
+    assert!(!user.subscription_token_masked.is_empty());
+    let account = store.get_user_account(user.id).await.unwrap().unwrap();
     assert_eq!(
-        store.get_token(token.id).await.unwrap().unwrap().id,
-        token.id
+        account.password_hash.as_deref(),
+        Some("argon2id-contract-hash")
     );
-    assert!(store
-        .find_token_by_hash(&[7u8; 32])
-        .await
-        .unwrap()
-        .is_some());
+    assert_eq!(account.subscription_token.len(), 32);
+    assert_ne!(user.subscription_token_masked, account.subscription_token);
+    assert_eq!(
+        store
+            .find_user_by_username(&username.to_uppercase())
+            .await
+            .unwrap()
+            .unwrap()
+            .user
+            .id,
+        user.id
+    );
+    assert_eq!(
+        store
+            .find_user_account_by_email(&format!("{}@EXAMPLE.COM", username.to_uppercase()))
+            .await
+            .unwrap()
+            .unwrap()
+            .user
+            .id,
+        user.id
+    );
+    assert_eq!(
+        store
+            .find_user_by_subscription_token(&account.subscription_token)
+            .await
+            .unwrap()
+            .unwrap()
+            .user
+            .id,
+        user.id
+    );
 
     // 订阅源 + 频道 upsert：新增 → 元数据变更（同 URL 改名）。
     let source = store
         .create_source(&CreateSourceRequest {
-            name: "contract".to_string(),
-            url: Some("https://x.example/all.m3u".to_string()),
+            name: format!("contract-{suffix}"),
+            url: Some(format!("https://x.example/{suffix}.m3u")),
             sync_interval_sec: None,
             http_headers: None,
             epg_url: None,
@@ -100,23 +119,21 @@ async fn contract_core() {
         })
         .await
         .unwrap();
+    let channel_name = format!("CCTV-{suffix}");
+    let channel_url = format!("https://x.example/{suffix}.m3u8");
     let c1 = store
-        .create_channel(&channel_req(
-            "CCTV-1",
-            "央视",
-            "https://x.example/cctv1.m3u8",
-        ))
+        .create_channel(&channel_req(&channel_name, "央视", &channel_url))
         .await
         .unwrap();
     let outcome = store
         .upsert_channels(
             source.id,
             vec![iptv_m3u::NormalizedChannel {
-                tvg_id: Some("CCTV-1".into()),
-                name: "CCTV-1 综合".into(),
+                tvg_id: Some(channel_name.clone()),
+                name: format!("{channel_name} 综合"),
                 logo: None,
                 group: Some("央视".into()),
-                url: "https://x.example/cctv1.m3u8".into(),
+                url: channel_url,
                 catchup: None,
                 catchup_source: None,
             }],
@@ -129,45 +146,95 @@ async fn contract_core() {
         "同 URL 改名应算 1 次元数据变更"
     );
 
-    // 空 allowed_groups = 全部组（与 authorize_channel 一致）。
+    // 订阅/频道列表只看 active/public，不看套餐、分组授权或订阅 Token。
     let page = store
-        .list_channels_for_token(&token, &PageQuery::default(), None)
+        .list_public_channels(&PageQuery::default(), None)
         .await
         .unwrap();
-    assert!(
-        page.total >= 1,
-        "空分组 Token 应看到频道，实际 {}",
-        page.total
-    );
+    assert!(page.total >= 1, "公开频道列表为空");
     assert!(page.items.iter().any(|c| c.id == c1.id));
+    assert!(store.get_public_channel(c1.id).await.unwrap().is_some());
 
-    // 播放会话生命周期。
-    let s = store
-        .create_playback_session(
-            token.id,
+    // 用户绑定播放租约：同指纹续接同一实例，首分片只扣一次。
+    let now = Utc::now();
+    let lease = store
+        .acquire_playback_lease(
+            user.id,
             c1.id,
-            "dev-1",
-            "ps_contract_1",
-            Some("1080p"),
-            None,
+            "contract-fingerprint",
+            account.user.subscription_token_version,
+            Some("auto"),
+            "contract-device",
+            Some("127.0.0.1"),
+            Some("ContractPlayer/1.0"),
+            now,
         )
         .await
         .unwrap();
-    assert!(store
-        .get_playback_session(&s.session_uid)
+    assert!(lease.created);
+    let resumed = store
+        .acquire_playback_lease(
+            user.id,
+            c1.id,
+            "contract-fingerprint",
+            account.user.subscription_token_version,
+            Some("auto"),
+            "contract-device",
+            Some("127.0.0.1"),
+            Some("ContractPlayer/1.0"),
+            now,
+        )
         .await
-        .unwrap()
-        .is_some());
+        .unwrap();
+    assert!(!resumed.created);
+    assert_eq!(resumed.instance_uid, lease.instance_uid);
+    assert_eq!(
+        store
+            .charge_playback_instance(
+                &lease.instance_uid,
+                user.id,
+                c1.id,
+                account.user.subscription_token_version,
+                1,
+                Utc::now(),
+            )
+            .await
+            .unwrap(),
+        ChargeOutcome::Charged
+    );
+    assert_eq!(
+        store
+            .charge_playback_instance(
+                &lease.instance_uid,
+                user.id,
+                c1.id,
+                account.user.subscription_token_version,
+                1,
+                Utc::now(),
+            )
+            .await
+            .unwrap(),
+        ChargeOutcome::AlreadyCharged
+    );
+    assert_eq!(
+        store
+            .get_user(user.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .points_balance,
+        1
+    );
     assert!(store
-        .heartbeat_session(&s.session_uid, Utc::now())
+        .heartbeat_session(user.id, &lease.instance_uid, Utc::now())
         .await
         .unwrap());
     assert!(store
-        .end_session(&s.session_uid, Utc::now(), "ended")
+        .end_session(user.id, &lease.instance_uid, Utc::now(), "ended")
         .await
         .unwrap());
     assert!(store
-        .get_playback_session(&s.session_uid)
+        .get_playback_session(&lease.instance_uid)
         .await
         .unwrap()
         .unwrap()
@@ -177,7 +244,7 @@ async fn contract_core() {
     // 审计 + 设置往返。
     store
         .write_audit(&iptv_store::NewAuditLog {
-            actor: "contract".into(),
+            actor: format!("user:{}", user.id),
             actor_role: None,
             action: "contract.check".into(),
             object_type: "channel".into(),

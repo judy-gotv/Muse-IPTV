@@ -313,7 +313,7 @@ impl Store {
         let now = Utc::now();
         let now_e = epoch(now);
         let online_users: i64 = sqlx::query_scalar(
-            &ph("SELECT COUNT(DISTINCT token_id) FROM portal_session WHERE revoked_at IS NULL AND expires_at > ?", self.dialect),
+            &ph("SELECT COUNT(DISTINCT user_id) FROM portal_session WHERE revoked_at IS NULL AND expires_at > ?", self.dialect),
         )
         .bind(now_e)
         .fetch_one(&self.pool)
@@ -330,11 +330,11 @@ impl Store {
         )
         .fetch_one(&self.pool)
         .await?;
-        let total_tokens: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_token")
+        let total_users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_user")
             .fetch_one(&self.pool)
             .await?;
-        let active_tokens: i64 = sqlx::query_scalar(
-            &ph("SELECT COUNT(*) FROM user_token WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?)", self.dialect),
+        let active_users: i64 = sqlx::query_scalar(
+            &ph("SELECT COUNT(*) FROM app_user WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?)", self.dialect),
         )
         .bind(now_e)
         .fetch_one(&self.pool)
@@ -363,8 +363,8 @@ impl Store {
             active_sessions,
             total_channels,
             available_channels,
-            total_tokens,
-            active_tokens,
+            total_users,
+            active_users,
             last_sync_at,
             last_sync_status,
             alerts,

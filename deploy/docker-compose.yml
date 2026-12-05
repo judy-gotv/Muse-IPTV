@@ -1,4 +1,4 @@
-# Muse-IPTV 一键部署（Docker Compose）
+# Muse-IPTV v0.1.14 一键部署（Docker Compose；不再需要 Redis）
 # 作者: Passwd Word
 # 用法：cp .env.example .env && 编辑 .env 后 docker compose -f deploy/docker-compose.yml up -d
 services:
@@ -11,7 +11,6 @@ services:
       - "${IPTV_PORT:-8081}:8081"
     environment:
       DATABASE_URL: ${DATABASE_URL:-sqlite:///app/data/iptv.db}
-      REDIS_URL: ${REDIS_URL:-}
       PLAY_SECRET: ${PLAY_SECRET:-}
       ADMIN_SECRET: ${ADMIN_SECRET:-}
       PORTAL_BASE_URL: ${PORTAL_BASE_URL:-http://127.0.0.1:8081}
@@ -36,13 +35,6 @@ services:
   #   volumes:
   #     - pg-data:/var/lib/postgresql/data
 
-  # 可选：Redis（并发计数走 Redis Lua；不配则内存兜底）。
-  # redis:
-  #   image: redis:7-alpine
-  #   volumes:
-  #     - redis-data:/data
-
 volumes:
   iptv-data:
   # pg-data:
-  # redis-data:

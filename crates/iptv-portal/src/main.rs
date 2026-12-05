@@ -5,9 +5,8 @@
 //! 包的 `site/`，运行时由 `LEPTOS_SITE_ROOT` 指向（默认 `target/site`）。
 //! 输出名 `iptv-portal` 见 `crates/iptv-portal/Cargo.toml` 的
 //! `[package.metadata.leptos]`（此前缺失导致 shell 引用空名的 /pkg/.js）。
-//! 变更处理器是纯 Axum POST，无 hydrate 也能工作，包括登录（粘贴 Token，
-//! §4.2 方式 B）、退出、语言切换（写 Cookie + PATCH /api/v1/me/settings，
-//! §12.4）、设备下线、改设置、切清晰度。
+//! 变更处理器是纯 Axum POST，无 hydrate 也能工作，包括账号登录/注册、
+//! 补设账号、改密码、订阅 Token 自定义/重置、退出、语言、设备下线与设置。
 //!
 //! 监听地址由 Leptos 配置决定（`LEPTOS_SITE_ADDR`，默认 127.0.0.1:3000）；
 //! 后端地址 `IPTV_API_BASE`，默认 http://127.0.0.1:8080。
@@ -55,6 +54,13 @@ async fn main() {
         .route("/logout", post(logout))
         .route("/logout-all", post(logout_all))
         .route("/locale", post(set_locale))
+        .route("/me/account/setup", post(setup_account))
+        .route("/me/password", post(change_password))
+        .route("/me/subscription-token", post(update_subscription_token))
+        .route(
+            "/me/subscription-token/reset",
+            post(reset_subscription_token),
+        )
         .route("/me/devices/{session_id}/kick", post(kick_device))
         .route("/me/settings", post(save_settings))
         .route("/watch/{channel_id}/quality", post(change_quality))
@@ -245,8 +251,33 @@ async fn backend_post(
     Option<serde_json::Value>,
     Option<String>,
 ) {
+    backend_request(reqwest::Method::POST, path, body, headers).await
+}
+
+async fn backend_put(
+    path: &str,
+    body: serde_json::Value,
+    headers: &HeaderMap,
+) -> (
+    reqwest::StatusCode,
+    Option<serde_json::Value>,
+    Option<String>,
+) {
+    backend_request(reqwest::Method::PUT, path, body, headers).await
+}
+
+async fn backend_request(
+    method: reqwest::Method,
+    path: &str,
+    body: serde_json::Value,
+    headers: &HeaderMap,
+) -> (
+    reqwest::StatusCode,
+    Option<serde_json::Value>,
+    Option<String>,
+) {
     let url = format!("{}{path}", api_base());
-    let mut req = client().post(&url).json(&body);
+    let mut req = client().request(method, &url).json(&body);
     let sid = portal_sid(headers);
     let csrf = csrf_token(headers);
     let mut cookie = String::new();
@@ -276,6 +307,37 @@ async fn backend_post(
         .filter(|s| !s.trim().is_empty())
     {
         req = req.header(header::ACCEPT_LANGUAGE, al);
+    }
+    if let Some(xff) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    {
+        req = req.header("X-Forwarded-For", xff);
+    }
+    if let Some(ua) = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.trim().is_empty())
+    {
+        req = req.header(header::USER_AGENT, ua);
+    }
+    if let Some(xfh) = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()))
+    {
+        req = req.header("X-Forwarded-Host", xfh);
+    }
+    if let Some(xfp) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.trim().is_empty())
+    {
+        req = req.header("X-Forwarded-Proto", xfp);
     }
     if !cookie.is_empty() {
         req = req.header("Cookie", cookie);
@@ -344,6 +406,37 @@ async fn backend_delete(path: &str, headers: &HeaderMap) -> bool {
         .filter(|s| !s.trim().is_empty())
     {
         req = req.header(header::ACCEPT_LANGUAGE, al);
+    }
+    if let Some(xff) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    {
+        req = req.header("X-Forwarded-For", xff);
+    }
+    if let Some(ua) = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.trim().is_empty())
+    {
+        req = req.header(header::USER_AGENT, ua);
+    }
+    if let Some(xfh) = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()))
+    {
+        req = req.header("X-Forwarded-Host", xfh);
+    }
+    if let Some(xfp) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.trim().is_empty())
+    {
+        req = req.header("X-Forwarded-Proto", xfp);
     }
     if !cookie.is_empty() {
         req = req.header("Cookie", cookie);
@@ -421,11 +514,12 @@ fn localize_login_error(locale: &str, msg: &str) -> String {
 
 #[derive(Deserialize)]
 struct LoginForm {
-    token: String,
+    identifier: String,
+    password: String,
     remember_device: Option<String>,
 }
 
-/// POST /login：粘贴 Token 登录（§4.2 方式 B）。成功转发会话 Cookie 去 /me。
+/// POST /login：用户名/邮箱 + 密码登录。成功转发会话 Cookie 去 /me。
 async fn login(headers: HeaderMap, Form(form): Form<LoginForm>) -> (HeaderMap, Redirect) {
     let mut cookies = Vec::new();
     let device_id = cookie_header(&headers)
@@ -438,12 +532,12 @@ async fn login(headers: HeaderMap, Form(form): Form<LoginForm>) -> (HeaderMap, R
             d
         });
     let body = serde_json::json!({
-        "token": form.token.trim(),
+        "identifier": form.identifier.trim(),
+        "password": form.password,
         "device_fingerprint": device_id,
         "remember_device": form.remember_device.as_deref() == Some("true"),
     });
-    let (_status, data, set_cookie) =
-        backend_post("/api/v1/auth/token-login", body, &headers).await;
+    let (_status, data, set_cookie) = backend_post("/api/v1/auth/login", body, &headers).await;
     if let Some(sc) = set_cookie {
         cookies.push(sc);
     }
@@ -452,8 +546,6 @@ async fn login(headers: HeaderMap, Form(form): Form<LoginForm>) -> (HeaderMap, R
         .and_then(|d| d.get("error"))
         .and_then(|e| e.as_str())
     {
-        // m22：API 的 message 已按转发过去的 locale 本地化；只有 SSR 自产
-        // 的 `backend unreachable` 哨兵需在这里翻（后端不可达时）。
         let locale = locale_from_headers(&headers);
         let e = localize_login_error(&locale, err);
         return redirect_with_cookies(&format!("/?error={}", pct_encode(&e)), &cookies);
@@ -461,40 +553,126 @@ async fn login(headers: HeaderMap, Form(form): Form<LoginForm>) -> (HeaderMap, R
     redirect_with_cookies("/me", &cookies)
 }
 
-/// v0.1.10（问题 7）：POST /register——自助注册。成功时后端返回票据
-/// 链接 `portal_url`，直接重定向过去（票据兑换后进 /me）；失败回
-/// `/register?error=...`。语言取当前 locale（`locale_from_headers`）。
+/// POST /register：用户名/密码注册，成功直接转发门户会话 Cookie 进 /me。
 #[derive(Deserialize)]
 struct RegisterForm {
-    display_name: String,
+    username: String,
+    password: String,
+    display_name: Option<String>,
     email: Option<String>,
     phone: Option<String>,
 }
 
 async fn register(headers: HeaderMap, Form(form): Form<RegisterForm>) -> (HeaderMap, Redirect) {
     let locale = locale_from_headers(&headers);
+    let mut cookies = Vec::new();
+    let device_id = cookie_header(&headers)
+        .and_then(|h| cookie_value(&h, "iptv_device_id"))
+        .unwrap_or_else(|| {
+            let d = format!("web-{}", uuid::Uuid::new_v4());
+            cookies.push(format!(
+                "iptv_device_id={d}; Path=/; HttpOnly; SameSite=Lax; Max-Age=7776000"
+            ));
+            d
+        });
     let body = serde_json::json!({
-        "display_name": form.display_name.trim(),
+        "username": form.username.trim(),
+        "password": form.password,
+        "display_name": form.display_name.as_ref().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
         "email": form.email.as_ref().map(|e| e.trim().to_string()).filter(|e| !e.is_empty()),
         "phone": form.phone.as_ref().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()),
         "locale": locale,
+        "device_fingerprint": device_id,
     });
-    let (_status, data, _set_cookie) = backend_post("/api/v1/auth/register", body, &headers).await;
-    // 成功：data 是 `{portal_url}`；失败：data 是 `{error}`。
-    if let Some(url) = data
-        .as_ref()
-        .and_then(|d| d.get("portal_url"))
-        .and_then(|u| u.as_str())
-    {
-        return redirect_with_cookies(url, &[]);
+    let (_status, data, set_cookie) = backend_post("/api/v1/auth/register", body, &headers).await;
+    if let Some(sc) = set_cookie {
+        cookies.push(sc);
     }
-    let e = data
+    if let Some(err) = data
         .as_ref()
         .and_then(|d| d.get("error"))
         .and_then(|e| e.as_str())
-        .unwrap_or("error")
-        .to_string();
-    redirect_with_cookies(&format!("/register?error={}", pct_encode(&e)), &[])
+    {
+        let e = localize_login_error(&locale, err);
+        return redirect_with_cookies(&format!("/register?error={}", pct_encode(&e)), &cookies);
+    }
+    redirect_with_cookies("/me", &cookies)
+}
+
+fn me_redirect(data: &Option<serde_json::Value>, headers: &HeaderMap) -> (HeaderMap, Redirect) {
+    if let Some(err) = data
+        .as_ref()
+        .and_then(|d| d.get("error"))
+        .and_then(|e| e.as_str())
+    {
+        let locale = locale_from_headers(headers);
+        let e = localize_login_error(&locale, err);
+        return redirect_with_cookies(&format!("/me?error={}", pct_encode(&e)), &[]);
+    }
+    redirect_with_cookies("/me?saved=1", &[])
+}
+
+#[derive(Deserialize)]
+struct SetupAccountForm {
+    username: String,
+    password: String,
+}
+
+async fn setup_account(
+    headers: HeaderMap,
+    Form(form): Form<SetupAccountForm>,
+) -> (HeaderMap, Redirect) {
+    let body = serde_json::json!({
+        "username": form.username.trim(),
+        "password": form.password,
+    });
+    let (_status, data, _cookie) = backend_post("/api/v1/me/account/setup", body, &headers).await;
+    me_redirect(&data, &headers)
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordForm {
+    current_password: Option<String>,
+    new_password: String,
+}
+
+async fn change_password(
+    headers: HeaderMap,
+    Form(form): Form<ChangePasswordForm>,
+) -> (HeaderMap, Redirect) {
+    let body = serde_json::json!({
+        "current_password": form.current_password.filter(|v| !v.is_empty()),
+        "new_password": form.new_password,
+    });
+    let (_status, data, _cookie) = backend_post("/api/v1/me/password", body, &headers).await;
+    me_redirect(&data, &headers)
+}
+
+#[derive(Deserialize)]
+struct SubscriptionTokenForm {
+    subscription_token: String,
+}
+
+async fn update_subscription_token(
+    headers: HeaderMap,
+    Form(form): Form<SubscriptionTokenForm>,
+) -> (HeaderMap, Redirect) {
+    let body = serde_json::json!({
+        "token": form.subscription_token.trim(),
+    });
+    let (_status, data, _cookie) =
+        backend_put("/api/v1/me/subscription-token", body, &headers).await;
+    me_redirect(&data, &headers)
+}
+
+async fn reset_subscription_token(headers: HeaderMap) -> (HeaderMap, Redirect) {
+    let (_status, data, _cookie) = backend_post(
+        "/api/v1/me/subscription-token/reset",
+        serde_json::json!({}),
+        &headers,
+    )
+    .await;
+    me_redirect(&data, &headers)
 }
 
 /// POST /logout：调后端退出并清除会话 Cookie。
@@ -509,7 +687,7 @@ async fn logout(headers: HeaderMap) -> (HeaderMap, Redirect) {
     )
 }
 
-/// POST /logout-all（M14）：调后端吊销该 Token 全部会话（含当前），并清除 Cookie。
+/// POST /logout-all：调后端吊销该用户全部会话（含当前），并清除 Cookie。
 async fn logout_all(headers: HeaderMap) -> (HeaderMap, Redirect) {
     let _ = backend_post("/api/v1/auth/logout-all", serde_json::json!({}), &headers).await;
     redirect_with_cookies(
@@ -546,7 +724,7 @@ async fn set_locale(headers: HeaderMap, Form(form): Form<LocaleForm>) -> (Header
     redirect_with_cookies(&to, &cookies)
 }
 
-/// POST /me/devices/{id}/kick：下线自己的设备（服务端只认本 token 的会话）。
+/// POST /me/devices/{id}/kick：下线自己的会话（服务端只认本用户会话）。
 async fn kick_device(headers: HeaderMap, Path(session_id): Path<i64>) -> Redirect {
     let _ = backend_delete(&format!("/api/v1/me/devices/{session_id}"), &headers).await;
     Redirect::to("/me/devices")

@@ -1,5 +1,5 @@
-//! M19a–f 回归：用户/Token/订阅源/套餐/分组/EPG 源各建→改→删全流程，
-//! 含删除语义（删用户禁用 Token+吊销会话；删 Token 吊销会话；
+//! 回归：用户/订阅 Token/订阅源/套餐/分组/EPG 源各建→改→删全流程，
+//! 含删除语义（删用户吊销会话并结束播放实例；重置订阅 Token 递增版本；
 //! 删被引用的套餐 409；删分组清 channel_group_map；删 EPG 源清
 //! epg_channel_map；删订阅源清 sync_log）与审计记录。
 //! 直接调 handler（不走 HTTP），DB 用临时文件 SQLite 库。
@@ -33,7 +33,6 @@ async fn setup() -> Fixture {
     let path = std::env::temp_dir().join(format!("iptv-api-test-{}-{}.db", std::process::id(), n));
     let config = Config {
         database_url: format!("sqlite://{}?mode=rwc", path.display()),
-        redis_url: None,
         play_secret: "test-play-secret".to_string(),
         admin_secret: "test-admin-secret".to_string(),
         portal_base_url: "http://127.0.0.1:8081".to_string(),
@@ -68,6 +67,8 @@ async fn audit_total(state: &Arc<AppState>, action: &str) -> u64 {
 
 fn user_req(name: &str) -> CreateUserRequest {
     CreateUserRequest {
+        username: Some(name.to_string()),
+        password: None,
         display_name: name.to_string(),
         email: None,
         phone: None,
@@ -79,23 +80,8 @@ fn user_req(name: &str) -> CreateUserRequest {
     }
 }
 
-fn token_req(user_id: i64) -> CreateTokenRequest {
-    CreateTokenRequest {
-        user_id,
-        name: "客厅电视".to_string(),
-        device_type: Some("android_tv".to_string()),
-        max_concurrent_sessions: 2,
-        max_bound_devices: 3,
-        expires_at: Some(Utc::now() + Duration::days(365)),
-        locale: Some("zh-Hans-CN".to_string()),
-        allowed_groups: vec![],
-        denied_channels: vec![],
-        features: TokenFeatures::default(),
-    }
-}
-
 #[tokio::test]
-async fn m19a_delete_user_disables_tokens_and_revokes_sessions() {
+async fn m19a_delete_user_revokes_sessions() {
     let fx = setup().await;
     let state = fx.state.clone();
     let user = data(
@@ -116,6 +102,7 @@ async fn m19a_delete_user_disables_tokens_and_revokes_sessions() {
             HeaderMap::new(),
             Path(user.id),
             Json(UpdateUserRequest {
+                username: None,
                 display_name: None,
                 email: None,
                 phone: None,
@@ -132,15 +119,10 @@ async fn m19a_delete_user_disables_tokens_and_revokes_sessions() {
         .unwrap(),
     );
     assert_eq!(user.remark.as_deref(), Some("改过备注"));
-    let token = state
-        .store
-        .create_token(user.id, "tk_live_", &[7u8; 32], &token_req(user.id))
-        .await
-        .unwrap();
     state
         .store
         .create_portal_session(
-            token.id,
+            user.id,
             "dev-tv",
             &[8u8; 32],
             None,
@@ -152,7 +134,7 @@ async fn m19a_delete_user_disables_tokens_and_revokes_sessions() {
     assert_eq!(
         state
             .store
-            .list_portal_sessions(token.id)
+            .list_portal_sessions(user.id)
             .await
             .unwrap()
             .len(),
@@ -170,12 +152,9 @@ async fn m19a_delete_user_disables_tokens_and_revokes_sessions() {
     );
     assert_eq!(del["deleted"], true);
     assert!(state.store.get_user(user.id).await.unwrap().is_none());
-    // Token 被禁用，会话被吊销。
-    let tok = state.store.get_token(token.id).await.unwrap().unwrap();
-    assert_eq!(tok.status, TokenStatus::Disabled);
     assert!(state
         .store
-        .list_portal_sessions(token.id)
+        .list_portal_sessions(user.id)
         .await
         .unwrap()
         .is_empty());
@@ -192,80 +171,84 @@ async fn m19a_delete_user_disables_tokens_and_revokes_sessions() {
 }
 
 #[tokio::test]
-async fn m19b_token_update_then_delete_revokes_sessions() {
+async fn m19b_subscription_token_reset_and_password_reset() {
     let fx = setup().await;
     let state = fx.state.clone();
     let user = state
         .store
-        .create_user(&user_req("m19b-user"))
+        .create_user(&user_req("m19b-user"), None)
         .await
         .unwrap();
-    let token = state
+    let before = state
         .store
-        .create_token(user.id, "tk_live_", &[7u8; 32], &token_req(user.id))
-        .await
-        .unwrap();
-    // 改有效期与并发数（UI 编辑表单的字段）。
-    let new_exp = Utc::now() + Duration::days(30);
-    let token = data(
-        admin::update_token(
-            State(state.clone()),
-            super_admin(),
-            HeaderMap::new(),
-            Path(token.id),
-            Json(UpdateTokenRequest {
-                name: None,
-                device_type: None,
-                max_concurrent_sessions: Some(9),
-                max_bound_devices: None,
-                status: None,
-                expires_at: Some(new_exp),
-                locale: None,
-                allowed_groups: None,
-                denied_channels: None,
-                features: None,
-            }),
-        )
-        .await
-        .unwrap(),
-    );
-    assert_eq!(token.max_concurrent_sessions, 9);
-    // 库里 expires_at 只存整秒，与传入值按秒比较。
-    assert_eq!(
-        token.expires_at.map(|t| t.timestamp()),
-        Some(new_exp.timestamp())
-    );
-    state
-        .store
-        .create_portal_session(
-            token.id,
-            "dev-tv",
-            &[8u8; 32],
-            None,
-            None,
-            Utc::now() + Duration::days(7),
-        )
-        .await
-        .unwrap();
-    let del = data(
-        admin::delete_token(
-            State(state.clone()),
-            super_admin(),
-            HeaderMap::new(),
-            Path(token.id),
-        )
-        .await
-        .unwrap(),
-    );
-    assert_eq!(del["deleted"], true);
-    assert!(state.store.get_token(token.id).await.unwrap().is_none());
-    assert!(state
-        .store
-        .list_portal_sessions(token.id)
+        .get_user_account(user.id)
         .await
         .unwrap()
-        .is_empty());
-    assert_eq!(audit_total(&state, "token.delete").await, 1);
+        .unwrap();
+    let viewed = data(
+        admin::get_user_subscription_token(
+            State(state.clone()),
+            super_admin(),
+            HeaderMap::new(),
+            Path(user.id),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(viewed.subscription_token, before.subscription_token);
+    assert!(viewed
+        .subscription_url
+        .ends_with(&format!("/sub/{}.m3u", before.subscription_token)));
+
+    let reset = data(
+        admin::reset_user_subscription_token(
+            State(state.clone()),
+            super_admin(),
+            HeaderMap::new(),
+            Path(user.id),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_ne!(reset.subscription_token, before.subscription_token);
+    assert_eq!(
+        reset.subscription_token_version,
+        before.user.subscription_token_version + 1
+    );
+    assert!(state
+        .store
+        .find_user_by_subscription_token(&before.subscription_token)
+        .await
+        .unwrap()
+        .is_none());
+
+    let _ = admin::reset_user_password(
+        State(state.clone()),
+        super_admin(),
+        HeaderMap::new(),
+        Path(user.id),
+        Json(ResetUserPasswordRequest {
+            password: "reset-password-123".to_string(),
+        }),
+    )
+    .await
+    .unwrap();
+    let account = state
+        .store
+        .get_user_account(user.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(account.user.has_password);
+    assert!(iptv_auth::verify_password(
+        account.password_hash.as_deref().unwrap(),
+        "reset-password-123"
+    ));
+    assert_eq!(
+        audit_total(&state, "user.subscription_token_reset").await,
+        1
+    );
+    assert_eq!(audit_total(&state, "user.password_reset").await, 1);
 }
 
 #[tokio::test]
@@ -360,9 +343,6 @@ async fn m19d_plan_in_use_conflicts_then_deletes_after_user_gone() {
             HeaderMap::new(),
             Json(CreatePlanRequest {
                 name: "m19d-plan".to_string(),
-                max_concurrent_sessions: 2,
-                max_bound_devices: 3,
-                channel_groups: vec![],
                 duration_days: 30,
                 price_cents: 9900,
                 currency: Some("CNY".to_string()),
@@ -379,9 +359,6 @@ async fn m19d_plan_in_use_conflicts_then_deletes_after_user_gone() {
             Path(plan.id),
             Json(UpdatePlanRequest {
                 name: None,
-                max_concurrent_sessions: None,
-                max_bound_devices: None,
-                channel_groups: None,
                 duration_days: None,
                 price_cents: Some(19900),
                 currency: None,
@@ -393,7 +370,7 @@ async fn m19d_plan_in_use_conflicts_then_deletes_after_user_gone() {
     assert_eq!(plan.price_cents, 19900);
     let mut req = user_req("m19d-user");
     req.plan_id = Some(plan.id);
-    let user = state.store.create_user(&req).await.unwrap();
+    let user = state.store.create_user(&req, None).await.unwrap();
     // 仍有用户引用 → 409。
     let err = admin::delete_plan(
         State(state.clone()),

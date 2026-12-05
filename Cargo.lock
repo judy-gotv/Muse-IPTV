@@ -51,15 +51,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
-name = "arc-swap"
-version = "1.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "argon2"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -395,20 +386,6 @@ name = "color_quant"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
-
-[[package]]
-name = "combine"
-version = "4.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
-dependencies = [
- "bytes",
- "futures-core",
- "memchr",
- "pin-project-lite",
- "tokio",
- "tokio-util",
-]
 
 [[package]]
 name = "compression-codecs"
@@ -1381,7 +1358,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.5",
+ "socket2",
  "system-configuration",
  "tokio",
  "tower-service",
@@ -1594,7 +1571,7 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
 name = "iptv-admin"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "axum",
  "chrono",
@@ -1625,7 +1602,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-api"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "anyhow",
  "axum",
@@ -1637,7 +1614,6 @@ dependencies = [
  "hmac",
  "image",
  "iptv-auth",
- "iptv-concurrency",
  "iptv-core",
  "iptv-dto",
  "iptv-i18n",
@@ -1664,7 +1640,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-auth"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "argon2",
  "hex",
@@ -1676,18 +1652,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "iptv-concurrency"
-version = "0.1.13"
-dependencies = [
- "anyhow",
- "redis",
- "serde",
- "tokio",
-]
-
-[[package]]
 name = "iptv-core"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1709,7 +1675,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-design"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "leptos",
  "serde",
@@ -1718,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-dto"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "chrono",
  "serde",
@@ -1729,7 +1695,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-epg"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "chrono",
  "quick-xml",
@@ -1740,7 +1706,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-gateway"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "axum",
  "dotenvy",
@@ -1752,7 +1718,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-i18n"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1766,7 +1732,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-m3u"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "iptv-dto",
  "serde",
@@ -1775,7 +1741,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-portal"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "axum",
  "chrono",
@@ -1805,7 +1771,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-store"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1822,7 +1788,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-ui"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "chrono",
  "fluent-bundle",
@@ -1839,7 +1805,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-worker"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1856,15 +1822,6 @@ dependencies = [
  "tokio-cron-scheduler",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "itertools"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
-dependencies = [
- "either",
 ]
 
 [[package]]
@@ -2054,7 +2011,7 @@ dependencies = [
  "convert_case 0.11.0",
  "convert_case_extras",
  "html-escape",
- "itertools 0.14.0",
+ "itertools",
  "leptos_hot_reload",
  "prettyplease",
  "proc-macro2",
@@ -2369,16 +2326,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "num-bigint"
-version = "0.4.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
-dependencies = [
- "num-integer",
- "num-traits",
 ]
 
 [[package]]
@@ -2763,7 +2710,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.6.5",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2801,7 +2748,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -2966,7 +2913,7 @@ checksum = "a29e469b556f25486678e9f5f65fa21a0351d98affde9a7eea9fee286bf8ebd6"
 dependencies = [
  "guardian",
  "indexmap",
- "itertools 0.14.0",
+ "itertools",
  "or_poisoned",
  "paste",
  "reactive_graph",
@@ -2985,30 +2932,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "redis"
-version = "0.27.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09d8f99a4090c89cc489a94833c901ead69bfbf3877b4867d5482e321ee875bc"
-dependencies = [
- "arc-swap",
- "async-trait",
- "bytes",
- "combine",
- "futures-util",
- "itertools 0.13.0",
- "itoa",
- "num-bigint",
- "percent-encoding",
- "pin-project-lite",
- "ryu",
- "sha1_smol",
- "socket2 0.5.10",
- "tokio",
- "tokio-util",
- "url",
 ]
 
 [[package]]
@@ -3460,12 +3383,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sha1_smol"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
-
-[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3551,16 +3468,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "socket2"
-version = "0.5.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e22376abed350d73dd1cd119b57ffccad95b4e585a7cda43e286245ce23c0678"
-dependencies = [
- "libc",
- "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3910,7 +3817,7 @@ dependencies = [
  "futures",
  "html-escape",
  "indexmap",
- "itertools 0.14.0",
+ "itertools",
  "js-sys",
  "next_tuple",
  "oco_ref",
@@ -4027,7 +3934,7 @@ dependencies = [
  "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
- "socket2 0.6.5",
+ "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
 ]

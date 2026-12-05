@@ -3,8 +3,8 @@
 #![recursion_limit = "256"]
 //! 管理后台（开发文档 §5）：Leptos SSR 应用。
 //!
-//! - 路由（§5.1）：`/admin/login`、`/admin`、`/admin/users`、`/admin/tokens`、
-//!   `/admin/channels`、`/admin/sources`、`/admin/groups`、`/admin/epg`、
+//! - 路由：`/admin/login`、`/admin`、`/admin/users`、`/admin/channels`、
+//!   `/admin/sources`、`/admin/groups`、`/admin/epg`、
 //!   `/admin/sessions`、`/admin/plans`、`/admin/admins`、`/admin/audit`、
 //!   `/admin/settings`。
 //! - 左侧深色导航栏（Sidebar，可折叠）；表格 + 搜索 + 分页；写操作调后端
@@ -21,8 +21,7 @@ use iptv_design::{
 use iptv_dto::{
     AdminRole, AdminUser, AppUser, AuditLog, Channel, ChannelEndpoint, ChannelGroup, ChannelStatus,
     EpgChannelMap, EpgProgram, EpgSource, I18nOverride, Paged, Plan, PlaybackSession,
-    PlaylistSource, SourceGroupCount, StatsOverview, SyncDiff, SyncLog, SystemSetting, TokenStatus,
-    UserStatus, UserToken,
+    PlaylistSource, SourceGroupCount, StatsOverview, SyncDiff, SyncLog, SystemSetting, UserStatus,
 };
 // 只在服务端用（admin_get 解 Envelope）。
 #[cfg(feature = "ssr")]
@@ -216,38 +215,6 @@ pub async fn admin_users(
         }
     }
     admin_get::<Paged<AppUser>>(&url)
-        .await
-        .map_err(ServerFnError::new)
-}
-
-/// v0.1.10（问题 6，细化）：Token 创建表单的用户下拉——取前 100 名用户
-///（按 id 倒序），`q` 走服务端搜索（显示名/邮箱 LIKE）；用户量大时靠
-/// 搜关键字过滤，不靠滚动找。
-#[server(prefix = "/api/a")]
-pub async fn admin_users_list(q: Option<String>) -> Result<Option<Paged<AppUser>>, ServerFnError> {
-    let mut url = "/api/v1/admin/users?page=1&page_size=100".to_string();
-    if let Some(q) = q {
-        if !q.is_empty() {
-            url.push_str(&format!("&q={}", pct_encode(&q)));
-        }
-    }
-    admin_get::<Paged<AppUser>>(&url)
-        .await
-        .map_err(ServerFnError::new)
-}
-
-#[server(prefix = "/api/a")]
-pub async fn admin_tokens(
-    page: u32,
-    q: Option<String>,
-) -> Result<Option<Paged<UserToken>>, ServerFnError> {
-    let mut url = format!("/api/v1/admin/tokens?page={page}&page_size=20");
-    if let Some(q) = q {
-        if !q.is_empty() {
-            url.push_str(&format!("&q={}", pct_encode(&q)));
-        }
-    }
-    admin_get::<Paged<UserToken>>(&url)
         .await
         .map_err(ServerFnError::new)
 }
@@ -502,7 +469,6 @@ pub fn App() -> impl IntoView {
                 <Route path=path!("/admin/login") view=LoginPage/>
                 <Route path=path!("/admin") view=DashboardPage/>
                 <Route path=path!("/admin/users") view=UsersPage/>
-                <Route path=path!("/admin/tokens") view=TokensPage/>
                 <Route path=path!("/admin/channels") view=ChannelsPage/>
                 <Route path=path!("/admin/sources") view=SourcesPage/>
                 <Route path=path!("/admin/groups") view=GroupsPage/>
@@ -537,12 +503,6 @@ fn AdminLayout(
             "/admin/users",
             "☺",
             active == "users",
-        ),
-        NavItem::new(
-            t_or("admin.tokens", "Tokens"),
-            "/admin/tokens",
-            "⚿",
-            active == "tokens",
         ),
         NavItem::new(
             t_or("admin.channels", "Channels"),
@@ -759,7 +719,7 @@ fn DashboardPage() -> impl IntoView {
                                 <div class="stat-card"><div class="stat-value">{s.online_users}</div><div class="stat-label">{t_or("admin.online-users", "online users")}</div></div>
                                 <div class="stat-card"><div class="stat-value">{s.active_sessions}</div><div class="stat-label">{t_or("admin.active-sessions", "active sessions")}</div></div>
                                 <div class="stat-card"><div class="stat-value">{format!("{}/{}", s.available_channels, s.total_channels)}</div><div class="stat-label">{t_or("admin.available-total-channels", "available / total channels")}</div></div>
-                                <div class="stat-card"><div class="stat-value">{format!("{}/{}", s.active_tokens, s.total_tokens)}</div><div class="stat-label">{t_or("admin.active-total-tokens", "active / total tokens")}</div></div>
+                                <div class="stat-card"><div class="stat-value">{format!("{}/{}", s.active_users, s.total_users)}</div><div class="stat-label">{t_or("admin.active-total-users", "active / total users")}</div></div>
                             </div>
                             <div class="card">
                                 <h3 style="margin-top:0">{t_or("admin.sync-title", "Sync")}</h3>
@@ -911,73 +871,10 @@ fn expires_submit_handler(ev: web_sys::SubmitEvent) {
                 }
             }
         }
-        form.submit();
+        let _ = form.submit();
     }
     #[cfg(feature = "ssr")]
     let _ = ev;
-}
-
-/// “允许的分组”下拉多选（问题 4，细化：下拉里勾选一个或多个分组，
-/// 而不是一排复选框占满表单）。原生 `<details>` 下拉，hydrate 前后都
-/// 能开合；里面的复选框按 `name` 多值提交，后端（main.rs）按 `Vec<String>` 收。
-/// `label` 由调用方传已翻译的文案（字面量 `t_or`，供 i18n-check 扫描）；
-/// `field_name` 缺省 `allowed_groups`（Token 表单），套餐表单传
-/// `channel_groups`。尚无分组时显示提示（去「分组」页创建或先同步订阅源）。
-/// 摘要行显示已选分组名（无选择时显示占位）；hydrate 后勾选变化会实时
-/// 更新摘要（`selected_sig`），无 hydrate 时摘要保持初值、提交仍正确。
-#[component]
-fn AllowedGroupsField(
-    groups: Vec<ChannelGroup>,
-    selected: Vec<String>,
-    #[prop(into)] label: String,
-    #[prop(default = "allowed_groups")] field_name: &'static str,
-) -> impl IntoView {
-    let selected_sig = RwSignal::new(selected.clone());
-    let on_toggle = move |ev: web_sys::Event| {
-        let name = leptos::tachys::dom::event_target_value(&ev);
-        let checked = leptos::tachys::dom::event_target_checked(&ev);
-        selected_sig.update(|sel| {
-            if checked {
-                if !sel.contains(&name) {
-                    sel.push(name);
-                }
-            } else {
-                sel.retain(|v| v != &name);
-            }
-        });
-    };
-    view! {
-        <div class="field">
-            <span>{label}</span>
-            {if groups.is_empty() {
-                view! { <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("admin.no-groups-hint", "No groups yet. Sync a subscription or create one on the Groups page first.")}</p> }.into_any()
-            } else {
-                view! {
-                    <details style="border:1px solid var(--c-separator);border-radius:8px;padding:8px 12px">
-                        <summary style="cursor:pointer;list-style:none">{move || {
-                            let sel = selected_sig.get();
-                            if sel.is_empty() {
-                                t_or("admin.select-groups", "Select groups")
-                            } else {
-                                sel.join(", ")
-                            }
-                        }}</summary>
-                        <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;max-height:240px;overflow-y:auto">
-                            {groups.into_iter().map(|g| {
-                                let checked = selected.contains(&g.name);
-                                view! {
-                                    <label style="display:flex;gap:6px;align-items:center">
-                                        <input type="checkbox" name=field_name value=g.name.clone() checked=checked on:change=on_toggle/>
-                                        {g.name}
-                                    </label>
-                                }
-                            }).collect_view()}
-                        </div>
-                    </details>
-                }.into_any()
-            }}
-        </div>
-    }
 }
 
 /// 分组下拉（问题 5）：从已建分组里选。`current` 是频道现有 group_title；
@@ -1104,32 +1001,6 @@ fn PlanSelect(
     }
 }
 
-/// 用户下拉（问题 6，细化：可搜索）：只显示用户名 `display_name`（不出现
-/// ID 数字；重名时括号里补邮箱区分），提交 `user_id`。
-/// 搜索走服务端 `q`（`GET /api/v1/admin/users?q=`，按显示名/邮箱 LIKE）：
-/// 搜索框是独立的 GET 表单（在创建表单之外，避免表单嵌套），提交后本页
-/// 按 `user_q` 重载下拉选项；不搜时显示前 100 名用户（按 id 倒序）。
-/// 占位选项 `value=""` + `required`：未选用户时浏览器拦截提交。
-#[component]
-fn UserSelect(users: Vec<AppUser>, #[prop(optional)] current: Option<i64>) -> impl IntoView {
-    view! {
-        <div class="field">
-            <label for="user-select">{t_or("common.user", "User")}</label>
-            <select id="user-select" name="user_id" class="textfield" required=true>
-                <option value="" disabled selected=current.is_none()>{t_or("admin.select-user", "Select user")}</option>
-                {users.into_iter().map(|u| {
-                    let selected = Some(u.id) == current;
-                    let label = match &u.email {
-                        Some(e) if !e.trim().is_empty() => format!("{} ({})", u.display_name, e),
-                        _ => u.display_name.clone(),
-                    };
-                    view! { <option value=u.id.to_string() selected=selected>{label}</option> }
-                }).collect_view()}
-            </select>
-        </div>
-    }
-}
-
 /// `/admin/users` 用户列表与详情、启停、套餐调整、语言（§5.1）。
 #[component]
 fn UsersPage() -> impl IntoView {
@@ -1155,7 +1026,9 @@ fn UsersPage() -> impl IntoView {
                     <h3 style="margin-top:0">{t_or("admin.create-user", "Create user")}</h3>
                     <form method="post" action="/admin/users">
                         <div class="form-grid">
-                            <TextField label=t_or("portal.display-name", "Display name") name="display_name" required=true/>
+                            <TextField label=t_or("portal.username-label", "Username") name="username" autocomplete="username"/>
+                            <TextField label=t_or("portal.password-label", "Password") name="password" input_type="password" autocomplete="new-password"/>
+                            <TextField label=t_or("portal.display-name", "Display name") name="display_name"/>
                             <TextField label=t_or("common.email", "Email") name="email" input_type="email"/>
                             <TextField label=t_or("common.phone", "Phone") name="phone"/>
                             <Suspense fallback=LoadingSkeleton>
@@ -1204,10 +1077,21 @@ fn UsersPage() -> impl IntoView {
                             view! {
                                 <div class="table-wrap">
                                     <table class="admin-table">
-                                        <thead><tr><th>{t_or("common.id", "ID")}</th><th>{t_or("common.name", "Name")}</th><th>{t_or("common.email", "Email")}</th><th>{t_or("admin.points-balance", "Points balance")}</th><th>{t_or("common.status", "Status")}</th><th>{t_or("common.locale", "Locale")}</th><th>{t_or("common.expires", "Expires")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
+                                        <thead><tr><th>{t_or("common.id", "ID")}</th><th>{t_or("portal.username-label", "Username")}</th><th>{t_or("common.name", "Name")}</th><th>{t_or("common.email", "Email")}</th><th>{t_or("admin.account-status", "Account")}</th><th>{t_or("portal.subscription-token-label", "Subscription token")}</th><th>{t_or("admin.points-balance", "Points balance")}</th><th>{t_or("common.status", "Status")}</th><th>{t_or("common.locale", "Locale")}</th><th>{t_or("common.expires", "Expires")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
                                         <tbody>
                                             {paged.items.into_iter().map(|u| {
                                                 let uid = u.id;
+                                                let username = u.username.clone().unwrap_or_default();
+                                                let email = u.email.clone().unwrap_or_default();
+                                                let phone = u.phone.clone().unwrap_or_default();
+                                                let account_status = if u.account_setup_required {
+                                                    t_or("admin.account-setup-required", "Setup required")
+                                                } else if u.has_password {
+                                                    t_or("admin.password-set", "Password set")
+                                                } else {
+                                                    t_or("admin.password-not-set", "No password")
+                                                };
+                                                let subscription_token_masked = u.subscription_token_masked.clone();
                                                 let display_name = u.display_name.clone();
                                                 let remark = u.remark.clone().unwrap_or_default();
                                                 let plan_id = u.plan_id;
@@ -1219,8 +1103,11 @@ fn UsersPage() -> impl IntoView {
                                                 view! {
                                                     <tr>
                                                         <td>{u.id}</td>
+                                                        <td>{username.clone()}</td>
                                                         <td>{u.display_name}</td>
-                                                        <td>{u.email.unwrap_or_default()}</td>
+                                                        <td>{email.clone()}</td>
+                                                        <td>{account_status}</td>
+                                                        <td class="mono">{subscription_token_masked}</td>
                                                         <td>{points_balance}</td>
                                                         <td>{status_label(&format!("{:?}", u.status))}</td>
                                                         <td>{iptv_i18n::locale_display_name(&u.locale)}</td>
@@ -1232,7 +1119,10 @@ fn UsersPage() -> impl IntoView {
                                                                         <summary>{t_or("admin.edit-user", "Edit user")}</summary>
                                                                         <form method="post" action=format!("/admin/users/{uid}/update") on:submit=expires_submit_handler>
                                                                             <div class="form-grid">
+                                                                                <div class="field"><label>{t_or("portal.username-label", "Username")}</label><input class="textfield" name="username" value=username/></div>
                                                                                 <div class="field"><label>{t_or("portal.display-name", "Display name")}</label><input class="textfield" name="display_name" value=display_name/></div>
+                                                                                <div class="field"><label>{t_or("common.email", "Email")}</label><input class="textfield" type="email" name="email" value=email/></div>
+                                                                                <div class="field"><label>{t_or("common.phone", "Phone")}</label><input class="textfield" name="phone" value=phone/></div>
                                                                                 <div class="field"><label>{t_or("common.remark", "Remark")}</label><input class="textfield" name="remark" value=remark/></div>
                                                                                 <div class="field"><label>{t_or("admin.points-balance", "Points balance")}</label><input class="textfield" type="number" name="points_balance" value=points_balance.to_string()/></div>
                                                                                 <PlanSelect plans=plans_list current=plan_id id=format!("plan-select-{uid}")/>
@@ -1242,6 +1132,19 @@ fn UsersPage() -> impl IntoView {
                                                                             <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
                                                                         </form>
                                                                     </details>
+                                                                    <details>
+                                                                        <summary>{t_or("admin.reset-user-password", "Reset password")}</summary>
+                                                                        <form method="post" action=format!("/admin/users/{uid}/password/reset")>
+                                                                            <div class="field"><label>{t_or("portal.new-password", "New password")}</label><input class="textfield" type="password" name="password" required=true autocomplete="new-password"/></div>
+                                                                            <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
+                                                                        </form>
+                                                                    </details>
+                                                                    <form method="post" action=format!("/admin/users/{uid}/subscription-token/view") style="display:inline">
+                                                                        <button class="btn btn-tinted" type="submit">{t_or("admin.view-subscription-token", "View subscription token")}</button>
+                                                                    </form>
+                                                                    <form method="post" action=format!("/admin/users/{uid}/subscription-token/reset") style="display:inline">
+                                                                        <button class="btn btn-destructive" type="submit">{t_or("portal.subscription-token-reset", "Reset subscription token randomly")}</button>
+                                                                    </form>
                                                                     <form method="post" action=format!("/admin/users/{uid}/delete") style="display:inline">
                                                                         <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                     </form>
@@ -1255,165 +1158,6 @@ fn UsersPage() -> impl IntoView {
                                     </table>
                                 </div>
                                 <Pager page=page total=total page_size=20 base="/admin/users".to_string()/>
-                            }.into_any()
-                        }
-                    }
-                    Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
-                })}
-            </Suspense>
-        </AdminLayout>
-    }
-}
-
-/// `/admin/tokens` Token 管理（§5.1/§5.2：创建、禁用、并发数、有效期、
-/// 频道授权、生成登录链接/二维码）。
-#[component]
-fn TokensPage() -> impl IntoView {
-    let page = page_of();
-    let q = q_of();
-    let q_res = q.clone();
-    let tokens = Resource::new_blocking(
-        move || (page, q_res.clone()),
-        |(p, q)| async move { admin_tokens(p, q).await },
-    );
-    // 问题 6（细化）：Token 创建表单的用户下拉可搜索——`user_q` 走服务端
-    // 搜索（显示名/邮箱 LIKE），下拉只显示用户名（不出现 ID 数字）。
-    let user_q = use_query_map().get().get("user_q");
-    let user_q_res = user_q.clone();
-    let users_list = Resource::new_blocking(
-        move || user_q_res.clone(),
-        |q| async move { admin_users_list(q).await },
-    );
-    // 问题 4：创建/编辑表单的分组复选框共用同一分组列表。
-    let groups = Resource::new_blocking(|| (), |_| async move { admin_groups().await });
-    let can_write = admin_role().map(|r| r.can_write_tokens()).unwrap_or(false);
-    view! {
-        <AdminLayout title=t_or("admin.tokens", "Tokens") active="tokens">
-            <OpNotice/>
-            <form method="get" action="/admin/tokens" style="display:flex;gap:8px;margin-bottom:12px">
-                <SearchField value=q.clone().unwrap_or_default() placeholder=t_or("common.search", "Search")/>
-                <button class="btn btn-tinted" type="submit">{t_or("common.search", "Search")}</button>
-            </form>
-            {can_write.then(|| view! {
-                <div class="card">
-                    <h3 style="margin-top:0">{t_or("admin.create-token", "Create Token")}</h3>
-                    <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("admin.plaintext-token-once", "The plaintext Token is shown only once after creation.")}</p>
-                    <form method="get" action="/admin/tokens" style="display:flex;gap:8px;margin-bottom:12px">
-                        <SearchField value=user_q.clone().unwrap_or_default() name="user_q" placeholder=t_or("admin.search-user", "Search user by name or email")/>
-                        <input type="hidden" name="page" value=page.to_string()/>
-                        <input type="hidden" name="q" value=q.clone().unwrap_or_default()/>
-                        <button class="btn btn-tinted" type="submit">{t_or("common.search", "Search")}</button>
-                    </form>
-                    <form method="post" action="/admin/tokens" on:submit=expires_submit_handler>
-                        <div class="form-grid">
-                            <Suspense fallback=LoadingSkeleton>
-                                {move || users_list.get().map(|res| match res {
-                                    Ok(Some(paged)) => view! { <UserSelect users=paged.items/> }.into_any(),
-                                    Ok(None) => view! { "" }.into_any(),
-                                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
-                                })}
-                            </Suspense>
-                            <TextField label=t_or("common.name", "Name") name="name" required=true/>
-                            <TextField label=t_or("common.device-type", "Device type") name="device_type" value="android_tv"/>
-                            <TextField label=t_or("common.max-concurrent-sessions", "Max concurrent sessions") name="max_concurrent_sessions" input_type="number" value="2"/>
-                            <TextField label=t_or("common.max-bound-devices", "Max bound devices") name="max_bound_devices" input_type="number" value="3"/>
-                            <ExpiresAtField/>
-                            <div class="field">
-                                <label for="locale-select">{t_or("common.language", "Language")}</label>
-                                <select id="locale-select" name="locale" class="textfield">
-                                    {iptv_i18n::I18n::supported_locales().into_iter().map(|l| {
-                                        let sel = l == iptv_i18n::DEFAULT_LOCALE;
-                                        view! { <option value=l selected=sel>{iptv_i18n::locale_display_name(l)}</option> }
-                                    }).collect_view()}
-                                </select>
-                            </div>
-                            <Suspense fallback=LoadingSkeleton>
-                                {move || groups.get().map(|res| match res {
-                                    Ok(Some(list)) => view! { <AllowedGroupsField groups=list selected=vec![] label=t_or("common.allowed-groups", "Allowed groups")/> }.into_any(),
-                                    Ok(None) => view! { "" }.into_any(),
-                                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
-                                })}
-                            </Suspense>
-                            <TextField label=t_or("common.max-quality", "Max quality") name="max_quality" value="1080p"/>
-                        </div>
-                        <div style="margin-bottom:12px">
-                            <Toggle label=t_or("common.catchup", "Catchup") name="catchup" checked=true/>
-                            <Toggle label=t_or("common.recording", "Recording") name="recording"/>
-                        </div>
-                        <button class="btn btn-filled" type="submit">{t_or("common.save", "Save")}</button>
-                    </form>
-                </div>
-            })}
-            <Suspense fallback=LoadingSkeleton>
-                {move || tokens.get().map(|res| match res {
-                    Ok(Some(paged)) => {
-                        let total = paged.total;
-                        // 问题 4：编辑表单的分组复选框用同一列表；未就绪时先按空列表
-                        // 渲染（Suspense 会等两份资源就绪后重渲染，见 TokensPage 注释）。
-                        let groups_list = groups.get().and_then(|r| r.ok()).flatten().unwrap_or_default();
-                        if paged.items.is_empty() {
-                            view! { <EmptyState title=t_or("admin.no-tokens", "No tokens") icon="⚿">{view! { <></> }}</EmptyState> }.into_any()
-                        } else {
-                            view! {
-                                <div class="table-wrap">
-                                    <table class="admin-table">
-                                        <thead><tr><th>{t_or("common.id", "ID")}</th><th>{t_or("common.prefix", "Prefix")}</th><th>{t_or("common.name", "Name")}</th><th>{t_or("common.device", "Device")}</th><th>{t_or("common.concurrent", "Concurrent")}</th><th>{t_or("common.devices", "Devices")}</th><th>{t_or("common.status", "Status")}</th><th>{t_or("common.expires", "Expires")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
-                                        <tbody>
-                                            {paged.items.into_iter().map(|t| {
-                                                let tid = t.id;
-                                                let tok_name = t.name.clone();
-                                                let tok_groups = t.allowed_groups.clone();
-                                                let tok_expires = t.expires_at.map(|d| d.to_rfc3339());
-                                                let tok_status = t.status.clone();
-                                                let groups_list = groups_list.clone();
-                                                view! {
-                                                    <tr>
-                                                        <td>{t.id}</td>
-                                                        <td class="mono">{t.token_prefix}</td>
-                                                        <td>{t.name}</td>
-                                                        <td>{t.device_type.unwrap_or_default()}</td>
-                                                        <td>{t.max_concurrent_sessions}</td>
-                                                        <td>{t.max_bound_devices}</td>
-                                                        <td>{status_label(&format!("{:?}", t.status))}</td>
-                                                        <td>{t.expires_at.map(fmt_dt).unwrap_or_default()}</td>
-                                                        <td>
-                                                            <form method="post" action=format!("/admin/tokens/{tid}/ticket") style="display:inline">
-                                                                <button class="btn btn-tinted" type="submit">{t_or("admin.login-link", "login link")}</button>
-                                                            </form>
-                                                            " "
-                                                            <form method="post" action=format!("/admin/tokens/{tid}/revoke") style="display:inline">
-                                                                <button class="btn btn-destructive" type="submit">{t_or("admin.revoke-sessions", "revoke sessions")}</button>
-                                                            </form>
-                                                            {can_write.then(|| view! {
-                                                                <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
-                                                                    <details>
-                                                                        <summary>{t_or("admin.edit-token", "Edit Token")}</summary>
-                                                                        <form method="post" action=format!("/admin/tokens/{tid}/update") on:submit=expires_submit_handler>
-                                                                            <div class="form-grid">
-                                                                                <div class="field"><label>{t_or("common.name", "Name")}</label><input class="textfield" name="name" value=tok_name/></div>
-                                                                                <div class="field"><label>{t_or("common.max-concurrent-sessions", "Max concurrent sessions")}</label><input class="textfield" name="max_concurrent_sessions" type="number" value=t.max_concurrent_sessions.to_string()/></div>
-                                                                                <div class="field"><label>{t_or("common.max-bound-devices", "Max bound devices")}</label><input class="textfield" name="max_bound_devices" type="number" value=t.max_bound_devices.to_string()/></div>
-                                                                                <div class="field"><label>{t_or("common.status", "Status")}</label><select name="status" class="textfield"><option value="active" selected=tok_status == TokenStatus::Active>{status_label("Active")}</option><option value="disabled" selected=tok_status == TokenStatus::Disabled>{status_label("Disabled")}</option><option value="expired" selected=tok_status == TokenStatus::Expired>{status_label("Expired")}</option></select></div>
-                                                                                <ExpiresAtField initial_rfc3339=tok_expires.clone().unwrap_or_default()/>
-                                                                                <AllowedGroupsField groups=groups_list selected=tok_groups label=t_or("common.allowed-groups", "Allowed groups")/>
-                                                                            </div>
-                                                                            <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
-                                                                        </form>
-                                                                    </details>
-                                                                    <form method="post" action=format!("/admin/tokens/{tid}/delete") style="display:inline">
-                                                                        <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
-                                                                    </form>
-                                                                </div>
-                                                            })}
-                                                        </td>
-                                                    </tr>
-                                                }
-                                            }).collect_view()}
-                                        </tbody>
-                                    </table>
-                                </div>
-                                <Pager page=page total=total page_size=20 base="/admin/tokens".to_string()/>
                             }.into_any()
                         }
                     }
@@ -2175,7 +1919,7 @@ fn EpgPage() -> impl IntoView {
     }
 }
 
-/// `/admin/sessions` 实时会话看板、强制下线、按 Token/IP 排查（§5.1）。
+/// `/admin/sessions` 实时播放实例、强制结束、按用户排查。
 #[component]
 fn SessionsPage() -> impl IntoView {
     let page = page_of();
@@ -2194,7 +1938,7 @@ fn SessionsPage() -> impl IntoView {
                             view! {
                                 <div class="table-wrap">
                                     <table class="admin-table">
-                                        <thead><tr><th>{t_or("common.id", "ID")}</th><th>{t_or("common.session", "Session")}</th><th>{t_or("common.token", "Token")}</th><th>{t_or("common.channel", "Channel")}</th><th>{t_or("common.device", "Device")}</th><th>{t_or("common.started", "Started")}</th><th>{t_or("common.last-heartbeat", "Last heartbeat")}</th><th>{t_or("common.status", "Status")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
+                                        <thead><tr><th>{t_or("common.id", "ID")}</th><th>{t_or("common.session", "Session")}</th><th>{t_or("common.user", "User")}</th><th>{t_or("common.channel", "Channel")}</th><th>{t_or("common.device", "Device")}</th><th>{t_or("common.started", "Started")}</th><th>{t_or("common.last-heartbeat", "Last heartbeat")}</th><th>{t_or("common.status", "Status")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
                                         <tbody>
                                             {paged.items.into_iter().map(|s| {
                                                 let sid = s.id;
@@ -2202,7 +1946,7 @@ fn SessionsPage() -> impl IntoView {
                                                     <tr>
                                                         <td>{s.id}</td>
                                                         <td class="mono">{s.session_uid}</td>
-                                                        <td>{s.token_id}</td>
+                                                        <td>{s.user_id}</td>
                                                         <td>{s.channel_id}</td>
                                                         <td>{s.device_id}</td>
                                                         <td>{fmt_dt(s.started_at)}</td>
@@ -2237,8 +1981,6 @@ fn SessionsPage() -> impl IntoView {
 #[component]
 fn PlansPage() -> impl IntoView {
     let plans = Resource::new_blocking(|| (), |_| async move { admin_plans().await });
-    // 问题 6：新建/编辑表单的分组多选共用同一分组列表（复用问题 4 的下拉多选）。
-    let groups = Resource::new_blocking(|| (), |_| async move { admin_groups().await });
     let can_write = admin_role()
         .map(|r| r.can_write_settings())
         .unwrap_or(false);
@@ -2251,15 +1993,6 @@ fn PlansPage() -> impl IntoView {
                     <form method="post" action="/admin/plans">
                         <div class="form-grid">
                             <TextField label=t_or("common.name", "Name") name="name" required=true/>
-                            <TextField label=t_or("common.max-concurrent-sessions", "Max concurrent sessions") name="max_concurrent_sessions" input_type="number" value="2"/>
-                            <TextField label=t_or("common.max-bound-devices", "Max bound devices") name="max_bound_devices" input_type="number" value="3"/>
-                            <Suspense fallback=LoadingSkeleton>
-                                {move || groups.get().map(|res| match res {
-                                    Ok(Some(list)) => view! { <AllowedGroupsField groups=list selected=vec![] label=t_or("common.channel-groups", "Channel groups") field_name="channel_groups"/> }.into_any(),
-                                    Ok(None) => view! { "" }.into_any(),
-                                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
-                                })}
-                            </Suspense>
                             <TextField label=t_or("common.duration-days", "Duration (days)") name="duration_days" input_type="number" value="365"/>
                             <TextField label=t_or("common.price-cents", "Price (cents)") name="price_cents" input_type="number" value="0"/>
                             <TextField label=t_or("common.currency", "Currency") name="currency" value="USD"/>
@@ -2277,21 +2010,16 @@ fn PlansPage() -> impl IntoView {
                             view! {
                                 <div class="table-wrap">
                                     <table class="admin-table">
-                                        <thead><tr><th>{t_or("common.id", "ID")}</th><th>{t_or("common.name", "Name")}</th><th>{t_or("common.concurrent", "Concurrent")}</th><th>{t_or("common.devices", "Devices")}</th><th>{t_or("common.groups", "Groups")}</th><th>{t_or("common.duration", "Duration")}</th><th>{t_or("common.price", "Price")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
+                                        <thead><tr><th>{t_or("common.id", "ID")}</th><th>{t_or("common.name", "Name")}</th><th>{t_or("common.duration", "Duration")}</th><th>{t_or("common.price", "Price")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
                                         <tbody>
                                             {list.into_iter().map(|p| {
                                                 let pid = p.id;
                                                 let plan_name = p.name.clone();
-                                                let plan_groups = p.channel_groups.clone();
                                                 let plan_currency = p.currency.clone();
-                                                let groups_list = groups.get().and_then(|r| r.ok()).flatten().unwrap_or_default();
                                                 view! {
                                                     <tr>
                                                         <td>{p.id}</td>
                                                         <td>{p.name}</td>
-                                                        <td>{p.max_concurrent_sessions}</td>
-                                                        <td>{p.max_bound_devices}</td>
-                                                        <td>{p.channel_groups.join(", ")}</td>
                                                         <td>{p.duration_days}</td>
                                                         <td>{format!("{} {}", p.price_cents, p.currency)}</td>
                                                         <td>
@@ -2302,9 +2030,6 @@ fn PlansPage() -> impl IntoView {
                                                                         <form method="post" action=format!("/admin/plans/{pid}/update")>
                                                                             <div class="form-grid">
                                                                                 <div class="field"><label>{t_or("common.name", "Name")}</label><input class="textfield" name="name" value=plan_name/></div>
-                                                                                <div class="field"><label>{t_or("common.max-concurrent-sessions", "Max concurrent sessions")}</label><input class="textfield" name="max_concurrent_sessions" type="number" value=p.max_concurrent_sessions.to_string()/></div>
-                                                                                <div class="field"><label>{t_or("common.max-bound-devices", "Max bound devices")}</label><input class="textfield" name="max_bound_devices" type="number" value=p.max_bound_devices.to_string()/></div>
-                                                                                <AllowedGroupsField groups=groups_list selected=plan_groups label=t_or("common.channel-groups", "Channel groups") field_name="channel_groups"/>
                                                                                 <div class="field"><label>{t_or("common.duration-days", "Duration (days)")}</label><input class="textfield" name="duration_days" type="number" value=p.duration_days.to_string()/></div>
                                                                                 <div class="field"><label>{t_or("common.price-cents", "Price (cents)")}</label><input class="textfield" name="price_cents" type="number" value=p.price_cents.to_string()/></div>
                                                                                 <div class="field"><label>{t_or("common.currency", "Currency")}</label><input class="textfield" name="currency" value=plan_currency/></div>
@@ -2347,12 +2072,12 @@ fn AdminsPage() -> impl IntoView {
                 <h3 style="margin-top:0">{t_or("admin.permission-matrix", "Permission matrix (§5.3)")}</h3>
                 <div class="table-wrap">
                     <table class="admin-table">
-                        <thead><tr><th>{t_or("common.role", "Role")}</th><th>{t_or("admin.users", "Users")}</th><th>{t_or("admin.tokens", "Tokens")}</th><th>{t_or("admin.channels", "Channels")}</th><th>{t_or("admin.sources", "Sources")}</th><th>{t_or("admin.settings", "Settings")}</th><th>{t_or("admin.audit", "Audit")}</th></tr></thead>
+                        <thead><tr><th>{t_or("common.role", "Role")}</th><th>{t_or("admin.users", "Users")}</th><th>{t_or("admin.channels", "Channels")}</th><th>{t_or("admin.sources", "Sources")}</th><th>{t_or("admin.settings", "Settings")}</th><th>{t_or("admin.audit", "Audit")}</th></tr></thead>
                         <tbody>
-                            <tr><td>{t_or("common.role-super-admin", "Super admin")}</td><td>RW</td><td>RW</td><td>RW</td><td>RW</td><td>RW</td><td>R</td></tr>
-                            <tr><td>{t_or("common.role-operator", "Operator")}</td><td>RW</td><td>RW</td><td>RW</td><td>R</td><td>{"—"}</td><td>{"—"}</td></tr>
-                            <tr><td>{t_or("common.role-support", "Support")}</td><td>R</td><td>R + kick</td><td>R</td><td>{"—"}</td><td>{"—"}</td><td>{"—"}</td></tr>
-                            <tr><td>{t_or("common.role-readonly", "Readonly")}</td><td>R</td><td>R (masked)</td><td>R</td><td>R</td><td>{"—"}</td><td>{"—"}</td></tr>
+                            <tr><td>{t_or("common.role-super-admin", "Super admin")}</td><td>RW</td><td>RW</td><td>RW</td><td>RW</td><td>R</td></tr>
+                            <tr><td>{t_or("common.role-operator", "Operator")}</td><td>RW</td><td>RW</td><td>R</td><td>{"—"}</td><td>{"—"}</td></tr>
+                            <tr><td>{t_or("common.role-support", "Support")}</td><td>R</td><td>R</td><td>{"—"}</td><td>{"—"}</td><td>{"—"}</td></tr>
+                            <tr><td>{t_or("common.role-readonly", "Readonly")}</td><td>R</td><td>R</td><td>R</td><td>{"—"}</td><td>{"—"}</td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -2513,19 +2238,11 @@ fn AuditPage() -> impl IntoView {
     }
 }
 
-/// `/admin/settings` 系统参数、默认语言、可用语言（§5.1/§3.2）。
-/// M1：四个键暂无消费点，标记“预留”而非假装已接入——
-/// `default_max_concurrent_sessions` / `default_max_bound_devices`（套餐与
-/// Token 创建都强制显式填值，无默认值 fallback 的调用点）、
-/// `single_ip_token_limit`（文档未定义它限制哪个操作）、`cdn_domain`
-/// （播放地址是带签名的相对路径，文档未定义 CDN 域名如何拼）。
-/// A1：状态列走 FTL（`admin.setting-status-*`），不再写死中文。
+/// `/admin/settings` 系统参数、默认语言、可用语言。
+/// `cdn_domain` 暂无消费点，标记“预留”而非假装已接入。
 fn setting_status(key: &str) -> String {
     match key {
-        "default_max_concurrent_sessions"
-        | "default_max_bound_devices"
-        | "single_ip_token_limit"
-        | "cdn_domain" => t_or("admin.setting-status-reserved", "Reserved (not connected)"),
+        "cdn_domain" => t_or("admin.setting-status-reserved", "Reserved (not connected)"),
         _ => t_or("admin.setting-status-connected", "Connected"),
     }
 }
@@ -2552,7 +2269,7 @@ fn SettingsPage() -> impl IntoView {
                         <button class="btn btn-filled" type="submit">{t_or("common.save", "Save")}</button>
                     </form>
                     <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">
-                        {t_or("admin.settings-keys-hint", "Keys (§3.2): default_max_concurrent_sessions, default_max_bound_devices, heartbeat_interval_sec, session_timeout_sec, single_ip_token_limit, play_url_ttl_sec, cdn_domain, alert_threshold_failed_syncs, default_locale, available_locales, portal_session_ttl_days, remember_device_ttl_days, ticket_ttl_sec, audit_retention_days.")}
+                        {t_or("admin.settings-keys-hint", "Keys: heartbeat_interval_sec, session_timeout_sec, play_url_ttl_sec, cdn_domain, alert_threshold_failed_syncs, default_locale, available_locales, portal_session_ttl_days, remember_device_ttl_days, audit_retention_days, allow_public_registration, default_registration_points, points_cost_per_playback.")}
                     </p>
                 </div>
             })}

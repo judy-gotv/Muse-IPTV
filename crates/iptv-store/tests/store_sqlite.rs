@@ -1,5 +1,5 @@
-//! iptv-store SQLite 集成测试：建表、用户/Token、upsert 三态、播放会话过期、
-//! 审计/设置、门户会话/设备、统计/EPG/地址、Token 频道授权。
+//! iptv-store SQLite 集成测试：建表、账号/订阅 Token、upsert 三态、
+//! 用户绑定播放租约、审计/设置、门户会话、统计/EPG/地址、公开频道。
 //! 用临时文件库（`sqlite::memory:` 在连接池下每个连接是独立的库，不可用）。
 // 作者: Passwd Word
 
@@ -36,33 +36,16 @@ async fn setup() -> Fixture {
 
 fn user_req(name: &str) -> CreateUserRequest {
     CreateUserRequest {
+        username: Some(name.to_string()),
+        password: None,
         display_name: name.to_string(),
         email: Some(format!("{name}@example.com")),
         phone: None,
         plan_id: None,
-        locale: Some("zh-Hant-TW".to_string()),
+        locale: Some("zh-Hans-CN".to_string()),
         remark: None,
         expires_at: None,
         points_balance: None,
-    }
-}
-
-fn token_req(user_id: i64, groups: &[&str]) -> CreateTokenRequest {
-    CreateTokenRequest {
-        user_id,
-        name: "客厅电视".to_string(),
-        device_type: Some("android_tv".to_string()),
-        max_concurrent_sessions: 2,
-        max_bound_devices: 3,
-        expires_at: Some(Utc::now() + Duration::days(365)),
-        locale: Some("zh-Hant-TW".to_string()),
-        allowed_groups: groups.iter().map(|s| s.to_string()).collect(),
-        denied_channels: vec![],
-        features: TokenFeatures {
-            catchup: true,
-            recording: false,
-            max_quality: "1080p".to_string(),
-        },
     }
 }
 
@@ -92,57 +75,79 @@ async fn migrate_is_idempotent() {
 }
 
 #[tokio::test]
-async fn user_and_token_roundtrip() {
+async fn user_account_and_subscription_token_roundtrip() {
     let fx = setup().await;
     let s = &fx.store;
-    let user = s.create_user(&user_req("alice")).await.unwrap();
+    let user = s
+        .create_user(&user_req("alice"), Some("argon2id-alice-hash"))
+        .await
+        .unwrap();
     assert_eq!(user.display_name, "alice");
+    assert_eq!(user.username.as_deref(), Some("alice"));
     assert_eq!(user.status, UserStatus::Active);
+    assert!(user.has_password);
+    assert!(!user.account_setup_required);
     assert_eq!(s.get_user(user.id).await.unwrap().unwrap().id, user.id);
 
-    let hash = [7u8; 32];
-    let token = s
-        .create_token(user.id, "tk_live_", &hash, &token_req(user.id, &["央视"]))
-        .await
-        .unwrap();
-    assert_eq!(token.token_prefix, "tk_live_");
-    assert_eq!(token.max_concurrent_sessions, 2);
-    assert!(token.is_usable(Utc::now()));
-    assert_eq!(token.days_remaining(Utc::now()), 364);
+    let account = s.get_user_account(user.id).await.unwrap().unwrap();
+    assert_eq!(
+        account.password_hash.as_deref(),
+        Some("argon2id-alice-hash")
+    );
+    assert_eq!(account.subscription_token.len(), 32);
+    assert_ne!(user.subscription_token_masked, account.subscription_token);
+    assert_eq!(
+        s.find_user_by_username("ALICE")
+            .await
+            .unwrap()
+            .unwrap()
+            .user
+            .id,
+        user.id
+    );
+    assert_eq!(
+        s.find_user_account_by_email("Alice@EXAMPLE.com")
+            .await
+            .unwrap()
+            .unwrap()
+            .user
+            .id,
+        user.id
+    );
+    assert_eq!(
+        s.find_user_by_subscription_token(&account.subscription_token)
+            .await
+            .unwrap()
+            .unwrap()
+            .user
+            .id,
+        user.id
+    );
 
-    let found = s.find_token_by_hash(&hash).await.unwrap().unwrap();
-    assert_eq!(found.id, token.id);
-    assert!(s.find_token_by_hash(&[8u8; 32]).await.unwrap().is_none());
-
-    let page = s
-        .list_tokens(
-            Some(user.id),
-            Some(TokenStatus::Active),
-            &PageQuery::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(page.total, 1);
-    let updated = s
-        .update_token(
-            token.id,
-            &UpdateTokenRequest {
-                name: None,
-                device_type: None,
-                max_concurrent_sessions: Some(3),
-                max_bound_devices: None,
-                status: None,
-                expires_at: None,
-                locale: None,
-                allowed_groups: None,
-                denied_channels: None,
-                features: None,
-            },
-        )
+    // 自定义订阅 Token：版本递增，旧值立即查不到。
+    let custom = s
+        .set_subscription_token(user.id, "alice-custom-token")
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(updated.max_concurrent_sessions, 3);
+    assert_eq!(custom.subscription_token, "alice-custom-token");
+    assert_eq!(
+        custom.user.subscription_token_version,
+        account.user.subscription_token_version + 1
+    );
+    assert!(s
+        .find_user_by_subscription_token(&account.subscription_token)
+        .await
+        .unwrap()
+        .is_none());
+
+    // 随机重置同样递增版本并生成新值。
+    let reset = s.reset_subscription_token(user.id).await.unwrap().unwrap();
+    assert_ne!(reset.subscription_token, "alice-custom-token");
+    assert_eq!(
+        reset.user.subscription_token_version,
+        custom.user.subscription_token_version + 1
+    );
 
     let users = s
         .list_users(&PageQuery::default(), Some(UserStatus::Active))
@@ -153,6 +158,7 @@ async fn user_and_token_roundtrip() {
         .update_user(
             user.id,
             &UpdateUserRequest {
+                username: None,
                 display_name: Some("alice2".to_string()),
                 email: None,
                 phone: None,
@@ -427,19 +433,11 @@ async fn upsert_logo_only_change_updates_logo_url() {
 }
 
 #[tokio::test]
-async fn playback_session_lifecycle_and_expiry() {
+async fn playback_lease_lifecycle_and_expiry() {
     let fx = setup().await;
     let s = &fx.store;
-    let user = s.create_user(&user_req("bob")).await.unwrap();
-    let token = s
-        .create_token(
-            user.id,
-            "tk_live_",
-            &[1u8; 32],
-            &token_req(user.id, &["体育"]),
-        )
-        .await
-        .unwrap();
+    let user = s.create_user(&user_req("bob"), None).await.unwrap();
+    let account = s.get_user_account(user.id).await.unwrap().unwrap();
     let ch = s
         .create_channel(&channel_req(
             "CCTV-5",
@@ -449,28 +447,49 @@ async fn playback_session_lifecycle_and_expiry() {
         .await
         .unwrap();
 
-    let ps = s
-        .create_playback_session(
-            token.id,
+    let lease = s
+        .acquire_playback_lease(
+            user.id,
             ch.id,
-            "dev-1",
-            "sess-uid-1",
+            "fingerprint-1",
+            account.user.subscription_token_version,
             Some("1080p"),
+            "dev-1",
             Some("192.168.1.2"),
+            Some("Player/1.0"),
+            Utc::now(),
         )
         .await
         .unwrap();
-    assert_eq!(ps.status, "active");
-    assert!(s.heartbeat_session("sess-uid-1", Utc::now()).await.unwrap());
-    assert!(s
-        .get_playback_session("sess-uid-1")
+    assert!(lease.created);
+    assert_eq!(lease.status, "active");
+    // 同 user/channel/指纹在 120 秒内续接同一实例。
+    let resumed = s
+        .acquire_playback_lease(
+            user.id,
+            ch.id,
+            "fingerprint-1",
+            account.user.subscription_token_version,
+            Some("1080p"),
+            "dev-1",
+            Some("192.168.1.2"),
+            Some("Player/1.0"),
+            Utc::now(),
+        )
         .await
-        .unwrap()
-        .is_some());
-    assert_eq!(
-        s.active_sessions_for_token(token.id).await.unwrap().len(),
-        1
-    );
+        .unwrap();
+    assert!(!resumed.created);
+    assert_eq!(resumed.instance_uid, lease.instance_uid);
+    // heartbeat 按 user 校验：别人不能续活。
+    assert!(!s
+        .heartbeat_session(user.id + 999, &lease.instance_uid, Utc::now())
+        .await
+        .unwrap());
+    assert!(s
+        .heartbeat_session(user.id, &lease.instance_uid, Utc::now())
+        .await
+        .unwrap());
+    assert_eq!(s.active_sessions_for_user(user.id).await.unwrap().len(), 1);
     assert_eq!(
         s.list_active_playback_sessions(&PageQuery::default())
             .await
@@ -480,8 +499,8 @@ async fn playback_session_lifecycle_and_expiry() {
     );
 
     s.record_event(&NewPlaybackEvent {
-        session_uid: "sess-uid-1".to_string(),
-        token_id: token.id,
+        session_uid: lease.instance_uid.clone(),
+        user_id: user.id,
         channel_id: ch.id,
         event_type: "start".to_string(),
         detail: serde_json::json!({"quality": "1080p"}),
@@ -489,21 +508,21 @@ async fn playback_session_lifecycle_and_expiry() {
     .await
     .unwrap();
     assert_eq!(
-        s.playback_history(token.id, &PageQuery::default())
+        s.playback_history(user.id, &PageQuery::default())
             .await
             .unwrap()
             .total,
         1
     );
 
-    // 90s 未心跳即过期（§6.3）：cutoff 在未来，心跳时间在 cutoff 之前。
+    // cutoff 在未来时，旧活动实例过期且不能被 heartbeat 复活。
     let expired = s
         .expire_stale_sessions(Utc::now() + Duration::seconds(3600))
         .await
         .unwrap();
     assert_eq!(expired, 1);
     assert_eq!(
-        s.get_playback_session("sess-uid-1")
+        s.get_playback_session(&lease.instance_uid)
             .await
             .unwrap()
             .unwrap()
@@ -517,17 +536,48 @@ async fn playback_session_lifecycle_and_expiry() {
             .total,
         0
     );
-    assert!(!s.heartbeat_session("sess-uid-1", Utc::now()).await.unwrap());
-
-    // 正常结束一条新会话。
-    let _ps2 = s
-        .create_playback_session(token.id, ch.id, "dev-1", "sess-uid-2", None, None)
-        .await
-        .unwrap();
-    assert!(s
-        .end_session("sess-uid-2", Utc::now(), "ended")
+    assert!(!s
+        .heartbeat_session(user.id, &lease.instance_uid, Utc::now())
         .await
         .unwrap());
+
+    // 过期后同指纹再播是新实例；stop 后再播也是新实例。
+    let lease2 = s
+        .acquire_playback_lease(
+            user.id,
+            ch.id,
+            "fingerprint-1",
+            account.user.subscription_token_version,
+            None,
+            "dev-1",
+            None,
+            None,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    assert!(lease2.created);
+    assert_ne!(lease2.instance_uid, lease.instance_uid);
+    assert!(s
+        .end_session(user.id, &lease2.instance_uid, Utc::now(), "ended")
+        .await
+        .unwrap());
+    let lease3 = s
+        .acquire_playback_lease(
+            user.id,
+            ch.id,
+            "fingerprint-1",
+            account.user.subscription_token_version,
+            None,
+            "dev-1",
+            None,
+            None,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    assert!(lease3.created);
+    assert_ne!(lease3.instance_uid, lease2.instance_uid);
 }
 
 #[tokio::test]
@@ -554,11 +604,13 @@ async fn audit_and_settings() {
         .write_audit(&NewAuditLog {
             actor: "admin".to_string(),
             actor_role: Some("super_admin".to_string()),
-            action: "token.create".to_string(),
-            object_type: "user_token".to_string(),
+            action: "user.subscription_token_reset".to_string(),
+            object_type: "app_user".to_string(),
             object_id: "8821".to_string(),
             before_json: None,
-            after_json: Some(serde_json::json!({"name": "客厅电视"})),
+            after_json: Some(
+                serde_json::json!({"name": "客厅电视", "subscription_token_version": 2}),
+            ),
             ip_address: Some("127.0.0.1".to_string()),
         })
         .await
@@ -567,7 +619,7 @@ async fn audit_and_settings() {
     let page = s
         .list_audit(
             Some("admin"),
-            Some("token.create"),
+            Some("user.subscription_token_reset"),
             None,
             None,
             &PageQuery::default(),
@@ -595,23 +647,14 @@ async fn audit_and_settings() {
 }
 
 #[tokio::test]
-async fn portal_session_and_device_binding() {
+async fn portal_session_bound_to_user_without_device_limit() {
     let fx = setup().await;
     let s = &fx.store;
-    let user = s.create_user(&user_req("carol")).await.unwrap();
-    let token = s
-        .create_token(
-            user.id,
-            "tk_live_",
-            &[2u8; 32],
-            &token_req(user.id, &["央视"]),
-        )
-        .await
-        .unwrap();
+    let user = s.create_user(&user_req("carol"), None).await.unwrap();
     let exp = Utc::now() + Duration::days(7);
     let ps = s
         .create_portal_session(
-            token.id,
+            user.id,
             "dev-tv",
             &[9u8; 32],
             Some("10.0.0.1"),
@@ -620,6 +663,7 @@ async fn portal_session_and_device_binding() {
         )
         .await
         .unwrap();
+    assert_eq!(ps.user_id, user.id);
     assert_eq!(
         s.find_portal_session_by_hash(&[9u8; 32])
             .await
@@ -628,27 +672,32 @@ async fn portal_session_and_device_binding() {
             .id,
         ps.id
     );
-    assert_eq!(s.bound_device_count(token.id).await.unwrap(), 1);
-    // 同一设备重复登录不重复计数；新设备 +1。
-    s.create_portal_session(token.id, "dev-tv", &[10u8; 32], None, None, exp)
+    // device_id 只是展示标签：同设备多会话、新设备都不受绑定上限拦截。
+    s.create_portal_session(user.id, "dev-tv", &[10u8; 32], None, None, exp)
         .await
         .unwrap();
-    assert_eq!(s.bound_device_count(token.id).await.unwrap(), 1);
-    s.create_portal_session(token.id, "dev-phone", &[11u8; 32], None, None, exp)
+    s.create_portal_session(user.id, "dev-phone", &[11u8; 32], None, None, exp)
         .await
         .unwrap();
-    assert_eq!(s.bound_device_count(token.id).await.unwrap(), 2);
+    assert_eq!(s.list_portal_sessions(user.id).await.unwrap().len(), 3);
 
-    assert_eq!(s.list_portal_sessions(token.id).await.unwrap().len(), 3);
     s.touch_portal_session(ps.id, Utc::now(), Utc::now() + Duration::days(7))
         .await
         .unwrap();
-    assert!(s.revoke_portal_session(ps.id).await.unwrap());
-    assert!(!s.revoke_portal_session(ps.id).await.unwrap()); // 已吊销，再吊销返回 false
-    assert_eq!(s.list_portal_sessions(token.id).await.unwrap().len(), 2);
-    let n = s.revoke_all_portal_sessions(token.id, None).await.unwrap();
+    // 按 user 校验下线：别人不能踢， 本人可以。
+    assert!(!s
+        .revoke_portal_session_for_user(user.id + 999, ps.id)
+        .await
+        .unwrap());
+    assert!(s
+        .revoke_portal_session_for_user(user.id, ps.id)
+        .await
+        .unwrap());
+    assert!(!s.revoke_portal_session(ps.id).await.unwrap());
+    assert_eq!(s.list_portal_sessions(user.id).await.unwrap().len(), 2);
+    let n = s.revoke_all_portal_sessions(user.id, None).await.unwrap();
     assert_eq!(n, 2);
-    assert!(s.list_portal_sessions(token.id).await.unwrap().is_empty());
+    assert!(s.list_portal_sessions(user.id).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -663,16 +712,7 @@ async fn stats_epg_and_endpoints() {
     assert!(plans.iter().any(|p| p.name == "家庭版"));
     assert!(s.get_plan(plans[0].id).await.unwrap().is_some());
 
-    let user = s.create_user(&user_req("dave")).await.unwrap();
-    let _token = s
-        .create_token(
-            user.id,
-            "tk_live_",
-            &[3u8; 32],
-            &token_req(user.id, &["央视"]),
-        )
-        .await
-        .unwrap();
+    let _user = s.create_user(&user_req("dave"), None).await.unwrap();
     let mut req = channel_req("CCTV-1", "央视", "https://x.example/cctv1.m3u8");
     req.backup_url = Some("https://backup.example/cctv1.m3u8".to_string());
     let ch = s.create_channel(&req).await.unwrap();
@@ -775,26 +815,17 @@ async fn stats_epg_and_endpoints() {
     let stats = s.stats_overview().await.unwrap();
     assert_eq!(stats.total_channels, 1);
     assert_eq!(stats.available_channels, 1);
-    assert_eq!(stats.total_tokens, 1);
-    assert_eq!(stats.active_tokens, 1);
+    assert_eq!(stats.total_users, 1);
+    assert_eq!(stats.active_users, 1);
     assert_eq!(stats.active_sessions, 0);
     assert!(stats.alerts.is_empty());
 }
 
 #[tokio::test]
-async fn channels_for_token_authorization() {
+async fn public_channels_ignore_groups_and_visibility_rules() {
     let fx = setup().await;
     let s = &fx.store;
-    let user = s.create_user(&user_req("eve")).await.unwrap();
-    let token = s
-        .create_token(
-            user.id,
-            "tk_live_",
-            &[4u8; 32],
-            &token_req(user.id, &["体育"]),
-        )
-        .await
-        .unwrap();
+    let _user = s.create_user(&user_req("eve"), None).await.unwrap();
     let sports = s
         .create_channel(&channel_req(
             "CCTV-5",
@@ -803,7 +834,7 @@ async fn channels_for_token_authorization() {
         ))
         .await
         .unwrap();
-    let _news = s
+    let news = s
         .create_channel(&channel_req(
             "CCTV-1",
             "央视",
@@ -811,59 +842,39 @@ async fn channels_for_token_authorization() {
         ))
         .await
         .unwrap();
+    let mut hidden_req = channel_req("Hidden", "央视", "https://x.example/hidden.m3u8");
+    hidden_req.visibility = Some("hidden".to_string());
+    let hidden = s.create_channel(&hidden_req).await.unwrap();
 
+    // 全部 active/public 频道都可见，不按用户套餐或分组授权过滤。
     let page = s
-        .list_channels_for_token(&token, &PageQuery::default(), None)
+        .list_public_channels(
+            &PageQuery {
+                page: 1,
+                page_size: 20,
+                q: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.total, 2);
+    assert!(page.items.iter().any(|c| c.id == sports.id));
+    assert!(page.items.iter().any(|c| c.id == news.id));
+    assert_eq!(s.list_all_public_channels().await.unwrap().len(), 2);
+    let groups = s.list_public_channel_groups().await.unwrap();
+    assert_eq!(groups.len(), 2);
+    assert!(groups.iter().any(|g| g == "央视"));
+    assert!(groups.iter().any(|g| g == "体育"));
+    // group 参数只是筛选实际 group_title。
+    let page = s
+        .list_public_channels(&PageQuery::default(), Some("体育"))
         .await
         .unwrap();
     assert_eq!(page.total, 1);
     assert_eq!(page.items[0].id, sports.id);
-
-    // 分组过滤 + 黑名单。
-    let page = s
-        .list_channels_for_token(&token, &PageQuery::default(), Some("央视"))
-        .await
-        .unwrap();
-    assert_eq!(page.total, 0);
-    let token2 = s
-        .update_token(
-            token.id,
-            &UpdateTokenRequest {
-                name: None,
-                device_type: None,
-                max_concurrent_sessions: None,
-                max_bound_devices: None,
-                status: None,
-                expires_at: None,
-                locale: None,
-                allowed_groups: None,
-                denied_channels: Some(vec![sports.id]),
-                features: None,
-            },
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        s.list_channels_for_token(&token2, &PageQuery::default(), None)
-            .await
-            .unwrap()
-            .total,
-        0
-    );
-
-    // 空 allowed_groups = 全部组（与 authorize_channel 一致）：两个频道都可见。
-    let token3 = s
-        .create_token(user.id, "tk_live_", &[5u8; 32], &token_req(user.id, &[]))
-        .await
-        .unwrap();
-    assert_eq!(
-        s.list_channels_for_token(&token3, &PageQuery::default(), None)
-            .await
-            .unwrap()
-            .total,
-        2
-    );
+    assert!(s.get_public_channel(sports.id).await.unwrap().is_some());
+    assert!(s.get_public_channel(hidden.id).await.unwrap().is_none());
 
     // 频道删除：端点一并删除。
     assert!(s.delete_channel(sports.id).await.unwrap());
@@ -920,12 +931,13 @@ async fn v6_user_theme_persists_and_setting_updated_at_rewritten() {
     // m17：主题默认 system，PATCH 后持久化；M13：V6 迁移把种子 updated_at=0 改写为迁移时间。
     let fx = setup().await;
     let s = &fx.store;
-    let user = s.create_user(&user_req("theme-user")).await.unwrap();
+    let user = s.create_user(&user_req("theme-user"), None).await.unwrap();
     assert_eq!(user.theme, "system");
     let upd = s
         .update_user(
             user.id,
             &UpdateUserRequest {
+                username: None,
                 display_name: None,
                 email: None,
                 phone: None,
@@ -953,82 +965,39 @@ async fn v6_user_theme_persists_and_setting_updated_at_rewritten() {
     assert_eq!(again2.theme, "dark");
 }
 
-/// M15（DB 层）：票据原子消费——第二次消费失败、过期票据消费失败、
-/// 已用票据在新开连接（模拟重启）后仍不可用；过期行可被清理。
+/// v0.1.14：point_charge claim/release/deduct 与 worker 清理的 store 基础。
 #[tokio::test]
-async fn login_ticket_atomic_consume() {
+async fn point_charge_claim_release_deduct_and_cleanup() {
     let fx = setup().await;
     let s = &fx.store;
-    // 固定 64 位 hex 占位哈希（store 层只存字符串，不算哈希）。
-    let hash_a = "a".repeat(64);
-    let hash_b = "b".repeat(64);
-    let hash_c = "c".repeat(64);
-    let now = Utc::now();
-    s.issue_login_ticket(&hash_a, 42, Some("10.0."), now + Duration::seconds(60))
+    let mut req = user_req("points-user");
+    req.points_balance = Some(3);
+    let user = s.create_user(&req, None).await.unwrap();
+
+    assert!(s.claim_point_charge("scope-1", user.id, 1).await.unwrap());
+    // 第二次 claim 同 scope 返回已占位，不报错。
+    assert!(!s.claim_point_charge("scope-1", user.id, 1).await.unwrap());
+    s.release_point_charge("scope-1").await.unwrap();
+    assert!(s.claim_point_charge("scope-1", user.id, 1).await.unwrap());
+
+    assert!(s.deduct_points(user.id, 2).await.unwrap());
+    assert_eq!(
+        s.get_user(user.id).await.unwrap().unwrap().points_balance,
+        1
+    );
+    assert!(!s.deduct_points(user.id, 2).await.unwrap());
+    assert_eq!(
+        s.get_user(user.id).await.unwrap().unwrap().points_balance,
+        1
+    );
+
+    // 清理保留期外的 point_charge；cutoff 在未来时旧记录被删。
+    let outcome = s
+        .cleanup_expired_records(Utc::now() + Duration::days(1))
         .await
         .unwrap();
-    s.issue_login_ticket(&hash_b, 43, None, now + Duration::seconds(60))
-        .await
-        .unwrap();
-    // 已过期的票据。
-    s.issue_login_ticket(&hash_c, 44, None, now - Duration::seconds(1))
-        .await
-        .unwrap();
-
-    // 第一次消费成功，带回 token_id 与 ip_prefix。
-    let got = s
-        .consume_login_ticket(&hash_a, Utc::now())
-        .await
-        .unwrap()
-        .expect("first consume works");
-    assert_eq!(got.token_id, 42);
-    assert_eq!(got.ip_prefix.as_deref(), Some("10.0."));
-    // 第二次消费失败（已用）。
-    assert!(s
-        .consume_login_ticket(&hash_a, Utc::now())
-        .await
-        .unwrap()
-        .is_none());
-    // 过期票据消费失败。
-    assert!(s
-        .consume_login_ticket(&hash_c, Utc::now())
-        .await
-        .unwrap()
-        .is_none());
-    // 不存在的哈希消费失败。
-    assert!(s
-        .consume_login_ticket(&"d".repeat(64), Utc::now())
-        .await
-        .unwrap()
-        .is_none());
-
-    // 消费 hash_b 一次，再新开连接（模拟重启）：hash_b 仍不可用。
-    assert!(s
-        .consume_login_ticket(&hash_b, Utc::now())
-        .await
-        .unwrap()
-        .is_some());
-    let url = format!("sqlite://{}?mode=rwc", fx.path.display());
-    let reopened = Store::connect(&url).await.expect("reconnect sqlite");
-    reopened.migrate().await.expect("migrate again");
-    assert!(reopened
-        .consume_login_ticket(&hash_a, Utc::now())
-        .await
-        .unwrap()
-        .is_none());
-    assert!(reopened
-        .consume_login_ticket(&hash_b, Utc::now())
-        .await
-        .unwrap()
-        .is_none());
-
-    // 过期清理：hash_c 已过期（消费时顺带清过，残留只可能是 0 行或 1 行）。
-    let _n = reopened.purge_expired_tickets(Utc::now()).await.unwrap();
-    assert!(reopened
-        .consume_login_ticket(&hash_c, Utc::now())
-        .await
-        .unwrap()
-        .is_none());
+    assert_eq!(outcome.point_charges, 1);
+    assert!(s.claim_point_charge("scope-1", user.id, 1).await.unwrap());
 }
 
 #[tokio::test]

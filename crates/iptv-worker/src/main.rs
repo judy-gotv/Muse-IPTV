@@ -1,6 +1,6 @@
 //! iptv-worker 二进制：订阅同步 / EPG / 探测 / 清理（开发文档 §3.1、§7.3）。
 //!
-//! 环境变量：DATABASE_URL、REDIS_URL（可选）。启动后每 15 秒扫一轮。
+//! 环境变量：DATABASE_URL。启动后每 15 秒扫一轮。
 // 作者: Passwd Word
 
 use iptv_store::Store;

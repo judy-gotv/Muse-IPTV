@@ -2,13 +2,12 @@
 //!
 //! 路由总表见 [`AppState::router`]；错误统一为 `Envelope { code, message, data }`，
 //! `message` 按 `Accept-Language` 本地化，`code` 永远不变（§12.5）。
-//! 门户接口以会话内 `token_id` 为准，忽略请求体中的 id（§13 越权防护）。
+//! 门户接口以会话内 `user_id` 为准，忽略请求体中的 id（§13 越权防护）。
 // 作者: Passwd Word
 
 pub mod handlers;
 pub mod proxy;
 pub mod state;
-pub mod tickets;
 pub mod upload_tasks;
 
 pub use state::{AppState, Config, Metrics};
@@ -246,10 +245,22 @@ pub fn client_ip(headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> Opt
         .or_else(|| peer.map(|p| p.ip().to_string()))
 }
 
+/// 客户端指纹：IP + User-Agent 的 SHA-256。一次播放按
+/// user + channel + 本指纹判定；不做设备绑定或并发限制。
+pub fn client_fingerprint(headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> String {
+    let ip = client_ip(headers, peer).unwrap_or_else(|| "unknown".to_string());
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim();
+    sha256_hex(format!("{ip}|{ua}").as_bytes())
+}
+
 /// 登录口限流（M2，§13 三维）：先过按 IP 聚合的桶（30 次/分钟），再过
 /// 复合 key 的桶（5 次/分钟），两者都过才放行。`key` 由调用方按登录类型
-/// 拼（`admin-login:{username}:{ip}` / `ticket-exchange:{ip}` /
-/// `token-login:{prefix}:{ip}`），避免三类登录共用一个 "unknown" 桶。
+/// 拼（`admin-login:{username}:{ip}` / `user-login:{identifier}:{ip}` /
+/// `register:{ip}`），避免不同登录入口共用一个 "unknown" 桶。
 pub fn check_login_limit(state: &AppState, ip: &str, key: &str) -> bool {
     state.login_ip_limiter.check(&format!("ip:{ip}")) && state.login_limiter.check(key)
 }
@@ -275,7 +286,7 @@ pub fn reset_login_limit(state: &AppState, key: &str) {
 /// - 无头的写请求：走 Origin 兜底（与旧 `csrf_origin_middleware` 同款：
 ///   有 Origin 时必须与 `X-Forwarded-Host` 或 `Host` 同源）+ 辅助信号
 ///   `Sec-Fetch-Site: cross-site` 时直接拒。两类：
-///   （a）登录/票据兑换（尚未建会话、无 token 可带）；（b）服务端对服务端
+///   （a）账号登录/注册（尚未建会话、无 token 可带）；（b）服务端对服务端
 ///   与 API 客户端（无 Origin、无 Cookie，浏览器发不出这种请求）。
 /// - 读请求（GET/HEAD/OPTIONS）与无 Cookie 的请求不受影响。
 ///
@@ -403,7 +414,9 @@ pub fn build_cors_layer(origins: &[String]) -> tower_http::cors::CorsLayer {
 /// `/api/v1/*` 全部动态接口再加 `Cache-Control: no-store`（此前只有
 /// /p 代理响应有 no-store，/me 等身份响应可被缓存）。
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
-    let is_api = req.uri().path().starts_with("/api/v1/");
+    let path = req.uri().path();
+    let is_api =
+        path.starts_with("/api/v1/") || path.starts_with("/sub/") || path.starts_with("/p/");
     let mut resp = next.run(req).await;
     resp.headers_mut()
         .insert("referrer-policy", HeaderValue::from_static("no-referrer"));
@@ -500,7 +513,6 @@ fn rebuild(status: StatusCode, mut headers: HeaderMap, body: Vec<u8>) -> Respons
 
 /// 门户会话（Cookie `iptv_portal_sid`，§4.3）。
 pub struct PortalAuth {
-    pub token_id: i64,
     pub user_id: i64,
     pub session_id: i64,
     pub device_id: String,
@@ -515,7 +527,7 @@ impl FromRequestParts<Arc<AppState>> for PortalAuth {
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
         let headers = &parts.headers;
-        // 会话 locale 以 Token 上存的为准（token.locale），Accept-Language 只用于错误文案本地化。
+        // 会话 locale 以用户记录为准，Accept-Language 只用于错误文案本地化。
         let cookie = headers
             .get(header::COOKIE)
             .and_then(|v| v.to_str().ok())
@@ -544,12 +556,18 @@ impl FromRequestParts<Arc<AppState>> for PortalAuth {
         if session.revoked_at.is_some() || session.expires_at < chrono::Utc::now() {
             return Err(ApiError::new(ErrorCode::SessionExpired, "session expired"));
         }
-        let token = state
+        if session.user_id <= 0 {
+            return Err(ApiError::new(
+                ErrorCode::SessionExpired,
+                "session not bound to user",
+            ));
+        }
+        let user = state
             .store
-            .get_token(session.token_id)
+            .get_user(session.user_id)
             .await
             .map_err(ApiError::from)?
-            .ok_or_else(|| ApiError::new(ErrorCode::TokenDisabledOrExpired, "token not found"))?;
+            .ok_or_else(|| ApiError::new(ErrorCode::SessionExpired, "user not found"))?;
         // m3：滑动续期——每次鉴权成功延长 `portal_session_ttl_days`
         // （默认 7 天），但总有效期不超过首次登录起
         // `remember_device_ttl_days`（默认 90 天）；此前每次都重置为
@@ -576,11 +594,10 @@ impl FromRequestParts<Arc<AppState>> for PortalAuth {
             .touch_portal_session(session.id, now, new_exp)
             .await;
         Ok(Self {
-            token_id: session.token_id,
-            user_id: token.user_id,
+            user_id: user.id,
             session_id: session.id,
             device_id: session.device_id.clone(),
-            locale: token.locale.clone(),
+            locale: user.locale.clone(),
         })
     }
 }
@@ -738,8 +755,7 @@ impl utoipa::Modify for OpenApiAddon {
 
 /// （路径，方法）→（200 响应 schema 名，需要的 Cookie 安全方案）。
 /// 覆盖全部返回 `ApiResult<T>` 的操作 + 直接返回 `HealthResponse` 的
-/// `/healthz`。`ticket-exchange` 成功实际是 302（见 handler），文档的
-/// 200 响应仍按 `Envelope<Value>` 描述（其 body 确实是该包）。
+/// `/healthz`。
 fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Option<&'static str>)> {
     const ADMIN: Option<&'static str> = Some("iptv_admin_sid");
     const PORTAL: Option<&'static str> = Some("iptv_portal_sid");
@@ -747,15 +763,19 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
     let (schema, security) = match (path, method) {
         ("/healthz", "get") => ("HealthResponse", NONE),
         // 门户鉴权（尚无会话）
-        ("/api/v1/auth/ticket-exchange", "post") => ("Envelope_Value", NONE),
-        ("/api/v1/auth/token-login", "post") => ("Envelope_Value", NONE),
+        ("/api/v1/auth/login", "post") => ("Envelope_LoginResponse", NONE),
         ("/api/v1/auth/register", "post") => ("Envelope_RegisterResponse", NONE),
         ("/api/v1/auth/register/status", "get") => ("Envelope_Value", NONE),
         // 门户（iptv_portal_sid）
         ("/api/v1/auth/logout", "post") => ("Envelope_Value", PORTAL),
         ("/api/v1/auth/logout-all", "post") => ("Envelope_Value", PORTAL),
         ("/api/v1/me", "get") => ("Envelope_MeResponse", PORTAL),
-        ("/api/v1/me/usage", "get") => ("Envelope_MeQuota", PORTAL),
+        ("/api/v1/me/account/setup", "post") => ("Envelope_Value", PORTAL),
+        ("/api/v1/me/password", "post") => ("Envelope_Value", PORTAL),
+        ("/api/v1/me/subscription-token", "put") => ("Envelope_SubscriptionTokenResponse", PORTAL),
+        ("/api/v1/me/subscription-token/reset", "post") => {
+            ("Envelope_SubscriptionTokenResponse", PORTAL)
+        }
         ("/api/v1/me/devices", "get") => ("Envelope_Vec_DeviceView", PORTAL),
         ("/api/v1/me/devices/{session_id}", "delete") => ("Envelope_Value", PORTAL),
         ("/api/v1/me/channels", "get") => ("Envelope_Paged_Channel", PORTAL),
@@ -781,12 +801,13 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
         ("/api/v1/admin/users/{id}", "delete") => ("Envelope_Value", ADMIN),
         // v0.1.11：批量分发积分（给全部用户各加 N 点）。
         ("/api/v1/admin/users/points/distribute", "post") => ("Envelope_Value", ADMIN),
-        ("/api/v1/admin/tokens", "get") => ("Envelope_Paged_UserToken", ADMIN),
-        ("/api/v1/admin/tokens", "post") => ("Envelope_CreateTokenResponse", ADMIN),
-        ("/api/v1/admin/tokens/{id}", "patch") => ("Envelope_UserToken", ADMIN),
-        ("/api/v1/admin/tokens/{id}", "delete") => ("Envelope_Value", ADMIN),
-        ("/api/v1/admin/tokens/{id}/login-ticket", "post") => ("Envelope_Value", ADMIN),
-        ("/api/v1/admin/tokens/{id}/revoke-sessions", "post") => ("Envelope_Value", ADMIN),
+        ("/api/v1/admin/users/{id}/password/reset", "post") => ("Envelope_Value", ADMIN),
+        ("/api/v1/admin/users/{id}/subscription-token", "get") => {
+            ("Envelope_SubscriptionTokenResponse", ADMIN)
+        }
+        ("/api/v1/admin/users/{id}/subscription-token/reset", "post") => {
+            ("Envelope_SubscriptionTokenResponse", ADMIN)
+        }
         ("/api/v1/admin/channels", "get") => ("Envelope_Paged_Channel", ADMIN),
         ("/api/v1/admin/channels", "post") => ("Envelope_Channel", ADMIN),
         ("/api/v1/admin/channels/source-groups", "get") => ("Envelope_Vec_SourceGroupCount", ADMIN),
@@ -844,19 +865,21 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
 #[openapi(
     info(
         title = "Muse-IPTV API",
-        description = "IPTV 播放平台后端 API（开发文档 v1.2 §3/§4.5/§5.2）。统一响应包 { code, message, data }，code==0 成功；message 按 Accept-Language 本地化，code 永远不变。门户用 Cookie iptv_portal_sid，后台用 Cookie iptv_admin_sid。",
+        description = "Muse-IPTV 后端 API（v0.1.14 账号与订阅 Token 机制）。统一响应包 { code, message, data }，code==0 成功；message 按 Accept-Language 本地化，code 永远不变。门户用 Cookie iptv_portal_sid，后台用 Cookie iptv_admin_sid；订阅 Token 只用于 GET /sub/{token}.m3u 获取订阅。",
         version = env!("CARGO_PKG_VERSION")
     ),
     paths(
-        handlers::auth::ticket_exchange,
-        handlers::auth::token_login,
+        handlers::auth::login,
         handlers::auth::register,
         handlers::auth::register_status,
         handlers::auth::logout,
         handlers::auth::logout_all,
         handlers::me::get_me,
+        handlers::me::setup_account,
+        handlers::me::change_password,
+        handlers::me::update_subscription_token,
+        handlers::me::reset_subscription_token,
         handlers::me::subscription_m3u,
-        handlers::me::get_usage,
         handlers::me::list_devices,
         handlers::me::kick_device,
         handlers::me::list_my_channels,
@@ -876,12 +899,10 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
         handlers::admin::get_user,
         handlers::admin::update_user,
         handlers::admin::delete_user,
-        handlers::admin::list_tokens,
-        handlers::admin::create_token,
-        handlers::admin::update_token,
-        handlers::admin::delete_token,
-        handlers::admin::create_login_ticket,
-        handlers::admin::revoke_token_sessions,
+        handlers::admin::distribute_points,
+        handlers::admin::reset_user_password,
+        handlers::admin::get_user_subscription_token,
+        handlers::admin::reset_user_subscription_token,
         handlers::admin::list_channels,
         handlers::admin::create_channel,
         handlers::admin::update_channel,
@@ -938,14 +959,16 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
         openapi_json
     ),
     components(schemas(
-        iptv_dto::TicketExchangeRequest,
-        iptv_dto::TokenLoginRequest,
+        iptv_dto::LoginRequest,
+        iptv_dto::SetupAccountRequest,
+        iptv_dto::ChangePasswordRequest,
+        iptv_dto::UpdateSubscriptionTokenRequest,
+        iptv_dto::ResetUserPasswordRequest,
         iptv_dto::RegisterRequest,
         iptv_dto::AdminLoginRequest,
         iptv_dto::CreateUserRequest,
         iptv_dto::UpdateUserRequest,
-        iptv_dto::CreateTokenRequest,
-        iptv_dto::UpdateTokenRequest,
+        iptv_dto::DistributePointsRequest,
         iptv_dto::CreateChannelRequest,
         iptv_dto::UpdateChannelRequest,
         iptv_dto::CreateSourceRequest,
@@ -974,8 +997,8 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
         // 的具化都要 ToSchema；`OpenApiAddon` 把 200 响应指到下面的
         // `Envelope_*` 上）。
         iptv_dto::AppUser,
-        iptv_dto::UserToken,
-        iptv_dto::CreateTokenResponse,
+        iptv_dto::SubscriptionTokenResponse,
+        iptv_dto::LoginResponse,
         iptv_dto::Channel,
         iptv_dto::ChannelGroup,
         iptv_dto::ChannelEndpoint,
@@ -989,7 +1012,6 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
         iptv_dto::EpgSource,
         iptv_dto::EpgChannelMap,
         iptv_dto::MeResponse,
-        iptv_dto::MeQuota,
         iptv_dto::DeviceView,
         iptv_dto::PlaybackEvent,
         iptv_dto::PlaybackSession,
@@ -1008,9 +1030,8 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
         iptv_dto::Envelope<serde_json::Value>,
         iptv_dto::Envelope<iptv_dto::AppUser>,
         iptv_dto::Envelope<iptv_dto::Paged<iptv_dto::AppUser>>,
-        iptv_dto::Envelope<iptv_dto::UserToken>,
-        iptv_dto::Envelope<iptv_dto::Paged<iptv_dto::UserToken>>,
-        iptv_dto::Envelope<iptv_dto::CreateTokenResponse>,
+        iptv_dto::Envelope<iptv_dto::SubscriptionTokenResponse>,
+        iptv_dto::Envelope<iptv_dto::LoginResponse>,
         iptv_dto::Envelope<iptv_dto::Channel>,
         iptv_dto::Envelope<iptv_dto::Paged<iptv_dto::Channel>>,
         iptv_dto::Envelope<Vec<iptv_dto::ChannelGroup>>,
@@ -1034,7 +1055,6 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
         iptv_dto::Envelope<iptv_dto::UploadTaskCreated>,
         iptv_dto::Envelope<iptv_dto::UploadTaskProgress>,
         iptv_dto::Envelope<iptv_dto::MeResponse>,
-        iptv_dto::Envelope<iptv_dto::MeQuota>,
         iptv_dto::RegisterResponse,
         iptv_dto::Envelope<Vec<iptv_dto::DeviceView>>,
         iptv_dto::Envelope<iptv_dto::Paged<iptv_dto::PlaybackEvent>>,
@@ -1054,7 +1074,7 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
     tags(
         (name = "auth", description = "门户鉴权"),
         (name = "me", description = "我的资料"),
-        (name = "playback", description = "播放会话与并发"),
+        (name = "playback", description = "播放实例与积分扣费"),
         (name = "channels", description = "频道与 EPG"),
         (name = "admin", description = "管理后台")
     )
@@ -1079,25 +1099,16 @@ async fn health(
         },
         version: iptv_core::VERSION.into(),
         database: state.store.dialect().to_string(),
-        // M15：票据已落库（`login_ticket` 表），不再依赖 Redis/内存；
-        // `redis` 字段只报告并发限流器的 Redis 配置状态：配了且连上为
-        // `connected`，未配为 `not-configured`（限流器走内存兜底，见 state.rs）。
-        redis: if state.limiter.uses_redis() {
-            "connected".into()
-        } else {
-            "not-configured".into()
-        },
     })
 }
 
 #[utoipa::path(get, path = "/metrics", tag = "auth", responses((status = 200, description = "Prometheus 指标")))]
 async fn metrics(axum::extract::State(state): axum::extract::State<Arc<AppState>>) -> Response {
     let body = format!(
-        "# HELP iptv_http_requests_total Total HTTP requests\n# TYPE iptv_http_requests_total counter\niptv_http_requests_total {}\n# HELP iptv_playback_starts_total Playback starts\n# TYPE iptv_playback_starts_total counter\niptv_playback_starts_total {}\n# HELP iptv_concurrent_limit_hits_total Concurrent-limit rejections (42901)\n# TYPE iptv_concurrent_limit_hits_total counter\niptv_concurrent_limit_hits_total {}\n# HELP iptv_ticket_exchanges_total Ticket exchanges\n# TYPE iptv_ticket_exchanges_total counter\niptv_ticket_exchanges_total {}\n",
+        "# HELP iptv_http_requests_total Total HTTP requests\n# TYPE iptv_http_requests_total counter\niptv_http_requests_total {}\n# HELP iptv_playback_starts_total Playback starts\n# TYPE iptv_playback_starts_total counter\niptv_playback_starts_total {}\n# HELP iptv_points_charges_total First-segment point charges\n# TYPE iptv_points_charges_total counter\niptv_points_charges_total {}\n",
         state.metrics.http_requests.load(Ordering::Relaxed),
         state.metrics.playback_starts.load(Ordering::Relaxed),
-        state.metrics.concurrent_limit_hits.load(Ordering::Relaxed),
-        state.metrics.ticket_exchanges.load(Ordering::Relaxed),
+        state.metrics.points_charges.load(Ordering::Relaxed),
     );
     Response::builder()
         .header(header::CONTENT_TYPE, "text/plain; version=0.0.4")
@@ -1120,11 +1131,7 @@ impl AppState {
     pub fn router(state: Arc<Self>) -> Router {
         let api = Router::new()
             // §4.5 门户鉴权
-            .route(
-                "/auth/ticket-exchange",
-                post(handlers::auth::ticket_exchange),
-            )
-            .route("/auth/token-login", post(handlers::auth::token_login))
+            .route("/auth/login", post(handlers::auth::login))
             .route("/auth/register", post(handlers::auth::register))
             .route(
                 "/auth/register/status",
@@ -1134,8 +1141,16 @@ impl AppState {
             .route("/auth/logout-all", post(handlers::auth::logout_all))
             // §4.5 我的资料
             .route("/me", get(handlers::me::get_me))
-            .route("/me/subscription.m3u", get(handlers::me::subscription_m3u))
-            .route("/me/usage", get(handlers::me::get_usage))
+            .route("/me/account/setup", post(handlers::me::setup_account))
+            .route("/me/password", post(handlers::me::change_password))
+            .route(
+                "/me/subscription-token",
+                axum::routing::put(handlers::me::update_subscription_token),
+            )
+            .route(
+                "/me/subscription-token/reset",
+                post(handlers::me::reset_subscription_token),
+            )
             .route("/me/devices", get(handlers::me::list_devices))
             .route(
                 "/me/devices/{session_id}",
@@ -1178,20 +1193,16 @@ impl AppState {
                     .delete(handlers::admin::delete_user),
             )
             .route(
-                "/admin/tokens",
-                get(handlers::admin::list_tokens).post(handlers::admin::create_token),
+                "/admin/users/{id}/password/reset",
+                post(handlers::admin::reset_user_password),
             )
             .route(
-                "/admin/tokens/{id}",
-                patch(handlers::admin::update_token).delete(handlers::admin::delete_token),
+                "/admin/users/{id}/subscription-token",
+                get(handlers::admin::get_user_subscription_token),
             )
             .route(
-                "/admin/tokens/{id}/login-ticket",
-                post(handlers::admin::create_login_ticket),
-            )
-            .route(
-                "/admin/tokens/{id}/revoke-sessions",
-                post(handlers::admin::revoke_token_sessions),
+                "/admin/users/{id}/subscription-token/reset",
+                post(handlers::admin::reset_user_subscription_token),
             )
             .route(
                 "/admin/channels",
@@ -1331,8 +1342,9 @@ impl AppState {
             .route("/api/v1/openapi.json", get(openapi_json))
             // axum 0.8 不允许一段路径里参数与 `.m3u8` 后缀混写，故用通配
             // 路由接 `/p/{channel_id}.m3u8`，id 由 handler 从 rest 里拆。
-            .route("/p/{*rest}", get(proxy::proxy_manifest))
+            .route("/sub/{*rest}", get(handlers::me::subscription_m3u))
             .route("/p/seg", get(proxy::proxy_segment))
+            .route("/p/{*rest}", get(proxy::proxy_manifest))
             .nest("/api/v1", api)
             // 注意：from_fn 的中间件拿不到 with_state 的 state（metrics 计数
             // 因此长期是 0），必须用 from_fn_with_state 把 state 显式传进去。

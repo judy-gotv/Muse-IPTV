@@ -4,52 +4,26 @@
 use crate::{ok, ApiError, ApiResult, AppState, PortalAuth};
 use axum::extract::{Path, Query, State};
 use chrono::{DateTime, Utc};
-use iptv_dto::{Channel, EpgProgram, PageQuery, Paged, UserToken};
+use iptv_dto::{Channel, EpgProgram, PageQuery, Paged};
 use serde::Deserialize;
 use std::sync::Arc;
 
-/// N11：按 PortalAuth 取对应的 Token（与 `list_channels` 同款逻辑）。
-async fn token_for_auth(state: &Arc<AppState>, auth: &PortalAuth) -> Result<UserToken, ApiError> {
-    state
-        .store
-        .get_token(auth.token_id)
-        .await
-        .map_err(ApiError::from)?
-        .ok_or_else(|| {
-            ApiError::new(
-                iptv_dto::ErrorCode::TokenDisabledOrExpired,
-                "token not found",
-            )
-        })
-}
-
-/// GET /api/v1/channels（按 Token 授权过滤，见 store.list_channels_for_token）。
+/// GET /api/v1/channels（全部 active/public 频道）。
 #[utoipa::path(
     get,
     path = "/api/v1/channels",
     tag = "channels",
     params(PageQuery),
-    responses((status = 200, description = "频道列表（按 Token 授权过滤），Paged<Channel>"))
+    responses((status = 200, description = "公开频道列表，Paged<Channel>"))
 )]
 pub async fn list_channels(
     State(state): State<Arc<AppState>>,
-    auth: PortalAuth,
+    _auth: PortalAuth,
     Query(page): Query<PageQuery>,
 ) -> ApiResult<Paged<Channel>> {
-    let token = state
-        .store
-        .get_token(auth.token_id)
-        .await
-        .map_err(ApiError::from)?
-        .ok_or_else(|| {
-            ApiError::new(
-                iptv_dto::ErrorCode::TokenDisabledOrExpired,
-                "token not found",
-            )
-        })?;
     let channels = state
         .store
-        .list_channels_for_token(&token, &page, None)
+        .list_public_channels(&page, None)
         .await
         .map_err(ApiError::from)?;
     ok(channels)
@@ -72,12 +46,11 @@ pub async fn epg_programs(
     let now = Utc::now();
     let from = q.from.unwrap_or(now);
     let to = q.to.unwrap_or(now + chrono::Duration::days(7));
-    // N11：先按 Token 授权规则过滤频道——被拒/隐藏/分组不符的频道
-    // 返回空节目单（不泄露频道是否存在，与 epg_now 的跳过行为一致）。
-    let token = token_for_auth(&state, &auth).await?;
+    let _ = auth;
+    // 非公开频道返回空节目单，不泄露频道是否存在。
     let Some(_) = state
         .store
-        .get_channel_for_token(&token, channel_id)
+        .get_public_channel(channel_id)
         .await
         .map_err(ApiError::from)?
     else {
@@ -116,13 +89,13 @@ pub async fn epg_now(
             "channel_ids must contain at most 100 ids",
         ));
     }
-    let token = token_for_auth(&state, &auth).await?;
+    let _ = auth;
     let mut out = Vec::new();
     for id in ids {
-        // N11：被拒/隐藏/分组不符的频道跳过（不泄露频道是否存在）。
+        // 非公开频道跳过，不泄露频道是否存在。
         let Some(_) = state
             .store
-            .get_channel_for_token(&token, id)
+            .get_public_channel(id)
             .await
             .map_err(ApiError::from)?
         else {

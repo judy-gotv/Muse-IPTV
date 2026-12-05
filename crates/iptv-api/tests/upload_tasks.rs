@@ -27,7 +27,6 @@ impl Drop for Fixture {
 fn config_for(path: &std::path::Path) -> Config {
     Config {
         database_url: format!("sqlite://{}?mode=rwc", path.display()),
-        redis_url: None,
         play_secret: "test-play-secret".to_string(),
         admin_secret: "test-admin-secret".to_string(),
         portal_base_url: "http://127.0.0.1:8081".to_string(),

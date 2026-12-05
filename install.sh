@@ -128,7 +128,7 @@ show_summary() { # 打印当前端口 / 账号 / 密码（明文，防忘）与�
   echo "端口：$PORT"
   echo "管理员账号：${_u:-admin}"
   echo "管理员密码：${_p:-（见 $CONF_DIR/.env）}"
-  echo "门户：http://127.0.0.1:$PORT（需先在后台建 Token）"
+  echo "门户：http://127.0.0.1:$PORT（用户名/邮箱 + 密码登录；开启自助注册时可直接注册）"
   echo "后台：http://127.0.0.1:$PORT/admin"
   echo "健康检查：curl http://127.0.0.1:$PORT/healthz"
   echo "配置文件：$CONF_DIR/.env"

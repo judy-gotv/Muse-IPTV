@@ -7,7 +7,7 @@
 //! `[package.metadata.leptos]`（此前缺失导致 shell 引用空名的 /pkg/.js）。
 //! 变更处理器是纯 Axum POST，无 hydrate 也能工作：管理员登录（Argon2 +
 //! TOTP，服务端校验）、退出、语言切换、各资源的创建 / 删除 / 同步 / 下线；
-//! 创建 Token 与生成登录票据后返回一次性展示页（明文 Token 只显示一次，§5.2）。
+//! 用户订阅 Token 仅经有权限管理员的专用页面查看。
 //!
 //! 登录成功后除转发后端 `iptv_admin_sid`（Path=/admin）外，另写一份 Path=/
 //! 的同值 Cookie，供 hydrate 后的 server fn 请求使用（请求走 `/api/...`
@@ -62,11 +62,18 @@ async fn main() {
         .route("/admin/users/{id}/delete", post(delete_user))
         // v0.1.11：批量分发积分（给全部用户各加指定点数）。
         .route("/admin/users/points/distribute", post(distribute_points))
-        .route("/admin/tokens", post(create_token))
-        .route("/admin/tokens/{id}/ticket", post(create_login_ticket))
-        .route("/admin/tokens/{id}/revoke", post(revoke_token_sessions))
-        .route("/admin/tokens/{id}/update", post(update_token))
-        .route("/admin/tokens/{id}/delete", post(delete_token))
+        .route(
+            "/admin/users/{id}/password/reset",
+            post(reset_user_password),
+        )
+        .route(
+            "/admin/users/{id}/subscription-token/view",
+            post(view_user_subscription_token),
+        )
+        .route(
+            "/admin/users/{id}/subscription-token/reset",
+            post(reset_user_subscription_token),
+        )
         .route("/admin/channels", post(create_channel))
         .route("/admin/channels/{id}/update", post(update_channel))
         .route("/admin/channels/{id}/delete", post(delete_channel))
@@ -345,6 +352,28 @@ async fn backend_json(
     if let Some(x) = xff {
         req = req.header("X-Forwarded-For", x);
     }
+    if let Some(ua) = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.trim().is_empty())
+    {
+        req = req.header(header::USER_AGENT, ua);
+    }
+    if let Some(xfh) = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()))
+    {
+        req = req.header("X-Forwarded-Host", xfh);
+    }
+    if let Some(xfp) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.trim().is_empty())
+    {
+        req = req.header("X-Forwarded-Proto", xfp);
+    }
     let Ok(res) = req.send().await else {
         return BackendResult {
             ok: false,
@@ -421,13 +450,12 @@ fn opt_str(s: &Option<String>) -> Option<String> {
     s.as_ref().filter(|v| !v.trim().is_empty()).cloned()
 }
 
-/// 多值表单解析（v0.1.10 修复，问题 4/5/6 的 BFF 表单都走这里）：
-/// axum `Form<T>` 背后的 `serde_urlencoded` 无法把重复键（如复选框组
-/// `allowed_groups=A&allowed_groups=B`）反序列化为 `Vec<T>`——
+/// 多值表单解析：axum `Form<T>` 背后的 `serde_urlencoded` 无法把重复键
+/// 反序列化为 `Vec<T>`——
 /// `MapDeserializer` 把重复键当重复字段，且首个值是单个字符串，
 /// `Vec` 字段直接报 422（端到端实测）。含多值字段的表单统一用
 /// `RawForm` + `FormPairs` 取键；全不勾时字段缺失 → `all` 返回空
-/// Vec（= 清空限制），与后端“空 = 不限”语义一致。
+/// Vec。
 struct FormPairs(Vec<(String, String)>);
 
 impl FormPairs {
@@ -590,16 +618,6 @@ fn localize_backend_error(locale: &str, msg: &str) -> String {
             "Backend unreachable",
         ),
         "login failed" => t_or(locale, "admin.onetime-error-login-failed", "Sign-in failed"),
-        "create token failed" => t_or(
-            locale,
-            "admin.onetime-error-create-token-failed",
-            "Failed to create token",
-        ),
-        "create ticket failed" => t_or(
-            locale,
-            "admin.onetime-error-create-ticket-failed",
-            "Failed to create login ticket",
-        ),
         "reset totp failed" => t_or(
             locale,
             "admin.onetime-error-reset-totp-failed",
@@ -641,7 +659,7 @@ fn error_page(
     ))
 }
 
-/// 一次性展示页（Token / 票据 / TOTP 密钥只显示一次，§5.2）。
+/// 一次性展示页（TOTP 密钥只显示一次）。
 /// `back` 为返回链接（路径，文案）。
 fn onetime_page(
     title: &str,
@@ -674,6 +692,39 @@ fn onetime_page(
     body.push_str(&format!(
         "<p><a class=\"btn btn-filled\" href=\"{}\">{}</a></p></div></div></body></html>",
         back.0, back.1
+    ));
+    Html(body)
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// 有权限管理员查看用户订阅 Token/地址的专用页；不写日志、不进 URL。
+fn subscription_token_page(
+    title: &str,
+    rows: &[(String, String)],
+    back: (&str, &str),
+    locale: &str,
+) -> Html<String> {
+    let title = html_escape(title);
+    let mut body = format!(
+        "<!DOCTYPE html><html lang=\"{locale}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><link rel=\"stylesheet\" href=\"/design.css\"><title>{title}</title></head><body><div class=\"page\"><div class=\"card\"><h1>{title}</h1>"
+    );
+    for (k, v) in rows {
+        body.push_str(&format!(
+            "<p><strong>{}:</strong> <span class=\"mono\" style=\"overflow-wrap:anywhere\">{}</span></p>",
+            html_escape(k),
+            html_escape(v)
+        ));
+    }
+    body.push_str(&format!(
+        "<p><a class=\"btn btn-filled\" href=\"{}\">{}</a></p></div></div></body></html>",
+        html_escape(back.0),
+        html_escape(back.1)
     ));
     Html(body)
 }
@@ -790,7 +841,9 @@ async fn set_locale(Form(form): Form<LocaleForm>) -> (HeaderMap, Redirect) {
 
 #[derive(Deserialize)]
 struct UserForm {
-    display_name: String,
+    username: Option<String>,
+    password: Option<String>,
+    display_name: Option<String>,
     email: Option<String>,
     phone: Option<String>,
     plan_id: Option<String>,
@@ -802,7 +855,9 @@ struct UserForm {
 
 async fn create_user(headers: HeaderMap, Form(f): Form<UserForm>) -> (HeaderMap, Redirect) {
     let body = serde_json::json!({
-        "display_name": f.display_name,
+        "username": opt_str(&f.username),
+        "password": f.password.filter(|v| !v.is_empty()),
+        "display_name": f.display_name.unwrap_or_default(),
         "email": opt_str(&f.email),
         "phone": opt_str(&f.phone),
         "plan_id": f.plan_id.and_then(|v| v.parse::<i64>().ok()),
@@ -827,7 +882,10 @@ async fn create_user(headers: HeaderMap, Form(f): Form<UserForm>) -> (HeaderMap,
 /// 空串字段一律按“不改”处理（opt_str → null，后端 None 即保持原值）。
 #[derive(Deserialize)]
 struct UserUpdateForm {
+    username: Option<String>,
     display_name: Option<String>,
+    email: Option<String>,
+    phone: Option<String>,
     remark: Option<String>,
     plan_id: Option<String>,
     status: Option<String>,
@@ -842,7 +900,10 @@ async fn update_user(
     Form(f): Form<UserUpdateForm>,
 ) -> (HeaderMap, Redirect) {
     let body = serde_json::json!({
+        "username": opt_str(&f.username),
         "display_name": opt_str(&f.display_name),
+        "email": opt_str(&f.email),
+        "phone": opt_str(&f.phone),
         "remark": opt_str(&f.remark),
         "plan_id": f.plan_id.and_then(|v| v.parse::<i64>().ok()),
         "status": opt_str(&f.status),
@@ -903,174 +964,20 @@ async fn distribute_points(
     ok_redirect("/admin/users", &r, &headers)
 }
 
-/// Token 创建表单（问题 4）：`allowed_groups` 是复选框组多值提交
-/// （`allowed_groups=体育&allowed_groups=新闻`），`Form<T>` 无法解析
-/// 重复键（见 `FormPairs`），故用 `from_pairs` 从 `RawForm` 取键；
-/// 必填字段缺失/非法时返回 `None`，调用方按表单不完整处理。
-struct TokenForm {
-    user_id: i64,
-    name: String,
-    device_type: Option<String>,
-    max_concurrent_sessions: i32,
-    max_bound_devices: i32,
-    expires_at: Option<String>,
-    locale: Option<String>,
-    allowed_groups: Vec<String>,
-    max_quality: Option<String>,
-    catchup: Option<String>,
-    recording: Option<String>,
+#[derive(Deserialize)]
+struct ResetUserPasswordForm {
+    password: String,
 }
 
-impl TokenForm {
-    fn from_pairs(p: &FormPairs) -> Option<Self> {
-        Some(Self {
-            user_id: p.req_i64("user_id")?,
-            name: p.one("name")?.to_string(),
-            device_type: p.opt("device_type"),
-            max_concurrent_sessions: p.req_i32("max_concurrent_sessions")?,
-            max_bound_devices: p.req_i32("max_bound_devices")?,
-            expires_at: p.opt("expires_at"),
-            locale: p.opt("locale"),
-            allowed_groups: p.all("allowed_groups"),
-            max_quality: p.opt("max_quality"),
-            catchup: p.opt("catchup"),
-            recording: p.opt("recording"),
-        })
-    }
-}
-
-async fn create_token(headers: HeaderMap, RawForm(raw): RawForm) -> Html<String> {
-    let locale = locale_from_headers(&headers);
-    let Some(f) = TokenForm::from_pairs(&FormPairs::parse(&String::from_utf8_lossy(&raw))) else {
-        return error_page(
-            &locale,
-            &t_or(
-                &locale,
-                "admin.onetime-error-create-token-failed",
-                "Failed to create token",
-            ),
-            "/admin/tokens",
-            "common.back",
-            "Back",
-        );
-    };
-    let body = serde_json::json!({
-        "user_id": f.user_id,
-        "name": f.name,
-        "device_type": opt_str(&f.device_type),
-        "max_concurrent_sessions": f.max_concurrent_sessions,
-        "max_bound_devices": f.max_bound_devices,
-        "expires_at": parse_expires_at(&f.expires_at),
-        "locale": opt_str(&f.locale),
-        "allowed_groups": f.allowed_groups,
-        "denied_channels": [],
-        "features": {
-            "catchup": f.catchup.as_deref() == Some("true"),
-            "recording": f.recording.as_deref() == Some("true"),
-            "max_quality": f.max_quality.unwrap_or_else(|| "1080p".to_string()),
-        },
-    });
-    let r = backend_json(
-        reqwest::Method::POST,
-        "/api/v1/admin/tokens",
-        Some(body),
-        admin_sid(&headers).as_deref(),
-        forwarded_for(&headers).as_deref(),
-        csrf_token(&headers).as_deref(),
-        &headers,
-    )
-    .await;
-    if !r.ok {
-        let locale = locale_from_headers(&headers);
-        let e = r
-            .error
-            .map(|e| localize_backend_error(&locale, &e))
-            .unwrap_or_else(|| {
-                t_or(
-                    &locale,
-                    "admin.onetime-error-create-token-failed",
-                    "Failed to create token",
-                )
-            });
-        return error_page(&locale, &e, "/admin/tokens", "common.back", "Back");
-    }
-    let locale = locale_from_headers(&headers);
-    let rows = vec![
-        (
-            t_or(&locale, "admin.onetime-token-id", "Token ID"),
-            r.data.get("id").map(|v| v.to_string()).unwrap_or_default(),
-        ),
-        (
-            t_or(&locale, "admin.onetime-token-value", "Token (shown once)"),
-            r.data
-                .get("token")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-        ),
-        (
-            t_or(&locale, "admin.onetime-portal-url", "Portal URL"),
-            r.data
-                .get("portal_url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-        ),
-    ];
-    onetime_page(
-        &t_or(&locale, "admin.onetime-token-created", "Token created"),
-        &rows,
-        r.data.get("qr_png").and_then(|v| v.as_str()),
-        (
-            "/admin/tokens",
-            &t_or(&locale, "admin.onetime-back-tokens", "Back to Tokens"),
-        ),
-        &locale,
-    )
-}
-
-/// M19b：行内编辑表单提交 → PATCH /api/v1/admin/tokens/{id}。
-/// Token 编辑表单：同 `TokenForm`，`allowed_groups` 多值走 `RawForm`
-///（见 `FormPairs`）；全不勾时字段缺失 → 空 Vec → 后端按“清空限制”处理。
-struct TokenUpdateForm {
-    name: Option<String>,
-    max_concurrent_sessions: Option<String>,
-    max_bound_devices: Option<String>,
-    status: Option<String>,
-    expires_at: Option<String>,
-    allowed_groups: Vec<String>,
-}
-
-impl TokenUpdateForm {
-    fn from_pairs(p: &FormPairs) -> Self {
-        Self {
-            name: p.opt("name"),
-            max_concurrent_sessions: p.opt("max_concurrent_sessions"),
-            max_bound_devices: p.opt("max_bound_devices"),
-            status: p.opt("status"),
-            expires_at: p.opt("expires_at"),
-            allowed_groups: p.all("allowed_groups"),
-        }
-    }
-}
-
-async fn update_token(
+async fn reset_user_password(
     headers: HeaderMap,
     Path(id): Path<i64>,
-    RawForm(raw): RawForm,
+    Form(f): Form<ResetUserPasswordForm>,
 ) -> (HeaderMap, Redirect) {
-    let f = TokenUpdateForm::from_pairs(&FormPairs::parse(&String::from_utf8_lossy(&raw)));
-    let body = serde_json::json!({
-        "name": opt_str(&f.name),
-        "max_concurrent_sessions": f.max_concurrent_sessions.and_then(|v| v.parse::<i32>().ok()),
-        "max_bound_devices": f.max_bound_devices.and_then(|v| v.parse::<i32>().ok()),
-        "status": opt_str(&f.status),
-        "expires_at": parse_expires_at(&f.expires_at),
-        "allowed_groups": f.allowed_groups,
-    });
+    let body = serde_json::json!({ "password": f.password });
     let r = backend_json(
-        reqwest::Method::PATCH,
-        &format!("/api/v1/admin/tokens/{id}"),
+        reqwest::Method::POST,
+        &format!("/api/v1/admin/users/{id}/password/reset"),
         Some(body),
         admin_sid(&headers).as_deref(),
         forwarded_for(&headers).as_deref(),
@@ -1078,13 +985,14 @@ async fn update_token(
         &headers,
     )
     .await;
-    ok_redirect("/admin/tokens", &r, &headers)
+    ok_redirect("/admin/users", &r, &headers)
 }
 
-async fn delete_token(headers: HeaderMap, Path(id): Path<i64>) -> (HeaderMap, Redirect) {
+async fn view_user_subscription_token(headers: HeaderMap, Path(id): Path<i64>) -> Html<String> {
+    let locale = locale_from_headers(&headers);
     let r = backend_json(
-        reqwest::Method::DELETE,
-        &format!("/api/v1/admin/tokens/{id}"),
+        reqwest::Method::GET,
+        &format!("/api/v1/admin/users/{id}/subscription-token"),
         None,
         admin_sid(&headers).as_deref(),
         forwarded_for(&headers).as_deref(),
@@ -1092,73 +1000,60 @@ async fn delete_token(headers: HeaderMap, Path(id): Path<i64>) -> (HeaderMap, Re
         &headers,
     )
     .await;
-    ok_redirect("/admin/tokens", &r, &headers)
-}
-
-async fn create_login_ticket(headers: HeaderMap, Path(id): Path<i64>) -> Html<String> {
-    let r = backend_json(
-        reqwest::Method::POST,
-        &format!("/api/v1/admin/tokens/{id}/login-ticket"),
-        Some(serde_json::json!({})),
-        admin_sid(&headers).as_deref(),
-        forwarded_for(&headers).as_deref(),
-        csrf_token(&headers).as_deref(),
-        &headers,
-    )
-    .await;
     if !r.ok {
-        let locale = locale_from_headers(&headers);
         let e = r
             .error
             .map(|e| localize_backend_error(&locale, &e))
-            .unwrap_or_else(|| {
+            .unwrap_or_else(|| t_or(&locale, "errors.e50000", "Internal server error"));
+        return error_page(&locale, &e, "/admin/users", "common.back", "Back");
+    }
+    let token = r
+        .data
+        .get("subscription_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let url = r
+        .data
+        .get("subscription_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    subscription_token_page(
+        &t_or(
+            &locale,
+            "admin.subscription-token-title",
+            "Subscription token",
+        ),
+        &[
+            (
                 t_or(
                     &locale,
-                    "admin.onetime-error-create-ticket-failed",
-                    "Failed to create login ticket",
-                )
-            });
-        return error_page(&locale, &e, "/admin/tokens", "common.back", "Back");
-    }
-    let locale = locale_from_headers(&headers);
-    let rows = vec![
-        (
-            t_or(
-                &locale,
-                "admin.onetime-portal-url-ticket",
-                "Portal URL (60s, single-use)",
+                    "portal.subscription-token-label",
+                    "Subscription token",
+                ),
+                token,
             ),
-            r.data
-                .get("portal_url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-        ),
+            (
+                t_or(&locale, "portal.subscription-title", "Subscription URL"),
+                url,
+            ),
+        ],
         (
-            t_or(&locale, "admin.onetime-ticket", "Ticket"),
-            r.data
-                .get("ticket")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-        ),
-    ];
-    onetime_page(
-        &t_or(&locale, "admin.onetime-login-ticket", "Login ticket"),
-        &rows,
-        r.data.get("qr_png").and_then(|v| v.as_str()),
-        (
-            "/admin/tokens",
-            &t_or(&locale, "admin.onetime-back-tokens", "Back to Tokens"),
+            "/admin/users",
+            &t_or(&locale, "admin.back-users", "Back to Users"),
         ),
         &locale,
     )
 }
 
-async fn revoke_token_sessions(headers: HeaderMap, Path(id): Path<i64>) -> (HeaderMap, Redirect) {
+async fn reset_user_subscription_token(
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> (HeaderMap, Redirect) {
     let r = backend_json(
         reqwest::Method::POST,
-        &format!("/api/v1/admin/tokens/{id}/revoke-sessions"),
+        &format!("/api/v1/admin/users/{id}/subscription-token/reset"),
         Some(serde_json::json!({})),
         admin_sid(&headers).as_deref(),
         forwarded_for(&headers).as_deref(),
@@ -1166,7 +1061,7 @@ async fn revoke_token_sessions(headers: HeaderMap, Path(id): Path<i64>) -> (Head
         &headers,
     )
     .await;
-    ok_redirect("/admin/tokens", &r, &headers)
+    ok_redirect("/admin/users", &r, &headers)
 }
 
 #[derive(Deserialize)]
@@ -2035,13 +1930,9 @@ async fn delete_epg_channel_map(headers: HeaderMap, Path(id): Path<i64>) -> (Hea
     ok_redirect("/admin/epg", &r, &headers)
 }
 
-/// 套餐创建表单（问题 6）：`channel_groups` 下拉多选提交，走 `RawForm`
-///（见 `FormPairs`）。
+/// 套餐创建表单。
 struct PlanForm {
     name: String,
-    max_concurrent_sessions: i32,
-    max_bound_devices: i32,
-    channel_groups: Vec<String>,
     duration_days: i32,
     price_cents: i64,
     currency: Option<String>,
@@ -2051,9 +1942,6 @@ impl PlanForm {
     fn from_pairs(p: &FormPairs) -> Option<Self> {
         Some(Self {
             name: p.one("name")?.to_string(),
-            max_concurrent_sessions: p.req_i32("max_concurrent_sessions")?,
-            max_bound_devices: p.req_i32("max_bound_devices")?,
-            channel_groups: p.all("channel_groups"),
             duration_days: p.req_i32("duration_days")?,
             price_cents: p.req_i64("price_cents")?,
             currency: p.opt("currency"),
@@ -2067,9 +1955,6 @@ async fn create_plan(headers: HeaderMap, RawForm(raw): RawForm) -> (HeaderMap, R
     };
     let body = serde_json::json!({
         "name": f.name,
-        "max_concurrent_sessions": f.max_concurrent_sessions,
-        "max_bound_devices": f.max_bound_devices,
-        "channel_groups": f.channel_groups,
         "duration_days": f.duration_days,
         "price_cents": f.price_cents,
         "currency": opt_str(&f.currency),
@@ -2271,14 +2156,9 @@ async fn reset_admin_totp(headers: HeaderMap, Path(id): Path<i64>) -> Html<Strin
     )
 }
 
-/// M19d：行内编辑表单提交 → PATCH /api/v1/admin/plans/{id}。
-/// 套餐编辑表单：同 `PlanForm`，`channel_groups` 多值走 `RawForm`
-///（见 `FormPairs`）；全不勾时为空 Vec = 清空限制。
+/// 行内编辑表单提交 → PATCH /api/v1/admin/plans/{id}。
 struct PlanUpdateForm {
     name: Option<String>,
-    max_concurrent_sessions: Option<String>,
-    max_bound_devices: Option<String>,
-    channel_groups: Vec<String>,
     duration_days: Option<String>,
     price_cents: Option<String>,
     currency: Option<String>,
@@ -2288,9 +2168,6 @@ impl PlanUpdateForm {
     fn from_pairs(p: &FormPairs) -> Self {
         Self {
             name: p.opt("name"),
-            max_concurrent_sessions: p.opt("max_concurrent_sessions"),
-            max_bound_devices: p.opt("max_bound_devices"),
-            channel_groups: p.all("channel_groups"),
             duration_days: p.opt("duration_days"),
             price_cents: p.opt("price_cents"),
             currency: p.opt("currency"),
@@ -2306,9 +2183,6 @@ async fn update_plan(
     let f = PlanUpdateForm::from_pairs(&FormPairs::parse(&String::from_utf8_lossy(&raw)));
     let body = serde_json::json!({
         "name": opt_str(&f.name),
-        "max_concurrent_sessions": f.max_concurrent_sessions.and_then(|v| v.parse::<i32>().ok()),
-        "max_bound_devices": f.max_bound_devices.and_then(|v| v.parse::<i32>().ok()),
-        "channel_groups": f.channel_groups,
         "duration_days": f.duration_days.and_then(|v| v.parse::<i32>().ok()),
         "price_cents": f.price_cents.and_then(|v| v.parse::<i64>().ok()),
         "currency": opt_str(&f.currency),

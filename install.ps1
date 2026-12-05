@@ -2,7 +2,7 @@
 # 作者: Passwd Word
 # 用法（管理员 PowerShell）：
 #   irm https://raw.githubusercontent.com/judy-gotv/Muse-IPTV/main/install.ps1 | iex
-#   # 或：powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.1.0
+#   # 或：powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.1.14
 # 参数：
 #   -Version vX.Y.Z      指定版本（默认查最新 Release）
 #   -InstallDir DIR      安装目录（默认 $env:LOCALAPPDATA\Muse-IPTV）
@@ -77,7 +77,7 @@ function Show-Summary($Port) {
   Write-Host "端口：$Port"
   Write-Host "管理员账号：$u"
   Write-Host "管理员密码：$p"
-  Write-Host "门户：http://127.0.0.1:$Port（需先在后台建 Token）"
+  Write-Host "门户：http://127.0.0.1:$Port（用户名/邮箱 + 密码登录；开启自助注册时可直接注册）"
   Write-Host "后台：http://127.0.0.1:$Port/admin"
   Write-Host "健康检查：curl http://127.0.0.1:$Port/healthz"
   Write-Host "配置文件：$EnvFile"

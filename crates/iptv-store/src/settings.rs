@@ -133,6 +133,16 @@ impl Store {
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
             let key: String = r.try_get("setting_key")?;
+            // v0.1.14 已退役的旧机制键即使残留在库里也不再展示/生效。
+            if matches!(
+                key.as_str(),
+                "default_max_concurrent_sessions"
+                    | "default_max_bound_devices"
+                    | "single_ip_token_limit"
+                    | "ticket_ttl_sec"
+            ) {
+                continue;
+            }
             let value = r_string(r, "setting_value")?;
             out.push(SystemSetting {
                 key,

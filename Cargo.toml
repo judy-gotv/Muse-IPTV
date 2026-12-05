@@ -9,7 +9,6 @@ members = [
     "crates/iptv-m3u",
     "crates/iptv-epg",
     "crates/iptv-auth",
-    "crates/iptv-concurrency",
     "crates/iptv-i18n",
     "crates/iptv-design",
     "crates/iptv-api",
@@ -25,7 +24,7 @@ members = [
 exclude = ["deploy/tauri-shell"]
 
 [workspace.package]
-version = "0.1.13"
+version = "0.1.14"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -82,7 +81,6 @@ anyhow = "1"
 chrono = { version = "0.4", features = ["serde", "clock"] }
 # --- misc ---
 dotenvy = "0.15"
-redis = { version = "0.27", features = ["tokio-comp"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 qrcode = "0.14"
 url = "2"

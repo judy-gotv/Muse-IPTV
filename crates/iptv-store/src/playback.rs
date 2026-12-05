@@ -1,13 +1,21 @@
-//! 播放会话与事件（`playback_session` / `playback_event`，开发文档 §6.2/§9）。
+//! 播放实例、租约与事件（v0.1.14）。
+//!
+//! 一次播放 = 同 user + channel + 客户端指纹（IP+UA 哈希）在 120 秒
+//! 活动窗口内的持续清单/分片活动。`playback_lease` 以 lease_key 唯一行
+//! 串行化并发清单请求，避免建出两个可扣费实例；`playback_session`
+//! 是同一实例的用户可见会话记录，session_uid 即 instance_uid。
 // 作者: Passwd Word
 
 use super::*;
+
+/// 一次播放的空闲窗口（秒）：超过后再次播放算新一次。
+pub const PLAYBACK_IDLE_WINDOW_SECS: i64 = 120;
 
 pub(crate) fn row_to_playback(row: &AnyRow) -> anyhow::Result<PlaybackSession> {
     Ok(PlaybackSession {
         id: r_i64(row, "id")?,
         session_uid: r_string(row, "session_uid")?,
-        token_id: r_i64(row, "token_id")?,
+        user_id: r_opt_i64(row, "user_id")?.unwrap_or(0),
         channel_id: r_i64(row, "channel_id")?,
         device_id: r_string(row, "device_id")?,
         ip_address: r_opt_string(row, "ip_address")?,
@@ -16,6 +24,8 @@ pub(crate) fn row_to_playback(row: &AnyRow) -> anyhow::Result<PlaybackSession> {
         last_heartbeat_at: r_ts(row, "last_heartbeat_at")?,
         ended_at: r_opt_ts(row, "ended_at")?,
         status: r_string(row, "status")?,
+        charged_at: r_opt_ts(row, "charged_at")?,
+        charged_amount: r_opt_i64(row, "charged_amount")?.unwrap_or(0),
     })
 }
 
@@ -23,7 +33,7 @@ pub(crate) fn row_to_event(row: &AnyRow) -> anyhow::Result<PlaybackEvent> {
     Ok(PlaybackEvent {
         id: r_i64(row, "id")?,
         session_uid: r_string(row, "session_uid")?,
-        token_id: r_i64(row, "token_id")?,
+        user_id: r_opt_i64(row, "user_id")?.unwrap_or(0),
         channel_id: r_i64(row, "channel_id")?,
         event_type: r_string(row, "event_type")?,
         detail: r_json(row, "detail"),
@@ -31,41 +41,302 @@ pub(crate) fn row_to_event(row: &AnyRow) -> anyhow::Result<PlaybackEvent> {
     })
 }
 
-const PLAYBACK_COLS: &str = "id, session_uid, token_id, channel_id, device_id, ip_address, quality, started_at, last_heartbeat_at, ended_at, status";
-const EVENT_COLS: &str = "id, session_uid, token_id, channel_id, event_type, detail, created_at";
+fn row_to_lease(row: &AnyRow, created: bool) -> anyhow::Result<PlaybackLease> {
+    Ok(PlaybackLease {
+        instance_uid: r_string(row, "instance_uid")?,
+        user_id: r_i64(row, "user_id")?,
+        channel_id: r_i64(row, "channel_id")?,
+        client_fingerprint: r_string(row, "client_fingerprint")?,
+        subscription_token_version: r_i64(row, "subscription_token_version")?,
+        status: r_string(row, "status")?,
+        started_at: r_ts(row, "started_at")?,
+        last_activity_at: r_ts(row, "last_activity_at")?,
+        ended_at: r_opt_ts(row, "ended_at")?,
+        charged_at: r_opt_ts(row, "charged_at")?,
+        charged_amount: r_i64(row, "charged_amount")?,
+        created,
+    })
+}
+
+const PLAYBACK_COLS: &str = "id, session_uid, user_id, channel_id, device_id, ip_address, quality, started_at, last_heartbeat_at, ended_at, status, charged_at, charged_amount";
+const EVENT_COLS: &str = "id, session_uid, user_id, channel_id, event_type, detail, created_at";
+const LEASE_COLS: &str = "instance_uid, user_id, channel_id, client_fingerprint, subscription_token_version, status, started_at, last_activity_at, ended_at, charged_at, charged_amount";
+
+fn lease_key(user_id: i64, channel_id: i64, fingerprint: &str) -> String {
+    format!("u:{user_id}:ch:{channel_id}:fp:{fingerprint}")
+}
 
 impl Store {
-    pub async fn create_playback_session(
+    /// 创建或续接播放实例。并发请求同一租约时靠唯一行 + 行锁/BEGIN
+    /// IMMEDIATE 串行化，只会得到同一个 instance_uid。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn acquire_playback_lease(
         &self,
-        token_id: i64,
+        user_id: i64,
         channel_id: i64,
-        device_id: &str,
-        session_uid: &str,
+        client_fingerprint: &str,
+        subscription_token_version: i64,
         quality: Option<&str>,
+        device_id: &str,
         ip: Option<&str>,
-    ) -> anyhow::Result<PlaybackSession> {
-        let now = Utc::now();
-        let id = insert_id!(
-            self,
-            "INSERT INTO playback_session (session_uid, token_id, channel_id, device_id, ip_address, user_agent, quality, started_at, last_heartbeat_at, ended_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            session_uid,
-            token_id,
-            channel_id,
-            device_id,
-            ip,
-            None::<String>,
-            quality,
-            epoch(now),
-            epoch(now),
-            None::<i64>,
-            "active"
-        )?;
-        self.get_playback_session(session_uid)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("新建播放会话后回查失败 id={id}"))
+        user_agent: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<PlaybackLease> {
+        let key = lease_key(user_id, channel_id, client_fingerprint);
+        let mut conn = self.pool.acquire().await?;
+        begin_write_tx(&mut conn, self.dialect).await?;
+        let result = async {
+            let existing = sqlx::query(&ph(
+                &format!(
+                    "SELECT {LEASE_COLS} FROM playback_lease WHERE lease_key = ?{}",
+                    for_update(self.dialect)
+                ),
+                self.dialect,
+            ))
+            .bind(&key)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if let Some(row) = existing {
+                let lease = row_to_lease(&row, false)?;
+                let fresh = lease.status == "active"
+                    && epoch(now) - epoch(lease.last_activity_at) <= PLAYBACK_IDLE_WINDOW_SECS;
+                if fresh {
+                    sqlx::query(&ph(
+                        "UPDATE playback_lease SET last_activity_at = ?, subscription_token_version = ?, quality = ?, device_id = ?, ip_address = ?, user_agent = ?, updated_at = ? WHERE lease_key = ?",
+                        self.dialect,
+                    ))
+                    .bind(epoch(now))
+                    .bind(subscription_token_version)
+                    .bind(quality)
+                    .bind(device_id)
+                    .bind(ip)
+                    .bind(user_agent)
+                    .bind(epoch(now))
+                    .bind(&key)
+                    .execute(&mut *conn)
+                    .await?;
+                    sqlx::query(&ph(
+                        "UPDATE playback_session SET last_heartbeat_at = ?, quality = ?, device_id = ?, ip_address = ?, user_agent = ? WHERE session_uid = ? AND status = 'active'",
+                        self.dialect,
+                    ))
+                    .bind(epoch(now))
+                    .bind(quality)
+                    .bind(device_id)
+                    .bind(ip)
+                    .bind(user_agent)
+                    .bind(&lease.instance_uid)
+                    .execute(&mut *conn)
+                    .await?;
+                    let row = sqlx::query(&ph(
+                        &format!("SELECT {LEASE_COLS} FROM playback_lease WHERE lease_key = ?"),
+                        self.dialect,
+                    ))
+                    .bind(&key)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                    return row_to_lease(&row, false);
+                }
+                // 已结束或超过 120 秒无活动：旧实例收尾，换新 instance。
+                if lease.status == "active" {
+                    sqlx::query(&ph(
+                        "UPDATE playback_session SET status = 'expired', ended_at = ? WHERE session_uid = ? AND status = 'active'",
+                        self.dialect,
+                    ))
+                    .bind(epoch(lease.last_activity_at) + PLAYBACK_IDLE_WINDOW_SECS)
+                    .bind(&lease.instance_uid)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+                let instance_uid = uuid_like();
+                sqlx::query(&ph(
+                    "UPDATE playback_lease SET instance_uid = ?, subscription_token_version = ?, status = 'active', quality = ?, device_id = ?, ip_address = ?, user_agent = ?, started_at = ?, last_activity_at = ?, ended_at = NULL, charged_at = NULL, charged_amount = 0, updated_at = ? WHERE lease_key = ?",
+                    self.dialect,
+                ))
+                .bind(&instance_uid)
+                .bind(subscription_token_version)
+                .bind(quality)
+                .bind(device_id)
+                .bind(ip)
+                .bind(user_agent)
+                .bind(epoch(now))
+                .bind(epoch(now))
+                .bind(epoch(now))
+                .bind(&key)
+                .execute(&mut *conn)
+                .await?;
+                self.insert_playback_session_tx(
+                    &mut conn,
+                    &instance_uid,
+                    user_id,
+                    channel_id,
+                    client_fingerprint,
+                    quality,
+                    device_id,
+                    ip,
+                    user_agent,
+                    now,
+                )
+                .await?;
+                let row = sqlx::query(&ph(
+                    &format!("SELECT {LEASE_COLS} FROM playback_lease WHERE lease_key = ?"),
+                    self.dialect,
+                ))
+                .bind(&key)
+                .fetch_one(&mut *conn)
+                .await?;
+                return row_to_lease(&row, true);
+            }
+
+            let instance_uid = uuid_like();
+            sqlx::query(&ph(
+                "INSERT INTO playback_lease (lease_key, user_id, channel_id, client_fingerprint, instance_uid, subscription_token_version, status, quality, device_id, ip_address, user_agent, started_at, last_activity_at, ended_at, charged_at, charged_amount, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?)",
+                self.dialect,
+            ))
+            .bind(&key)
+            .bind(user_id)
+            .bind(channel_id)
+            .bind(client_fingerprint)
+            .bind(&instance_uid)
+            .bind(subscription_token_version)
+            .bind(quality)
+            .bind(device_id)
+            .bind(ip)
+            .bind(user_agent)
+            .bind(epoch(now))
+            .bind(epoch(now))
+            .bind(epoch(now))
+            .bind(epoch(now))
+            .execute(&mut *conn)
+            .await?;
+            self.insert_playback_session_tx(
+                &mut conn,
+                &instance_uid,
+                user_id,
+                channel_id,
+                client_fingerprint,
+                quality,
+                device_id,
+                ip,
+                user_agent,
+                now,
+            )
+            .await?;
+            let row = sqlx::query(&ph(
+                &format!("SELECT {LEASE_COLS} FROM playback_lease WHERE lease_key = ?"),
+                self.dialect,
+            ))
+            .bind(&key)
+            .fetch_one(&mut *conn)
+            .await?;
+            row_to_lease(&row, true)
+        }
+        .await;
+        match result {
+            Ok(lease) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(lease)
+            }
+            Err(e) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                // PG/MySQL 并发首建同一 lease_key 时唯一冲突：回读现有租约
+                // 并续接，避免并发清单建出两个实例。
+                if is_unique_violation_error(&e) {
+                    return Box::pin(self.acquire_playback_lease(
+                        user_id,
+                        channel_id,
+                        client_fingerprint,
+                        subscription_token_version,
+                        quality,
+                        device_id,
+                        ip,
+                        user_agent,
+                        now,
+                    ))
+                    .await;
+                }
+                Err(e)
+            }
+        }
     }
 
-    /// 补充契约：按 `session_uid` 查单条播放会话。
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_playback_session_tx(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        instance_uid: &str,
+        user_id: i64,
+        channel_id: i64,
+        client_fingerprint: &str,
+        quality: Option<&str>,
+        device_id: &str,
+        ip: Option<&str>,
+        user_agent: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        sqlx::query(&ph(
+            "INSERT INTO playback_session (session_uid, user_id, channel_id, client_fingerprint, device_id, ip_address, user_agent, quality, started_at, last_heartbeat_at, ended_at, status, charged_at, charged_amount) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'active', NULL, 0)",
+            self.dialect,
+        ))
+        .bind(instance_uid)
+        .bind(user_id)
+        .bind(channel_id)
+        .bind(client_fingerprint)
+        .bind(device_id)
+        .bind(ip)
+        .bind(user_agent)
+        .bind(quality)
+        .bind(epoch(now))
+        .bind(epoch(now))
+        .execute(&mut **conn)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_playback_lease(
+        &self,
+        instance_uid: &str,
+    ) -> anyhow::Result<Option<PlaybackLease>> {
+        let row = sqlx::query(&ph(
+            &format!("SELECT {LEASE_COLS} FROM playback_lease WHERE instance_uid = ?"),
+            self.dialect,
+        ))
+        .bind(instance_uid)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| row_to_lease(&r, false)).transpose()
+    }
+
+    /// 清单/分片活动续接：只更新仍在 120 秒窗口内的 active 实例。
+    pub async fn touch_playback_lease(
+        &self,
+        instance_uid: &str,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        let cutoff = epoch(now) - PLAYBACK_IDLE_WINDOW_SECS;
+        let n = sqlx::query(&ph(
+            "UPDATE playback_lease SET last_activity_at = ?, updated_at = ? WHERE instance_uid = ? AND status = 'active' AND last_activity_at >= ?",
+            self.dialect,
+        ))
+        .bind(epoch(now))
+        .bind(epoch(now))
+        .bind(instance_uid)
+        .bind(cutoff)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if n > 0 {
+            sqlx::query(&ph(
+                "UPDATE playback_session SET last_heartbeat_at = ? WHERE session_uid = ? AND status = 'active'",
+                self.dialect,
+            ))
+            .bind(epoch(now))
+            .bind(instance_uid)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(n > 0)
+    }
+
     pub async fn get_playback_session(
         &self,
         session_uid: &str,
@@ -80,7 +351,6 @@ impl Store {
         row.map(|r| row_to_playback(&r)).transpose()
     }
 
-    /// 补充契约：全局 `status='active'` 的播放会话，按 `started_at` 倒序分页。
     pub async fn list_active_playback_sessions(
         &self,
         q: &PageQuery,
@@ -109,32 +379,91 @@ impl Store {
         })
     }
 
+    /// heartbeat 只更新活动时间，不做并发限制；超过 120 秒无活动的
+    /// 实例不再被 heartbeat 复活，调用方应重新 start。
     pub async fn heartbeat_session(
         &self,
+        user_id: i64,
         session_uid: &str,
         now: DateTime<Utc>,
     ) -> anyhow::Result<bool> {
-        let n = sqlx::query(
-            &ph("UPDATE playback_session SET last_heartbeat_at = ? WHERE session_uid = ? AND status = 'active'", self.dialect),
-        )
-        .bind(epoch(now))
-        .bind(session_uid)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(n > 0)
+        let Some(lease) = self.get_playback_lease(session_uid).await? else {
+            return Ok(false);
+        };
+        if lease.user_id != user_id {
+            return Ok(false);
+        }
+        self.touch_playback_lease(session_uid, now).await
     }
 
+    /// stop 只结束本人实例；stop 后同一指纹再播会建新实例。
     pub async fn end_session(
         &self,
+        user_id: i64,
         session_uid: &str,
         now: DateTime<Utc>,
         status: &str,
     ) -> anyhow::Result<bool> {
-        let n = sqlx::query(
-            &ph("UPDATE playback_session SET status = ?, ended_at = ? WHERE session_uid = ? AND status = 'active'", self.dialect),
-        )
-        .bind(status)
+        let mut conn = self.pool.acquire().await?;
+        begin_write_tx(&mut conn, self.dialect).await?;
+        let result = async {
+            let n = sqlx::query(&ph(
+                "UPDATE playback_lease SET status = ?, ended_at = ?, updated_at = ? WHERE instance_uid = ? AND user_id = ? AND status = 'active'",
+                self.dialect,
+            ))
+            .bind(status)
+            .bind(epoch(now))
+            .bind(epoch(now))
+            .bind(session_uid)
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+            if n > 0 {
+                sqlx::query(&ph(
+                    "UPDATE playback_session SET status = ?, ended_at = ? WHERE session_uid = ? AND user_id = ? AND status = 'active'",
+                    self.dialect,
+                ))
+                .bind(status)
+                .bind(epoch(now))
+                .bind(session_uid)
+                .bind(user_id)
+                .execute(&mut *conn)
+                .await?;
+            }
+            Ok::<bool, anyhow::Error>(n > 0)
+        }
+        .await;
+        match result {
+            Ok(v) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// 管理员结束任一播放实例（Sessions 页下线）。
+    pub async fn end_session_admin(
+        &self,
+        session_uid: &str,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        let Some(session) = self.get_playback_session(session_uid).await? else {
+            return Ok(false);
+        };
+        if session.user_id > 0 {
+            return self
+                .end_session(session.user_id, session_uid, now, "ended")
+                .await;
+        }
+        let n = sqlx::query(&ph(
+            "UPDATE playback_session SET status = 'ended', ended_at = ? WHERE session_uid = ? AND status = 'active'",
+            self.dialect,
+        ))
         .bind(epoch(now))
         .bind(session_uid)
         .execute(&self.pool)
@@ -143,14 +472,14 @@ impl Store {
         Ok(n > 0)
     }
 
-    pub async fn active_sessions_for_token(
+    pub async fn active_sessions_for_user(
         &self,
-        token_id: i64,
+        user_id: i64,
     ) -> anyhow::Result<Vec<PlaybackSession>> {
         let rows = sqlx::query(&ph(&format!(
-            "SELECT {PLAYBACK_COLS} FROM playback_session WHERE token_id = ? AND status = 'active' ORDER BY started_at ASC"
+            "SELECT {PLAYBACK_COLS} FROM playback_session WHERE user_id = ? AND status = 'active' ORDER BY started_at ASC"
         ), self.dialect))
-        .bind(token_id)
+        .bind(user_id)
         .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());
@@ -160,37 +489,47 @@ impl Store {
         Ok(out)
     }
 
-    /// Worker 补偿（§6.3）：90s 未心跳的会话过期，DB 状态同步为 `expired`。
-    /// 返回过期条数；`ended_at` 写为 cutoff（即最后一次心跳的超时点）。
+    /// Worker：超过空闲窗口的 active 实例标 expired。
     pub async fn expire_stale_sessions(&self, cutoff: DateTime<Utc>) -> anyhow::Result<u64> {
-        let n = sqlx::query(
-            &ph("UPDATE playback_session SET status = 'expired', ended_at = ? WHERE status = 'active' AND last_heartbeat_at < ?", self.dialect),
-        )
+        let now = Utc::now();
+        let leases = sqlx::query(&ph(
+            "UPDATE playback_lease SET status = 'expired', ended_at = ?, updated_at = ? WHERE status = 'active' AND last_activity_at < ?",
+            self.dialect,
+        ))
         .bind(epoch(cutoff))
+        .bind(epoch(now))
         .bind(epoch(cutoff))
         .execute(&self.pool)
         .await?
         .rows_affected();
-        Ok(n)
+        sqlx::query(&ph(
+            "UPDATE playback_session SET status = 'expired', ended_at = ? WHERE status = 'active' AND last_heartbeat_at < ?",
+            self.dialect,
+        ))
+        .bind(epoch(cutoff))
+        .bind(epoch(cutoff))
+        .execute(&self.pool)
+        .await?;
+        Ok(leases)
     }
 
     pub async fn playback_history(
         &self,
-        token_id: i64,
+        user_id: i64,
         q: &PageQuery,
     ) -> anyhow::Result<Paged<PlaybackEvent>> {
         let (limit, offset) = page_bounds(q);
         let total: i64 = sqlx::query_scalar(&ph(
-            "SELECT COUNT(*) FROM playback_event WHERE token_id = ?",
+            "SELECT COUNT(*) FROM playback_event WHERE user_id = ?",
             self.dialect,
         ))
-        .bind(token_id)
+        .bind(user_id)
         .fetch_one(&self.pool)
         .await?;
         let rows = sqlx::query(&ph(&format!(
-            "SELECT {EVENT_COLS} FROM playback_event WHERE token_id = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+            "SELECT {EVENT_COLS} FROM playback_event WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
         ), self.dialect))
-        .bind(token_id)
+        .bind(user_id)
         .bind(limit)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -210,10 +549,10 @@ impl Store {
     pub async fn record_event(&self, ev: &NewPlaybackEvent) -> anyhow::Result<()> {
         let now = Utc::now();
         sqlx::query(
-            &ph("INSERT INTO playback_event (session_uid, token_id, channel_id, event_type, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)", self.dialect),
+            &ph("INSERT INTO playback_event (session_uid, user_id, channel_id, event_type, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)", self.dialect),
         )
         .bind(&ev.session_uid)
-        .bind(ev.token_id)
+        .bind(ev.user_id)
         .bind(ev.channel_id)
         .bind(&ev.event_type)
         .bind(json_text(&ev.detail))
@@ -222,4 +561,65 @@ impl Store {
         .await?;
         Ok(())
     }
+
+    /// worker 清理：保留期外的扣费凭据、已结束播放实例/会话与门户会话。
+    /// 保留期由调用方保证长于 7 天播放签名（现为 30 天）。
+    pub async fn cleanup_expired_records(
+        &self,
+        retention_cutoff: DateTime<Utc>,
+    ) -> anyhow::Result<CleanupOutcome> {
+        let cutoff = epoch(retention_cutoff);
+        let point_charges = sqlx::query(&ph(
+            "DELETE FROM point_charge WHERE created_at < ?",
+            self.dialect,
+        ))
+        .bind(cutoff)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        let playback_leases = sqlx::query(&ph(
+            "DELETE FROM playback_lease WHERE status <> 'active' AND last_activity_at < ?",
+            self.dialect,
+        ))
+        .bind(cutoff)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        let playback_sessions = sqlx::query(&ph(
+            "DELETE FROM playback_session WHERE status <> 'active' AND COALESCE(ended_at, started_at) < ?",
+            self.dialect,
+        ))
+        .bind(cutoff)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        let portal_sessions = sqlx::query(&ph(
+            "DELETE FROM portal_session WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)",
+            self.dialect,
+        ))
+        .bind(cutoff)
+        .bind(cutoff)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(CleanupOutcome {
+            point_charges,
+            playback_leases,
+            playback_sessions,
+            portal_sessions,
+        })
+    }
+}
+
+/// 播放实例 uid：随机 128 bit hex 分组，不依赖 uuid crate 进 store。
+fn uuid_like() -> String {
+    let value = iptv_core::generate_session_value();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &value[0..8],
+        &value[8..12],
+        &value[12..16],
+        &value[16..20],
+        &value[20..32]
+    )
 }

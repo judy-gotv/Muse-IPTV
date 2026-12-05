@@ -1,11 +1,21 @@
-//! 用户（`app_user`，开发文档 §3.2 / §9）。
+//! 用户账号（`app_user`，v0.1.14）。
+//!
+//! 对外 `AppUser` 只带订阅 Token 脱敏值与是否有密码；密码哈希和订阅
+//! Token 明文只经 `UserAccount` 内部视图返回，绝不进列表或审计。
 // 作者: Passwd Word
 
 use super::*;
 
 pub(crate) fn row_to_user(row: &AnyRow) -> anyhow::Result<AppUser> {
+    let username = r_opt_string(row, "username")?;
+    let has_password = r_opt_string(row, "password_hash")?
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let subscription_token = r_opt_string(row, "subscription_token")?.unwrap_or_default();
     Ok(AppUser {
         id: r_i64(row, "id")?,
+        account_setup_required: username.is_none() || !has_password,
+        username,
         display_name: r_string(row, "display_name")?,
         email: r_opt_string(row, "email")?,
         phone: r_opt_string(row, "phone")?,
@@ -19,10 +29,20 @@ pub(crate) fn row_to_user(row: &AnyRow) -> anyhow::Result<AppUser> {
         theme: r_opt_string(row, "theme")?.unwrap_or_else(|| "system".to_string()),
         remark: r_opt_string(row, "remark")?,
         expires_at: r_opt_ts(row, "expires_at")?,
-        // v0.1.11：V10 之前建的库跑完迁移后才有该列；容忍缺失，缺失按 0。
         points_balance: r_opt_i64(row, "points_balance")?.unwrap_or(0),
+        has_password,
+        subscription_token_masked: iptv_core::mask_subscription_token(&subscription_token),
+        subscription_token_version: r_opt_i64(row, "subscription_token_version")?.unwrap_or(1),
         created_at: r_ts(row, "created_at")?,
         updated_at: r_ts(row, "updated_at")?,
+    })
+}
+
+fn row_to_account(row: &AnyRow) -> anyhow::Result<UserAccount> {
+    Ok(UserAccount {
+        user: row_to_user(row)?,
+        password_hash: r_opt_string(row, "password_hash")?,
+        subscription_token: r_opt_string(row, "subscription_token")?.unwrap_or_default(),
     })
 }
 
@@ -34,35 +54,82 @@ pub(crate) fn status_str(s: &UserStatus) -> &'static str {
     }
 }
 
-const USER_COLS: &str = "id, display_name, email, phone, plan_id, status, locale, theme, remark, expires_at, points_balance, created_at, updated_at";
+const USER_COLS: &str = "id, username, password_hash, subscription_token, subscription_token_version, display_name, email, phone, plan_id, status, locale, theme, remark, expires_at, points_balance, created_at, updated_at";
+
+fn normalize_email(email: Option<&str>) -> Option<String> {
+    email
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+}
 
 impl Store {
-    pub async fn create_user(&self, req: &CreateUserRequest) -> anyhow::Result<AppUser> {
+    /// 创建用户并自动生成随机订阅 Token。`password_hash` 由调用方用
+    /// Argon2id 生成；DTO 里的明文密码不进 store。
+    pub async fn create_user(
+        &self,
+        req: &CreateUserRequest,
+        password_hash: Option<&str>,
+    ) -> anyhow::Result<AppUser> {
         let now = Utc::now();
-        let id = insert_id!(
-            self,
-            "INSERT INTO app_user (display_name, email, phone, plan_id, status, locale, theme, remark, expires_at, points_balance, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            &req.display_name,
-            req.email.clone(),
-            req.phone.clone(),
-            req.plan_id,
-            "active",
-            req.locale.clone().unwrap_or_else(|| "zh-Hans-CN".to_string()),
-            "system",
-            req.remark.clone(),
-            req.expires_at.map(epoch),
-            // v0.1.11：不给即 0（管理员建用户默认 0；自助注册由 handler
-            // 按 `default_registration_points` 设置填）。
-            req.points_balance.unwrap_or(0),
-            epoch(now),
-            epoch(now)
-        )?;
-        self.get_user(id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("新建用户后回查失败 id={id}"))
+        let username = req
+            .username
+            .as_deref()
+            .map(iptv_core::normalize_username)
+            .filter(|v| !v.is_empty());
+        let email = req
+            .email
+            .as_deref()
+            .map(|e| e.trim().to_string())
+            .filter(|e| !e.is_empty());
+        let email_normalized = normalize_email(email.as_deref());
+        let mut last_err = None;
+        for _ in 0..16 {
+            let subscription_token = iptv_core::generate_subscription_token();
+            let result = insert_id!(
+                self,
+                "INSERT INTO app_user (username, password_hash, subscription_token, subscription_token_version, display_name, email, email_normalized, phone, plan_id, status, locale, theme, remark, expires_at, points_balance, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                username.clone(),
+                password_hash,
+                subscription_token,
+                1_i64,
+                &req.display_name,
+                email.clone(),
+                email_normalized.clone(),
+                req.phone.clone(),
+                req.plan_id,
+                "active",
+                req.locale.clone().unwrap_or_else(|| "zh-Hans-CN".to_string()),
+                "system",
+                req.remark.clone(),
+                req.expires_at.map(epoch),
+                req.points_balance.unwrap_or(0),
+                epoch(now),
+                epoch(now)
+            );
+            match result {
+                Ok(id) => {
+                    return self
+                        .get_user(id)
+                        .await?
+                        .ok_or_else(|| anyhow::anyhow!("新建用户后回查失败 id={id}"));
+                }
+                Err(e) if is_unique_violation_error(&e) => {
+                    // 可能是随机订阅 Token 撞键，也可能是 username/email
+                    // 冲突；重试后仍冲突则原样返回，由 API 映射 409。
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("创建用户失败")))
     }
 
     pub async fn get_user(&self, id: i64) -> anyhow::Result<Option<AppUser>> {
+        Ok(self.get_user_account(id).await?.map(|a| a.user))
+    }
+
+    pub async fn get_user_account(&self, id: i64) -> anyhow::Result<Option<UserAccount>> {
         let row = sqlx::query(&ph(
             &format!("SELECT {USER_COLS} FROM app_user WHERE id = ?"),
             self.dialect,
@@ -70,20 +137,99 @@ impl Store {
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
-        row.map(|r| row_to_user(&r)).transpose()
+        row.map(|r| row_to_account(&r)).transpose()
     }
 
-    /// v0.1.10（问题 7）：按邮箱精确查找用户（大小写不敏感；注册查重用，
-    /// `email` 列无唯一约束，须代码预查；调用方先 trim）。
-    pub async fn find_user_by_email(&self, email: &str) -> anyhow::Result<Option<AppUser>> {
+    pub async fn find_user_by_username(
+        &self,
+        username: &str,
+    ) -> anyhow::Result<Option<UserAccount>> {
+        let username = iptv_core::normalize_username(username);
         let row = sqlx::query(&ph(
-            &format!("SELECT {USER_COLS} FROM app_user WHERE LOWER(email) = LOWER(?)"),
+            &format!("SELECT {USER_COLS} FROM app_user WHERE username = ?"),
             self.dialect,
         ))
-        .bind(email)
+        .bind(username)
         .fetch_optional(&self.pool)
         .await?;
-        row.map(|r| row_to_user(&r)).transpose()
+        row.map(|r| row_to_account(&r)).transpose()
+    }
+
+    /// 按邮箱精确查找（大小写不敏感）。登录走 `email_normalized` 唯一列；
+    /// 注册查重另用 `email_exists` 覆盖存量重复邮箱的非首行。
+    pub async fn find_user_by_email(&self, email: &str) -> anyhow::Result<Option<AppUser>> {
+        Ok(self
+            .find_user_account_by_email(email)
+            .await?
+            .map(|a| a.user))
+    }
+
+    pub async fn find_user_account_by_email(
+        &self,
+        email: &str,
+    ) -> anyhow::Result<Option<UserAccount>> {
+        let Some(email_normalized) = normalize_email(Some(email)) else {
+            return Ok(None);
+        };
+        let row = sqlx::query(&ph(
+            &format!("SELECT {USER_COLS} FROM app_user WHERE email_normalized = ?"),
+            self.dialect,
+        ))
+        .bind(email_normalized)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| row_to_account(&r)).transpose()
+    }
+
+    /// 邮箱是否已被任一用户使用（大小写不敏感，含存量重复邮箱行）。
+    pub async fn email_exists(
+        &self,
+        email: &str,
+        except_user_id: Option<i64>,
+    ) -> anyhow::Result<bool> {
+        let Some(email_normalized) = normalize_email(Some(email)) else {
+            return Ok(false);
+        };
+        let n: i64 = match except_user_id {
+            Some(id) => {
+                sqlx::query_scalar(&ph(
+                    "SELECT COUNT(*) FROM app_user WHERE LOWER(TRIM(email)) = ? AND id <> ?",
+                    self.dialect,
+                ))
+                .bind(email_normalized)
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query_scalar(&ph(
+                    "SELECT COUNT(*) FROM app_user WHERE LOWER(TRIM(email)) = ?",
+                    self.dialect,
+                ))
+                .bind(email_normalized)
+                .fetch_one(&self.pool)
+                .await?
+            }
+        };
+        Ok(n > 0)
+    }
+
+    /// 只用于订阅获取：按订阅 Token 查账号。调用方绝不记录 Token 明文。
+    pub async fn find_user_by_subscription_token(
+        &self,
+        token: &str,
+    ) -> anyhow::Result<Option<UserAccount>> {
+        if !iptv_core::validate_subscription_token(token) {
+            return Ok(None);
+        }
+        let row = sqlx::query(&ph(
+            &format!("SELECT {USER_COLS} FROM app_user WHERE subscription_token = ?"),
+            self.dialect,
+        ))
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| row_to_account(&r)).transpose()
     }
 
     pub async fn list_users(
@@ -93,8 +239,6 @@ impl Store {
     ) -> anyhow::Result<Paged<AppUser>> {
         let (limit, offset) = page_bounds(q);
         let pat = like_pattern(&q.q);
-        // 不用 sqlx::QueryBuilder：Any 的 push_bind 在 PG 下仍写 `?`
-        // （见 lib.rs `ph`），这里手拼字符串 + `ph()` + 按顺序 `.bind()`。
         let mut count_sql = String::from("SELECT COUNT(*) FROM app_user WHERE 1 = 1");
         let mut list_sql = format!("SELECT {USER_COLS} FROM app_user WHERE 1 = 1");
         if status.is_some() {
@@ -102,8 +246,8 @@ impl Store {
             list_sql.push_str(" AND status = ?");
         }
         if pat.is_some() {
-            count_sql.push_str(" AND (display_name LIKE ? OR email LIKE ?)");
-            list_sql.push_str(" AND (display_name LIKE ? OR email LIKE ?)");
+            count_sql.push_str(" AND (display_name LIKE ? OR email LIKE ? OR username LIKE ?)");
+            list_sql.push_str(" AND (display_name LIKE ? OR email LIKE ? OR username LIKE ?)");
         }
         let count_sql = ph(&count_sql, self.dialect);
         let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
@@ -111,7 +255,7 @@ impl Store {
             cq = cq.bind(status_str(s));
         }
         if let Some(p) = &pat {
-            cq = cq.bind(p).bind(p);
+            cq = cq.bind(p).bind(p).bind(p);
         }
         let total: i64 = cq.fetch_one(&self.pool).await?;
         list_sql.push_str(" ORDER BY id DESC LIMIT ? OFFSET ?");
@@ -121,7 +265,7 @@ impl Store {
             lq = lq.bind(status_str(s));
         }
         if let Some(p) = &pat {
-            lq = lq.bind(p).bind(p);
+            lq = lq.bind(p).bind(p).bind(p);
         }
         let rows = lq.bind(limit).bind(offset).fetch_all(&self.pool).await?;
         let mut items = Vec::with_capacity(rows.len());
@@ -136,22 +280,29 @@ impl Store {
         })
     }
 
-    /// M19a：删用户——先禁用其全部 Token 并吊销其全部门户会话（播放并发
-    /// 额度的释放与播放会话收尾在 handler 层做，需 limiter），再删用户行。
-    /// 返回是否真删到行。
+    /// 删用户：先吊销其全部门户会话并结束播放实例，再删用户行。
+    /// 历史表保留，不再用旧 Token 做任何运行时处理。
     pub async fn delete_user(&self, id: i64) -> anyhow::Result<bool> {
         let now = Utc::now();
         sqlx::query(&ph(
-            "UPDATE user_token SET status = ?, updated_at = ? WHERE user_id = ?",
+            "UPDATE portal_session SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
             self.dialect,
         ))
-        .bind("disabled")
         .bind(epoch(now))
         .bind(id)
         .execute(&self.pool)
         .await?;
         sqlx::query(&ph(
-            "UPDATE portal_session SET revoked_at = ? WHERE token_id IN (SELECT id FROM user_token WHERE user_id = ?) AND revoked_at IS NULL",
+            "UPDATE playback_lease SET status = 'ended', ended_at = ?, updated_at = ? WHERE user_id = ? AND status = 'active'",
+            self.dialect,
+        ))
+        .bind(epoch(now))
+        .bind(epoch(now))
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(&ph(
+            "UPDATE playback_session SET status = 'ended', ended_at = ? WHERE user_id = ? AND status = 'active'",
             self.dialect,
         ))
         .bind(epoch(now))
@@ -166,7 +317,8 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// 只更新请求里提供的字段（其余字段保持原值，先读后写，避免动态 SET 拼接）。
+    /// 只更新请求里提供的字段。username 规范化小写；email 同步维护
+    /// `email_normalized`。密码与订阅 Token 走专用方法，不在此处理。
     pub async fn update_user(
         &self,
         id: i64,
@@ -176,8 +328,34 @@ impl Store {
             return Ok(None);
         };
         let now = Utc::now();
+        let username = req
+            .username
+            .as_deref()
+            .map(iptv_core::normalize_username)
+            .filter(|v| !v.is_empty())
+            .or(cur.username);
         let display_name = req.display_name.clone().unwrap_or(cur.display_name);
-        let email = req.email.clone().or(cur.email);
+        let email = req
+            .email
+            .as_deref()
+            .map(|e| e.trim().to_string())
+            .filter(|e| !e.is_empty())
+            .or_else(|| cur.email.clone());
+        // 存量重复邮箱迁移时只有首行保留 email_normalized，其余为 NULL。
+        // 邮箱未变时必须保留现值，否则编辑积分/备注等无关字段也会因
+        // 唯一索引冲突失败。
+        let email_normalized = if email == cur.email {
+            sqlx::query_scalar(&ph(
+                "SELECT email_normalized FROM app_user WHERE id = ?",
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .flatten()
+        } else {
+            normalize_email(email.as_deref())
+        };
         let phone = req.phone.clone().or(cur.phone);
         let plan_id = req.plan_id.or(cur.plan_id);
         let status = req.status.clone().unwrap_or(cur.status);
@@ -187,10 +365,12 @@ impl Store {
         let expires_at = req.expires_at.or(cur.expires_at);
         let points_balance = req.points_balance.unwrap_or(cur.points_balance);
         sqlx::query(
-            &ph("UPDATE app_user SET display_name = ?, email = ?, phone = ?, plan_id = ?, status = ?, locale = ?, theme = ?, remark = ?, expires_at = ?, points_balance = ?, updated_at = ? WHERE id = ?", self.dialect),
+            &ph("UPDATE app_user SET username = ?, display_name = ?, email = ?, email_normalized = ?, phone = ?, plan_id = ?, status = ?, locale = ?, theme = ?, remark = ?, expires_at = ?, points_balance = ?, updated_at = ? WHERE id = ?", self.dialect),
         )
+        .bind(username)
         .bind(display_name)
         .bind(email)
+        .bind(email_normalized)
         .bind(phone)
         .bind(plan_id)
         .bind(status_str(&status))
@@ -204,5 +384,90 @@ impl Store {
         .execute(&self.pool)
         .await?;
         self.get_user(id).await
+    }
+
+    /// 存量账号补设用户名与密码。用户名与现值相同或省略时保留现值。
+    pub async fn setup_account(
+        &self,
+        user_id: i64,
+        username: Option<&str>,
+        password_hash: &str,
+    ) -> anyhow::Result<Option<UserAccount>> {
+        let Some(cur) = self.get_user_account(user_id).await? else {
+            return Ok(None);
+        };
+        let username = username
+            .map(iptv_core::normalize_username)
+            .filter(|v| !v.is_empty())
+            .or(cur.user.username);
+        sqlx::query(&ph(
+            "UPDATE app_user SET username = ?, password_hash = ?, updated_at = ? WHERE id = ?",
+            self.dialect,
+        ))
+        .bind(username)
+        .bind(password_hash)
+        .bind(epoch(Utc::now()))
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        self.get_user_account(user_id).await
+    }
+
+    pub async fn set_user_password_hash(
+        &self,
+        user_id: i64,
+        password_hash: &str,
+    ) -> anyhow::Result<bool> {
+        let n = sqlx::query(&ph(
+            "UPDATE app_user SET password_hash = ?, updated_at = ? WHERE id = ?",
+            self.dialect,
+        ))
+        .bind(password_hash)
+        .bind(epoch(Utc::now()))
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n > 0)
+    }
+
+    /// 自定义订阅 Token：递增 version，使旧订阅与已签发播放地址失效。
+    /// 唯一冲突原样返回，由 API 映射 409；绝不记录 Token 明文。
+    pub async fn set_subscription_token(
+        &self,
+        user_id: i64,
+        token: &str,
+    ) -> anyhow::Result<Option<UserAccount>> {
+        let n = sqlx::query(&ph(
+            "UPDATE app_user SET subscription_token = ?, subscription_token_version = subscription_token_version + 1, updated_at = ? WHERE id = ?",
+            self.dialect,
+        ))
+        .bind(token)
+        .bind(epoch(Utc::now()))
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if n == 0 {
+            return Ok(None);
+        }
+        self.get_user_account(user_id).await
+    }
+
+    /// 随机重置订阅 Token（同样递增 version）。
+    pub async fn reset_subscription_token(
+        &self,
+        user_id: i64,
+    ) -> anyhow::Result<Option<UserAccount>> {
+        let mut last_err = None;
+        for _ in 0..16 {
+            let token = iptv_core::generate_subscription_token();
+            match self.set_subscription_token(user_id, &token).await {
+                Ok(account) => return Ok(account),
+                Err(e) if is_unique_violation_error(&e) => last_err = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("重置订阅 Token 失败")))
     }
 }

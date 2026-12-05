@@ -1,31 +1,34 @@
 //! 领域模型 + 业务规则（开发文档 §1.1、§3、§6、§8）。
 //!
 //! 不依赖任何框架：纯函数 + 领域规则，可被 API / Worker / 前后端共享。
-//! 数据库与网络只通过 `iptv-store` / `iptv-concurrency` 的 trait 注入。
+//! 数据库与网络只通过 `iptv-store` 的 trait 注入。
 // 作者: Passwd Word
 
+pub mod account;
 pub mod error;
 pub mod logo_store;
 pub mod normalize;
 pub mod play_url;
 pub mod policy;
 pub mod ssrf;
-pub mod token;
 
+pub use account::{
+    generate_session_value, generate_subscription_token, hash_session_value,
+    mask_subscription_token, normalize_username, validate_subscription_token, validate_username,
+};
 pub use error::CoreError;
 pub use iptv_dto::*;
 pub use logo_store::{
     mirror_logo_if_configured, upload_logo, S3Config, LOGO_MAX_BYTES, LOGO_MIRROR_PER_SYNC,
 };
 pub use normalize::{content_hash, normalize_play_url, strip_tracking_params};
-pub use play_url::{sign_play_url, sign_token_play_url, verify_play_url, verify_token_play_url};
-pub use policy::{authorize_channel, PlaybackDecision};
+pub use play_url::{
+    sign_segment_url, sign_user_play_url, verify_segment_url, verify_user_play_url,
+};
+pub use policy::{ensure_channel_public, ensure_user_can_play};
 pub use ssrf::{
     all_ips_public, check_url_allowed, ip_is_blocked, ips_overlap, is_private_host, pin_target,
     resolve_checked_ip, resolve_host_ips, resolve_segment_ip, test_allow_private_upstreams,
-};
-pub use token::{
-    generate_session_value, generate_ticket, generate_token, hash_token, token_prefix,
 };
 
 /// 应用版本号（与 workspace version 一致）。
@@ -42,14 +45,8 @@ pub fn default_setting(key: &str) -> Option<serde_json::Value> {
 
 pub fn default_settings() -> Vec<(String, serde_json::Value)> {
     vec![
-        (
-            "default_max_concurrent_sessions".into(),
-            serde_json::json!(1),
-        ),
-        ("default_max_bound_devices".into(), serde_json::json!(1)),
         ("heartbeat_interval_sec".into(), serde_json::json!(30)),
         ("session_timeout_sec".into(), serde_json::json!(90)),
-        ("single_ip_token_limit".into(), serde_json::json!(5)),
         ("play_url_ttl_sec".into(), serde_json::json!(300)),
         ("cdn_domain".into(), serde_json::json!("")),
         ("alert_threshold_failed_syncs".into(), serde_json::json!(3)),
@@ -60,7 +57,6 @@ pub fn default_settings() -> Vec<(String, serde_json::Value)> {
         ),
         ("portal_session_ttl_days".into(), serde_json::json!(7)),
         ("remember_device_ttl_days".into(), serde_json::json!(90)),
-        ("ticket_ttl_sec".into(), serde_json::json!(60)),
         ("audit_retention_days".into(), serde_json::json!(180)),
         // v0.1.10（问题 7）：是否允许公开自助注册（默认开；后台系统设置页
         // 有开关，`update_settings` 只允许本表里的键，见该 handler）。

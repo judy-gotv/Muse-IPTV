@@ -1,5 +1,5 @@
-//! 门户会话与设备绑定（`portal_session` / `device_binding`，开发文档 §4.3/§9）。
-//! 会话 Cookie 值只存 SHA-256（`session_hash` BLOB / BYTEA / VARBINARY）。
+//! 门户会话（`portal_session`，v0.1.14 只绑定 user_id）。
+//! 会话 Cookie 值只存 SHA-256；device_id 只是展示标签，不做设备绑定或限制。
 // 作者: Passwd Word
 
 use super::*;
@@ -7,7 +7,7 @@ use super::*;
 pub(crate) fn row_to_portal_session(row: &AnyRow) -> anyhow::Result<PortalSession> {
     Ok(PortalSession {
         id: r_i64(row, "id")?,
-        token_id: r_i64(row, "token_id")?,
+        user_id: r_opt_i64(row, "user_id")?.unwrap_or(0),
         device_id: r_string(row, "device_id")?,
         ip_address: r_opt_string(row, "ip_address")?,
         user_agent: r_opt_string(row, "user_agent")?,
@@ -18,12 +18,12 @@ pub(crate) fn row_to_portal_session(row: &AnyRow) -> anyhow::Result<PortalSessio
     })
 }
 
-const PORTAL_COLS: &str = "id, token_id, device_id, ip_address, user_agent, created_at, last_seen_at, expires_at, revoked_at";
+const PORTAL_COLS: &str = "id, user_id, device_id, ip_address, user_agent, created_at, last_seen_at, expires_at, revoked_at";
 
 impl Store {
     pub async fn create_portal_session(
         &self,
-        token_id: i64,
+        user_id: i64,
         device_id: &str,
         session_hash: &[u8; 32],
         ip: Option<&str>,
@@ -33,9 +33,9 @@ impl Store {
         let now = Utc::now();
         let id = insert_id!(
             self,
-            "INSERT INTO portal_session (session_hash, token_id, device_id, ip_address, user_agent, created_at, last_seen_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO portal_session (session_hash, user_id, device_id, ip_address, user_agent, created_at, last_seen_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             session_hash.to_vec(),
-            token_id,
+            user_id,
             device_id,
             ip,
             ua,
@@ -44,28 +44,6 @@ impl Store {
             epoch(expires_at),
             None::<i64>
         )?;
-        // 设备绑定：同一 (token, device) 只记一条，刷新 last_seen_at。
-        let n = sqlx::query(&ph(
-            "UPDATE device_binding SET last_seen_at = ? WHERE token_id = ? AND device_id = ?",
-            self.dialect,
-        ))
-        .bind(epoch(now))
-        .bind(token_id)
-        .bind(device_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        if n == 0 {
-            sqlx::query(
-                &ph("INSERT INTO device_binding (token_id, device_id, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?)", self.dialect),
-            )
-            .bind(token_id)
-            .bind(device_id)
-            .bind(epoch(now))
-            .bind(epoch(now))
-            .execute(&self.pool)
-            .await?;
-        }
         self.find_portal_session_by_hash(session_hash)
             .await?
             .ok_or_else(|| anyhow::anyhow!("新建门户会话后回查失败 id={id}"))
@@ -99,19 +77,38 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// 只吊销属于该用户的一条会话（设备页下线用，防越权）。
+    pub async fn revoke_portal_session_for_user(
+        &self,
+        user_id: i64,
+        id: i64,
+    ) -> anyhow::Result<bool> {
+        let n = sqlx::query(&ph(
+            "UPDATE portal_session SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL",
+            self.dialect,
+        ))
+        .bind(epoch(Utc::now()))
+        .bind(id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n > 0)
+    }
+
     pub async fn revoke_all_portal_sessions(
         &self,
-        token_id: i64,
+        user_id: i64,
         except_id: Option<i64>,
     ) -> anyhow::Result<u64> {
         let now = Utc::now();
         let n = match except_id {
             Some(except) => {
                 sqlx::query(
-                    &ph("UPDATE portal_session SET revoked_at = ? WHERE token_id = ? AND revoked_at IS NULL AND id <> ?", self.dialect),
+                    &ph("UPDATE portal_session SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL AND id <> ?", self.dialect),
                 )
                 .bind(epoch(now))
-                .bind(token_id)
+                .bind(user_id)
                 .bind(except)
                 .execute(&self.pool)
                 .await?
@@ -119,10 +116,10 @@ impl Store {
             }
             None => {
                 sqlx::query(
-                    &ph("UPDATE portal_session SET revoked_at = ? WHERE token_id = ? AND revoked_at IS NULL", self.dialect),
+                    &ph("UPDATE portal_session SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL", self.dialect),
                 )
                 .bind(epoch(now))
-                .bind(token_id)
+                .bind(user_id)
                 .execute(&self.pool)
                 .await?
                 .rows_affected()
@@ -131,11 +128,12 @@ impl Store {
         Ok(n)
     }
 
-    pub async fn list_portal_sessions(&self, token_id: i64) -> anyhow::Result<Vec<PortalSession>> {
+    pub async fn list_portal_sessions(&self, user_id: i64) -> anyhow::Result<Vec<PortalSession>> {
         let rows = sqlx::query(&ph(&format!(
-            "SELECT {PORTAL_COLS} FROM portal_session WHERE token_id = ? AND revoked_at IS NULL ORDER BY last_seen_at DESC"
+            "SELECT {PORTAL_COLS} FROM portal_session WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY last_seen_at DESC"
         ), self.dialect))
-        .bind(token_id)
+        .bind(user_id)
+        .bind(epoch(Utc::now()))
         .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());
@@ -160,30 +158,5 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(())
-    }
-
-    pub async fn bound_device_count(&self, token_id: i64) -> anyhow::Result<i64> {
-        Ok(sqlx::query_scalar(&ph(
-            "SELECT COUNT(*) FROM device_binding WHERE token_id = ?",
-            self.dialect,
-        ))
-        .bind(token_id)
-        .fetch_one(&self.pool)
-        .await?)
-    }
-
-    /// 该设备指纹是否已绑定到此 Token（§6.1：上限只计不同设备数，
-    /// 已绑定设备重登录不占新名额——logout-all 后同一台设备重登不能被
-    /// 42902 挡住，绑定本身是粘性的，吊销会话不解绑）。
-    pub async fn is_device_bound(&self, token_id: i64, device_id: &str) -> anyhow::Result<bool> {
-        let n: i64 = sqlx::query_scalar(&ph(
-            "SELECT COUNT(*) FROM device_binding WHERE token_id = ? AND device_id = ?",
-            self.dialect,
-        ))
-        .bind(token_id)
-        .bind(device_id)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(n > 0)
     }
 }

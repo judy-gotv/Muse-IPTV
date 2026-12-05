@@ -1,22 +1,16 @@
 //! Repository trait 层（m20，开发文档 §10.4）。
 //!
-//! 业务层只依赖这些 trait（`Arc<dyn TokenRepository>` 式注入，见
-//! `iptv-api::tickets::TicketStore`；或泛型约束 `R: ChannelRepository`，
+//! 业务层只依赖这些 trait（泛型约束 `R: ChannelRepository`，
 //! 见 `iptv-worker` 的 `probe_sample` / `import_epg_source`），不再
 //! 直接依赖具体 `Store`——`Store` 只是本 trait 族的一份实现
 //! （`sqlx::Any` 单代码路径 + `ph()` 占位符改写，三方言共用）。
 //!
-//! 方法签名与现有 `Store` 方法逐一对应（§10.4 的 trait 草图只画了
-//! `TokenRepo` / `ChannelRepo` 各两三个方法，且名字与现状略有出入：
-//! 草图的 `find_by_hash` / `update_quota` / `list_by_user` /
-//! `upsert_batch` / `list_for_token`，对应现状的 `find_token_by_hash` /
-//! `update_token` / `list_tokens` / `upsert_channels` /
-//! `list_channels_for_token`——语义相同，签名以现状为准，不为贴合草图
-//! 改名造成无意义 churn）。
+//! 方法签名与现有 `Store` 方法逐一对应。v0.1.14 起旧 Token/票据
+//! repository 已删除，频道只按 active/public 公开规则查询。
 //!
 //! 用 `async_trait` 而不用原生 `async fn in trait`：原生写法（Rust 1.75+
 //! 稳定）在 trait 对象上不可用（返回的 `impl Future` 不是对象安全），
-//! 而 §10.4 要求 `Arc<dyn TokenRepo>` 注入；`async_trait` 把方法改写为
+//! 而 trait 对象注入要求对象安全；`async_trait` 把方法改写为
 //! 返回装箱 future，`dyn` 才成立。
 //!
 //! 关于 §10.4 的两处有意偏差（m20 选 B，见 `docs/ACCEPTANCE.md` §16
@@ -36,32 +30,6 @@
 use super::*;
 use iptv_m3u::NormalizedChannel;
 
-/// Token 聚合（`user_token`，§3.2 / §6.2）。
-#[async_trait::async_trait]
-pub trait TokenRepository: Send + Sync {
-    async fn create_token(
-        &self,
-        user_id: i64,
-        prefix: &str,
-        hash: &[u8; 32],
-        req: &CreateTokenRequest,
-    ) -> anyhow::Result<UserToken>;
-    async fn find_token_by_hash(&self, hash: &[u8; 32]) -> anyhow::Result<Option<UserToken>>;
-    async fn get_token(&self, id: i64) -> anyhow::Result<Option<UserToken>>;
-    async fn list_tokens(
-        &self,
-        user_id: Option<i64>,
-        status: Option<TokenStatus>,
-        q: &PageQuery,
-    ) -> anyhow::Result<Paged<UserToken>>;
-    async fn update_token(
-        &self,
-        id: i64,
-        req: &UpdateTokenRequest,
-    ) -> anyhow::Result<Option<UserToken>>;
-    async fn delete_token(&self, id: i64) -> anyhow::Result<bool>;
-}
-
 /// 频道聚合（`channel` / `channel_endpoint`，§3.2 / §7.3）。
 #[async_trait::async_trait]
 pub trait ChannelRepository: Send + Sync {
@@ -80,17 +48,12 @@ pub trait ChannelRepository: Send + Sync {
     ) -> anyhow::Result<Option<Channel>>;
     async fn update_channel_logo_url(&self, id: i64, logo_url: &str) -> anyhow::Result<()>;
     async fn delete_channel(&self, id: i64) -> anyhow::Result<bool>;
-    async fn list_channels_for_token(
+    async fn list_public_channels(
         &self,
-        token: &UserToken,
         q: &PageQuery,
         group: Option<&str>,
     ) -> anyhow::Result<Paged<Channel>>;
-    async fn get_channel_for_token(
-        &self,
-        token: &UserToken,
-        channel_id: i64,
-    ) -> anyhow::Result<Option<Channel>>;
+    async fn get_public_channel(&self, channel_id: i64) -> anyhow::Result<Option<Channel>>;
     async fn upsert_channels(
         &self,
         source_id: i64,
@@ -107,7 +70,11 @@ pub trait ChannelRepository: Send + Sync {
 /// 用户聚合（`app_user`，§3.2 / §9）。
 #[async_trait::async_trait]
 pub trait UserRepository: Send + Sync {
-    async fn create_user(&self, req: &CreateUserRequest) -> anyhow::Result<AppUser>;
+    async fn create_user(
+        &self,
+        req: &CreateUserRequest,
+        password_hash: Option<&str>,
+    ) -> anyhow::Result<AppUser>;
     async fn get_user(&self, id: i64) -> anyhow::Result<Option<AppUser>>;
     async fn list_users(
         &self,
@@ -229,68 +196,11 @@ pub trait EpgRepository: Send + Sync {
     ) -> anyhow::Result<Option<EpgProgram>>;
 }
 
-/// 一次性登录票据聚合（`login_ticket`，§4.3；M15 选 B 落库）。
-/// 不在 §10.4 点名之列，但 `iptv-api::tickets::TicketStore` 以
-/// `Arc<dyn TicketRepository>` 注入，是 trait 层的一处代表性调用方。
-#[async_trait::async_trait]
-pub trait TicketRepository: Send + Sync {
-    async fn issue_login_ticket(
-        &self,
-        ticket_hash: &str,
-        token_id: i64,
-        ip_prefix: Option<&str>,
-        expires_at: DateTime<Utc>,
-    ) -> anyhow::Result<()>;
-    async fn consume_login_ticket(
-        &self,
-        ticket_hash: &str,
-        now: DateTime<Utc>,
-    ) -> anyhow::Result<Option<ConsumedTicket>>;
-    async fn purge_expired_tickets(&self, now: DateTime<Utc>) -> anyhow::Result<u64>;
-}
-
 // ---------------------------------------------------------------------------
 // `Store` 实现上述 trait：方法体只转发到同名的 inherent 方法。
-// 方法调用解析优先 inherent 实现（`self.create_token(...)` 在此解析为
+// 方法调用解析优先 inherent 实现（`self.create_channel(...)` 在此解析为
 // `impl Store` 的方法，而非本 trait 方法），故无递归。
 // ---------------------------------------------------------------------------
-
-#[async_trait::async_trait]
-impl TokenRepository for Store {
-    async fn create_token(
-        &self,
-        user_id: i64,
-        prefix: &str,
-        hash: &[u8; 32],
-        req: &CreateTokenRequest,
-    ) -> anyhow::Result<UserToken> {
-        self.create_token(user_id, prefix, hash, req).await
-    }
-    async fn find_token_by_hash(&self, hash: &[u8; 32]) -> anyhow::Result<Option<UserToken>> {
-        self.find_token_by_hash(hash).await
-    }
-    async fn get_token(&self, id: i64) -> anyhow::Result<Option<UserToken>> {
-        self.get_token(id).await
-    }
-    async fn list_tokens(
-        &self,
-        user_id: Option<i64>,
-        status: Option<TokenStatus>,
-        q: &PageQuery,
-    ) -> anyhow::Result<Paged<UserToken>> {
-        self.list_tokens(user_id, status, q).await
-    }
-    async fn update_token(
-        &self,
-        id: i64,
-        req: &UpdateTokenRequest,
-    ) -> anyhow::Result<Option<UserToken>> {
-        self.update_token(id, req).await
-    }
-    async fn delete_token(&self, id: i64) -> anyhow::Result<bool> {
-        self.delete_token(id).await
-    }
-}
 
 #[async_trait::async_trait]
 impl ChannelRepository for Store {
@@ -321,20 +231,15 @@ impl ChannelRepository for Store {
     async fn delete_channel(&self, id: i64) -> anyhow::Result<bool> {
         self.delete_channel(id).await
     }
-    async fn list_channels_for_token(
+    async fn list_public_channels(
         &self,
-        token: &UserToken,
         q: &PageQuery,
         group: Option<&str>,
     ) -> anyhow::Result<Paged<Channel>> {
-        self.list_channels_for_token(token, q, group).await
+        self.list_public_channels(q, group).await
     }
-    async fn get_channel_for_token(
-        &self,
-        token: &UserToken,
-        channel_id: i64,
-    ) -> anyhow::Result<Option<Channel>> {
-        self.get_channel_for_token(token, channel_id).await
+    async fn get_public_channel(&self, channel_id: i64) -> anyhow::Result<Option<Channel>> {
+        self.get_public_channel(channel_id).await
     }
     async fn upsert_channels(
         &self,
@@ -361,8 +266,12 @@ impl ChannelRepository for Store {
 
 #[async_trait::async_trait]
 impl UserRepository for Store {
-    async fn create_user(&self, req: &CreateUserRequest) -> anyhow::Result<AppUser> {
-        self.create_user(req).await
+    async fn create_user(
+        &self,
+        req: &CreateUserRequest,
+        password_hash: Option<&str>,
+    ) -> anyhow::Result<AppUser> {
+        self.create_user(req, password_hash).await
     }
     async fn get_user(&self, id: i64) -> anyhow::Result<Option<AppUser>> {
         self.get_user(id).await
@@ -563,29 +472,5 @@ impl EpgRepository for Store {
         now: DateTime<Utc>,
     ) -> anyhow::Result<Option<EpgProgram>> {
         self.current_program(channel_id, now).await
-    }
-}
-
-#[async_trait::async_trait]
-impl TicketRepository for Store {
-    async fn issue_login_ticket(
-        &self,
-        ticket_hash: &str,
-        token_id: i64,
-        ip_prefix: Option<&str>,
-        expires_at: DateTime<Utc>,
-    ) -> anyhow::Result<()> {
-        self.issue_login_ticket(ticket_hash, token_id, ip_prefix, expires_at)
-            .await
-    }
-    async fn consume_login_ticket(
-        &self,
-        ticket_hash: &str,
-        now: DateTime<Utc>,
-    ) -> anyhow::Result<Option<ConsumedTicket>> {
-        self.consume_login_ticket(ticket_hash, now).await
-    }
-    async fn purge_expired_tickets(&self, now: DateTime<Utc>) -> anyhow::Result<u64> {
-        self.purge_expired_tickets(now).await
     }
 }

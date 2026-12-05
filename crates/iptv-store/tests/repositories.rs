@@ -1,9 +1,8 @@
 //! m20：Repository trait 层测试（§10.4）。
 //!
-//! - 编译期断言：`Store` 满足全部 8 个 trait（任一方法签名漂移即编译失败）。
-//! - `dyn` 路径：`Arc<dyn TicketRepository>` / `Arc<dyn EpgRepository>` /
-//!   `Arc<dyn TokenRepository>` 等 trait 对象真实可用（签发/消费票据、
-//!   EPG 源 CRUD、用户+Token 建查）。
+//! - 编译期断言：`Store` 满足全部 6 个 trait（任一方法签名漂移即编译失败）。
+//! - `dyn` 路径：`Arc<dyn EpgRepository>` / `Arc<dyn UserRepository>` 等
+//!   trait 对象真实可用（EPG 源 CRUD、账号用户建查改删）。
 //! - 泛型路径：以 trait 为约束的调用方（worker 的 `probe_sample` /
 //!   `import_epg_source` 同款写法）经 `SourceRepository` +
 //!   `ChannelRepository` 完成一次订阅源建源 → upsert → 列表。
@@ -16,7 +15,7 @@ use iptv_dto::*;
 use iptv_m3u::NormalizedChannel;
 use iptv_store::{
     ChannelRepository, EpgProgramInput, EpgRepository, GroupRepository, PlanRepository,
-    SourceRepository, Store, TicketRepository, TokenRepository, UserRepository,
+    SourceRepository, Store, UserRepository,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -43,18 +42,16 @@ async fn setup() -> Fixture {
     Fixture { store, path }
 }
 
-/// 编译期断言：`Store` 满足全部 8 个 Repository trait。
+/// 编译期断言：`Store` 满足全部 6 个 Repository trait。
 /// 任一 trait 方法签名与 `Store` 的 inherent 方法漂移，`impl` 缺失即编译失败。
 fn assert_store_is_repository<S>()
 where
-    S: TokenRepository
-        + ChannelRepository
+    S: ChannelRepository
         + UserRepository
         + SourceRepository
         + PlanRepository
         + GroupRepository
-        + EpgRepository
-        + TicketRepository,
+        + EpgRepository,
 {
 }
 
@@ -119,56 +116,27 @@ async fn generic_source_and_channel_repository_sync() {
     let channels: &dyn ChannelRepository = &*fx.store;
     let got = channels.get_channel(ch_id).await.unwrap();
     assert_eq!(got.unwrap().name, "CCTV-1");
-}
-
-#[tokio::test]
-async fn dyn_ticket_repository_issue_consume() {
-    let fx = setup().await;
-    // `Arc<Store>` 隐式转 `Arc<dyn TicketRepository>`（§10.4 的注入形态）。
-    let tickets: Arc<dyn TicketRepository> = fx.store.clone();
-    let now = Utc::now();
-    tickets
-        .issue_login_ticket("abc123hash", 42, Some("10.0."), now + Duration::seconds(60))
-        .await
-        .unwrap();
-    let got = tickets
-        .consume_login_ticket("abc123hash", Utc::now())
-        .await
-        .unwrap();
-    let got = got.expect("first consume works via dyn trait");
-    assert_eq!(got.token_id, 42);
-    assert_eq!(got.ip_prefix.as_deref(), Some("10.0."));
-    // 第二次消费必须为空（原子消费，单次有效）。
-    assert!(
-        tickets
-            .consume_login_ticket("abc123hash", Utc::now())
+    assert_eq!(
+        channels
+            .list_public_channels(&page(), None)
             .await
             .unwrap()
-            .is_none(),
-        "second consume must fail"
+            .total,
+        1
     );
-    // 过期票据清理走同一 trait。
-    tickets
-        .issue_login_ticket("expired1", 43, None, now - Duration::seconds(1))
-        .await
-        .unwrap();
-    assert_eq!(tickets.purge_expired_tickets(Utc::now()).await.unwrap(), 1);
+    assert!(channels.get_public_channel(ch_id).await.unwrap().is_some());
 }
 
 #[tokio::test]
-async fn dyn_user_token_plan_group_crud() {
+async fn dyn_user_plan_group_crud() {
     let fx = setup().await;
     let users: Arc<dyn UserRepository> = fx.store.clone();
-    let tokens: Arc<dyn TokenRepository> = fx.store.clone();
     let plans: Arc<dyn PlanRepository> = fx.store.clone();
     let groups: Arc<dyn GroupRepository> = fx.store.clone();
 
     let plan = plans
         .create_plan(&CreatePlanRequest {
             name: "trait 套餐".to_string(),
-            max_concurrent_sessions: 2,
-            max_bound_devices: 3,
-            channel_groups: vec!["央视".to_string()],
             duration_days: 30,
             price_cents: 0,
             currency: None,
@@ -176,57 +144,51 @@ async fn dyn_user_token_plan_group_crud() {
         .await
         .unwrap();
     let user = users
-        .create_user(&CreateUserRequest {
-            display_name: "Trait 用户".to_string(),
-            email: None,
-            phone: None,
-            plan_id: Some(plan.id),
-            locale: None,
-            remark: None,
-            expires_at: None,
-            points_balance: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(plans.count_users_with_plan(plan.id).await.unwrap(), 1);
-
-    let token = tokens
-        .create_token(
-            user.id,
-            "tk_",
-            &[7u8; 32],
-            &CreateTokenRequest {
-                user_id: user.id,
-                name: "trait token".to_string(),
-                device_type: None,
-                max_concurrent_sessions: 2,
-                max_bound_devices: 1,
-                expires_at: None,
+        .create_user(
+            &CreateUserRequest {
+                username: Some("Trait-User".to_string()),
+                password: None,
+                display_name: "Trait 用户".to_string(),
+                email: Some("Trait@Example.com".to_string()),
+                phone: None,
+                plan_id: Some(plan.id),
                 locale: None,
-                allowed_groups: vec![],
-                denied_channels: vec![],
-                features: TokenFeatures::default(),
+                remark: None,
+                expires_at: None,
+                points_balance: Some(5),
             },
+            Some("argon2id-trait-hash"),
         )
         .await
         .unwrap();
-    assert_eq!(
-        tokens
-            .find_token_by_hash(&[7u8; 32])
-            .await
-            .unwrap()
-            .unwrap()
-            .id,
-        token.id
-    );
-    assert_eq!(
-        tokens
-            .list_tokens(Some(user.id), None, &page())
-            .await
-            .unwrap()
-            .total,
-        1
-    );
+    assert_eq!(user.username.as_deref(), Some("trait-user"));
+    assert!(user.has_password);
+    assert!(!user.account_setup_required);
+    assert!(!user.subscription_token_masked.is_empty());
+    assert_eq!(plans.count_users_with_plan(plan.id).await.unwrap(), 1);
+    assert_eq!(users.get_user(user.id).await.unwrap().unwrap().id, user.id);
+    assert_eq!(users.list_users(&page(), None).await.unwrap().total, 1);
+    let updated = users
+        .update_user(
+            user.id,
+            &UpdateUserRequest {
+                username: None,
+                display_name: Some("Trait 用户改".to_string()),
+                email: None,
+                phone: None,
+                plan_id: None,
+                status: None,
+                locale: None,
+                theme: None,
+                remark: None,
+                expires_at: None,
+                points_balance: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.display_name, "Trait 用户改");
 
     let group = groups
         .create_group(&CreateGroupRequest {
@@ -245,7 +207,6 @@ async fn dyn_user_token_plan_group_crud() {
         .iter()
         .any(|g| g.id == group.id));
     assert!(groups.delete_group(group.id).await.unwrap());
-    assert!(tokens.delete_token(token.id).await.unwrap());
     assert!(users.delete_user(user.id).await.unwrap());
     assert!(plans.delete_plan(plan.id).await.unwrap());
 }

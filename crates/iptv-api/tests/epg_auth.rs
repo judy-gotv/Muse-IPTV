@@ -1,4 +1,4 @@
-//! N11 回归：EPG 接口走 Token 授权——被拒/隐藏/分组不符的频道返回空，
+//! 回归：EPG 接口按公开频道过滤——隐藏频道返回空，全部公开分组可见，
 //! `epg_now` 的 channel_ids 封顶 100。直接调 handler（不走 HTTP），
 //! DB 用临时文件 SQLite 库。
 // 作者: Passwd Word
@@ -7,7 +7,6 @@ use axum::extract::State;
 use chrono::{Duration, Utc};
 use iptv_api::handlers::public::{epg_now, epg_programs, EpgQuery, NowQuery};
 use iptv_api::{AppState, Config, PortalAuth};
-use iptv_core::hash_token;
 use iptv_dto::*;
 use iptv_store::EpgProgramInput;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,7 +30,6 @@ async fn setup() -> Fixture {
     let path = std::env::temp_dir().join(format!("iptv-api-epg-{}-{}.db", std::process::id(), n));
     let config = Config {
         database_url: format!("sqlite://{}?mode=rwc", path.display()),
-        redis_url: None,
         play_secret: "test-play-secret".to_string(),
         admin_secret: "test-admin-secret".to_string(),
         portal_base_url: "http://127.0.0.1:8081".to_string(),
@@ -44,6 +42,8 @@ async fn setup() -> Fixture {
 
 fn user_req(name: &str) -> CreateUserRequest {
     CreateUserRequest {
+        username: Some(name.to_string()),
+        password: None,
         display_name: name.to_string(),
         email: None,
         phone: None,
@@ -52,21 +52,6 @@ fn user_req(name: &str) -> CreateUserRequest {
         remark: None,
         expires_at: None,
         points_balance: None,
-    }
-}
-
-fn token_req(user_id: i64, groups: &[&str], denied: &[i64]) -> CreateTokenRequest {
-    CreateTokenRequest {
-        user_id,
-        name: "客厅电视".to_string(),
-        device_type: Some("android_tv".to_string()),
-        max_concurrent_sessions: 2,
-        max_bound_devices: 3,
-        expires_at: Some(Utc::now() + Duration::days(365)),
-        locale: Some("zh-Hans-CN".to_string()),
-        allowed_groups: groups.iter().map(|s| s.to_string()).collect(),
-        denied_channels: denied.to_vec(),
-        features: TokenFeatures::default(),
     }
 }
 
@@ -87,9 +72,8 @@ fn channel_req(name: &str, group: &str, visibility: Option<&str>) -> CreateChann
     }
 }
 
-fn portal_auth(token_id: i64, user_id: i64) -> PortalAuth {
+fn portal_auth(user_id: i64) -> PortalAuth {
     PortalAuth {
-        token_id,
         user_id,
         session_id: 0,
         device_id: "test-device".to_string(),
@@ -97,8 +81,7 @@ fn portal_auth(token_id: i64, user_id: i64) -> PortalAuth {
     }
 }
 
-/// 建 4 个频道 + 各 1 条当前节目：允许的 CCTV-1、被拒的 CCTV-2、
-// 分组不在 allowed 内的地方卫视、隐藏的 CCTV-3。
+/// 建 4 个频道 + 各 1 条当前节目：3 个公开频道（不同分组）与 1 个隐藏频道。
 struct EpgFixture {
     state: Arc<AppState>,
     user_id: i64,
@@ -113,7 +96,7 @@ async fn setup_epg() -> (Fixture, EpgFixture) {
     let state = fx.state.clone();
     let user = state
         .store
-        .create_user(&user_req("n11-user"))
+        .create_user(&user_req("n11-user"), None)
         .await
         .unwrap();
     let allowed = state
@@ -165,29 +148,10 @@ async fn setup_epg() -> (Fixture, EpgFixture) {
     )
 }
 
-async fn make_token(fx: &EpgFixture, groups: &[&str], denied: &[i64]) -> UserToken {
-    // 每次用不同明文（token_hash 唯一，重复会撞 UNIQUE 约束）。
-    static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = TOKEN_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let plain = format!("test-token-plain-n11-{n}");
-    fx.state
-        .store
-        .create_token(
-            fx.user_id,
-            "tk_live_",
-            &hash_token(&plain),
-            &token_req(fx.user_id, groups, denied),
-        )
-        .await
-        .unwrap()
-}
-
-/// N11：授权内的频道能查到节目单；被拒/隐藏/分组不符的一律返回空
-///（不泄露频道是否存在）。
+/// 公开频道不看分组均可查节目单；隐藏频道返回空。
 #[tokio::test]
-async fn epg_programs_filters_by_token_authorization() {
+async fn epg_programs_filters_by_public_visibility() {
     let (_fx, efx) = setup_epg().await;
-    let token = make_token(&efx, &["央视"], &[efx.denied.id]).await;
     // 默认窗口从 now 起算，插的节目 10 分钟前已开播会被滤掉，故传显式窗口。
     let window = || EpgQuery {
         from: Some(Utc::now() - Duration::hours(1)),
@@ -197,7 +161,7 @@ async fn epg_programs_filters_by_token_authorization() {
     // 允许的频道：1 条节目。
     let programs = epg_programs(
         State(efx.state.clone()),
-        portal_auth(token.id, efx.user_id),
+        portal_auth(efx.user_id),
         axum::extract::Path(efx.allowed.id),
         axum::extract::Query(q),
     )
@@ -208,11 +172,11 @@ async fn epg_programs_filters_by_token_authorization() {
     .unwrap();
     assert_eq!(programs.len(), 1);
     assert_eq!(programs[0].title, "CCTV-1当前节目");
-    // 被拒、隐藏、分组不符：一律空。
-    for ch in [&efx.denied, &efx.other_group, &efx.hidden] {
+    // 其他公开分组同样可见。
+    for ch in [&efx.denied, &efx.other_group] {
         let programs = epg_programs(
             State(efx.state.clone()),
-            portal_auth(token.id, efx.user_id),
+            portal_auth(efx.user_id),
             axum::extract::Path(ch.id),
             axum::extract::Query(window()),
         )
@@ -221,11 +185,14 @@ async fn epg_programs_filters_by_token_authorization() {
         .0
         .data
         .unwrap();
-        assert!(programs.is_empty(), "channel {} must return empty", ch.id);
+        assert_eq!(
+            programs.len(),
+            1,
+            "public channel {} must be visible",
+            ch.id
+        );
     }
-    // 空 allowed_groups 的 Token（全部组可见）仍看不到隐藏频道。
-    let open_token = make_token(&efx, &[], &[]).await;
-    let open_auth = portal_auth(open_token.id, efx.user_id);
+    let open_auth = portal_auth(efx.user_id);
     let programs = epg_programs(
         State(efx.state.clone()),
         open_auth,
@@ -240,20 +207,18 @@ async fn epg_programs_filters_by_token_authorization() {
     assert!(programs.is_empty(), "hidden channel must stay empty");
 }
 
-/// N11：`epg_now` 跳过被拒/隐藏/分组不符的频道，只返回允许的；
-/// channel_ids 超 100 回 400。
+/// `epg_now` 跳过隐藏频道，返回全部公开频道；channel_ids 超 100 回 400。
 #[tokio::test]
-async fn epg_now_skips_unauthorized_and_caps_ids() {
+async fn epg_now_skips_hidden_and_caps_ids() {
     let (_fx, efx) = setup_epg().await;
-    let token = make_token(&efx, &["央视"], &[efx.denied.id]).await;
-    let auth = portal_auth(token.id, efx.user_id);
+    let auth = portal_auth(efx.user_id);
     let ids = format!(
         "{},{},{},{}",
         efx.allowed.id, efx.denied.id, efx.other_group.id, efx.hidden.id
     );
     let now = epg_now(
         State(efx.state.clone()),
-        portal_auth(token.id, efx.user_id),
+        portal_auth(efx.user_id),
         axum::extract::Query(NowQuery { channel_ids: ids }),
     )
     .await
@@ -261,8 +226,7 @@ async fn epg_now_skips_unauthorized_and_caps_ids() {
     .0
     .data
     .unwrap();
-    assert_eq!(now.len(), 1, "only the authorized channel must be returned");
-    assert_eq!(now[0].title, "CCTV-1当前节目");
+    assert_eq!(now.len(), 3, "all public channels must be returned");
     // 101 个 id 回 400。
     let many = (1..=101)
         .map(|i| i.to_string())
@@ -270,7 +234,7 @@ async fn epg_now_skips_unauthorized_and_caps_ids() {
         .join(",");
     let err = epg_now(
         State(efx.state.clone()),
-        portal_auth(token.id, efx.user_id),
+        portal_auth(efx.user_id),
         axum::extract::Query(NowQuery { channel_ids: many }),
     )
     .await
@@ -293,5 +257,5 @@ async fn epg_now_skips_unauthorized_and_caps_ids() {
     .0
     .data
     .unwrap();
-    assert_eq!(now.len(), 1);
+    assert_eq!(now.len(), 3);
 }

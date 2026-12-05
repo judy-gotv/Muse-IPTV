@@ -236,8 +236,8 @@ impl I18n {
 
     /// 查文案：先查 `i18n_override` 覆盖（m22），再按回退链逐个 locale
     /// 找 FTL，找不到返回 key 本身（并记为漏翻信号）。
-    /// 逻辑 key 用点分层级（§12.3，如 `portal.quota.used`），Fluent 文件里的
-    /// 标识符不允许有点，故查表时把 `.` 转成 `-`（如 `portal-quota-used`）。
+    /// 逻辑 key 用点分层级（§12.3，如 `portal.points.balance`），Fluent 文件里的
+    /// 标识符不允许有点，故查表时把 `.` 转成 `-`（如 `portal-points-balance`）。
     /// 覆盖值里的 `{ $var }` 占位符按传入的 args 做简单替换（覆盖只换文案）。
     pub fn t(&self, locale: &str, key: &str, args: Option<&FluentArgs>) -> String {
         if let Some(v) = Self::lookup_override(locale, key) {
@@ -754,11 +754,11 @@ mod tests {
         let keys = [
             "admin.dashboard",
             "admin.settings",
-            "admin.create-token",
+            "admin.create-user",
             "common.save",
             "common.cancel",
             "common.loading",
-            "portal.quota-used",
+            "portal.points-balance",
             "errors.e40900",
         ];
         for key in keys {
@@ -801,11 +801,11 @@ mod tests {
         args.set("max", 2);
         I18n::set_override(
             "en",
-            "portal.quota-used",
+            "portal.points-balance",
             "Used { $used } of { $max } (override)",
         );
         assert_eq!(
-            i18n.t("en", "portal.quota-used", Some(&args)),
+            i18n.t("en", "portal.points-balance", Some(&args)),
             "Used 1 of 2 (override)"
         );
         // FTL 里没有的 key 也能被覆盖补上；删覆盖后回落 key 本身。
@@ -815,7 +815,7 @@ mod tests {
         assert_eq!(i18n.t_simple("en", "no.such.key"), "no.such.key");
         I18n::remove_override("zh-Hans-CN", "admin.settings");
         assert_eq!(i18n.t_simple("zh-Hans-CN", "admin.settings"), before);
-        I18n::remove_override("en", "portal.quota-used");
+        I18n::remove_override("en", "portal.points-balance");
         I18n::clear_overrides();
     }
 
@@ -823,11 +823,10 @@ mod tests {
     fn fallback_and_args() {
         let i18n = I18n::new();
         let mut args = FluentArgs::new();
-        args.set("used", 1);
-        args.set("max", 2);
-        let v = i18n.t("zh-Hant-TW", "portal.quota-used", Some(&args));
-        assert!(v.contains("1") && v.contains("2"), "{v}");
-        assert!(i18n.error_message("en", 42901).contains("Concurrent"));
+        args.set("points", 7);
+        let v = i18n.t("zh-Hant-TW", "portal.points-balance", Some(&args));
+        assert!(v.contains("7"), "{v}");
+        assert!(i18n.error_message("en", 42201).contains("Invalid"));
         // 漏翻 key 原样返回（监控“未翻译 key 命中数”的信号）
         assert_eq!(i18n.t_simple("en", "no.such.key"), "no.such.key");
     }

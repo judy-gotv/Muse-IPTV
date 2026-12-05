@@ -3,11 +3,11 @@
 //! 对外只暴露一个端口（默认 `:8081`），按路径把请求分发给三个内部服务：
 //! - `/admin` 与 `/admin/*` → 管理后台（后台路由本身就带 `/admin` 前缀，
 //!   转发时**不剥离**，页面内所有链接与 POST 路径原样可用）
-//! - `/api/v1/*`、`/p/*`、`/healthz`、`/metrics` → API
+//! - `/api/v1/*`、`/sub/*`、`/p/*`、`/healthz`、`/metrics` → API
 //! - 其余 `/api/*`（Leptos server function，`/api/<名><hash>`，无 `/v1/`）：
 //!   带 `iptv_admin_sid` Cookie → 后台，无 → 门户（后台/门户各提供自己
 //!   的 server fn；全送 API 的话 API 不认这些路径，全部 404）
-//! - 其余（`/`、`/t/{ticket}`、`/me`、`/channels`、`/watch/*`、`/design.css`…）→ 门户
+//! - 其余（`/`、`/me`、`/channels`、`/watch/*`、`/design.css`…）→ 门户
 //! - `/favicon.ico` → 网关直接回内嵌小图标（不转发，避免 404）
 //!
 //! 转发是流式的：请求/响应 body 直接透传不缓冲整包，`/p/*` 视频分片与
@@ -104,6 +104,7 @@ fn route_for(path: &str, headers: &header::HeaderMap) -> Upstream {
         || path.starts_with("/api/v1/")
         || path == "/p"
         || path.starts_with("/p/")
+        || path.starts_with("/sub/")
         || path == "/healthz"
         || path == "/metrics"
     {
@@ -458,7 +459,7 @@ mod tests {
         assert_eq!(route_for("/admin", &h), Upstream::Admin);
         assert_eq!(route_for("/admin/", &h), Upstream::Admin);
         assert_eq!(route_for("/admin/login", &h), Upstream::Admin);
-        assert_eq!(route_for("/admin/tokens/1/ticket", &h), Upstream::Admin);
+        assert_eq!(route_for("/admin/users", &h), Upstream::Admin);
     }
 
     #[test]
@@ -469,6 +470,7 @@ mod tests {
         assert_eq!(route_for("/api/v1/admin/users", &h), Upstream::Api);
         assert_eq!(route_for("/p", &h), Upstream::Api);
         assert_eq!(route_for("/p/seg.ts", &h), Upstream::Api);
+        assert_eq!(route_for("/sub/abcdefgh.m3u", &h), Upstream::Api);
         assert_eq!(route_for("/healthz", &h), Upstream::Api);
         assert_eq!(route_for("/metrics", &h), Upstream::Api);
     }

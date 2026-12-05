@@ -10,7 +10,6 @@ use chrono::{Duration, Utc};
 use iptv_api::handlers::{admin, auth};
 use iptv_api::{AdminAuth, AppState, Config, PortalAuth};
 use iptv_auth::sha256_hex;
-use iptv_core::hash_token;
 use iptv_dto::*;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,7 +34,6 @@ async fn setup() -> Fixture {
         std::env::temp_dir().join(format!("iptv-api-limits-{}-{}.db", std::process::id(), n));
     let config = Config {
         database_url: format!("sqlite://{}?mode=rwc", path.display()),
-        redis_url: None,
         play_secret: "test-play-secret".to_string(),
         admin_secret: "test-admin-secret".to_string(),
         portal_base_url: "http://127.0.0.1:8081".to_string(),
@@ -56,6 +54,8 @@ fn super_admin() -> AdminAuth {
 
 fn user_req(name: &str) -> CreateUserRequest {
     CreateUserRequest {
+        username: Some(name.to_string()),
+        password: None,
         display_name: name.to_string(),
         email: None,
         phone: None,
@@ -67,28 +67,12 @@ fn user_req(name: &str) -> CreateUserRequest {
     }
 }
 
-fn token_req(user_id: i64) -> CreateTokenRequest {
-    CreateTokenRequest {
-        user_id,
-        name: "客厅电视".to_string(),
-        device_type: Some("android_tv".to_string()),
-        max_concurrent_sessions: 2,
-        max_bound_devices: 3,
-        expires_at: Some(Utc::now() + Duration::days(365)),
-        locale: Some("zh-Hans-CN".to_string()),
-        allowed_groups: vec![],
-        denied_channels: vec![],
-        features: TokenFeatures::default(),
-    }
-}
-
 /// 按 key 建只含一个数值键的 UpdateSettingsRequest。
 fn req_with(key: &str, value: i64) -> UpdateSettingsRequest {
     let mut req = UpdateSettingsRequest::default();
     match key {
         "portal_session_ttl_days" => req.portal_session_ttl_days = Some(value),
         "remember_device_ttl_days" => req.remember_device_ttl_days = Some(value),
-        "ticket_ttl_sec" => req.ticket_ttl_sec = Some(value),
         "play_url_ttl_sec" => req.play_url_ttl_sec = Some(value),
         _ => unreachable!("unknown test key {key}"),
     }
@@ -105,8 +89,6 @@ async fn update_settings_rejects_out_of_range_ttl() {
         ("portal_session_ttl_days", 0, 3650),
         ("portal_session_ttl_days", 3651, 3650),
         ("remember_device_ttl_days", 0, 3650),
-        ("ticket_ttl_sec", 9, 3600),
-        ("ticket_ttl_sec", 3601, 3600),
         ("play_url_ttl_sec", 59, 86400),
         ("play_url_ttl_sec", 86401, 86400),
     ];
@@ -209,10 +191,10 @@ async fn create_and_update_source_reject_out_of_range_interval() {
     assert_eq!(ok.sync_interval_sec, 300);
 }
 
-/// N10：库里已有超大 `portal_session_ttl_days`（限幅前写入的旧值）时，
-/// Token 登录返回 500 而不是 panic。
+/// 库里已有超大 `portal_session_ttl_days`（限幅前写入的旧值）时，
+/// 账号登录返回 500 而不是 panic。
 #[tokio::test]
-async fn token_login_with_huge_session_ttl_returns_500() {
+async fn account_login_with_huge_session_ttl_returns_500() {
     let fx = setup().await;
     let state = fx.state.clone();
     // 绕过 handler 限幅直接写库，模拟限幅前已存在的旧值。
@@ -224,25 +206,21 @@ async fn token_login_with_huge_session_ttl_returns_500() {
         )
         .await
         .unwrap();
-    let user = state
+    let password_hash = iptv_auth::hash_password("password-123").unwrap();
+    let _user = state
         .store
-        .create_user(&user_req("n10-user"))
-        .await
-        .unwrap();
-    let plain = "test-token-plain-n10";
-    let _token = state
-        .store
-        .create_token(user.id, "tk_live_", &hash_token(plain), &token_req(user.id))
+        .create_user(&user_req("n10-user"), Some(&password_hash))
         .await
         .unwrap();
     let peer = ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40002)));
-    let err = auth::token_login(
+    let err = auth::login(
         State(state.clone()),
         peer,
         HeaderMap::new(),
-        Json(TokenLoginRequest {
-            token: plain.to_string(),
-            device_fingerprint: "fp-n10".to_string(),
+        Json(LoginRequest {
+            identifier: "n10-user".to_string(),
+            password: "password-123".to_string(),
+            device_fingerprint: Some("fp-n10".to_string()),
             remember_device: false,
         }),
     )
@@ -260,13 +238,7 @@ async fn portal_auth_sliding_renewal_with_huge_ttl_returns_500() {
     let state = fx.state.clone();
     let user = state
         .store
-        .create_user(&user_req("n10-user2"))
-        .await
-        .unwrap();
-    let plain = "test-token-plain-n10b";
-    let token = state
-        .store
-        .create_token(user.id, "tk_live_", &hash_token(plain), &token_req(user.id))
+        .create_user(&user_req("n10-user2"), None)
         .await
         .unwrap();
     // 会话 Cookie 明文与库里存的 sha256 对应（见 from_request_parts）。
@@ -276,7 +248,7 @@ async fn portal_auth_sliding_renewal_with_huge_ttl_returns_500() {
     state
         .store
         .create_portal_session(
-            token.id,
+            user.id,
             "dev-n10",
             &hash_bytes,
             None,

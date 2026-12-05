@@ -3,10 +3,10 @@
 //! 实现方式：`sqlx::AnyPool`，同一套 SQL 跑 PostgreSQL / MySQL / SQLite，
 //! 只改 `DATABASE_URL`，业务代码不改（§10.4）。
 //!
-//! 聚合的 trait 层见 `repositories`（m20）：`TokenRepository` /
-//! `ChannelRepository` / `UserRepository` / `SourceRepository` /
-//! `PlanRepository` / `GroupRepository` / `EpgRepository` /
-//! `TicketRepository`，`Store` 为其实现；方言不走 `db-*` feature 门控
+//! 聚合的 trait 层见 `repositories`（m20）：`ChannelRepository` /
+//! `UserRepository` / `SourceRepository` / `PlanRepository` /
+//! `GroupRepository` / `EpgRepository`，`Store` 为其实现；
+//! 方言不走 `db-*` feature 门控
 //! （理由见 `repositories` 模块头注释与 `docs/ACCEPTANCE.md`）。
 //!
 //! # 可移植性约定（§10.2 的坑位，写代码前先读）
@@ -47,16 +47,13 @@ mod portal;
 mod repositories;
 mod settings;
 mod sources;
-mod tickets;
-mod tokens;
 mod upload_tasks;
 mod users;
 
 pub use repositories::{
     ChannelRepository, EpgRepository, GroupRepository, PlanRepository, SourceRepository,
-    TicketRepository, TokenRepository, UserRepository,
+    UserRepository,
 };
-pub use tickets::ConsumedTicket;
 pub use upload_tasks::{UPLOAD_TASK_MAX_ROWS, UPLOAD_TASK_RETENTION_SECS};
 
 /// 数据库方言（由 `DATABASE_URL` 的 scheme 判定）。
@@ -161,7 +158,7 @@ impl Store {
         })
     }
 
-    /// 按方言依次执行内嵌的 V1–V11 迁移（`migrations/{dialect}/`）。
+    /// 按方言依次执行内嵌的 V1–V12 迁移（`migrations/{dialect}/`）。
     /// 幂等：V1 用 `CREATE TABLE IF NOT EXISTS` + `CREATE INDEX IF NOT EXISTS`
     /// （MySQL 不支持索引的 `IF NOT EXISTS` 语法，见 `exec_script` 的
     /// 重复索引容忍），V2 种子用各方言的忽略冲突写法，V5 是单条 UPDATE，
@@ -182,6 +179,7 @@ impl Store {
                 include_str!("../../../migrations/postgres/V9__sync_diff.sql"),
                 include_str!("../../../migrations/postgres/V10__points.sql"),
                 include_str!("../../../migrations/postgres/V11__points_settings.sql"),
+                include_str!("../../../migrations/postgres/V12__accounts_subscription_token.sql"),
             ],
             Dialect::MySql => &[
                 include_str!("../../../migrations/mysql/V1__init.sql"),
@@ -197,6 +195,7 @@ impl Store {
                 include_str!("../../../migrations/mysql/V9__sync_diff.sql"),
                 include_str!("../../../migrations/mysql/V10__points.sql"),
                 include_str!("../../../migrations/mysql/V11__points_settings.sql"),
+                include_str!("../../../migrations/mysql/V12__accounts_subscription_token.sql"),
             ],
             Dialect::Sqlite => &[
                 include_str!("../../../migrations/sqlite/V1__init.sql"),
@@ -212,6 +211,7 @@ impl Store {
                 include_str!("../../../migrations/sqlite/V9__sync_diff.sql"),
                 include_str!("../../../migrations/sqlite/V10__points.sql"),
                 include_str!("../../../migrations/sqlite/V11__points_settings.sql"),
+                include_str!("../../../migrations/sqlite/V12__accounts_subscription_token.sql"),
             ],
         };
         if self.dialect == Dialect::Sqlite {
@@ -222,7 +222,186 @@ impl Store {
         for sql in files {
             self.exec_script(sql).await?;
         }
+        self.finish_v12_migration().await?;
         Ok(())
+    }
+
+    /// V12 的 Rust 收尾：静态 SQL 无法可靠完成的部分。
+    ///
+    /// - 存量用户逐个生成随机订阅 Token（唯一冲突重试；并发启动的另一
+    ///   进程已填时条件更新命中 0 行，不覆盖）。
+    /// - email 规范化查重：存量重复邮箱只保留最早一行的
+    ///   `email_normalized`，其余置空，避免唯一索引让整次迁移失败；
+    ///   随后建唯一索引（MySQL 无 `IF NOT EXISTS`，重复名容忍）。
+    /// - SQLite 把旧 `token_id` 改为可空需重建表；PG/MySQL 已在 V12
+    ///   脚本里 ALTER。历史值保留，新行只写 `user_id`。
+    async fn finish_v12_migration(&self) -> anyhow::Result<()> {
+        let missing: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM app_user WHERE subscription_token IS NULL OR subscription_token = '' ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for user_id in missing {
+            for _ in 0..16 {
+                let token = iptv_core::generate_subscription_token();
+                let result = sqlx::query(&ph(
+                    "UPDATE app_user SET subscription_token = ? WHERE id = ? AND (subscription_token IS NULL OR subscription_token = '')",
+                    self.dialect,
+                ))
+                .bind(&token)
+                .bind(user_id)
+                .execute(&self.pool)
+                .await;
+                match result {
+                    Ok(_) => break,
+                    Err(e) => {
+                        let err = anyhow::Error::from(e);
+                        if is_unique_violation_error(&err) {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        let rows = sqlx::query("SELECT id, email, email_normalized FROM app_user ORDER BY id")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut seen = std::collections::HashSet::new();
+        for row in &rows {
+            let id = r_i64(row, "id")?;
+            let email = r_opt_string(row, "email")?;
+            let normalized = email
+                .as_deref()
+                .map(|e| e.trim().to_ascii_lowercase())
+                .filter(|e| !e.is_empty());
+            let current = r_opt_string(row, "email_normalized")?;
+            let desired = match normalized {
+                Some(value) if seen.insert(value.clone()) => Some(value),
+                _ => None,
+            };
+            if current != desired {
+                sqlx::query(&ph(
+                    "UPDATE app_user SET email_normalized = ? WHERE id = ?",
+                    self.dialect,
+                ))
+                .bind(desired)
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+            }
+        }
+        let index_sql = match self.dialect {
+            Dialect::MySql => {
+                "CREATE UNIQUE INDEX uq_app_user_email_normalized ON app_user(email_normalized)"
+            }
+            _ => {
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_app_user_email_normalized ON app_user(email_normalized)"
+            }
+        };
+        if let Err(e) = sqlx::query(index_sql).execute(&self.pool).await {
+            let msg = e.to_string().to_ascii_lowercase();
+            if !(msg.contains("already exists") || msg.contains("duplicate key")) {
+                return Err(e.into());
+            }
+        }
+
+        if self.dialect == Dialect::Sqlite {
+            self.sqlite_make_legacy_token_id_nullable().await?;
+        }
+        Ok(())
+    }
+
+    /// SQLite 重建三张带旧 `token_id NOT NULL` 的表为可空列。
+    /// 只在检测到 NOT NULL 时执行；已重建的库每次启动直接跳过。
+    async fn sqlite_make_legacy_token_id_nullable(&self) -> anyhow::Result<()> {
+        let mut conn = self.pool.acquire().await?;
+        let mut tables = Vec::new();
+        for table in ["portal_session", "playback_session", "playback_event"] {
+            let cols = sqlx::query(&format!("PRAGMA table_info({table})"))
+                .fetch_all(&mut *conn)
+                .await?;
+            let needs = cols.iter().any(|row| {
+                r_string(row, "name").ok().as_deref() == Some("token_id")
+                    && r_i64(row, "notnull").unwrap_or(0) != 0
+            });
+            if needs {
+                tables.push(table);
+            }
+        }
+        if tables.is_empty() {
+            return Ok(());
+        }
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *conn)
+            .await?;
+        let result = async {
+            sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+            for table in tables {
+                let create_sql: String = sqlx::query_scalar(&ph(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+                    self.dialect,
+                ))
+                .bind(table)
+                .fetch_one(&mut *conn)
+                .await?;
+                let cols = sqlx::query(&format!("PRAGMA table_info({table})"))
+                    .fetch_all(&mut *conn)
+                    .await?;
+                let col_names: Vec<String> = cols
+                    .iter()
+                    .map(|row| r_string(row, "name"))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let index_sqls: Vec<String> = sqlx::query_scalar(&ph(
+                    "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
+                    self.dialect,
+                ))
+                .bind(table)
+                .fetch_all(&mut *conn)
+                .await?;
+                let new_table = format!("{table}__v12_new");
+                let new_create = create_sql
+                    .replacen(
+                        &format!("CREATE TABLE IF NOT EXISTS {table}"),
+                        &format!("CREATE TABLE {new_table}"),
+                        1,
+                    )
+                    .replacen(
+                        &format!("CREATE TABLE {table}"),
+                        &format!("CREATE TABLE {new_table}"),
+                        1,
+                    )
+                    .replace("token_id BIGINT NOT NULL", "token_id BIGINT")
+                    .replace("token_id INTEGER NOT NULL", "token_id INTEGER");
+                sqlx::query(&new_create).execute(&mut *conn).await?;
+                let cols_sql = col_names.join(", ");
+                sqlx::query(&format!(
+                    "INSERT INTO {new_table} ({cols_sql}) SELECT {cols_sql} FROM {table}"
+                ))
+                .execute(&mut *conn)
+                .await?;
+                sqlx::query(&format!("DROP TABLE {table}"))
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query(&format!("ALTER TABLE {new_table} RENAME TO {table}"))
+                    .execute(&mut *conn)
+                    .await?;
+                for index_sql in index_sqls {
+                    sqlx::query(&index_sql).execute(&mut *conn).await?;
+                }
+            }
+            sqlx::query("COMMIT").execute(&mut *conn).await?;
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        if result.is_err() {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+        }
+        let _ = sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&mut *conn)
+            .await;
+        result
     }
 
     /// 逐条执行迁移脚本（按 `;` 切分；脚本内不得在字符串字面量里写 `;`）。
@@ -295,6 +474,29 @@ impl Store {
                 .fetch_one(&mut **conn)
                 .await?),
         }
+    }
+}
+
+/// 手工事务开始：SQLite 用 `BEGIN IMMEDIATE` 串行化写者，PG/MySQL
+/// 用普通 `BEGIN` 并在关键行上 `FOR UPDATE`。调用方负责 COMMIT/ROLLBACK。
+pub(crate) async fn begin_write_tx(
+    conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+    dialect: Dialect,
+) -> anyhow::Result<()> {
+    let sql = if dialect == Dialect::Sqlite {
+        "BEGIN IMMEDIATE"
+    } else {
+        "BEGIN"
+    };
+    sqlx::query(sql).execute(&mut **conn).await?;
+    Ok(())
+}
+
+pub(crate) fn for_update(dialect: Dialect) -> &'static str {
+    if dialect == Dialect::Sqlite {
+        ""
+    } else {
+        " FOR UPDATE"
     }
 }
 
@@ -496,22 +698,6 @@ pub(crate) fn json_text(v: &serde_json::Value) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "null".to_string())
 }
 
-pub(crate) fn str_list(v: &serde_json::Value) -> Vec<String> {
-    v.as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-pub(crate) fn i64_list(v: &serde_json::Value) -> Vec<i64> {
-    v.as_array()
-        .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
-        .unwrap_or_default()
-}
-
 pub(crate) fn page_bounds(q: &PageQuery) -> (i64, i64) {
     let size = i64::from(q.page_size.clamp(1, 100));
     let page = i64::from(q.page.max(1));
@@ -554,10 +740,61 @@ pub struct NewAuditLog {
 #[derive(Debug, Clone)]
 pub struct NewPlaybackEvent {
     pub session_uid: String,
-    pub token_id: i64,
+    pub user_id: i64,
     pub channel_id: i64,
     pub event_type: String,
     pub detail: serde_json::Value,
+}
+
+/// 内部账号视图：含密码哈希与订阅 Token 明文，只供 API 鉴权与本人/
+/// 有权限管理员的专用响应使用，绝不序列化进列表或审计。
+#[derive(Debug, Clone)]
+pub struct UserAccount {
+    pub user: AppUser,
+    pub password_hash: Option<String>,
+    pub subscription_token: String,
+}
+
+/// v0.1.14 播放实例租约：同 user + channel + 客户端指纹在 120 秒
+/// 活动窗口内续接同一实例；首个成功分片按实例只扣一次积分。
+#[derive(Debug, Clone)]
+pub struct PlaybackLease {
+    pub instance_uid: String,
+    pub user_id: i64,
+    pub channel_id: i64,
+    pub client_fingerprint: String,
+    pub subscription_token_version: i64,
+    pub status: String,
+    pub started_at: DateTime<Utc>,
+    pub last_activity_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub charged_at: Option<DateTime<Utc>>,
+    pub charged_amount: i64,
+    pub created: bool,
+}
+
+/// 首个分片扣费结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChargeOutcome {
+    /// 本次完成扣费。
+    Charged,
+    /// 同一实例此前已扣费，本次不重复扣。
+    AlreadyCharged,
+    /// 余额不足，未扣费，调用方不得送分片。
+    InsufficientPoints,
+    /// 实例已结束或超过 120 秒无活动，须重新请求清单建立新实例。
+    StaleInstance,
+    /// 实例不存在或与 user/channel/version 不匹配。
+    NotFound,
+}
+
+/// worker 过期清理结果。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CleanupOutcome {
+    pub point_charges: u64,
+    pub playback_leases: u64,
+    pub playback_sessions: u64,
+    pub portal_sessions: u64,
 }
 
 #[derive(Debug, Clone)]

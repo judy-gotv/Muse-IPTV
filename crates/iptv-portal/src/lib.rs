@@ -1,10 +1,10 @@
 //! 用户端门户（开发文档 §4）：Leptos SSR 应用。
 //!
-//! - 路由（§4.4）：`/`、`/t/{ticket}`、`/me`、`/me/devices`、`/channels`、
+//! - 路由：`/`、`/register`、`/me`、`/me/devices`、`/channels`、
 //!   `/watch/{channel_id}`、`/history`、`/settings`、`/help`。
 //! - 数据获取：SSR 阶段由 `#[server]` 函数用 reqwest 调后端 API
 //!   （`IPTV_API_BASE`，默认 `http://127.0.0.1:8080`），Cookie 自动携带；
-//!   WASM 侧不接触 Token（§4.6）。
+//!   订阅 Token 只在本人 /me 页面显示，用于获取订阅。
 //! - 变更（登录/退出/语言/下线设备/改设置/切清晰度）走纯 Axum POST
 //!   处理器（见 `main.rs`），无 hydrate 也能工作；SSR 渲染不依赖 JS。
 //! - hydrate：由 cargo-leptos 生成 `pkg/`（见 README）；没有 pkg 文件时
@@ -16,8 +16,7 @@ use iptv_design::{
     TabBar, TextField, Toggle, Toolbar,
 };
 use iptv_dto::{
-    Channel, DeviceView, EpgProgram, MePlan, MeQuota, MeResponse, Paged, PlaybackEvent,
-    PlaybackStartResponse,
+    Channel, DeviceView, EpgProgram, MeResponse, Paged, PlaybackEvent, PlaybackStartResponse,
 };
 // 只在服务端用（api_get/api_post 解 Envelope）。
 #[cfg(feature = "ssr")]
@@ -25,11 +24,9 @@ use iptv_dto::Envelope;
 use iptv_ui::dpad::TvRemoteHint;
 use iptv_ui::{
     fmt_dt, t_args_or, t_or, ChannelCard, DeviceRow, EpgSidebar, LanguageSwitcher, LocaleCtx,
-    Player, QuotaRing,
+    Player,
 };
 use leptos::prelude::*;
-#[cfg(feature = "ssr")]
-use leptos_axum::redirect;
 use leptos_meta::{provide_meta_context, MetaTags, Title};
 use leptos_router::components::{Route, Router, Routes};
 use leptos_router::hooks::{use_params_map, use_query_map};
@@ -185,9 +182,7 @@ fn parts_forwarded_proto() -> Option<String> {
 fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
-        // 绝不能跟随重定向：API 的票据兑换成功返回 302（§4.3，带 Location 与
-        // Set-Cookie），跟随了会 GET 到 API 上不存在的 /me、丢掉 Set-Cookie，
-        // 再把 404 当 JSON 解，兑换永远失败（冒烟实测）。
+        // 不跟随重定向：登录/注册的 Set-Cookie 必须原样转发给浏览器。
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
@@ -226,6 +221,11 @@ async fn api_get<T: DeserializeOwned>(
     if let Some(xff) = parts_forwarded_for() {
         req = req.header("X-Forwarded-For", xff);
     }
+    if let Some(ua) = parts_user_agent() {
+        if !ua.trim().is_empty() {
+            req = req.header("User-Agent", ua);
+        }
+    }
     // v0.1.10（问题 1）：转发原始 Host / Proto，API 拼订阅 URL 用。
     if let Some(xfh) = parts_forwarded_host() {
         req = req.header("X-Forwarded-Host", xfh);
@@ -258,9 +258,7 @@ async fn api_post<B: Serialize, T: DeserializeOwned>(
 ) -> Result<(Option<T>, Option<String>), String> {
     let url = format!("{}{path}", api_base());
     let mut req = http_client().post(&url).json(body);
-    // m14：server fn 的内部 POST 也带双提交——token 取自浏览器发来的
-    // `iptv_csrf` Cookie（SSR 中间件签发），以请求头 + Cookie 头同时发给
-    // API；尚无会话（票据兑换）时没有 token，API 走 Origin 兜底。
+    // server fn 的内部 POST 也带双提交 CSRF token。
     let mut cookie = String::new();
     if let Some(s) = sid {
         cookie.push_str(&format!("iptv_portal_sid={s}"));
@@ -290,6 +288,11 @@ async fn api_post<B: Serialize, T: DeserializeOwned>(
     if let Some(xff) = parts_forwarded_for() {
         req = req.header("X-Forwarded-For", xff);
     }
+    if let Some(ua) = parts_user_agent() {
+        if !ua.trim().is_empty() {
+            req = req.header("User-Agent", ua);
+        }
+    }
     // v0.1.10（问题 1）：转发原始 Host / Proto（与 api_get 同款）。
     if let Some(xfh) = parts_forwarded_host() {
         req = req.header("X-Forwarded-Host", xfh);
@@ -311,18 +314,6 @@ async fn api_post<B: Serialize, T: DeserializeOwned>(
         return Err(env.message);
     }
     Ok((env.data, set_cookie))
-}
-
-/// 把后端 Set-Cookie 转发给浏览器（server fn 内使用）。
-#[cfg(feature = "ssr")]
-fn forward_set_cookie(set_cookie: Option<String>) {
-    if let Some(sc) = set_cookie {
-        if let Some(res) = use_context::<leptos_axum::ResponseOptions>() {
-            if let Ok(v) = axum::http::HeaderValue::from_str(&sc) {
-                res.insert_header(axum::http::header::SET_COOKIE, v);
-            }
-        }
-    }
 }
 
 /// 门户会话 Cookie；无则为 None（页面据此显示登录提示）。
@@ -363,6 +354,7 @@ pub async fn api_me() -> Result<Option<MeResponse>, ServerFnError> {
 /// v0.1.10（问题 7）：注册开关是否开着（公开端点，无需会话；门户首页
 /// 据此决定是否显示注册入口）。后端不可达时按关处理（fail closed：
 /// 入口隐藏，注册页同样显示已关闭）。
+#[cfg(feature = "ssr")]
 #[derive(serde::Deserialize)]
 struct RegisterStatusData {
     open: bool,
@@ -374,14 +366,6 @@ pub async fn portal_registration_open() -> Result<bool, ServerFnError> {
         Ok((data, _)) => Ok(data.map(|d| d.open).unwrap_or(false)),
         Err(_) => Ok(false),
     }
-}
-
-#[server(prefix = "/api/p")]
-pub async fn api_usage() -> Result<Option<MeQuota>, ServerFnError> {
-    api_get::<MeQuota>("/api/v1/me/usage", portal_sid().as_deref())
-        .await
-        .map(|(d, _)| d)
-        .map_err(ServerFnError::new)
 }
 
 #[server(prefix = "/api/p")]
@@ -436,15 +420,7 @@ pub async fn api_history() -> Result<Option<Paged<PlaybackEvent>>, ServerFnError
     .map_err(ServerFnError::new)
 }
 
-#[server(prefix = "/api/p")]
-pub async fn api_plan() -> Result<Option<MePlan>, ServerFnError> {
-    api_get::<Option<MePlan>>("/api/v1/me/plan", portal_sid().as_deref())
-        .await
-        .map(|(d, _)| d.flatten())
-        .map_err(ServerFnError::new)
-}
-
-/// 播放页数据：频道（从授权列表里找）+ 开始播放（扣并发，§6.4）+ EPG。
+/// 播放页数据：公开频道 + 开始播放（只查积分余额）+ EPG。
 #[server(prefix = "/api/p")]
 pub async fn api_watch_data(
     channel_id: i64,
@@ -481,7 +457,7 @@ pub async fn api_watch_data(
     Ok(Some((channel, start, programs.unwrap_or_default())))
 }
 
-/// 释放播放会话（Player 5 次重连失败后调用，§4.6）。
+/// 结束播放实例（Player 5 次重连失败后调用）。
 #[server(prefix = "/api/p")]
 pub async fn api_stop_playback(session_uid: String) -> Result<(), ServerFnError> {
     let body = serde_json::json!({ "session_uid": session_uid });
@@ -489,26 +465,6 @@ pub async fn api_stop_playback(session_uid: String) -> Result<(), ServerFnError>
         .await
         .map_err(ServerFnError::new)?;
     Ok(())
-}
-
-/// 票据兑换（§4.3）：成功后转发会话 Cookie 并 302 到干净 URL `/me`。
-#[server(prefix = "/api/p")]
-pub async fn api_ticket_exchange(ticket: String) -> Result<bool, ServerFnError> {
-    let body = serde_json::json!({
-        "ticket": ticket,
-        "device_fingerprint": device_fingerprint(),
-    });
-    let (data, set_cookie) =
-        api_post::<_, serde_json::Value>("/api/v1/auth/ticket-exchange", &body, None)
-            .await
-            .map_err(ServerFnError::new)?;
-    if data.is_some() {
-        forward_set_cookie(set_cookie);
-        redirect("/me");
-        Ok(true)
-    } else {
-        Err(ServerFnError::new("ticket exchange failed".to_string()))
-    }
 }
 
 /// URL 查询参数编码（按 UTF-8 字节百分号编码）。
@@ -611,7 +567,6 @@ pub fn App() -> impl IntoView {
             <Routes fallback=|| view! { <NotFoundPage/> }>
                 <Route path=path!("/") view=LandingPage/>
                 <Route path=path!("/register") view=RegisterPage/>
-                <Route path=path!("/t/:ticket") view=TicketPage/>
                 <Route path=path!("/me") view=MePage/>
                 <Route path=path!("/me/devices") view=DevicesPage/>
                 <Route path=path!("/channels") view=ChannelsPage/>
@@ -707,7 +662,7 @@ fn LoadingSkeleton() -> impl IntoView {
 // §4.4 门户页面
 // ---------------------------------------------------------------------------
 
-/// `/` 落地页：Token 输入框 + 扫码提示（§4.2 方式 B；方式 A 用票据链接）。
+/// `/` 落地页：用户名/邮箱 + 密码登录，及注册入口。
 #[component]
 fn LandingPage() -> impl IntoView {
     let query = use_query_map();
@@ -722,7 +677,7 @@ fn LandingPage() -> impl IntoView {
         <div class="page">
             <div class="card glass" style="max-width:560px;margin:0 auto">
                 <h1 style="font-size:var(--text-title1);margin-top:0">{t_or("common.app-name", "IPTV Platform")}</h1>
-                <p style="color:var(--c-label-secondary)">{t_or("portal.landing-hint", "Paste your Token to sign in, or open the ticket link / scan the QR code from your admin.")}</p>
+                <p style="color:var(--c-label-secondary)">{t_or("portal.landing-hint", "Sign in with your username or email and password.")}</p>
                 {move || {
                     let e = error();
                     if e.is_empty() { view! { "" }.into_any() } else {
@@ -730,7 +685,8 @@ fn LandingPage() -> impl IntoView {
                     }
                 }}
                 <form method="post" action="/login">
-                    <TextField label=t_or("portal.token-label", "Token") name="token" input_type="password" required=true autocomplete="off"/>
+                    <TextField label=t_or("portal.identifier-label", "Username or email") name="identifier" required=true autocomplete="username"/>
+                    <TextField label=t_or("portal.password-label", "Password") name="password" input_type="password" required=true autocomplete="current-password"/>
                     <div style="margin-bottom:12px">
                         <Toggle label=t_or("portal.remember-device", "Remember this device (90 days)") name="remember_device"/>
                     </div>
@@ -742,18 +698,13 @@ fn LandingPage() -> impl IntoView {
                         _ => view! { "" }.into_any(),
                     })}
                 </Suspense>
-                <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">
-                    {t_or("portal.ticket-hint", "Got a login link like /t/…? Just open it — the ticket is single-use and valid for 60 seconds.")}
-                </p>
                 <p><a href="/help">{t_or("common.nav-help", "Help")}</a></p>
             </div>
         </div>
     }
 }
 
-/// v0.1.10（问题 7）：自助注册页。开关关时显示“注册已关闭”
-///（`portal.register-closed`），不开表单；开关开时显示表单
-///（显示名必填 + 邮箱/电话可选），提交到 BFF `POST /register`。
+/// 自助注册页：用户名与密码必填，显示名/邮箱/电话可选。
 #[component]
 fn RegisterPage() -> impl IntoView {
     let query = use_query_map();
@@ -777,12 +728,14 @@ fn RegisterPage() -> impl IntoView {
                     {move || reg_open.get().map(|res| match res {
                         Ok(true) => view! {
                             <form method="post" action="/register">
-                                <TextField label=t_or("portal.display-name", "Display name") name="display_name" required=true/>
-                                <TextField label=t_or("common.email", "Email") name="email" input_type="email"/>
-                                <TextField label=t_or("common.phone", "Phone") name="phone"/>
+                                <TextField label=t_or("portal.username-label", "Username") name="username" required=true autocomplete="username"/>
+                                <TextField label=t_or("portal.password-label", "Password") name="password" input_type="password" required=true autocomplete="new-password"/>
+                                <TextField label=t_or("portal.display-name", "Display name") name="display_name"/>
+                                <TextField label=t_or("common.email", "Email") name="email" input_type="email" autocomplete="email"/>
+                                <TextField label=t_or("common.phone", "Phone") name="phone" autocomplete="tel"/>
                                 <button class="btn btn-filled" type="submit" style="width:100%">{t_or("portal.register", "Register")}</button>
                             </form>
-                            <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("portal.register-hint", "Registering creates your account and a Token — you'll be signed straight in, no admin step needed.")}</p>
+                            <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("portal.register-hint", "Registering creates your account and subscription token — you'll be signed straight in.")}</p>
                         }.into_any(),
                         Ok(false) => view! { <div class="notice" role="alert">{t_or("portal.register-closed", "Registration is closed")}</div> }.into_any(),
                         Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
@@ -794,42 +747,15 @@ fn RegisterPage() -> impl IntoView {
     }
 }
 
-/// `/t/{ticket}` 票据兑换中间页（§4.3：先渲染骨架，兑换成功 302 到 `/me`）。
-#[component]
-fn TicketPage() -> impl IntoView {
-    let params = use_params_map();
-    let ticket = move || params.get().get("ticket").unwrap_or_default();
-    let exchange = Resource::new_blocking(ticket, |t| async move { api_ticket_exchange(t).await });
-    view! {
-        <Toolbar title=t_or("common.app-name", "IPTV Platform")>
-            <LanguageSwitcher redirect_to="/"/>
-        </Toolbar>
-        <div class="page">
-            <Suspense fallback=LoadingSkeleton>
-                {move || exchange.get().map(|res| match res {
-                    Ok(true) => view! { <p>{t_or("common.loading", "Loading…")}</p> }.into_any(),
-                    Ok(false) => view! {
-                        <EmptyState title=t_or("errors.e40101", "Session expired, please sign in again") icon="⚿">
-                            <a class="btn btn-filled" href="/">{t_or("common.login", "Sign in")}</a>
-                        </EmptyState>
-                    }.into_any(),
-                    Err(e) => view! {
-                        <div class="notice notice-error" role="alert">{e.to_string()}</div>
-                        <a class="btn btn-filled" href="/">{t_or("common.login", "Sign in")}</a>
-                    }.into_any(),
-                })}
-            </Suspense>
-        </div>
-    }
-}
-
-/// `/me` 我的资料（§4.1 / §4.5 示例字段逐一展示）。
+/// `/me`：账号、积分、订阅地址/Token、补设账号与改密码。
 #[component]
 fn MePage() -> impl IntoView {
     let me = Resource::new_blocking(|| (), |_| async move { api_me().await });
-    // 订阅地址复制：只读输入 + 选中后 `execCommand("copy")`（部署是明文
-    // HTTP 公网 IP，非安全上下文，`navigator.clipboard` 不可用，故用此
-    // 兼容做法；复制成功后按钮文案切换为“已复制”）。
+    let query = use_query_map();
+    let error = move || query.get().get("error").unwrap_or_default();
+    let saved = move || query.get().get("saved").is_some();
+    // 订阅地址复制：只读输入 + 选中后 `execCommand("copy")`（明文 HTTP
+    // 非安全上下文下 `navigator.clipboard` 不可用，故保留兼容做法）。
     let url_ref = NodeRef::<leptos::html::Input>::new();
     let copied = RwSignal::new(false);
     let on_copy = move |_| {
@@ -838,8 +764,6 @@ fn MePage() -> impl IntoView {
             use wasm_bindgen::JsCast;
             if let Some(input) = url_ref.get() {
                 input.select();
-                // web-sys 0.3.107 已移除 `Document::exec_command` 绑定，
-                // 用 `js_sys::Reflect` 动态调 `document.execCommand("copy")`。
                 let ok = web_sys::window()
                     .and_then(|w| w.document())
                     .and_then(|d| {
@@ -860,58 +784,94 @@ fn MePage() -> impl IntoView {
     };
     view! {
         <PortalLayout title=t_or("common.nav-me", "My Profile") active="me">
+            {move || {
+                let e = error();
+                if e.is_empty() { view! { "" }.into_any() } else {
+                    view! { <div class="notice notice-error" role="alert">{e}</div> }.into_any()
+                }
+            }}
+            {move || saved().then(|| view! {
+                <div class="notice notice-success" role="status">{t_or("common.saved", "Saved")}</div>
+            })}
             <Suspense fallback=LoadingSkeleton>
                 {move || me.get().map(|res| match res {
                     Ok(Some(m)) => {
-                        let expires = m.token.expires_at.map(fmt_dt).unwrap_or_else(|| t_or("portal.never-expires", "Never expires"));
+                        let expires = m.user.expires_at.map(fmt_dt).unwrap_or_else(|| t_or("portal.never-expires", "Never expires"));
                         let plan_line = match &m.plan {
                             Some(p) => format!("{} · {}", p.name, p.expires_at.map(fmt_dt).unwrap_or_default()),
                             None => t_or("portal.no-plan", "No plan"),
                         };
-                        let groups: Vec<(String, String)> = m.allowed_groups.iter().map(|g| (g.clone(), g.clone())).collect();
+                        let groups: Vec<(String, String)> = m.channel_groups.iter().map(|g| (g.clone(), g.clone())).collect();
                         let subscription_url = m.subscription_url.clone();
+                        let username = m.user.username.clone().unwrap_or_default();
+                        let email = m.user.email.clone().unwrap_or_default();
+                        let phone = m.user.phone.clone().unwrap_or_default();
+                        let status_text = match m.user.status {
+                            iptv_dto::UserStatus::Active => t_or("common.status-active", "Active"),
+                            iptv_dto::UserStatus::Suspended => t_or("portal.account-suspended", "Suspended"),
+                            iptv_dto::UserStatus::Expired => t_or("portal.account-expired", "Expired"),
+                        };
+                        let status_tone = match m.user.status {
+                            iptv_dto::UserStatus::Active => BadgeTone::Success,
+                            _ => BadgeTone::Destructive,
+                        };
                         view! {
                             <div class="card glass">
                                 <h2 style="margin-top:0">{m.user.display_name.clone()}</h2>
                                 <p style="color:var(--c-label-secondary)">{plan_line}</p>
-                                <p>
-                                    <Badge text=m.token.name.clone() tone=BadgeTone::Accent/>
-                                    " "
-                                    {match m.token.status {
-                                        iptv_dto::TokenStatus::Active => view! { <Badge text=t_or("common.status-active", "Active") tone=BadgeTone::Success/> }.into_any(),
-                                        _ => view! { <Badge text=t_or("portal.token-expired", "Token expired") tone=BadgeTone::Destructive/> }.into_any(),
-                                    }}
-                                </p>
-                                <p>{t_args_or_portal_expires(m.token.days_remaining)}</p>
-                                <p style="color:var(--c-label-secondary)">{format!("{} · {}", m.token.device_type.clone().unwrap_or_default(), expires)}</p>
-                                // v0.1.11：积分余额（每次播放扣 1 点；0 点无法开始播放）。
+                                <p><Badge text=status_text tone=status_tone/></p>
+                                <p>{format!("{}: {}", t_or("portal.username-label", "Username"), if username.is_empty() { t_or("portal.not-set", "Not set") } else { username.clone() })}</p>
+                                {(!email.is_empty()).then(|| view! { <p>{format!("{}: {}", t_or("common.email", "Email"), email)}</p> })}
+                                {(!phone.is_empty()).then(|| view! { <p>{format!("{}: {}", t_or("common.phone", "Phone"), phone)}</p> })}
+                                <p style="color:var(--c-label-secondary)">{format!("{}: {}", t_or("portal.account-expires", "Account expires"), expires)}</p>
                                 <p>{t_args_or("portal.points-balance", &[("points", m.points_balance.to_string())], format!("Points balance: {}", m.points_balance))}</p>
+                                <p style="color:var(--c-label-secondary)">{t_args_or("portal.points-cost", &[("points", m.points_cost_per_playback.to_string())], format!("Each playback costs {} points", m.points_cost_per_playback))}</p>
                             </div>
+                            {m.account_setup_required.then(|| view! {
+                                <div class="card">
+                                    <h3 style="margin-top:0">{t_or("portal.account-setup-title", "Set up username and password")}</h3>
+                                    <p style="color:var(--c-label-secondary)">{t_or("portal.account-setup-hint", "Set a username and password so you can sign in with your account next time.")}</p>
+                                    <form method="post" action="/me/account/setup">
+                                        <TextField label=t_or("portal.username-label", "Username") name="username" value=username.clone() required=true autocomplete="username"/>
+                                        <TextField label=t_or("portal.password-label", "Password") name="password" input_type="password" required=true autocomplete="new-password"/>
+                                        <button class="btn btn-filled" type="submit" style="width:100%">{t_or("common.save", "Save")}</button>
+                                    </form>
+                                </div>
+                            })}
                             <div class="card">
                                 <h3 style="margin-top:0">{t_or("portal.subscription-title", "Subscription URL")}</h3>
-                                <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("portal.subscription-hint", "Paste this URL into your player to get your channel list.")}</p>
-                                <div style="display:flex;gap:8px">
+                                <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("portal.subscription-hint", "Paste this URL into your player to get your channel list. The subscription token only fetches the subscription.")}</p>
+                                <div style="display:flex;gap:8px;flex-wrap:wrap">
                                     <input class="textfield mono" readonly value=subscription_url node_ref=url_ref style="flex:1;min-width:0"/>
                                     <button class="btn btn-tinted" type="button" on:click=on_copy>{move || if copied.get() { t_or("portal.copied", "Copied") } else { t_or("portal.copy", "Copy") }}</button>
                                 </div>
+                                <form method="post" action="/me/subscription-token" style="margin-top:16px">
+                                    <TextField label=t_or("portal.subscription-token-label", "Subscription token") name="subscription_token" value=m.subscription_token.clone() required=true autocomplete="off"/>
+                                    <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("portal.subscription-token-hint", "8–64 letters, numbers, underscores or hyphens. Changing it immediately invalidates the old subscription URL and issued playback URLs.")}</p>
+                                    <button class="btn btn-filled" type="submit">{t_or("portal.subscription-token-save", "Save subscription token")}</button>
+                                </form>
+                                <form method="post" action="/me/subscription-token/reset" style="margin-top:12px">
+                                    <button class="btn btn-destructive" type="submit">{t_or("portal.subscription-token-reset", "Reset subscription token randomly")}</button>
+                                </form>
                             </div>
                             <div class="card">
-                                <h3 style="margin-top:0">{t_or("portal.quota-title", "Concurrent quota")}</h3>
-                                <QuotaRing quota=m.quota.clone()/>
+                                <h3 style="margin-top:0">{t_or("portal.channel-groups", "Channel groups")}</h3>
+                                {if groups.is_empty() {
+                                    view! { <EmptyState title=t_or("portal.no-groups-set", "No channel groups") icon="▤">{view! { <></> }}</EmptyState> }.into_any()
+                                } else {
+                                    view! { <SegmentedControl options=groups selected=m.channel_groups.first().cloned().unwrap_or_default() link_base="/channels?group="/> }.into_any()
+                                }}
                                 <p><a href="/me/devices">{t_or("common.nav-devices", "Devices")}" ›"</a></p>
                             </div>
                             <div class="card">
-                                <h3 style="margin-top:0">{t_or("portal.allowed-groups", "Allowed groups")}</h3>
-                                {if groups.is_empty() {
-                                    view! { <EmptyState title=t_or("portal.no-groups-set", "No allowed groups set") icon="▤">{view! { <></> }}</EmptyState> }.into_any()
-                                } else {
-                                    view! { <SegmentedControl options=groups selected=m.allowed_groups.first().cloned().unwrap_or_default() link_base="/channels?group="/> }.into_any()
-                                }}
-                                <p style="margin-top:12px">
-                                    {t_or("common.catchup", "Catchup")}{": "}{if m.features.catchup { "✓" } else { "✗" }}
-                                    {" · "}{t_or("common.recording", "Recording")}{": "}{if m.features.recording { "✓" } else { "✗" }}
-                                    {" · "}{t_or("common.max-quality", "Max quality")}{": "}{m.features.max_quality.clone()}
-                                </p>
+                                <h3 style="margin-top:0">{t_or("portal.change-password", "Change password")}</h3>
+                                <form method="post" action="/me/password">
+                                    {m.user.has_password.then(|| view! {
+                                        <TextField label=t_or("portal.current-password", "Current password") name="current_password" input_type="password" required=true autocomplete="current-password"/>
+                                    })}
+                                    <TextField label=t_or("portal.new-password", "New password") name="new_password" input_type="password" required=true autocomplete="new-password"/>
+                                    <button class="btn btn-filled" type="submit">{t_or("portal.change-password", "Change password")}</button>
+                                </form>
                             </div>
                         }.into_any()
                     }
@@ -923,39 +883,12 @@ fn MePage() -> impl IntoView {
     }
 }
 
-/// 会话到期文案：走 Fluent 复数选择（`portal.session-expires-in`），缺 key
-/// 时由 `t_args_or` 的英文兜底承接，不在代码里另写英文分支。
-/// `days_remaining == i64::MAX` 表示无到期（`UserToken::days_remaining`），
-/// 此时显示“永不过期”，不得把天数本身打出来（问题 1 顺带修）。
-fn t_args_or_portal_expires(days: i64) -> String {
-    if days == i64::MAX {
-        return t_or("portal.never-expires", "Never expires");
-    }
-    t_args_or(
-        "portal.session-expires-in",
-        &[("days", days.to_string())],
-        if days == 0 {
-            "Expires today".to_string()
-        } else {
-            format!("Expires in {days} days")
-        },
-    )
-}
-
-/// `/me/devices` 在线设备与并发占用（§4.1）。
+/// `/me/devices` 在线会话。
 #[component]
 fn DevicesPage() -> impl IntoView {
     let devices = Resource::new_blocking(|| (), |_| async move { api_devices().await });
-    let usage = Resource::new_blocking(|| (), |_| async move { api_usage().await });
     view! {
         <PortalLayout title=t_or("common.nav-devices", "Devices") active="devices">
-            <Suspense fallback=LoadingSkeleton>
-                {move || usage.get().map(|res| match res {
-                    Ok(Some(q)) => view! { <div class="card"><QuotaRing quota=q/></div> }.into_any(),
-                    Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
-                })}
-            </Suspense>
             <Suspense fallback=LoadingSkeleton>
                 {move || devices.get().map(|res| match res {
                     Ok(Some(list)) => {
@@ -977,7 +910,7 @@ fn DevicesPage() -> impl IntoView {
     }
 }
 
-/// `/channels` 我的频道（§4.4：授权分组、频道、当前节目、播放按钮）。
+/// `/channels` 全部公开频道，按实际分组筛选。
 #[component]
 fn ChannelsPage() -> impl IntoView {
     let query = use_query_map();
@@ -998,7 +931,7 @@ fn ChannelsPage() -> impl IntoView {
                 {move || me.get().map(|res| match res {
                     Ok(Some(m)) => {
                         let mut opts: Vec<(String, String)> = vec![("".to_string(), t_or("common.all", "All"))];
-                        for g in &m.allowed_groups { opts.push((g.clone(), g.clone())); }
+                        for g in &m.channel_groups { opts.push((g.clone(), g.clone())); }
                         let sel = group().unwrap_or_default();
                         view! { <div style="margin-bottom:12px"><SegmentedControl options=opts selected=sel link_base="/channels?group="/></div> }.into_any()
                     }
@@ -1078,14 +1011,10 @@ fn WatchPage() -> impl IntoView {
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
                     Err(e) => {
-                        // 42901 并发超限：引导去 /me/devices 下线其他设备（§4.6）。
                         let msg = e.to_string();
-                        let is_limit = msg.contains("42901") || msg.contains("Concurrent") || msg.contains("並發");
                         view! {
                             <div class="notice notice-error" role="alert">{msg.clone()}</div>
-                            {is_limit.then(|| view! {
-                                <p><a class="btn btn-filled" href="/me/devices">{t_or("common.nav-devices", "Devices")}</a></p>
-                            })}
+                            <p><a class="btn btn-filled" href="/me">{t_or("common.nav-me", "My Profile")}</a></p>
                             <p><a href="/channels">{t_or("common.nav-channels", "My Channels")}</a></p>
                         }.into_any()
                     }
@@ -1198,10 +1127,10 @@ fn HelpPage() -> impl IntoView {
             <div class="card">
                 <h2 style="margin-top:0">{t_or("portal.help-title", "Help & support")}</h2>
                 <InsetGroupedList title=t_or("portal.faq", "FAQ")>
-                    <Row title=t_or("portal.faq-login", "How do I sign in?") subtitle=t_or("portal.faq-login-a", "Open the ticket link from your admin, or paste your Token on the home page.")/>
-                    <Row title=t_or("portal.faq-limit", "Why does playback say the stream limit is reached?") subtitle=t_or("portal.faq-limit-a", "Your Token allows only a limited number of concurrent streams. Go to Devices and sign out another device, then try again.")/>
-                    <Row title=t_or("portal.faq-ticket", "My login link does not work") subtitle=t_or("portal.faq-ticket-a", "Tickets are single-use and valid for 60 seconds. Ask your admin for a new login link.")/>
-                    <Row title=t_or("portal.faq-quality", "Can I change quality?") subtitle=t_or("portal.faq-quality-a", "Yes — use the quality buttons on the watch page. The maximum quality is set by your plan.")/>
+                    <Row title=t_or("portal.faq-login", "How do I sign in?") subtitle=t_or("portal.faq-login-a", "Sign in with your username or email and password. Existing users without a password can set one on My Profile while signed in.")/>
+                    <Row title=t_or("portal.faq-points", "How are points charged?") subtitle=t_or("portal.faq-points-a", "Each playback charges points when the first segment is delivered. Continuous playback of the same channel on the same client counts once; switching channel, changing client, or returning after 120 seconds idle counts as a new playback.")/>
+                    <Row title=t_or("portal.faq-subscription-token", "What is the subscription token for?") subtitle=t_or("portal.faq-subscription-token-a", "It only fetches your subscription URL. You can customize or reset it on My Profile; changing it immediately invalidates the old subscription and issued playback URLs.")/>
+                    <Row title=t_or("portal.faq-quality", "Can I change quality?") subtitle=t_or("portal.faq-quality-a", "Yes — use the quality buttons on the watch page when the source provides multiple renditions.")/>
                 </InsetGroupedList>
                 <p style="color:var(--c-label-secondary);font-size:var(--text-footnote)">
                     {t_or("portal.help-contact", "For account issues, contact your admin or operator.")}

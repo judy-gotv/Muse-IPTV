@@ -1,5 +1,5 @@
 //! m21 回归：OpenAPI 文档由 utoipa 从代码生成（不再是静态文件）。
-//! 断言：版本号取 Cargo 包版本（0.1.7，不再是过期静态文件的 0.1.0）；
+//! 断言：版本号取 Cargo 包版本；
 //! 核心路由全在文档里；参数无重复（显式 params + 宏自动探测不得叠加）。
 //! m-openapi（v0.1.6）：响应有 body schema（`Envelope_*`）、上传接口有
 //! multipart requestBody、鉴权 Cookie 有 securityScheme 与操作级引用。
@@ -33,7 +33,6 @@ async fn setup() -> Fixture {
     let path = std::env::temp_dir().join(format!("iptv-api-openapi-{}.db", n));
     let config = Config {
         database_url: format!("sqlite://{}?mode=rwc", path.display()),
-        redis_url: None,
         play_secret: "m21testvalue0123456789abcdef".to_string(),
         admin_secret: "m21testvaluefedcba9876543210".to_string(),
         portal_base_url: "http://127.0.0.1:8081".to_string(),
@@ -44,18 +43,20 @@ async fn setup() -> Fixture {
     Fixture { state, path }
 }
 
-/// 核心路由：登录/管理员/用户/Token/频道/订阅源/EPG/套餐/分组/播放/设置/健康检查
-/// + v0.1.5 新增（粘贴导入/EPG 映射/上传任务）。
+/// 核心路由：账号登录/注册、订阅 Token、管理员、用户、频道、订阅源、
+/// EPG、套餐、分组、播放、设置与健康检查。
 const CORE_PATHS: &[&str] = &[
-    "/api/v1/auth/ticket-exchange",
-    "/api/v1/auth/token-login",
+    "/api/v1/auth/login",
     "/api/v1/auth/register",
     "/api/v1/auth/register/status",
     "/api/v1/auth/logout",
     "/api/v1/auth/logout-all",
     "/api/v1/me",
-    "/api/v1/me/subscription.m3u",
-    "/api/v1/me/usage",
+    "/api/v1/me/account/setup",
+    "/api/v1/me/password",
+    "/api/v1/me/subscription-token",
+    "/api/v1/me/subscription-token/reset",
+    "/sub/{token}.m3u",
     "/api/v1/me/devices",
     "/api/v1/me/devices/{session_id}",
     "/api/v1/me/channels",
@@ -72,10 +73,10 @@ const CORE_PATHS: &[&str] = &[
     "/api/v1/admin/stats/overview",
     "/api/v1/admin/users",
     "/api/v1/admin/users/{id}",
-    "/api/v1/admin/tokens",
-    "/api/v1/admin/tokens/{id}",
-    "/api/v1/admin/tokens/{id}/login-ticket",
-    "/api/v1/admin/tokens/{id}/revoke-sessions",
+    "/api/v1/admin/users/points/distribute",
+    "/api/v1/admin/users/{id}/password/reset",
+    "/api/v1/admin/users/{id}/subscription-token",
+    "/api/v1/admin/users/{id}/subscription-token/reset",
     "/api/v1/admin/channels",
     "/api/v1/admin/channels/{id}",
     "/api/v1/admin/channels/{id}/endpoints",
@@ -128,10 +129,19 @@ fn assert_doc(doc: &Value) {
         env!("CARGO_PKG_VERSION"),
         "openapi version must follow the Cargo package version"
     );
-    assert_eq!(doc["info"]["version"].as_str().unwrap(), "0.1.13");
+    assert_eq!(doc["info"]["version"].as_str().unwrap(), "0.1.14");
     let paths = doc["paths"].as_object().expect("paths object");
     for p in CORE_PATHS {
         assert!(paths.contains_key(*p), "openapi paths missing {p}");
+    }
+    for p in [
+        "/api/v1/auth/ticket-exchange",
+        "/api/v1/auth/token-login",
+        "/api/v1/me/subscription.m3u",
+        "/api/v1/me/usage",
+        "/api/v1/admin/tokens",
+    ] {
+        assert!(!paths.contains_key(p), "removed path still documented: {p}");
     }
     // 操作总数：每个 #[utoipa::path] 标注一个操作；低于此数说明有标注丢失。
     let ops: usize = paths
@@ -139,8 +149,8 @@ fn assert_doc(doc: &Value) {
         .map(|v| v.as_object().map(|o| o.len()).unwrap_or(0))
         .sum();
     assert!(
-        ops >= 80,
-        "expected at least 80 documented operations, got {ops}"
+        ops >= 75,
+        "expected at least 75 documented operations, got {ops}"
     );
     // 每个操作至少一个响应，且同一操作内参数名不重复
     //（显式 params + 宏自动探测叠加时会在此现形）。
@@ -275,7 +285,7 @@ fn assert_doc(doc: &Value) {
         "/metrics",
         "/api/v1/openapi.json",
         "/api/v1/admin/audit/export",
-        "/api/v1/me/subscription.m3u",
+        "/sub/{token}.m3u",
         "/p/{channel_id}.m3u8",
         "/p/seg",
     ];
@@ -321,8 +331,8 @@ fn assert_doc(doc: &Value) {
         }
     }
     assert!(
-        covered >= 75,
-        "expected at least 75 operations with response body schema, got {covered}"
+        covered >= 70,
+        "expected at least 70 operations with response body schema, got {covered}"
     );
 
     // m-openapi：操作级鉴权引用——后台（除登录）挂 admin Cookie，
@@ -331,8 +341,9 @@ fn assert_doc(doc: &Value) {
         for (method, op) in item.as_object().unwrap() {
             let security = op.get("security");
             if path == "/api/v1/admin/auth/login"
-                || path == "/api/v1/auth/ticket-exchange"
-                || path == "/api/v1/auth/token-login"
+                || path == "/api/v1/auth/login"
+                || path == "/api/v1/auth/register"
+                || path == "/api/v1/auth/register/status"
                 || path == "/healthz"
                 || NON_JSON.contains(&path.as_str())
             {

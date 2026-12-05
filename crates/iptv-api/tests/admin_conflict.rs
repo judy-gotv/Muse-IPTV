@@ -1,12 +1,12 @@
-//! M10/M20/m26 回归：四处唯一冲突第二次创建 → 40900（HTTP 409）；
-//! 4 处补审计后审计表里有记录；客服看 Token 列表脱敏。
+//! 回归：四处唯一冲突第二次创建 → 40900（HTTP 409）；
+//! 账号/订阅 Token/EPG/踢会话审计有记录；用户列表订阅 Token 脱敏。
 //! 直接调 handler（不走 HTTP），DB 用临时文件 SQLite 库。
 // 作者: Passwd Word
 
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::Json;
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use iptv_api::handlers::admin;
 use iptv_api::{AdminAuth, ApiError, AppState, Config};
 use iptv_dto::*;
@@ -31,7 +31,6 @@ async fn setup() -> Fixture {
     let path = std::env::temp_dir().join(format!("iptv-api-test-{}-{}.db", std::process::id(), n));
     let config = Config {
         database_url: format!("sqlite://{}?mode=rwc", path.display()),
-        redis_url: None,
         play_secret: "test-play-secret".to_string(),
         admin_secret: "test-admin-secret".to_string(),
         portal_base_url: "http://127.0.0.1:8081".to_string(),
@@ -65,21 +64,6 @@ async fn seed_root(fx: &Fixture) -> i64 {
         .await
         .unwrap()
         .id
-}
-
-fn token_req(user_id: i64) -> CreateTokenRequest {
-    CreateTokenRequest {
-        user_id,
-        name: "客厅电视".to_string(),
-        device_type: Some("android_tv".to_string()),
-        max_concurrent_sessions: 2,
-        max_bound_devices: 3,
-        expires_at: Some(Utc::now() + Duration::days(365)),
-        locale: Some("zh-Hant-TW".to_string()),
-        allowed_groups: vec![],
-        denied_channels: vec![],
-        features: TokenFeatures::default(),
-    }
 }
 
 async fn audit_total(state: &Arc<AppState>, action: &str) -> u64 {
@@ -161,9 +145,6 @@ async fn duplicate_admin_channel_plan_group_return_409() {
     // 建套餐（同名）。
     let plan_req = CreatePlanRequest {
         name: "dup-plan".to_string(),
-        max_concurrent_sessions: 2,
-        max_bound_devices: 2,
-        channel_groups: vec![],
         duration_days: 30,
         price_cents: 0,
         currency: None,
@@ -246,7 +227,7 @@ async fn store_unique_violation_maps_to_conflict() {
 
 #[tokio::test]
 async fn four_missing_audits_are_written() {
-    // M20：create_login_ticket / revoke_token_sessions /
+    // reset_user_password / reset_user_subscription_token /
     // create_epg_source / kick_session 四处调用后审计表里有记录。
     let fx = setup().await;
     let state = fx.state.clone();
@@ -254,21 +235,21 @@ async fn four_missing_audits_are_written() {
 
     let user = state
         .store
-        .create_user(&CreateUserRequest {
-            display_name: "alice".to_string(),
-            email: None,
-            phone: None,
-            plan_id: None,
-            locale: None,
-            remark: None,
-            expires_at: None,
-            points_balance: None,
-        })
-        .await
-        .unwrap();
-    let token = state
-        .store
-        .create_token(user.id, "tk_live_", &[7u8; 32], &token_req(user.id))
+        .create_user(
+            &CreateUserRequest {
+                username: Some("alice".to_string()),
+                password: None,
+                display_name: "alice".to_string(),
+                email: None,
+                phone: None,
+                plan_id: None,
+                locale: None,
+                remark: None,
+                expires_at: None,
+                points_balance: None,
+            },
+            None,
+        )
         .await
         .unwrap();
     let ch = state
@@ -289,31 +270,31 @@ async fn four_missing_audits_are_written() {
         })
         .await
         .unwrap();
-    state
-        .store
-        .create_playback_session(token.id, ch.id, "dev-1", "sess-uid-1", None, None)
-        .await
-        .unwrap();
-
-    let _ = admin::create_login_ticket(
+    let _ = admin::reset_user_password(
         State(state.clone()),
         super_admin(root_id),
         HeaderMap::new(),
-        axum::extract::Path(token.id),
+        axum::extract::Path(user.id),
+        Json(ResetUserPasswordRequest {
+            password: "new-password-123".to_string(),
+        }),
     )
     .await
     .unwrap();
-    assert_eq!(audit_total(&state, "token.login_ticket").await, 1);
+    assert_eq!(audit_total(&state, "user.password_reset").await, 1);
 
-    let _ = admin::revoke_token_sessions(
+    let _ = admin::reset_user_subscription_token(
         State(state.clone()),
         super_admin(root_id),
         HeaderMap::new(),
-        axum::extract::Path(token.id),
+        axum::extract::Path(user.id),
     )
     .await
     .unwrap();
-    assert_eq!(audit_total(&state, "token.revoke_sessions").await, 1);
+    assert_eq!(
+        audit_total(&state, "user.subscription_token_reset").await,
+        1
+    );
 
     let _ = admin::create_epg_source(
         State(state.clone()),
@@ -328,11 +309,26 @@ async fn four_missing_audits_are_written() {
     .unwrap();
     assert_eq!(audit_total(&state, "epg_source.create").await, 1);
 
-    // 踢会话：先重建一条活跃播放会话（上一条已被 revoke 流程结束）。
+    let lease = state
+        .store
+        .acquire_playback_lease(
+            user.id,
+            ch.id,
+            "fp-audit",
+            user.subscription_token_version + 1,
+            Some("auto"),
+            "dev-1",
+            None,
+            None,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
     let ps = state
         .store
-        .create_playback_session(token.id, ch.id, "dev-1", "sess-uid-2", None, None)
+        .get_playback_session(&lease.instance_uid)
         .await
+        .unwrap()
         .unwrap();
     let _ = admin::kick_session(
         State(state.clone()),
@@ -346,64 +342,73 @@ async fn four_missing_audits_are_written() {
 }
 
 #[tokio::test]
-async fn support_role_sees_masked_token_prefix() {
-    // m26：客服（Support）看 Token 列表与只读角色同等脱敏。
+async fn support_role_sees_masked_subscription_token() {
     let fx = setup().await;
     let state = fx.state.clone();
     let root_id = seed_root(&fx).await;
     let user = state
         .store
-        .create_user(&CreateUserRequest {
-            display_name: "bob".to_string(),
-            email: None,
-            phone: None,
-            plan_id: None,
-            locale: None,
-            remark: None,
-            expires_at: None,
-            points_balance: None,
-        })
+        .create_user(
+            &CreateUserRequest {
+                username: Some("bob".to_string()),
+                password: None,
+                display_name: "bob".to_string(),
+                email: None,
+                phone: None,
+                plan_id: None,
+                locale: None,
+                remark: None,
+                expires_at: None,
+                points_balance: None,
+            },
+            None,
+        )
         .await
         .unwrap();
-    state
+    let account = state
         .store
-        .create_token(user.id, "tk_live_", &[9u8; 32], &token_req(user.id))
+        .get_user_account(user.id)
         .await
+        .unwrap()
         .unwrap();
 
-    let page = admin::list_tokens(
-        State(state.clone()),
-        role_auth(root_id, AdminRole::Support),
-        Query(PageQuery::default()),
-    )
-    .await
-    .unwrap();
-    let items = &page.0.data.as_ref().unwrap().items;
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].token_prefix, "tk_l****");
+    for role in [AdminRole::Support, AdminRole::Readonly] {
+        let page = admin::list_users(
+            State(state.clone()),
+            role_auth(root_id, role.clone()),
+            Query(PageQuery::default()),
+        )
+        .await
+        .unwrap();
+        let items = &page.0.data.as_ref().unwrap().items;
+        assert_eq!(items.len(), 1);
+        assert_ne!(
+            items[0].subscription_token_masked,
+            account.subscription_token
+        );
+        assert!(items[0].subscription_token_masked.contains("****"));
 
-    let page = admin::list_tokens(
-        State(state.clone()),
-        role_auth(root_id, AdminRole::Readonly),
-        Query(PageQuery::default()),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        page.0.data.as_ref().unwrap().items[0].token_prefix,
-        "tk_l****"
-    );
+        let err = admin::get_user_subscription_token(
+            State(state.clone()),
+            role_auth(root_id, role),
+            HeaderMap::new(),
+            axum::extract::Path(user.id),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Forbidden);
+    }
 
-    // 对照：超管看完整前缀。
-    let page = admin::list_tokens(
+    let resp = admin::get_user_subscription_token(
         State(state.clone()),
         super_admin(root_id),
-        Query(PageQuery::default()),
+        HeaderMap::new(),
+        axum::extract::Path(user.id),
     )
     .await
     .unwrap();
     assert_eq!(
-        page.0.data.as_ref().unwrap().items[0].token_prefix,
-        "tk_live_"
+        resp.0.data.as_ref().unwrap().subscription_token,
+        account.subscription_token
     );
 }

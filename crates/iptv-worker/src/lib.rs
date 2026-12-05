@@ -322,7 +322,7 @@ impl Worker {
         self.sync_due_epg().await?;
         self.expire_stale_sessions().await?;
         self.cleanup_audit().await?;
-        self.purge_expired_tickets().await?;
+        self.cleanup_expired_records().await?;
         Ok(())
     }
 
@@ -587,8 +587,8 @@ impl Worker {
         Ok(())
     }
 
-    /// 心跳停止 `session_timeout_sec` 的播放会话 DB 状态同步为 `expired`
-    /// （§6.3 / §16 验收；默认 90s，读系统设置）。
+    /// 播放实例空闲超时标 `expired`：取 `session_timeout_sec` 与
+    /// 120 秒一次播放窗口的较大者，避免第三方播放器在窗口内被提前过期。
     pub async fn expire_stale_sessions(&self) -> anyhow::Result<()> {
         let timeout = self.store.get_setting_i64("session_timeout_sec").await;
         // N10：设置值须能换算成 Duration——超大旧值回退到默认值并告警，
@@ -600,7 +600,7 @@ impl Worker {
                 Duration::seconds(90)
             }
         };
-        let cutoff = Utc::now() - timeout_d;
+        let cutoff = Utc::now() - timeout_d.max(Duration::seconds(120));
         let n = self.store.expire_stale_sessions(cutoff).await?;
         if n > 0 {
             tracing::info!("expired {n} stale playback sessions");
@@ -629,12 +629,23 @@ impl Worker {
         Ok(())
     }
 
-    /// 过期登录票据清理（M15：票据落库后过期行需定期清；消费时已顺带清，
-    /// 这里是第二道清理，随每 15 秒 cron 档走，不另起进程）。
-    pub async fn purge_expired_tickets(&self) -> anyhow::Result<()> {
-        let n = self.store.purge_expired_tickets(Utc::now()).await?;
-        if n > 0 {
-            tracing::info!("cleaned {n} expired login tickets");
+    /// 清理保留期外的扣费凭据、播放实例/会话与门户会话。
+    /// 保留 30 天，长于 7 天订阅播放签名，避免删凭据后旧地址重扣/免费续播。
+    pub async fn cleanup_expired_records(&self) -> anyhow::Result<()> {
+        let cutoff = Utc::now() - Duration::days(30);
+        let outcome = self.store.cleanup_expired_records(cutoff).await?;
+        if outcome.point_charges > 0
+            || outcome.playback_leases > 0
+            || outcome.playback_sessions > 0
+            || outcome.portal_sessions > 0
+        {
+            tracing::info!(
+                "cleaned expired records: point_charges={} playback_leases={} playback_sessions={} portal_sessions={}",
+                outcome.point_charges,
+                outcome.playback_leases,
+                outcome.playback_sessions,
+                outcome.portal_sessions
+            );
         }
         Ok(())
     }

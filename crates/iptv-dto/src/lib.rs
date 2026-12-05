@@ -84,15 +84,13 @@ pub enum ErrorCode {
     Forbidden = 40300,
     /// §6.4：无该频道权限
     ChannelForbidden = 40301,
-    /// §6.4：Token 已停用或过期
-    TokenDisabledOrExpired = 40302,
+    /// v0.1.14：账号已停用或过期（旧 Token 40302 语义已退役）。
+    AccountDisabledOrExpired = 40302,
     NotFound = 40401,
     /// M10：唯一约束冲突（重名/已存在），如建管理员/频道/套餐/分组重名。
     Conflict = 40900,
-    /// §6.4：并发已达上限
-    ConcurrentLimitReached = 42901,
-    /// §6.4：绑定设备数已达上限
-    DeviceLimitReached = 42902,
+    /// v0.1.14：字段格式不合法（如自定义订阅 Token 不符合规则）。
+    UnprocessableEntity = 42201,
     /// 通用限流
     RateLimited = 42903,
     /// v0.1.11：积分不足，无法开始播放（扣费时机 A：首个分片送达时
@@ -104,7 +102,7 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    /// i18n key（§12.3）：`errors.e<code>`，如 `errors.e42901`
+    /// i18n key（§12.3）：`errors.e<code>`，如 `errors.e42201`
     /// （Fluent 标识符须以字母开头，数字前加 `e`）。
     pub fn i18n_key(self) -> String {
         format!("errors.e{}", self as i32)
@@ -116,12 +114,11 @@ impl ErrorCode {
             ErrorCode::Unauthorized | ErrorCode::SessionExpired | ErrorCode::AdminAuthFailed => 401,
             ErrorCode::Forbidden
             | ErrorCode::ChannelForbidden
-            | ErrorCode::TokenDisabledOrExpired => 403,
+            | ErrorCode::AccountDisabledOrExpired => 403,
             ErrorCode::NotFound => 404,
             ErrorCode::Conflict => 409,
-            ErrorCode::ConcurrentLimitReached
-            | ErrorCode::DeviceLimitReached
-            | ErrorCode::RateLimited => 429,
+            ErrorCode::UnprocessableEntity => 422,
+            ErrorCode::RateLimited => 429,
             ErrorCode::InsufficientPoints => 402,
             ErrorCode::SourceUnavailable => 503,
             ErrorCode::Internal => 500,
@@ -157,7 +154,7 @@ pub struct Paged<T> {
 }
 
 // ---------------------------------------------------------------------------
-// §9 / §3.2：用户、套餐、Token
+// §9 / §3.2：用户账号、订阅 Token、套餐
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -171,6 +168,9 @@ pub enum UserStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AppUser {
     pub id: i64,
+    /// v0.1.14 登录用户名（规范化小写）；存量未补设账号时为 None。
+    #[serde(default)]
+    pub username: Option<String>,
     pub display_name: String,
     pub email: Option<String>,
     pub phone: Option<String>,
@@ -184,12 +184,29 @@ pub struct AppUser {
     /// `default_registration_points` 设置发分。
     #[serde(default)]
     pub points_balance: i64,
+    /// 是否已设置登录密码；密码哈希永不进 DTO。
+    #[serde(default)]
+    pub has_password: bool,
+    /// 存量账号是否仍需补设用户名或密码。
+    #[serde(default)]
+    pub account_setup_required: bool,
+    /// 订阅 Token 的脱敏展示；明文只经本人或有权限管理员的专用响应返回。
+    #[serde(default)]
+    pub subscription_token_masked: String,
+    /// 订阅 Token 版本；改 Token 时递增，使已签发播放地址失效。
+    #[serde(default)]
+    pub subscription_token_version: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct CreateUserRequest {
+    #[serde(default)]
+    pub username: Option<String>,
+    /// 管理员建用户时可选设置；服务端只存 Argon2id 哈希。
+    #[serde(default)]
+    pub password: Option<String>,
     pub display_name: String,
     pub email: Option<String>,
     pub phone: Option<String>,
@@ -206,6 +223,8 @@ pub struct CreateUserRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct UpdateUserRequest {
+    #[serde(default)]
+    pub username: Option<String>,
     pub display_name: Option<String>,
     pub email: Option<String>,
     pub phone: Option<String>,
@@ -231,9 +250,6 @@ pub struct DistributePointsRequest {
 pub struct Plan {
     pub id: i64,
     pub name: String,
-    pub max_concurrent_sessions: i32,
-    pub max_bound_devices: i32,
-    pub channel_groups: Vec<String>,
     pub duration_days: i32,
     pub price_cents: i64,
     pub currency: String,
@@ -243,9 +259,6 @@ pub struct Plan {
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct CreatePlanRequest {
     pub name: String,
-    pub max_concurrent_sessions: i32,
-    pub max_bound_devices: i32,
-    pub channel_groups: Vec<String>,
     pub duration_days: i32,
     pub price_cents: i64,
     pub currency: Option<String>,
@@ -255,111 +268,23 @@ pub struct CreatePlanRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct UpdatePlanRequest {
     pub name: Option<String>,
-    pub max_concurrent_sessions: Option<i32>,
-    pub max_bound_devices: Option<i32>,
-    pub channel_groups: Option<Vec<String>>,
     pub duration_days: Option<i32>,
     pub price_cents: Option<i64>,
     pub currency: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum TokenStatus {
-    Active,
-    Disabled,
-    Expired,
-}
-
-/// Token 能力开关（§3.2：回看/录制权限、清晰度上限）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct TokenFeatures {
-    #[serde(default)]
-    pub catchup: bool,
-    #[serde(default)]
-    pub recording: bool,
-    #[serde(default = "default_max_quality")]
-    pub max_quality: String,
-}
-fn default_max_quality() -> String {
-    "1080p".to_string()
-}
-
-/// Token 主数据。明文 Token 永不入库，只存 SHA-256（§4.3 / §13）。
+/// v0.1.14：订阅 Token 专用响应。Token 只用于获取订阅，不参与登录、
+/// 并发、设备、分组、权限、到期或扣费；明文只返回给本人或有权限管理员。
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct UserToken {
-    pub id: i64,
-    pub user_id: i64,
-    /// `tk_live_` 之后的首 8 个 hex 字符，用于索引与展示（§6.2 `token_prefix`；
-    /// N14：此前已入库的行全是常量 `"tk_live_"`，不迁移）。
-    pub token_prefix: String,
-    pub name: String,
-    pub device_type: Option<String>,
-    pub locale: String,
-    pub max_concurrent_sessions: i32,
-    pub max_bound_devices: i32,
-    pub status: TokenStatus,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub allowed_groups: Vec<String>,
-    pub denied_channels: Vec<i64>,
-    pub features: TokenFeatures,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-impl UserToken {
-    /// 剩余天数；已过期为负数（§4.5 示例 `days_remaining`）。
-    pub fn days_remaining(&self, now: DateTime<Utc>) -> i64 {
-        match self.expires_at {
-            Some(exp) => (exp - now).num_days(),
-            None => i64::MAX,
-        }
-    }
-    pub fn is_usable(&self, now: DateTime<Utc>) -> bool {
-        self.status == TokenStatus::Active && self.expires_at.map(|e| e > now).unwrap_or(true)
-    }
-}
-
-/// §5.2 创建 Token 请求示例（文档原字段逐一对应）。
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct CreateTokenRequest {
-    pub user_id: i64,
-    pub name: String,
-    pub device_type: Option<String>,
-    pub max_concurrent_sessions: i32,
-    pub max_bound_devices: i32,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub locale: Option<String>,
-    pub allowed_groups: Vec<String>,
-    #[serde(default)]
-    pub denied_channels: Vec<i64>,
-    #[serde(default)]
-    pub features: TokenFeatures,
+pub struct SubscriptionTokenResponse {
+    pub subscription_token: String,
+    pub subscription_url: String,
+    pub subscription_token_version: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct UpdateTokenRequest {
-    pub name: Option<String>,
-    pub device_type: Option<String>,
-    pub max_concurrent_sessions: Option<i32>,
-    pub max_bound_devices: Option<i32>,
-    pub status: Option<TokenStatus>,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub locale: Option<String>,
-    pub allowed_groups: Option<Vec<String>>,
-    pub denied_channels: Option<Vec<i64>>,
-    pub features: Option<TokenFeatures>,
-}
-
-/// 创建 Token 响应：明文 Token 只返回一次（§5.2）。
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct CreateTokenResponse {
-    pub id: i64,
-    /// 仅显示一次，调用方必须当场保存。
+pub struct UpdateSubscriptionTokenRequest {
     pub token: String,
-    pub portal_url: String,
-    /// 登录票据二维码 PNG（data URI，§5.2 `qr_png`）。
-    pub qr_png: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -699,7 +624,7 @@ pub struct PasteM3uRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortalSession {
     pub id: i64,
-    pub token_id: i64,
+    pub user_id: i64,
     pub device_id: String,
     pub ip_address: Option<String>,
     pub user_agent: Option<String>,
@@ -721,48 +646,35 @@ pub struct DeviceView {
     pub is_current: bool,
 }
 
-/// §4.5 `GET /api/v1/me` 响应示例（文档原字段）。
+/// v0.1.14 `GET /api/v1/me`：账号、积分与订阅信息。
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct MeResponse {
     pub user: MeUser,
-    pub token: MeToken,
-    pub quota: MeQuota,
     pub plan: Option<MePlan>,
-    pub allowed_groups: Vec<String>,
-    pub features: TokenFeatures,
-    /// v0.1.10（问题 1）：该 Token 的订阅地址（M3U 播放列表绝对地址，
-    /// `GET /api/v1/me/subscription.m3u`；`#[serde(default)]` 兼容旧响应）。
+    /// 全部公开频道实际存在的分组（供频道页筛选，不是授权分组）。
     #[serde(default)]
+    pub channel_groups: Vec<String>,
+    /// 本人订阅 Token 明文；只在已登录本人的 `/me` 响应中出现。
+    pub subscription_token: String,
     pub subscription_url: String,
-    /// v0.1.11：该 Token 所属用户的积分余额（点数）。
-    #[serde(default)]
+    pub subscription_token_version: i64,
     pub points_balance: i64,
+    pub points_cost_per_playback: i64,
+    pub account_setup_required: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct MeUser {
     pub id: i64,
+    pub username: Option<String>,
     pub display_name: String,
+    pub email: Option<String>,
+    pub phone: Option<String>,
+    pub status: UserStatus,
     pub locale: String,
     pub theme: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct MeToken {
-    pub id: i64,
-    pub name: String,
-    pub device_type: Option<String>,
-    pub status: TokenStatus,
     pub expires_at: Option<DateTime<Utc>>,
-    pub days_remaining: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct MeQuota {
-    pub max_concurrent_sessions: i32,
-    pub active_sessions: i32,
-    pub max_bound_devices: i32,
-    pub bound_devices: i32,
+    pub has_password: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -771,38 +683,69 @@ pub struct MePlan {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+/// v0.1.14：用户名或邮箱 + 密码登录。
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct TicketExchangeRequest {
-    pub ticket: String,
-    pub device_fingerprint: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct TokenLoginRequest {
-    pub token: String,
-    pub device_fingerprint: String,
+pub struct LoginRequest {
+    pub identifier: String,
+    pub password: String,
     #[serde(default)]
     pub remember_device: bool,
+    #[serde(default)]
+    pub device_fingerprint: Option<String>,
 }
 
-/// v0.1.10（问题 7）：自助注册请求——显示名必填，邮箱/电话可选，
-/// 语言可选（非法时回退默认语言）。
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct LoginResponse {
+    pub user_id: i64,
+    pub username: Option<String>,
+}
+
+/// v0.1.14 自助注册：用户名与密码必填，显示名可选（默认用户名）。
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RegisterRequest {
-    pub display_name: String,
+    pub username: String,
+    pub password: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
     #[serde(default)]
     pub email: Option<String>,
     #[serde(default)]
     pub phone: Option<String>,
     #[serde(default)]
     pub locale: Option<String>,
+    #[serde(default)]
+    pub device_fingerprint: Option<String>,
 }
 
-/// v0.1.10（问题 7）：注册成功——直接返回登录票据链接（进 /me，
-/// 不用等管理员手动建 Token）。
+/// 注册成功后服务端直接下发门户会话 Cookie，客户端进入 `/me`。
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RegisterResponse {
+    pub user_id: i64,
+    pub username: String,
     pub portal_url: String,
+    pub subscription_url: String,
+    pub points_balance: i64,
+}
+
+/// 存量已登录用户补设用户名/密码。
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SetupAccountRequest {
+    #[serde(default)]
+    pub username: Option<String>,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ChangePasswordRequest {
+    #[serde(default)]
+    pub current_password: Option<String>,
+    pub new_password: String,
+}
+
+/// 管理员重置用户密码。
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ResetUserPasswordRequest {
+    pub password: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -817,7 +760,7 @@ pub struct MeSettingsPatch {
 pub struct PlaybackSession {
     pub id: i64,
     pub session_uid: String,
-    pub token_id: i64,
+    pub user_id: i64,
     pub channel_id: i64,
     pub device_id: String,
     pub ip_address: Option<String>,
@@ -826,13 +769,19 @@ pub struct PlaybackSession {
     pub last_heartbeat_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
     pub status: String,
+    #[serde(default)]
+    pub charged_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub charged_amount: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PlaybackStartRequest {
     pub channel_id: i64,
+    #[serde(default)]
     pub quality: Option<String>,
-    pub device_id: String,
+    #[serde(default)]
+    pub device_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -859,7 +808,7 @@ pub struct PlaybackStopRequest {
 pub struct PlaybackEvent {
     pub id: i64,
     pub session_uid: String,
-    pub token_id: i64,
+    pub user_id: i64,
     pub channel_id: i64,
     pub event_type: String,
     pub detail: serde_json::Value,
@@ -882,9 +831,6 @@ pub enum AdminRole {
 impl AdminRole {
     /// §5.3 权限矩阵（服务端校验，前端仅做展示差异）。
     pub fn can_write_users(&self) -> bool {
-        matches!(self, AdminRole::SuperAdmin | AdminRole::Operator)
-    }
-    pub fn can_write_tokens(&self) -> bool {
         matches!(self, AdminRole::SuperAdmin | AdminRole::Operator)
     }
     pub fn can_write_channels(&self) -> bool {
@@ -988,15 +934,9 @@ pub struct SystemSetting {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct UpdateSettingsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_max_concurrent_sessions: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_max_bound_devices: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heartbeat_interval_sec: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_timeout_sec: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub single_ip_token_limit: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub play_url_ttl_sec: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1011,8 +951,6 @@ pub struct UpdateSettingsRequest {
     pub portal_session_ttl_days: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remember_device_ttl_days: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ticket_ttl_sec: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_retention_days: Option<i64>,
     /// v0.1.10（问题 7）：是否允许公开自助注册（默认开）。
@@ -1057,8 +995,8 @@ pub struct StatsOverview {
     pub active_sessions: i64,
     pub total_channels: i64,
     pub available_channels: i64,
-    pub total_tokens: i64,
-    pub active_tokens: i64,
+    pub total_users: i64,
+    pub active_users: i64,
     pub last_sync_at: Option<DateTime<Utc>>,
     pub last_sync_status: Option<String>,
     pub alerts: Vec<String>,
@@ -1070,7 +1008,6 @@ pub struct HealthResponse {
     pub status: String,
     pub version: String,
     pub database: String,
-    pub redis: String,
 }
 
 /// M3U 上传解析报告（§7.2：逐条报错并汇总，异常行不得整批失败）。

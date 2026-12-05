@@ -1,4 +1,4 @@
-//! Token 哈希、会话、TOTP、限流（开发文档 §1.1、§2、§13）。
+//! 密码哈希、会话、TOTP、限流（开发文档 §1.1、§2、§13）。
 //!
 //! - 管理员密码：Argon2id（PHC 串入库，永不明文）。
 //! - TOTP：RFC 6238 自研实现（HMAC-SHA1 + Base32），不依赖 `totp-rs` 的
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type HmacSha1 = Hmac<Sha1>;
 
-/// 管理员密码哈希（Argon2id，默认参数）。
+/// 账号密码哈希（Argon2id，默认参数；管理员与门户用户共用）。
 pub fn hash_password(password: &str) -> Result<String, argon2::password_hash::Error> {
     let salt = SaltString::generate(&mut OsRng);
     Ok(Argon2::default()
@@ -26,7 +26,7 @@ pub fn hash_password(password: &str) -> Result<String, argon2::password_hash::Er
         .to_string())
 }
 
-/// 校验管理员密码。哈希损坏时返回 false（不抛错，避免登录口信息泄露）。
+/// 校验账号密码。哈希损坏时返回 false（不抛错，避免登录口信息泄露）。
 pub fn verify_password(hash: &str, password: &str) -> bool {
     let Ok(parsed) = PasswordHash::new(hash) else {
         return false;
@@ -43,7 +43,7 @@ pub fn verify_password(hash: &str, password: &str) -> bool {
 pub const DUMMY_PASSWORD_HASH: &str =
     "$argon2id$v=19$m=19456,t=2,p=1$yYwjos7APi/1yaj3RIGKoA$fD7OTeuU0u7scg5JWCBvM7uR8Vwl8aOVW3FN3LWCSY0";
 
-/// SHA-256 hex（Token / 会话哈希入库用，§4.3 / §13）。
+/// SHA-256 hex（会话哈希与客户端指纹用）。
 pub fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(data))
@@ -191,8 +191,7 @@ pub fn now_unix() -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// 内存限流（§13：按 IP / Token / 管理员账号三维限流）。
-// Redis 限流走 `iptv-concurrency` 的同款结构；这里是登录口的轻量实现。
+// 内存限流（§13：按 IP / 账号标识限流），登录口轻量实现。
 // ---------------------------------------------------------------------------
 
 pub struct RateLimiter {

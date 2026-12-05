@@ -10,8 +10,8 @@
 // 作者: Passwd Word
 
 use chrono::{DateTime, Utc};
-use iptv_design::{Badge, BadgeTone, EmptyState, ProgressRing, Row, StatusDot, StatusKind};
-use iptv_dto::{Channel, DeviceView, EpgProgram, MeQuota, PlaybackStartResponse, TokenFeatures};
+use iptv_design::{EmptyState, Row, StatusDot, StatusKind};
+use iptv_dto::{Channel, DeviceView, EpgProgram, PlaybackStartResponse};
 use iptv_i18n::I18n;
 use leptos::prelude::*;
 use std::time::Duration;
@@ -138,57 +138,6 @@ pub fn ChannelCard(
                 <a class="btn btn-filled" href=watch_href>{watch_label}</a>
             </div>
         </article>
-    }
-}
-
-// ---------------------------------------------------------------------------
-// QuotaRing：并发额度环（§4.1 / §11.5 ProgressRing）
-// ---------------------------------------------------------------------------
-
-/// 并发额度环：`active / max`，并显示剩余路数（§4.5 `quota-used` / `quota-remaining`）。
-#[component]
-pub fn QuotaRing(quota: MeQuota) -> impl IntoView {
-    let max = quota.max_concurrent_sessions.max(1);
-    let used = quota.active_sessions.clamp(0, max);
-    let frac = used as f64 / max as f64;
-    let remaining = (max - used).max(0);
-    let used_text = t_args_or(
-        "portal.quota-used",
-        &[("used", used.to_string()), ("max", max.to_string())],
-        format!("{used} of {max} streams in use"),
-    );
-    let remaining_text = t_args_or(
-        "portal.quota-remaining",
-        &[("count", remaining.to_string())],
-        format!("{remaining} streams remaining"),
-    );
-    let exhausted = used >= max;
-    view! {
-        <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap">
-            <ProgressRing fraction=frac label=used_text.clone()/>
-            <div>
-                <div>{used_text}</div>
-                <div style="color:var(--c-label-secondary)">{remaining_text}</div>
-                <div style="margin-top:8px">
-                    {t_args_or(
-                        "portal.bound-devices",
-                        &[
-                            ("bound", quota.bound_devices.to_string()),
-                            ("max", quota.max_bound_devices.to_string()),
-                        ],
-                        format!(
-                            "{} / {} bound devices",
-                            quota.bound_devices, quota.max_bound_devices
-                        ),
-                    )}
-                </div>
-                {exhausted.then(|| view! {
-                    <div style="margin-top:8px">
-                        <Badge text=t_or("portal.quota-exhausted-title", "Stream limit reached") tone=BadgeTone::Warning/>
-                    </div>
-                })}
-            </div>
-        </div>
     }
 }
 
@@ -604,29 +553,24 @@ fn hls_attach_now(
 ///   MSE 模式下改调 hls.js `loadSource` 重拉，`on:error` 由 hls.js 的
 ///   致命 ERROR 事件接管（同款退避计数）。
 /// - 清晰度切换：调 server fn `start_playback`（见门户 crate）重新
-///   `POST /api/v1/playback/start` 取新签名的 `play_url`，旧会话由
-///   `POST /api/v1/playback/stop` 释放。
-/// - 5 次失败后：调 server fn `stop_playback` 释放会话并显示错误，
-///   `42901` 时引导去 `/me/devices` 下线其他设备（§4.6）。
+///   `POST /api/v1/playback/start` 取新签名的 `play_url`。
+/// - 5 次失败后：调 server fn `stop_playback` 结束实例并显示错误。
 #[component]
 pub fn Player(
     channel: Channel,
     initial: PlaybackStartResponse,
     #[prop(optional)] qualities: Option<Vec<String>>,
-    #[prop(optional)] features: Option<TokenFeatures>,
     /// 5 次重连失败后回调（父级接 `stop_playback` server fn，真实释放播放会话）。
     #[prop(optional)]
     on_failed: Option<Callback<String>>,
 ) -> impl IntoView {
     let qualities = qualities.unwrap_or_else(|| {
-        let mut q = vec!["1080p".to_string(), "720p".to_string(), "480p".to_string()];
-        if let Some(f) = &features {
-            q.retain(|x| quality_rank(x) <= quality_rank(&f.max_quality));
-        }
-        if q.is_empty() {
-            q.push("480p".to_string());
-        }
-        q
+        vec![
+            "auto".to_string(),
+            "1080p".to_string(),
+            "720p".to_string(),
+            "480p".to_string(),
+        ]
     });
     let play_url = RwSignal::new(initial.play_url.clone());
     let session_uid = RwSignal::new(initial.session_uid.clone());
@@ -671,8 +615,8 @@ pub fn Player(
         if n > 5 {
             failed.set(true);
             status.set(t_or("errors.e50301", "Channel source unavailable"));
-            // 真实释放播放会话：父级（WatchPage）把 `stop_playback` server fn
-            // 接到 on_failed；无回调时会话仍由服务端 90s TTL 兜底过期（§6.3）。
+            // 真实结束播放实例：父级（WatchPage）把 `stop_playback` server fn
+            // 接到 on_failed；无回调时实例由服务端空闲窗口兜底过期。
             if let Some(cb) = on_failed {
                 cb.run(session_uid.get());
             }
@@ -751,12 +695,7 @@ pub fn Player(
             </div>
             <div class="player-status" role="status">
                 {move || status.get()}
-                {move || failed.get().then(|| view! {
-                    <span>
-                        " "
-                        <a href="/me/devices">{t_or("portal.quota-exhausted", "Concurrent stream limit reached. Stop another device and try again.")}</a>
-                    </span>
-                })}
+
             </div>
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">
                 <span style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("common.quality", "Quality")}</span>
@@ -808,17 +747,5 @@ pub fn Player(
                 {format!("session: {}", session_uid.get())}
             </p>
         </div>
-    }
-}
-
-/// 清晰度排序（用于按 Token 的 max_quality 过滤，§3.2）。
-fn quality_rank(q: &str) -> u32 {
-    match q {
-        "2160p" | "4K" => 5,
-        "1440p" => 4,
-        "1080p" => 3,
-        "720p" => 2,
-        "480p" => 1,
-        _ => 0,
     }
 }
