@@ -794,6 +794,17 @@ impl Store {
     /// 是原子的：同批失败整批回滚。
     /// 调用方须先持认领（`claim_source_sync`，上传走 `run_upload_task`、
     /// 同步走 Worker `sync_source`），本函数本身不认领。
+    pub async fn count_channels_for_source(&self, source_id: i64) -> anyhow::Result<i64> {
+        let row = sqlx::query(&ph(
+            "SELECT COUNT(*) AS n FROM channel WHERE source_id = ?",
+            self.dialect,
+        ))
+        .bind(source_id)
+        .fetch_one(&self.pool)
+        .await?;
+        r_i64(&row, "n")
+    }
+
     pub async fn upsert_channels(
         &self,
         source_id: i64,

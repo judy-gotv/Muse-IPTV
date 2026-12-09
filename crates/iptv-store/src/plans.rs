@@ -160,29 +160,47 @@ impl Store {
         row.map(|r| row_to_group(&r)).transpose()
     }
 
-    /// M19d：只更新请求里提供的字段（先读后写）。
+    /// M19d：只更新请求里提供的字段（动态 SET）。
     pub async fn update_plan(
         &self,
         id: i64,
         req: &UpdatePlanRequest,
     ) -> anyhow::Result<Option<Plan>> {
-        let Some(cur) = self.get_plan(id).await? else {
+        if self.get_plan(id).await?.is_none() {
             return Ok(None);
-        };
-        let name = req.name.clone().unwrap_or(cur.name);
-        let duration = req.duration_days.unwrap_or(cur.duration_days);
-        let price = req.price_cents.unwrap_or(cur.price_cents);
-        let currency = req.currency.clone().unwrap_or(cur.currency);
-        sqlx::query(
-            &ph("UPDATE plan SET name = ?, duration_days = ?, price_cents = ?, currency = ? WHERE id = ?", self.dialect),
-        )
-        .bind(name)
-        .bind(i64::from(duration))
-        .bind(price)
-        .bind(currency)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
+        }
+        let mut sets: Vec<&str> = Vec::new();
+        if req.name.is_some() {
+            sets.push("name = ?");
+        }
+        if req.duration_days.is_some() {
+            sets.push("duration_days = ?");
+        }
+        if req.price_cents.is_some() {
+            sets.push("price_cents = ?");
+        }
+        if req.currency.is_some() {
+            sets.push("currency = ?");
+        }
+        if sets.is_empty() {
+            return self.get_plan(id).await;
+        }
+        let sql = format!("UPDATE plan SET {} WHERE id = ?", sets.join(", "));
+        let sql = ph(&sql, self.dialect);
+        let mut q = sqlx::query(&sql);
+        if let Some(v) = &req.name {
+            q = q.bind(v.clone());
+        }
+        if let Some(v) = req.duration_days {
+            q = q.bind(i64::from(v));
+        }
+        if let Some(v) = req.price_cents {
+            q = q.bind(v);
+        }
+        if let Some(v) = &req.currency {
+            q = q.bind(v.clone());
+        }
+        q.bind(id).execute(&self.pool).await?;
         self.get_plan(id).await
     }
 
@@ -208,29 +226,47 @@ impl Store {
         Ok(n)
     }
 
-    /// M19e：只更新请求里提供的字段（先读后写）。
+    /// M19e：只更新请求里提供的字段（动态 SET）。
     pub async fn update_group(
         &self,
         id: i64,
         req: &UpdateGroupRequest,
     ) -> anyhow::Result<Option<ChannelGroup>> {
-        let Some(cur) = self.get_group(id).await? else {
+        if self.get_group(id).await?.is_none() {
             return Ok(None);
-        };
-        let name = req.name.clone().unwrap_or(cur.name);
-        let sort_weight = req.sort_weight.unwrap_or(cur.sort_weight);
-        let icon = req.icon.clone().or(cur.icon);
-        let is_default = req.is_default.unwrap_or(cur.is_default);
-        sqlx::query(
-            &ph("UPDATE channel_group SET name = ?, sort_weight = ?, icon = ?, is_default = ? WHERE id = ?", self.dialect),
-        )
-        .bind(name)
-        .bind(i64::from(sort_weight))
-        .bind(icon)
-        .bind(i64::from(is_default))
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
+        }
+        let mut sets: Vec<&str> = Vec::new();
+        if req.name.is_some() {
+            sets.push("name = ?");
+        }
+        if req.sort_weight.is_some() {
+            sets.push("sort_weight = ?");
+        }
+        if req.icon.is_some() {
+            sets.push("icon = ?");
+        }
+        if req.is_default.is_some() {
+            sets.push("is_default = ?");
+        }
+        if sets.is_empty() {
+            return self.get_group(id).await;
+        }
+        let sql = format!("UPDATE channel_group SET {} WHERE id = ?", sets.join(", "));
+        let sql = ph(&sql, self.dialect);
+        let mut q = sqlx::query(&sql);
+        if let Some(v) = &req.name {
+            q = q.bind(v.clone());
+        }
+        if let Some(v) = req.sort_weight {
+            q = q.bind(i64::from(v));
+        }
+        if let Some(v) = &req.icon {
+            q = q.bind(v.clone());
+        }
+        if let Some(v) = req.is_default {
+            q = q.bind(i64::from(v));
+        }
+        q.bind(id).execute(&self.pool).await?;
         self.get_group(id).await
     }
 

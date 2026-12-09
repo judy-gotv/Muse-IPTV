@@ -71,12 +71,15 @@ function Read-Port($Default) {
 }
 function Show-Summary($Port) {
   $u = Get-EnvValue $EnvFile "IPTV_ADMIN_USER"
-  $p = Get-EnvValue $EnvFile "IPTV_ADMIN_PASSWORD"
   Write-Host ""
   Write-Host "==================== Muse-IPTV ===================="
   Write-Host "端口：$Port"
   Write-Host "管理员账号：$u"
-  Write-Host "管理员密码：$p"
+  # 密码仅首次安装打印；升级/改端口不回显。
+  if (-not $installed) {
+    $p = Get-EnvValue $EnvFile "IPTV_ADMIN_PASSWORD"
+    Write-Host "管理员密码：$p"
+  }
   Write-Host "门户：http://127.0.0.1:$Port（用户名/邮箱 + 密码登录；开启自助注册时可直接注册）"
   Write-Host "后台：http://127.0.0.1:$Port/admin"
   Write-Host "健康检查：curl http://127.0.0.1:$Port/healthz"
@@ -253,8 +256,8 @@ ADMIN_SECRET=$adminSecret
 PORTAL_BASE_URL=http://127.0.0.1:$Port
 BIND_ADDR=127.0.0.1:8080
 GATEWAY_BIND_ADDR=0.0.0.0:$Port
-IPTV_PORTAL_ADDR=0.0.0.0:18081
-IPTV_ADMIN_ADDR=0.0.0.0:18082
+IPTV_PORTAL_ADDR=127.0.0.1:18081
+IPTV_ADMIN_ADDR=127.0.0.1:18082
 IPTV_PORTAL_BASE=http://127.0.0.1:18081
 IPTV_ADMIN_BASE=http://127.0.0.1:18082
 # B4：前端 hydrate 产物位置（portal/admin 由此找 site/pkg/*.js）。
@@ -269,15 +272,17 @@ IPTV_ADMIN_PASSWORD=$adminPassFinal
   if ($bind -like "0.0.0.0:*") { Set-EnvValue $EnvFile "BIND_ADDR" "127.0.0.1:8080" }
   $pb = Get-EnvValue $EnvFile "PORTAL_BASE_URL"
   if ($pb -like "http://127.0.0.1:808*") { Set-EnvValue $EnvFile "PORTAL_BASE_URL" "http://127.0.0.1:$Port" }
-  if (-not (Get-EnvValue $EnvFile "IPTV_PORTAL_ADDR")) { Set-EnvValue $EnvFile "IPTV_PORTAL_ADDR" "0.0.0.0:18081" }
-  if (-not (Get-EnvValue $EnvFile "IPTV_ADMIN_ADDR")) { Set-EnvValue $EnvFile "IPTV_ADMIN_ADDR" "0.0.0.0:18082" }
+  if ((Get-EnvValue $EnvFile "IPTV_PORTAL_ADDR") -like "0.0.0.0:*") { Set-EnvValue $EnvFile "IPTV_PORTAL_ADDR" "127.0.0.1:18081" }
+  if ((Get-EnvValue $EnvFile "IPTV_ADMIN_ADDR") -like "0.0.0.0:*") { Set-EnvValue $EnvFile "IPTV_ADMIN_ADDR" "127.0.0.1:18082" }
+  if ((Get-EnvValue $EnvFile "LEPTOS_SITE_ADDR") -like "0.0.0.0:*") { Set-EnvValue $EnvFile "LEPTOS_SITE_ADDR" "127.0.0.1:18081" }
+  if (-not (Get-EnvValue $EnvFile "IPTV_PORTAL_ADDR")) { Set-EnvValue $EnvFile "IPTV_PORTAL_ADDR" "127.0.0.1:18081" }
+  if (-not (Get-EnvValue $EnvFile "IPTV_ADMIN_ADDR")) { Set-EnvValue $EnvFile "IPTV_ADMIN_ADDR" "127.0.0.1:18082" }
   if (-not (Get-EnvValue $EnvFile "IPTV_PORTAL_BASE")) { Set-EnvValue $EnvFile "IPTV_PORTAL_BASE" "http://127.0.0.1:18081" }
   if (-not (Get-EnvValue $EnvFile "IPTV_ADMIN_BASE")) { Set-EnvValue $EnvFile "IPTV_ADMIN_BASE" "http://127.0.0.1:18082" }
   # B4：升级补前端产物位置（旧 .env 没有这一行时才写）。
   if (-not (Get-EnvValue $EnvFile "LEPTOS_SITE_ROOT")) { Set-EnvValue $EnvFile "LEPTOS_SITE_ROOT" "$InstallDir\site" }
   Write-Host "配置文件已存在：$EnvFile（保留原密钥与管理员密码，已按单端口布局迁移）"
 }
-$Version | Out-File -Encoding utf8 $VersionFile
 # PATH（用户级）
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if ($userPath -notlike "*$InstallDir*") {
@@ -311,8 +316,10 @@ if (-not $NoService) {
     Start-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue | Out-Null
   }
   Start-Sleep -Seconds 2
-  Test-Health $Port | Out-Null
+  if (-not (Test-Health $Port)) { throw "健康检查未通过，未写入版本号 $Version，请检查计划任务后重跑脚本。" }
+  $Version | Out-File -Encoding utf8 $VersionFile
 } else {
+  $Version | Out-File -Encoding utf8 $VersionFile
   Write-Host "跳过服务安装。手动启动：$InstallDir\iptv-api.exe"
 }
 Show-Summary $Port

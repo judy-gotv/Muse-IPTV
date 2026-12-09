@@ -41,6 +41,7 @@ use axum::{
     body::Body,
     extract::{ConnectInfo, Request, State},
     http::{header, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::any,
     Router,
@@ -49,6 +50,8 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
 };
+use tower::{Layer, ServiceExt};
+use tower_http::compression::CompressionLayer;
 
 /// 逐跳头：不透传，由 reqwest / axum 各自重新生成。
 const HOP_BY_HOP: &[&str] = &[
@@ -121,6 +124,61 @@ fn route_for(path: &str, headers: &header::HeaderMap) -> Upstream {
         }
     } else {
         Upstream::Portal
+    }
+}
+
+/// 尾斜杠归一目标（纯函数）：仅页面 GET/HEAD；`/api/`、`/sub/`、`/p/`、
+/// `/pkg/` 不归一，`/healthz/` 归一到 `/healthz`，保留 query。
+fn trailing_slash_redirect(method: &Method, path: &str, query: Option<&str>) -> Option<String> {
+    if !matches!(*method, Method::GET | Method::HEAD) || path == "/" || !path.ends_with('/') {
+        return None;
+    }
+    if path.starts_with("/api/")
+        || path.starts_with("/sub/")
+        || path.starts_with("/p/")
+        || path.starts_with("/pkg/")
+    {
+        return None;
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    // /healthz/ 与页面路径同理归一；其余带点号的静态文件路径不归一。
+    if trimmed != "/healthz"
+        && trimmed
+            .rsplit('/')
+            .next()
+            .is_some_and(|seg| seg.contains('.'))
+    {
+        return None;
+    }
+    Some(match query {
+        Some(q) if !q.is_empty() => format!("{trimmed}?{q}"),
+        _ => trimmed.to_string(),
+    })
+}
+
+/// 静态资源缓存头（纯函数）：pkg 与 css 给一天公开缓存；文件名不带
+/// 内容哈希，故不标 immutable，升级后最迟一天刷新。
+fn static_cache_control(path: &str) -> Option<&'static str> {
+    if path.starts_with("/pkg/") || path.ends_with(".css") {
+        Some("public, max-age=86400")
+    } else {
+        None
+    }
+}
+
+/// 全站 gzip 压缩，但排除播放路径 `/p/*`：分片流式透传，压缩会缓冲
+/// 并增加首帧延迟。谓词用 tower-http 默认（小响应/图片/SSE 不压）。
+async fn compression_middleware(req: Request, next: Next) -> Response {
+    if req.uri().path() == "/p" || req.uri().path().starts_with("/p/") {
+        return next.run(req).await;
+    }
+    let service = CompressionLayer::new().gzip(true).layer(next);
+    match service.oneshot(req).await {
+        Ok(resp) => resp.map(Body::new),
+        Err(err) => match err {},
     }
 }
 
@@ -217,7 +275,7 @@ fn is_hop_by_hop(name: &str) -> bool {
 }
 
 /// 把一个上游响应原样流回客户端（只去掉逐跳头）。
-fn upstream_response(res: reqwest::Response) -> Response {
+fn upstream_response(res: reqwest::Response, path: &str) -> Response {
     let status = res.status();
     let headers = res.headers().clone();
     let stream = res.bytes_stream();
@@ -228,6 +286,11 @@ fn upstream_response(res: reqwest::Response) -> Response {
         }
         // 同名头（如 Set-Cookie）可能有多条，逐条追加。
         out = out.header(name, value);
+    }
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        if let Some(cc) = static_cache_control(path) {
+            out = out.header(header::CACHE_CONTROL, cc);
+        }
     }
     match out.body(Body::from_stream(stream)) {
         Ok(r) => r,
@@ -254,6 +317,13 @@ async fn proxy(
             .header(header::CACHE_CONTROL, "public, max-age=86400")
             .body(Body::from(FAVICON_SVG))
             .unwrap_or_else(|_| (StatusCode::OK, FAVICON_SVG).into_response());
+    }
+    if let Some(location) = trailing_slash_redirect(&method, path, uri.query()) {
+        return Response::builder()
+            .status(StatusCode::PERMANENT_REDIRECT)
+            .header(header::LOCATION, location)
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::PERMANENT_REDIRECT.into_response());
     }
     let target = route_for(path, req.headers());
     let mut url = format!("{}{}", gate.base(target), path);
@@ -340,7 +410,7 @@ async fn proxy(
     }
 
     match out.send().await {
-        Ok(res) => upstream_response(res),
+        Ok(res) => upstream_response(res, path),
         Err(e) => {
             tracing::warn!("gateway: upstream {target:?} {method} {path} failed: {e}");
             (
@@ -404,6 +474,7 @@ async fn main() {
     let app = Router::new()
         .route("/", any(proxy))
         .route("/{*rest}", any(proxy))
+        .layer(middleware::from_fn(compression_middleware))
         .with_state(gate.clone());
     let listener = tokio::net::TcpListener::bind(&bind_addr).await.unwrap();
     tracing::info!(
@@ -583,5 +654,39 @@ mod tests {
         assert!(!peer_is_trusted("127.0.0.2".parse().unwrap(), &trusted));
         assert!(!peer_is_trusted("10.0.0.1".parse().unwrap(), &trusted));
         assert!(!peer_is_trusted("127.0.0.1".parse().unwrap(), &[]));
+    }
+    #[test]
+    fn trailing_slash_normalization() {
+        assert_eq!(
+            trailing_slash_redirect(&Method::GET, "/me/", Some("tab=points")),
+            Some("/me?tab=points".to_string())
+        );
+        assert_eq!(
+            trailing_slash_redirect(&Method::HEAD, "/admin/users/", None),
+            Some("/admin/users".to_string())
+        );
+        assert_eq!(
+            trailing_slash_redirect(&Method::GET, "/healthz/", None),
+            Some("/healthz".to_string())
+        );
+        for p in [
+            "/api/v1/me/",
+            "/sub/token.m3u/",
+            "/p/1.m3u8/",
+            "/pkg/x.wasm/",
+        ] {
+            assert_eq!(trailing_slash_redirect(&Method::GET, p, None), None, "{p}");
+        }
+        assert_eq!(trailing_slash_redirect(&Method::POST, "/me/", None), None);
+        assert_eq!(trailing_slash_redirect(&Method::GET, "/", None), None);
+        assert_eq!(trailing_slash_redirect(&Method::GET, "/me", None), None);
+    }
+
+    #[test]
+    fn static_cache_headers() {
+        assert!(static_cache_control("/pkg/iptv-portal.wasm").is_some());
+        assert!(static_cache_control("/design.css").is_some());
+        assert!(static_cache_control("/me").is_none());
+        assert!(static_cache_control("/p/seg").is_none());
     }
 }

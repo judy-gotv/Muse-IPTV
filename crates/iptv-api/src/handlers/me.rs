@@ -170,6 +170,12 @@ pub async fn setup_account(
     Json(req): Json<SetupAccountRequest>,
 ) -> ApiResult<serde_json::Value> {
     let account = load_account(&state, auth.user_id).await?;
+    if !account.user.account_setup_required {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "account already set up; use change password instead",
+        ));
+    }
     let username = req
         .username
         .as_deref()
@@ -248,6 +254,12 @@ pub async fn change_password(
     state
         .store
         .set_user_password_hash(auth.user_id, &password_hash)
+        .await
+        .map_err(ApiError::from)?;
+    // 改密吊销其他门户会话，当前会话保留。
+    state
+        .store
+        .revoke_all_portal_sessions(auth.user_id, Some(auth.session_id))
         .await
         .map_err(ApiError::from)?;
     audit_user(&state, auth.user_id, "user.password_change", &headers).await;

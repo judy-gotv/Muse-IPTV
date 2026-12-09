@@ -1,9 +1,29 @@
-# 验收矩阵（v0.1.15 + 开发文档 §16/§0–§15 对照）
+# 验收矩阵（v0.1.16 + 开发文档 §16/§0–§15 对照）
 
 > 状态：✅ 已实现并有测试/实测；🟡 已实现但受限或待本轮验证（见备注）；
 > ⬜ 路线图（M7，按需）。本文件随实现更新；“已实现”以测试或实测证据
 > 为准，不口头宣称。v0.1.14 取代旧 Token 登录、票据、并发/设备上限
 > 与 Redis 机制；旧记录只在明确标注“历史”时保留。
+
+## v0.1.16 优化修复批验收
+
+| 验收项 | 状态 | 证据/待验证 |
+|---|---|---|
+| 网关尾斜杠 308 归一（页面 GET/HEAD、保留 query；`/api/`、`/sub/`、`/p/`、`/pkg/` 不归一；`/healthz/` 归一） | ✅ | `iptv-gateway` 单测 `trailing_slash_normalization`；服务器实测待升级后 |
+| Docker 镜像 labels（revision/source/version/created）在每个 build job 内写入 | 🟡 | `docker.yml` 两 build job 各自生成并传 `labels:`；GHCR 实测待 CI 构建后 |
+| 内部端口 18081/18082 改绑 127.0.0.1，升级改写已有 `.env`/unit | 🟡 | entrypoint/.env.example/install.sh/install.ps1 已改；`sh -n install.sh` 通过，install.ps1 未实跑（沙箱无 PowerShell），服务器实测待升级后 |
+| 后台移动端汉堡导航（抽屉+遮罩+aria） | 🟡 | Sidebar 改 Signal 响应式 class；编译与 i18n 通过，真浏览器点验待做 |
+| install.sh sudo 拷 site、macOS shasum 回退、健康检查后写 version、非首次不打印密码 | 🟡 | 代码已改，`sh -n` 通过；服务器实跑待升级时 |
+| 全站 gzip 压缩排除 `/p/*`，pkg/css Cache-Control | ✅ | 网关中间件 + `static_cache_headers` 单测；真实 HTTP gzip 待服务器实测 |
+| update_user/source/plan/group/epg_source/admin 只 SET 提供列 | ✅ | 动态 SET；`update_user_does_not_rewrite_points_snapshot` 回归测试 |
+| setup_account 仅未补设可用；改密吊销其他会话、管理员重置吊销全部 | ✅ | `setup_once_and_change_password_revokes_other_sessions`；管理员重置走同一 `revoke_all_portal_sessions(None)` |
+| 订阅源 0 台或原有 ≥100 且骤降过半拒绝本轮 | ✅ | `source_sync_guard_and_epg_due` 单测；拒绝走既有失败退避/日志路径 |
+| SSRF IPv4 映射地址拦截；跨源重定向剥离敏感头、带凭证降级拒绝 | ✅ | `iptv-core::ssrf` 单测含 `::ffff:127.0.0.1` 与重定向规则；worker/proxy/logo 三处接线 |
+| 分片 Content-Type 白名单 + nosniff + CSP sandbox；清单 nosniff | ✅ | `segment_content_type_whitelist` 单测（text/html→octet-stream） |
+| HLS 所有 `URI="..."` 改写；变体清单经 seg 二次改写 | ✅ | `rewrite_all_uri_attrs` 单测；seg 路径识别清单并以最终上游 URL 为 base 改写 |
+| `get_i18n_override` 补 `ph()` | 🟡 | 代码已改；PostgreSQL 占位符靠 CI 契约，本地未实测 PG |
+| V5 迁移条件更新不覆写管理员默认语言 | ✅ | `v5_migration_updates_existing_default_locale` 含管理员改 en 后重跑不覆写 |
+| EPG 6 小时间隔、状态更新、失败 1 小时退避、空频道丢弃、500 条分批事务 | ✅ | `source_sync_guard_and_epg_due` + 空频道断言；入库分批事务代码 |
 
 ## v0.1.14 账号 / 订阅 Token / 积分播放验收
 

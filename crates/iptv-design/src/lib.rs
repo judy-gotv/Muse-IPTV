@@ -175,21 +175,23 @@ pub enum AlertTone {
 pub fn Sidebar(
     #[prop(into)] title: String,
     items: Vec<NavItem>,
-    #[prop(default = false)] collapsed: bool,
+    #[prop(into)] collapsed: Signal<bool>,
+    #[prop(into)] mobile_open: Signal<bool>,
     #[prop(optional)] on_toggle: Option<Callback<()>>,
+    #[prop(optional)] on_navigate: Option<Callback<()>>,
 ) -> impl IntoView {
-    let cls = if collapsed {
-        "sidebar collapsed"
-    } else {
-        "sidebar"
-    };
     view! {
-        <nav class=cls aria-label="sidebar">
+        <nav id="admin-sidebar" class=move || match (collapsed.get(), mobile_open.get()) {
+            (true, true) => "sidebar collapsed mobile-open",
+            (true, false) => "sidebar collapsed",
+            (false, true) => "sidebar mobile-open",
+            (false, false) => "sidebar",
+        } aria-label="sidebar">
             <div class="sidebar-title">{title}</div>
             {items.into_iter().map(|item| {
                 let cls = if item.active { "nav-link active" } else { "nav-link" };
                 view! {
-                    <a class=cls href=item.href aria-current=if item.active { Some("page") } else { None }>
+                    <a class=cls href=item.href aria-current=if item.active { Some("page") } else { None } on:click=move |_| { if let Some(cb) = on_navigate { cb.run(()); } }>
                         <span class="nav-icon" aria-hidden="true">{item.icon}</span>
                         <span class="nav-label">{item.label}</span>
                     </a>
@@ -197,7 +199,7 @@ pub fn Sidebar(
             }).collect_view()}
             {on_toggle.map(|cb| view! {
                 <button class="btn btn-plain" type="button" on:click=move |_| cb.run(()) aria-label="toggle sidebar">
-                    {if collapsed { "»" } else { "«" }}
+                    {move || if collapsed.get() { "»" } else { "«" }}
                 </button>
             })}
         </nav>

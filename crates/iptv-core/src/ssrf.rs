@@ -34,6 +34,22 @@ pub fn ip_is_blocked(ip: IpAddr) -> bool {
                 || (o[0] == 192 && o[1] == 0) // 192.0.0.0/24
         }
         IpAddr::V6(v6) => {
+            // IPv4 映射/兼容地址解包后按 IPv4 段判定（::ffff:127.0.0.1 必须拦）。
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| {
+                let seg = v6.segments();
+                (seg[..5] == [0, 0, 0, 0, 0] && seg[5] == 0 && !(seg[6] == 0 && seg[7] <= 1)).then(
+                    || {
+                        std::net::Ipv4Addr::new(
+                            (seg[6] >> 8) as u8,
+                            seg[6] as u8,
+                            (seg[7] >> 8) as u8,
+                            seg[7] as u8,
+                        )
+                    },
+                )
+            }) {
+                return ip_is_blocked(IpAddr::V4(v4));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_unique_local()
@@ -200,6 +216,36 @@ pub async fn resolve_segment_ip(upstream: &url::Url, target: &url::Url) -> anyho
     Ok(target_ips[0])
 }
 
+/// 敏感请求头：跨源重定向时必须剥离，避免把上游凭证泄给第三方。
+pub fn is_sensitive_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization"
+            | "cookie"
+            | "proxy-authorization"
+            | "x-api-key"
+            | "api-key"
+            | "x-auth-token"
+            | "x-access-token"
+    )
+}
+
+/// 两 URL 是否同源（scheme/host/有效端口一致）。
+pub fn same_origin(a: &url::Url, b: &url::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str().map(|h| h.to_ascii_lowercase())
+            == b.host_str().map(|h| h.to_ascii_lowercase())
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// 重定向是否允许：https→http 降级且当前请求带凭证（URL userinfo 或
+/// 敏感头）时拒绝，避免明文泄漏；其余由调用方跨源剥离敏感头后跟随。
+pub fn redirect_allowed(from: &url::Url, to: &url::Url, has_sensitive_headers: bool) -> bool {
+    let downgrade = from.scheme() == "https" && to.scheme() == "http";
+    let has_url_credentials = !from.username().is_empty() || from.password().is_some();
+    !(downgrade && (has_url_credentials || has_sensitive_headers))
+}
+
 /// 固定连接用的 DNS 覆盖（N2）：域名 host 返回 `(host, ip:port)`，
 /// 供调用方 `ClientBuilder::resolve(&host, addr)`；字面 IP 返回 `None`
 /// （无 DNS 可重绑定，reqwest 直连该 IP 即可）。reqwest 的覆盖只替换
@@ -229,6 +275,9 @@ mod tests {
         assert!(!is_private_host("example.com"));
         // `Url::host_str()` 对 IPv6 字面量带括号，去括号后才能判成 IP。
         assert!(is_private_host("[::1]"));
+        assert!(is_private_host("[::ffff:127.0.0.1]"));
+        assert!(is_private_host("[::ffff:10.0.0.5]"));
+        assert!(!is_private_host("[::ffff:8.8.8.8]"));
         assert!(!is_private_host("[2001:4860:4860::8888]"));
     }
 
@@ -247,6 +296,8 @@ mod tests {
             "0.1.2.3",
             "192.0.0.170",
             "192.0.0.171",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
             "2001:db8::1",
             "2001:db8:85a3::8a2e:370:7334",
         ] {
@@ -382,5 +433,23 @@ mod tests {
                 "[2001:4860:4860::8888]:80".parse().unwrap()
             ))
         );
+    }
+    #[test]
+    fn redirect_credential_rules() {
+        let https = url::Url::parse("https://example.com/a").unwrap();
+        let http = url::Url::parse("http://example.com/a").unwrap();
+        let other = url::Url::parse("https://other.example/a").unwrap();
+        assert!(same_origin(
+            &https,
+            &url::Url::parse("https://example.com:443/b").unwrap()
+        ));
+        assert!(!same_origin(&https, &other));
+        assert!(!redirect_allowed(&https, &http, true));
+        assert!(redirect_allowed(&https, &http, false));
+        let cred = url::Url::parse("https://user:pass@example.com/a").unwrap();
+        assert!(!redirect_allowed(&cred, &http, false));
+        assert!(is_sensitive_header("Authorization"));
+        assert!(is_sensitive_header("cookie"));
+        assert!(!is_sensitive_header("user-agent"));
     }
 }

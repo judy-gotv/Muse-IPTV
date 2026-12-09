@@ -185,6 +185,8 @@ img { max-width: 100%; }
 .nav-link:hover { background: var(--c-bg); text-decoration: none; }
 .nav-link.active { background: color-mix(in srgb, var(--c-accent) 12%, transparent); color: var(--c-accent); font-weight: 600; }
 .nav-icon { width: 22px; text-align: center; flex-shrink: 0; }
+.mobile-nav-toggle { display: none; }
+.sidebar-overlay { display: none; }
 
 /* ---------- TabBar（门户移动端底部导航） ---------- */
 .tabbar {
@@ -355,7 +357,9 @@ img { max-width: 100%; }
 /* ---------- 响应式与电视端（§11.6） ---------- */
 @media (max-width: 768px) {
   .sidebar { display: none; }
-  .sidebar.mobile-open { display: flex; position: fixed; z-index: 40; top: 0; bottom: 0; left: 0; }
+  .sidebar.mobile-open { display: flex; position: fixed; z-index: 40; top: 0; bottom: 0; left: 0; box-shadow: var(--shadow-l, 0 8px 32px rgb(0 0 0 / 24%)); }
+  .mobile-nav-toggle { display: inline-flex; }
+  .sidebar-overlay { display: block; position: fixed; inset: 0; z-index: 39; border: 0; padding: 0; background: rgb(0 0 0 / 40%); cursor: pointer; }
   .page { padding: var(--space-3); }
   .toolbar-title { font-size: var(--text-headline); }
 }

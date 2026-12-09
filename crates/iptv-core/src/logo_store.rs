@@ -26,7 +26,7 @@
 //!   的路径不走环境代理。
 // 作者: Passwd Word
 
-use crate::ssrf::{pin_target, resolve_checked_ip};
+use crate::ssrf::{pin_target, redirect_allowed, resolve_checked_ip};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
@@ -357,7 +357,11 @@ async fn fetch_logo_checked(url: &str) -> anyhow::Result<(Vec<u8>, Option<String
                 anyhow::bail!("logo redirect without location: {current}");
             };
             let base = reqwest::Url::parse(&current)?;
-            current = base.join(&loc).map(|u| u.to_string())?;
+            let next = base.join(&loc)?;
+            if !redirect_allowed(&base, &next, false) {
+                anyhow::bail!("logo redirect downgrade with credentials refused");
+            }
+            current = next.to_string();
             continue;
         }
         if !resp.status().is_success() {

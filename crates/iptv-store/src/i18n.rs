@@ -54,8 +54,11 @@ impl Store {
         key: &str,
     ) -> anyhow::Result<Option<iptv_dto::I18nOverride>> {
         let kc = key_col(self.dialect);
-        let row = sqlx::query(&format!(
-            "SELECT id, locale, {kc}, value, updated_at FROM i18n_override WHERE locale = ? AND {kc} = ?"
+        let row = sqlx::query(&ph(
+            &format!(
+                "SELECT id, locale, {kc}, value, updated_at FROM i18n_override WHERE locale = ? AND {kc} = ?"
+            ),
+            self.dialect,
         ))
         .bind(locale)
         .bind(key)

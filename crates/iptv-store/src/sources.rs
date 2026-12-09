@@ -100,46 +100,79 @@ impl Store {
         Ok(out)
     }
 
-    /// M19c：只更新请求里提供的字段（先读后写）；同步周期与创建时一致，
-    /// 最小 300 秒。
+    /// M19c：只更新请求里提供的字段（动态 SET，未提供列不回写，
+    /// 避免覆盖并发同步状态）；同步周期最小 300 秒。
     pub async fn update_source(
         &self,
         id: i64,
         req: &UpdateSourceRequest,
     ) -> anyhow::Result<Option<PlaylistSource>> {
-        let Some(cur) = self.get_source(id).await? else {
+        if self.get_source(id).await?.is_none() {
             return Ok(None);
-        };
-        let now = Utc::now();
-        let name = req.name.clone().unwrap_or(cur.name);
-        let url = req.url.clone().or(cur.url);
-        let interval = req
-            .sync_interval_sec
-            .unwrap_or(cur.sync_interval_sec)
-            .max(300);
-        let http_headers = req.http_headers.clone().unwrap_or(cur.http_headers);
-        let epg_url = req.epg_url.clone().or(cur.epg_url);
-        let on_missing = req.on_missing.clone().unwrap_or(cur.on_missing);
-        let auto_enable_new = req.auto_enable_new.unwrap_or(cur.auto_enable_new);
-        let enabled = req.enabled.unwrap_or(cur.enabled);
-        sqlx::query(
-            &ph("UPDATE playlist_source SET name = ?, url = ?, sync_interval_sec = ?, http_headers = ?, epg_url = ?, on_missing = ?, auto_enable_new = ?, enabled = ?, updated_at = ? WHERE id = ?", self.dialect),
-        )
-        .bind(name)
-        .bind(url)
-        .bind(interval)
-        .bind(json_text(&http_headers))
-        .bind(epg_url)
-        .bind(match on_missing {
-            OnMissing::Disable => "disable",
-            OnMissing::Delete => "delete",
-        })
-        .bind(i64::from(auto_enable_new))
-        .bind(i64::from(enabled))
-        .bind(epoch(now))
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
+        }
+        let mut sets: Vec<&str> = Vec::new();
+        if req.name.is_some() {
+            sets.push("name = ?");
+        }
+        if req.url.is_some() {
+            sets.push("url = ?");
+        }
+        if req.sync_interval_sec.is_some() {
+            sets.push("sync_interval_sec = ?");
+        }
+        if req.http_headers.is_some() {
+            sets.push("http_headers = ?");
+        }
+        if req.epg_url.is_some() {
+            sets.push("epg_url = ?");
+        }
+        if req.on_missing.is_some() {
+            sets.push("on_missing = ?");
+        }
+        if req.auto_enable_new.is_some() {
+            sets.push("auto_enable_new = ?");
+        }
+        if req.enabled.is_some() {
+            sets.push("enabled = ?");
+        }
+        sets.push("updated_at = ?");
+        let sql = format!(
+            "UPDATE playlist_source SET {} WHERE id = ?",
+            sets.join(", ")
+        );
+        let sql = ph(&sql, self.dialect);
+        let mut q = sqlx::query(&sql);
+        if let Some(v) = &req.name {
+            q = q.bind(v.clone());
+        }
+        if let Some(v) = &req.url {
+            q = q.bind(v.clone());
+        }
+        if let Some(v) = req.sync_interval_sec {
+            q = q.bind(v.max(300));
+        }
+        if let Some(v) = &req.http_headers {
+            q = q.bind(json_text(v));
+        }
+        if let Some(v) = &req.epg_url {
+            q = q.bind(v.clone());
+        }
+        if let Some(v) = &req.on_missing {
+            q = q.bind(match v {
+                OnMissing::Disable => "disable",
+                OnMissing::Delete => "delete",
+            });
+        }
+        if let Some(v) = req.auto_enable_new {
+            q = q.bind(i64::from(v));
+        }
+        if let Some(v) = req.enabled {
+            q = q.bind(i64::from(v));
+        }
+        q.bind(epoch(Utc::now()))
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         self.get_source(id).await
     }
 

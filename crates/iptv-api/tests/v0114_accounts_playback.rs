@@ -529,3 +529,66 @@ async fn segment_insufficient_upstream_failure_and_concurrent_charge() {
     .unwrap();
     assert_ne!(restarted.session_uid, started.session_uid);
 }
+
+/// v0.1.16：已补设账号再次 setup 必须 409；改密吊销其他会话、保留当前。
+#[tokio::test]
+async fn setup_once_and_change_password_revokes_other_sessions() {
+    let fx = setup().await;
+    let state = fx.state.clone();
+    let user = make_user(&state, None, 5).await;
+    let _ = me::setup_account(
+        State(state.clone()),
+        portal_auth(user.id),
+        headers(),
+        Json(SetupAccountRequest {
+            username: Some("setup-once".to_string()),
+            password: "setup-pass-1".to_string(),
+        }),
+    )
+    .await
+    .unwrap();
+    let err = me::setup_account(
+        State(state.clone()),
+        portal_auth(user.id),
+        headers(),
+        Json(SetupAccountRequest {
+            username: Some("setup-twice".to_string()),
+            password: "setup-pass-2".to_string(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert_eq!(
+        login(&state, "setup-once", "setup-pass-1").await.unwrap(),
+        StatusCode::OK
+    );
+
+    let exp = chrono::Utc::now() + chrono::Duration::days(7);
+    let current = state
+        .store
+        .create_portal_session(user.id, "dev-a", &[21u8; 32], None, None, exp)
+        .await
+        .unwrap();
+    let _other = state
+        .store
+        .create_portal_session(user.id, "dev-b", &[22u8; 32], None, None, exp)
+        .await
+        .unwrap();
+    let mut auth = portal_auth(user.id);
+    auth.session_id = current.id;
+    let _ = me::change_password(
+        State(state.clone()),
+        auth,
+        headers(),
+        Json(ChangePasswordRequest {
+            current_password: Some("setup-pass-1".to_string()),
+            new_password: "setup-pass-3".to_string(),
+        }),
+    )
+    .await
+    .unwrap();
+    let remaining = state.store.list_portal_sessions(user.id).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, current.id);
+}

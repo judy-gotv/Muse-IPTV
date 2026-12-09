@@ -87,26 +87,36 @@ impl Store {
         row.map(|r| row_to_epg_source(&r)).transpose()
     }
 
-    /// M19f：只更新请求里提供的字段（先读后写）。
+    /// M19f：只更新请求里提供的字段（动态 SET，未提供列不回写，
+    /// 避免覆盖 last_sync_at/last_status 等同步状态）。
     pub async fn update_epg_source(
         &self,
         id: i64,
         req: &UpdateEpgSourceRequest,
     ) -> anyhow::Result<Option<EpgSource>> {
-        let Some(cur) = self.get_epg_source(id).await? else {
+        if self.get_epg_source(id).await?.is_none() {
             return Ok(None);
-        };
-        let name = req.name.clone().unwrap_or(cur.name);
-        let url = req.url.clone().unwrap_or(cur.url);
-        sqlx::query(&ph(
-            "UPDATE epg_source SET name = ?, url = ? WHERE id = ?",
-            self.dialect,
-        ))
-        .bind(name)
-        .bind(url)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
+        }
+        let mut sets: Vec<&str> = Vec::new();
+        if req.name.is_some() {
+            sets.push("name = ?");
+        }
+        if req.url.is_some() {
+            sets.push("url = ?");
+        }
+        if sets.is_empty() {
+            return self.get_epg_source(id).await;
+        }
+        let sql = format!("UPDATE epg_source SET {} WHERE id = ?", sets.join(", "));
+        let sql = ph(&sql, self.dialect);
+        let mut q = sqlx::query(&sql);
+        if let Some(v) = &req.name {
+            q = q.bind(v.clone());
+        }
+        if let Some(v) = &req.url {
+            q = q.bind(v.clone());
+        }
+        q.bind(id).execute(&self.pool).await?;
         self.get_epg_source(id).await
     }
 
@@ -231,34 +241,68 @@ impl Store {
         Ok(n > 0)
     }
 
+    pub async fn update_epg_source_sync(&self, id: i64, status: &str) -> anyhow::Result<()> {
+        sqlx::query(&ph(
+            "UPDATE epg_source SET last_sync_at = ?, last_status = ? WHERE id = ?",
+            self.dialect,
+        ))
+        .bind(epoch(Utc::now()))
+        .bind(status)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// 按 (channel_id, start_at) 去重后写入：先删同键旧节目再插新节目。
+    /// 每 500 条一个短事务分批提交，避免大 XMLTV 长事务持写锁。
     /// 返回实际写入条数。
     pub async fn upsert_epg_programs(&self, items: Vec<EpgProgramInput>) -> anyhow::Result<u64> {
         let now = Utc::now();
         let mut n: u64 = 0;
-        for item in &items {
-            sqlx::query(&ph(
-                "DELETE FROM epg_program WHERE channel_id = ? AND start_at = ?",
-                self.dialect,
-            ))
-            .bind(item.channel_id)
-            .bind(epoch(item.start_at))
-            .execute(&self.pool)
-            .await?;
-            sqlx::query(
-                &ph("INSERT INTO epg_program (channel_id, tvg_id, title, description, category, start_at, stop_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", self.dialect),
-            )
-            .bind(item.channel_id)
-            .bind(item.tvg_id.clone())
-            .bind(&item.title)
-            .bind(item.description.clone())
-            .bind(item.category.clone())
-            .bind(epoch(item.start_at))
-            .bind(epoch(item.stop_at))
-            .bind(epoch(now))
-            .execute(&self.pool)
-            .await?;
-            n += 1;
+        for chunk in items.chunks(500) {
+            let mut conn = self.pool.acquire().await?;
+            begin_write_tx(&mut conn, self.dialect).await?;
+            let result: anyhow::Result<()> = async {
+                for item in chunk {
+                    sqlx::query(&ph(
+                        "DELETE FROM epg_program WHERE channel_id = ? AND start_at = ?",
+                        self.dialect,
+                    ))
+                    .bind(item.channel_id)
+                    .bind(epoch(item.start_at))
+                    .execute(&mut *conn)
+                    .await?;
+                    sqlx::query(&ph(
+                        "INSERT INTO epg_program (channel_id, tvg_id, title, description, category, start_at, stop_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        self.dialect,
+                    ))
+                    .bind(item.channel_id)
+                    .bind(item.tvg_id.clone())
+                    .bind(&item.title)
+                    .bind(item.description.clone())
+                    .bind(item.category.clone())
+                    .bind(epoch(item.start_at))
+                    .bind(epoch(item.stop_at))
+                    .bind(epoch(now))
+                    .execute(&mut *conn)
+                    .await?;
+                }
+                Ok(())
+            }
+            .await;
+            match result {
+                Ok(()) => {
+                    use sqlx::Executor as _;
+                    (&mut *conn).execute("COMMIT").await?;
+                    n += chunk.len() as u64;
+                }
+                Err(e) => {
+                    use sqlx::Executor as _;
+                    let _ = (&mut *conn).execute("ROLLBACK").await;
+                    return Err(e);
+                }
+            }
         }
         Ok(n)
     }

@@ -163,28 +163,37 @@ impl Store {
         }
     }
 
-    /// 更新管理员角色 / 是否强制 TOTP（仅超管调）。`None` 字段保持原值。
+    /// 更新管理员角色 / 是否强制 TOTP（仅超管调）。只 SET 提供列。
     pub async fn update_admin(
         &self,
         id: i64,
         role: Option<AdminRole>,
         totp_required: Option<bool>,
     ) -> anyhow::Result<Option<AdminUser>> {
-        let Some(cur) = self.get_admin_by_id(id).await? else {
+        if self.get_admin_by_id(id).await?.is_none() {
             return Ok(None);
-        };
-        let role = role.unwrap_or(cur.role);
-        let totp_required = totp_required.unwrap_or(cur.totp_required);
-        sqlx::query(&ph(
-            "UPDATE admin_user SET role = ?, totp_required = ?, updated_at = ? WHERE id = ?",
-            self.dialect,
-        ))
-        .bind(admin_role_str(&role))
-        .bind(i64::from(totp_required))
-        .bind(epoch(Utc::now()))
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
+        }
+        let mut sets: Vec<&str> = Vec::new();
+        if role.is_some() {
+            sets.push("role = ?");
+        }
+        if totp_required.is_some() {
+            sets.push("totp_required = ?");
+        }
+        sets.push("updated_at = ?");
+        let sql = format!("UPDATE admin_user SET {} WHERE id = ?", sets.join(", "));
+        let sql = ph(&sql, self.dialect);
+        let mut q = sqlx::query(&sql);
+        if let Some(v) = &role {
+            q = q.bind(admin_role_str(v));
+        }
+        if let Some(v) = totp_required {
+            q = q.bind(i64::from(v));
+        }
+        q.bind(epoch(Utc::now()))
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         self.get_admin_by_id(id).await
     }
 

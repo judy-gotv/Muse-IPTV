@@ -14,8 +14,8 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 use chrono::Utc;
 use iptv_core::{
-    pin_target, resolve_checked_ip, resolve_segment_ip, sign_segment_url, verify_segment_url,
-    verify_user_play_url,
+    pin_target, redirect_allowed, resolve_checked_ip, resolve_segment_ip, sign_segment_url,
+    verify_segment_url, verify_user_play_url,
 };
 use iptv_dto::ErrorCode;
 use iptv_store::{ChargeOutcome, NewAuditLog, PlaybackLease, UserAccount};
@@ -154,7 +154,7 @@ pub async fn proxy_manifest(
         ));
     }
     let upstream = primary_url(&state, channel_id).await?;
-    let resp = fetch_checked(&upstream).await?;
+    let (resp, final_url) = fetch_checked(&upstream).await?;
     if !resp.status().is_success() {
         return Err(ApiError::new(
             ErrorCode::SourceUnavailable,
@@ -163,7 +163,7 @@ pub async fn proxy_manifest(
     }
     let bytes = read_capped(resp, MANIFEST_MAX_BYTES).await?;
     let body = String::from_utf8_lossy(&bytes).into_owned();
-    let base = reqwest::Url::parse(&upstream)
+    let base = reqwest::Url::parse(&final_url)
         .map_err(|_| ApiError::new(iptv_dto::ErrorCode::SourceUnavailable, "bad upstream url"))?;
     let segment_exp = q.exp.max(now.timestamp() + 300);
     let rewritten = rewrite_manifest(&body, &base, &state, &lease, segment_exp);
@@ -172,6 +172,8 @@ pub async fn proxy_manifest(
         .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
         .header(header::CACHE_CONTROL, "no-store")
         .header("referrer-policy", "no-referrer")
+        .header("x-content-type-options", "nosniff")
+        .header(header::CONTENT_SECURITY_POLICY, "sandbox")
         .body(axum::body::Body::from(rewritten))
         .unwrap())
 }
@@ -187,7 +189,7 @@ const MANIFEST_MAX_BYTES: usize = 20 * 1024 * 1024;
 /// 3xx 直接返回响应。客户端每跳新建：重定向目标 host 不同，固定值也
 /// 不同。重定向仍手动跟（Policy::none）：`Policy::limited` 只限跳数，
 /// 302 跳到内网仍会被跟进。
-async fn fetch_checked(url: &str) -> Result<reqwest::Response, ApiError> {
+async fn fetch_checked(url: &str) -> Result<(reqwest::Response, String), ApiError> {
     let mut current = url.to_string();
     for _ in 0..=3 {
         let ip = resolve_checked_ip(&current).await.map_err(|_| {
@@ -210,17 +212,24 @@ async fn fetch_checked(url: &str) -> Result<reqwest::Response, ApiError> {
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.to_string())
             else {
-                return Ok(resp);
+                return Ok((resp, current));
             };
             let base = reqwest::Url::parse(&current).map_err(|_| {
                 ApiError::new(iptv_dto::ErrorCode::SourceUnavailable, "bad upstream url")
             })?;
-            current = base.join(&loc).map(|u| u.to_string()).map_err(|_| {
+            let next = base.join(&loc).map_err(|_| {
                 ApiError::new(iptv_dto::ErrorCode::SourceUnavailable, "bad redirect url")
             })?;
+            if !redirect_allowed(&base, &next, false) {
+                return Err(ApiError::new(
+                    iptv_dto::ErrorCode::SourceUnavailable,
+                    "redirect downgrade with credentials refused",
+                ));
+            }
+            current = next.to_string();
             continue;
         }
-        return Ok(resp);
+        return Ok((resp, current));
     }
     Err(ApiError::new(
         iptv_dto::ErrorCode::SourceUnavailable,
@@ -259,21 +268,19 @@ fn rewrite_manifest(
     lease: &PlaybackLease,
     exp: i64,
 ) -> String {
+    rewrite_manifest_with(body, base, |abs| seg_url(abs, state, lease, exp))
+}
+
+fn rewrite_manifest_with<F: Fn(&str) -> String>(
+    body: &str,
+    base: &reqwest::Url,
+    sign: F,
+) -> String {
     let mut out = String::new();
     for line in body.lines() {
         if line.starts_with('#') {
-            if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
-                out.push_str("#EXT-X-KEY:");
-                out.push_str(&rewrite_key_line(rest, base, state, lease, exp));
-                out.push('\n');
-            } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
-                out.push_str("#EXT-X-MAP:");
-                out.push_str(&rewrite_key_line(rest, base, state, lease, exp));
-                out.push('\n');
-            } else {
-                out.push_str(line);
-                out.push('\n');
-            }
+            out.push_str(&rewrite_uri_attrs(line, base, &sign));
+            out.push('\n');
             continue;
         }
         let trimmed = line.trim();
@@ -285,36 +292,70 @@ fn rewrite_manifest(
             .join(trimmed)
             .map(|u| u.to_string())
             .unwrap_or_else(|_| trimmed.to_string());
-        out.push_str(&seg_url(&abs, state, lease, exp));
+        out.push_str(&sign(&abs));
         out.push('\n');
     }
     out
 }
 
-fn rewrite_key_line(
-    rest: &str,
-    base: &reqwest::Url,
-    state: &AppState,
-    lease: &PlaybackLease,
-    exp: i64,
-) -> String {
-    if let Some(start) = rest.find("URI=\"") {
+/// 改写标签行里每一个 `URI="..."`（KEY/MAP/MEDIA/I-FRAME-STREAM-INF/
+/// SESSION-KEY/PART/PRELOAD-HINT/RENDITION-REPORT 等），不只首个。
+fn rewrite_uri_attrs<F: Fn(&str) -> String>(line: &str, base: &reqwest::Url, sign: &F) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find("URI=\"") {
         let after = &rest[start + 5..];
-        if let Some(end) = after.find('"') {
-            let uri = &after[..end];
+        let Some(end) = after.find('"') else { break };
+        let uri = &after[..end];
+        out.push_str(&rest[..start]);
+        if uri.is_empty() || uri.starts_with("data:") {
+            out.push_str(&rest[start..start + 5 + end + 1]);
+        } else {
             let abs = base
                 .join(uri)
                 .map(|u| u.to_string())
                 .unwrap_or_else(|_| uri.to_string());
-            return format!(
-                "{}URI=\"{}\"{}",
-                &rest[..start],
-                seg_url(&abs, state, lease, exp),
-                &after[end + 1..]
-            );
+            out.push_str(&format!("URI=\"{}\"", sign(&abs)));
         }
+        rest = &after[end + 1..];
     }
-    rest.to_string()
+    out.push_str(rest);
+    out
+}
+
+/// 分片 Content-Type 白名单：媒体类型原样保留，text/html 等危险类型
+/// 改 application/octet-stream，防上游借分片口在本站源下投递 HTML。
+fn safe_segment_content_type(raw: Option<&str>) -> String {
+    let mime = raw
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let allowed = mime.starts_with("video/")
+        || mime.starts_with("audio/")
+        || matches!(
+            mime.as_str(),
+            "application/octet-stream"
+                | "binary/octet-stream"
+                | "application/vnd.apple.mpegurl"
+                | "application/x-mpegurl"
+                | "application/mpegurl"
+                | "application/dash+xml"
+        );
+    if allowed && !mime.is_empty() {
+        mime
+    } else {
+        "application/octet-stream".to_string()
+    }
+}
+
+fn is_manifest_response(url: &reqwest::Url, content_type: Option<&str>) -> bool {
+    url.path().to_ascii_lowercase().ends_with(".m3u8")
+        || content_type
+            .map(|v| v.to_ascii_lowercase().contains("mpegurl"))
+            .unwrap_or(false)
 }
 
 fn seg_url(abs: &str, state: &AppState, lease: &PlaybackLease, exp: i64) -> String {
@@ -458,24 +499,64 @@ pub async fn proxy_segment(
         .map_err(|_| ApiError::new(iptv_dto::ErrorCode::BadRequest, "bad segment url"))?;
     check_segment_target(&upstream_url, &target).await?;
     let range = headers.get(header::RANGE).cloned();
-    let resp = fetch_segment_checked(&upstream_url, target, range).await?;
+    let (resp, final_url) = fetch_segment_checked(&upstream_url, target, range).await?;
     // 上游 2xx 才扣；非 2xx 原样透传状态且不扣。扣费失败不送分片。
     if resp.status().is_success() {
         charge_first_segment(&state, &lease, &headers, now).await?;
     }
     let status = resp.status();
-    let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
+    let raw_content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_string());
+    // 变体清单经 seg 拉取时二次改写：内部地址全换签名地址，不下发上游相对地址。
+    if status.is_success() && is_manifest_response(&final_url, raw_content_type.as_deref()) {
+        let bytes = read_capped(resp, MANIFEST_MAX_BYTES).await?;
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        if body.trim_start().starts_with("#EXTM3U") {
+            let rewritten = rewrite_manifest(&body, &final_url, &state, &lease, q.exp);
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+                .header(header::CACHE_CONTROL, "no-store")
+                .header("referrer-policy", "no-referrer")
+                .header("x-content-type-options", "nosniff")
+                .header(header::CONTENT_SECURITY_POLICY, "sandbox")
+                .body(axum::body::Body::from(rewritten))
+                .unwrap());
+        }
+        return Ok(Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header("x-content-type-options", "nosniff")
+            .header(header::CONTENT_SECURITY_POLICY, "sandbox")
+            .body(axum::body::Body::from(bytes))
+            .unwrap());
+    }
     let content_length = resp.headers().get(header::CONTENT_LENGTH).cloned();
+    let content_range = resp.headers().get(header::CONTENT_RANGE).cloned();
+    let accept_ranges = resp.headers().get(header::ACCEPT_RANGES).cloned();
     let stream = resp.bytes_stream();
     let mut builder = Response::builder()
         .status(status)
         .header(header::CACHE_CONTROL, "no-store")
-        .header("referrer-policy", "no-referrer");
-    if let Some(v) = content_type {
-        builder = builder.header(header::CONTENT_TYPE, v);
-    }
+        .header("referrer-policy", "no-referrer")
+        .header("x-content-type-options", "nosniff")
+        .header(header::CONTENT_SECURITY_POLICY, "sandbox")
+        .header(
+            header::CONTENT_TYPE,
+            safe_segment_content_type(raw_content_type.as_deref()),
+        );
     if let Some(v) = content_length {
         builder = builder.header(header::CONTENT_LENGTH, v);
+    }
+    if let Some(v) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, v);
+    }
+    if let Some(v) = accept_ranges {
+        builder = builder.header(header::ACCEPT_RANGES, v);
     }
     Ok(builder.body(axum::body::Body::from_stream(stream)).unwrap())
 }
@@ -528,7 +609,7 @@ async fn fetch_segment_checked(
     upstream: &reqwest::Url,
     target: reqwest::Url,
     range: Option<header::HeaderValue>,
-) -> Result<reqwest::Response, ApiError> {
+) -> Result<(reqwest::Response, reqwest::Url), ApiError> {
     let mut current = target;
     for _ in 0..=3 {
         let ip = resolve_segment_ip(upstream, &current).await.map_err(|_| {
@@ -552,14 +633,21 @@ async fn fetch_segment_checked(
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.to_string())
             else {
-                return Ok(resp);
+                return Ok((resp, current));
             };
-            current = current.join(&loc).map_err(|_| {
+            let next = current.join(&loc).map_err(|_| {
                 ApiError::new(iptv_dto::ErrorCode::SourceUnavailable, "bad redirect url")
             })?;
+            if !redirect_allowed(&current, &next, false) {
+                return Err(ApiError::new(
+                    iptv_dto::ErrorCode::SourceUnavailable,
+                    "redirect downgrade with credentials refused",
+                ));
+            }
+            current = next;
             continue;
         }
-        return Ok(resp);
+        return Ok((resp, current));
     }
     Err(ApiError::new(
         iptv_dto::ErrorCode::SourceUnavailable,
@@ -870,7 +958,7 @@ mod tests {
 
         // 清单拉取（`fetch_checked` → `pinned_client`）。
         let manifest = format!("http://127.0.0.1:{}/live.m3u8", addr.port());
-        let resp = fetch_checked(&manifest).await.unwrap();
+        let (resp, _final) = fetch_checked(&manifest).await.unwrap();
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.text().await.unwrap(), "segment-ok");
 
@@ -879,7 +967,7 @@ mod tests {
         let seg =
             reqwest::Url::parse(&format!("http://127.0.0.1:{}/seg0.ts", addr.port())).unwrap();
         assert!(check_segment_target(&upstream, &seg).await.is_ok());
-        let resp = fetch_segment_checked(&upstream, seg, None).await.unwrap();
+        let (resp, _final) = fetch_segment_checked(&upstream, seg, None).await.unwrap();
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.text().await.unwrap(), "segment-ok");
 
@@ -905,7 +993,7 @@ mod tests {
         // ① 清单拉取成功。
         let addr = spawn_stub(v4, http_ok("manifest-ok")).await;
         let manifest = format!("http://127.0.0.1:{}/live.m3u8", addr.port());
-        let resp = fetch_checked(&manifest).await.unwrap();
+        let (resp, _final) = fetch_checked(&manifest).await.unwrap();
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.text().await.unwrap(), "manifest-ok");
 
@@ -917,7 +1005,7 @@ mod tests {
         let target =
             reqwest::Url::parse(&format!("http://127.0.0.1:{}/seg0.ts", seg_addr.port())).unwrap();
         assert!(check_segment_target(&upstream, &target).await.is_ok());
-        let resp = fetch_segment_checked(&upstream, target, None)
+        let (resp, _final) = fetch_segment_checked(&upstream, target, None)
             .await
             .unwrap();
         assert_eq!(resp.status(), 200);
@@ -937,7 +1025,7 @@ mod tests {
         let target2 =
             reqwest::Url::parse(&format!("http://127.0.0.1:{}/seg0.ts", redir_addr.port()))
                 .unwrap();
-        let resp = fetch_segment_checked(&upstream2, target2, None)
+        let (resp, _final) = fetch_segment_checked(&upstream2, target2, None)
             .await
             .unwrap();
         assert_eq!(resp.status(), 200);
@@ -947,5 +1035,47 @@ mod tests {
         drop(_guard);
         assert!(fetch_checked(&manifest).await.is_err());
         assert!(check_segment_target(&upstream, &upstream).await.is_err());
+    }
+    #[test]
+    fn segment_content_type_whitelist() {
+        assert_eq!(
+            safe_segment_content_type(Some("text/html; charset=utf-8")),
+            "application/octet-stream"
+        );
+        assert_eq!(safe_segment_content_type(Some("video/mp2t")), "video/mp2t");
+        assert_eq!(safe_segment_content_type(Some("audio/aac")), "audio/aac");
+        assert_eq!(safe_segment_content_type(None), "application/octet-stream");
+        assert_eq!(
+            safe_segment_content_type(Some("image/svg+xml")),
+            "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn rewrite_all_uri_attrs() {
+        let base = reqwest::Url::parse("https://cdn.example.com/live/master.m3u8").unwrap();
+        let body = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio.m3u8\",GROUP-ID=\"a\"\n#EXT-X-PART:DURATION=1,URI=\"part1.m4s\"\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x1\n#EXT-X-STREAM-INF:BANDWIDTH=1\nvariant.m3u8\nseg.ts\n";
+        let out = rewrite_manifest_with(body, &base, |abs| format!("/p/seg?url={abs}"));
+        assert!(
+            out.contains("/p/seg?url=https://cdn.example.com/live/audio.m3u8"),
+            "{out}"
+        );
+        assert!(
+            out.contains("/p/seg?url=https://cdn.example.com/live/part1.m4s"),
+            "{out}"
+        );
+        assert!(
+            out.contains("/p/seg?url=https://cdn.example.com/live/key.bin"),
+            "{out}"
+        );
+        assert!(
+            out.contains("/p/seg?url=https://cdn.example.com/live/variant.m3u8"),
+            "{out}"
+        );
+        assert!(
+            out.contains("/p/seg?url=https://cdn.example.com/live/seg.ts"),
+            "{out}"
+        );
+        assert!(!out.contains("URI=\"audio.m3u8\""), "{out}");
     }
 }

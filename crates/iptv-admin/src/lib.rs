@@ -491,6 +491,7 @@ fn AdminLayout(
     children: Children,
 ) -> impl IntoView {
     let collapsed = RwSignal::new(false);
+    let mobile_open = RwSignal::new(false);
     let items = vec![
         NavItem::new(
             t_or("admin.dashboard", "Dashboard"),
@@ -555,14 +556,19 @@ fn AdminLayout(
         ),
     ];
     let toggle = Callback::new(move |_| collapsed.update(|v| *v = !*v));
+    let close_mobile = Callback::new(move |_| mobile_open.set(false));
     let role_text = admin_role()
         .map(|r| role_label(&format!("{:?}", r)))
         .unwrap_or_default();
     view! {
         <div class="app-shell">
-            <Sidebar title=t_or("common.app-name", "IPTV Platform") items=items collapsed=collapsed.get() on_toggle=toggle/>
+            {move || mobile_open.get().then(|| view! {
+                <button class="sidebar-overlay" type="button" aria-label=t_or("common.close-navigation", "关闭导航菜单") on:click=move |_| mobile_open.set(false)></button>
+            })}
+            <Sidebar title=t_or("common.app-name", "IPTV Platform") items=items collapsed=collapsed mobile_open=mobile_open on_toggle=toggle on_navigate=close_mobile/>
             <div class="app-main">
                 <Toolbar title=title>
+                    <button class="btn btn-plain mobile-nav-toggle" type="button" aria-label=t_or("common.open-navigation", "打开导航菜单") aria-expanded=move || mobile_open.get().to_string() aria-controls="admin-sidebar" on:click=move |_| mobile_open.update(|v| *v = !*v)>"☰"</button>
                     {(!role_text.is_empty()).then(|| view! { <Badge text=role_text.clone() tone=BadgeTone::Muted/> })}
                     <LanguageSwitcher action="/admin/locale" redirect_to="/admin"/>
                     <form method="post" action="/admin/logout" style="display:inline">

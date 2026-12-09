@@ -924,6 +924,12 @@ async fn v5_migration_updates_existing_default_locale() {
         db_value(s, "default_locale").await,
         serde_json::json!("zh-Hans-CN")
     );
+    // 管理员已改默认语言：V5 条件更新不得覆写。
+    s.set_setting("default_locale", &serde_json::json!("en"))
+        .await
+        .unwrap();
+    s.migrate().await.expect("re-migrate after admin change");
+    assert_eq!(db_value(s, "default_locale").await, serde_json::json!("en"));
 }
 
 #[tokio::test]
@@ -1060,4 +1066,32 @@ async fn i18n_override_crud() {
         .unwrap()
         .is_none());
     assert_eq!(s.list_i18n_overrides().await.unwrap().len(), 1);
+}
+
+/// v0.1.16：update_user 只 SET 提供列，未提供 points_balance 时不回写积分。
+#[tokio::test]
+async fn update_user_does_not_rewrite_points_snapshot() {
+    let fx = setup().await;
+    let s = &fx.store;
+    let user = s.create_user(&user_req("points-user"), None).await.unwrap();
+    let blank = UpdateUserRequest {
+        username: None,
+        display_name: None,
+        email: None,
+        phone: None,
+        plan_id: None,
+        status: None,
+        locale: None,
+        theme: None,
+        remark: None,
+        expires_at: None,
+        points_balance: Some(499),
+    };
+    s.update_user(user.id, &blank).await.unwrap().unwrap();
+    let mut remark_only = blank.clone();
+    remark_only.points_balance = None;
+    remark_only.remark = Some("备注".to_string());
+    let upd = s.update_user(user.id, &remark_only).await.unwrap().unwrap();
+    assert_eq!(upd.points_balance, 499);
+    assert_eq!(upd.remark.as_deref(), Some("备注"));
 }

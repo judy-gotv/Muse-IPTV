@@ -50,8 +50,8 @@ case "${MODE:-all}" in
   all)
     /usr/local/bin/iptv-worker &
     BIND_ADDR=127.0.0.1:8080 /usr/local/bin/iptv-api &
-    LEPTOS_SITE_ADDR=0.0.0.0:18081 /usr/local/bin/iptv-portal &
-    LEPTOS_SITE_ADDR=0.0.0.0:18082 /usr/local/bin/iptv-admin &
+    LEPTOS_SITE_ADDR=127.0.0.1:18081 /usr/local/bin/iptv-portal &
+    LEPTOS_SITE_ADDR=127.0.0.1:18082 /usr/local/bin/iptv-admin &
     IPTV_PORTAL_BASE=http://127.0.0.1:18081 IPTV_ADMIN_BASE=http://127.0.0.1:18082 \
       exec /usr/local/bin/iptv-gateway
     ;;

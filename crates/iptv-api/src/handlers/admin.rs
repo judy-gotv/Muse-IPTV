@@ -585,6 +585,12 @@ pub async fn reset_user_password(
         .set_user_password_hash(id, &password_hash)
         .await
         .map_err(ApiError::from)?;
+    // 管理员重置吊销该用户全部门户会话。
+    state
+        .store
+        .revoke_all_portal_sessions(id, None)
+        .await
+        .map_err(ApiError::from)?;
     audit(
         &state,
         &admin,

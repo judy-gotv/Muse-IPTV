@@ -48,7 +48,11 @@ while [ $# -gt 0 ]; do
 done
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "缺少命令: $1，请先安装"; exit 1; }; }
-need curl; need tar; need sha256sum || need shasum
+need curl; need tar
+# macOS 无 sha256sum 时回退 shasum -a 256（need 内部 exit，不能用 || 串）。
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+  echo "缺少命令: sha256sum 或 shasum，请先安装"; exit 1
+fi
 
 # 端口早校验：别等查完最新版才发现端口非法。
 valid_port() { case "$1" in ''|*[!0-9]*) return 1 ;; *) [ "$1" -ge 1 ] && [ "$1" -le 65535 ] ;; esac; }
@@ -101,39 +105,63 @@ set_env_key() { # set_env_key 文件 KEY VALUE（没有则追加；可移植写�
 }
 
 # --- 服务 ---
-check_health() { # $PORT 已定：curl 健康检查，返回 0/1
-  if curl -fsSL "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then
-    echo "健康检查通过：http://127.0.0.1:$PORT/healthz"
-    return 0
-  else
-    echo "健康检查未通过（端口 $PORT），请查看：systemctl status muse-iptv-gateway --no-pager"
-    return 1
-  fi
+check_health() { # $PORT 已定：curl 健康检查（重试约 15 秒），返回 0/1
+  _i=0
+  while [ "$_i" -lt 15 ]; do
+    if curl -fsSL "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then
+      echo "健康检查通过：http://127.0.0.1:$PORT/healthz"
+      return 0
+    fi
+    _i=$((_i + 1)); sleep 1
+  done
+  echo "健康检查未通过（端口 $PORT），请查看：systemctl status muse-iptv-gateway --no-pager"
+  return 1
 }
 restart_services() { # 重启全部五个服务并做健康检查（改端口 / 升级后调用）
   if [ "$OS_ID" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
     echo "正在重启服务…"
-    systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway || echo "警告：服务重启失败，请查看 systemctl status"
+    systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway || { echo "警告：服务重启失败，请查看 systemctl status"; return 1; }
     sleep 2
-    check_health || true
+    check_health
   else
     echo "未检测到 systemd，请手动重启五个服务生效。"
+    return 0
   fi
 }
-show_summary() { # 打印当前端口 / 账号 / 密码（明文，防忘）与访问地址
+show_summary() { # 打印端口/账号与访问地址；密码仅首次安装打印，升级/改端口不回显
   _u="$(env_val "$CONF_DIR/.env" IPTV_ADMIN_USER)"
-  _p="$(env_val "$CONF_DIR/.env" IPTV_ADMIN_PASSWORD)"
   echo ""
   echo "==================== Muse-IPTV ===================="
   echo "端口：$PORT"
   echo "管理员账号：${_u:-admin}"
-  echo "管理员密码：${_p:-（见 $CONF_DIR/.env）}"
+  if [ "${INSTALLED:-1}" = "0" ]; then
+    _p="$(env_val "$CONF_DIR/.env" IPTV_ADMIN_PASSWORD)"
+    echo "管理员密码：${_p:-（见 $CONF_DIR/.env）}"
+  fi
   echo "门户：http://127.0.0.1:$PORT（用户名/邮箱 + 密码登录；开启自助注册时可直接注册）"
   echo "后台：http://127.0.0.1:$PORT/admin"
   echo "健康检查：curl http://127.0.0.1:$PORT/healthz"
   echo "配置文件：$CONF_DIR/.env"
   echo "==================================================="
   echo ""
+}
+
+# 内部端口迁移：已有 .env/unit 中的 0.0.0.0:18081/18082 改绑 127.0.0.1。
+migrate_internal_bindings() {
+  [ -f "$CONF_DIR/.env" ] || return 0
+  for _kv in "IPTV_PORTAL_ADDR 127.0.0.1:18081" "IPTV_ADMIN_ADDR 127.0.0.1:18082" "LEPTOS_SITE_ADDR 127.0.0.1:18081"; do
+    _k="${_kv%% *}"; _v="${_kv#* }"
+    _cur="$(env_val "$CONF_DIR/.env" "$_k")"
+    case "$_cur" in 0.0.0.0:18081|0.0.0.0:18082) set_env_key "$CONF_DIR/.env" "$_k" "$_v" ;; esac
+  done
+  for _unit in /etc/systemd/system/muse-iptv-portal.service /etc/systemd/system/muse-iptv-admin.service; do
+    [ -f "$_unit" ] || continue
+    if grep -q 'LEPTOS_SITE_ADDR=0.0.0.0:1808' "$_unit"; then
+      sed 's/LEPTOS_SITE_ADDR=0\.0\.0\.0:18081/LEPTOS_SITE_ADDR=127.0.0.1:18081/g; s/LEPTOS_SITE_ADDR=0\.0\.0\.0:18082/LEPTOS_SITE_ADDR=127.0.0.1:18082/g' "$_unit" > /tmp/muse-iptv-unit.tmp 2>/dev/null || continue
+      if [ -w "$_unit" ]; then mv /tmp/muse-iptv-unit.tmp "$_unit"; else sudo mv /tmp/muse-iptv-unit.tmp "$_unit" 2>/dev/null || true; fi
+    fi
+  done
+  if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload 2>/dev/null || sudo systemctl daemon-reload 2>/dev/null || true; fi
 }
 
 OS="$(uname -s)"
@@ -183,12 +211,13 @@ if [ "$INSTALLED" = "1" ] && [ -n "$REQ_PORT" ] && [ -z "$VERSION" ] && [ "$REIN
     fi
   fi
   set_env_key "$CONF_DIR/.env" "GATEWAY_BIND_ADDR" "0.0.0.0:$REQ_PORT"
+  migrate_internal_bindings
   PORT="$REQ_PORT"
   echo "端口已改成 $REQ_PORT。"
   if [ "$NO_SERVICE" = "1" ]; then
     echo "已跳过服务操作，请手动重启服务生效。"
   else
-    restart_services
+    restart_services || exit 1
   fi
   show_summary
   exit 0
@@ -209,7 +238,7 @@ if [ "$INSTALLED" = "1" ] && [ "$VERSION" = "$INSTALLED_VERSION" ] && [ "$REINST
       set_env_key "$CONF_DIR/.env" "GATEWAY_BIND_ADDR" "0.0.0.0:$REQ_PORT"
       PORT="$REQ_PORT"
       echo "已是最新版本 $VERSION，端口已改成 $REQ_PORT。"
-      [ "$NO_SERVICE" = "1" ] || restart_services
+      [ "$NO_SERVICE" = "1" ] || restart_services || exit 1
       show_summary
     else
       echo "已是最新版本 $VERSION，端口已经是 $REQ_PORT。"
@@ -221,7 +250,7 @@ if [ "$INSTALLED" = "1" ] && [ "$VERSION" = "$INSTALLED_VERSION" ] && [ "$REINST
     if [ "$PORT" != "$CURRENT_PORT" ]; then
       set_env_key "$CONF_DIR/.env" "GATEWAY_BIND_ADDR" "0.0.0.0:$PORT"
       echo "已是最新版本 $VERSION，端口已改成 $PORT。"
-      [ "$NO_SERVICE" = "1" ] || restart_services
+      [ "$NO_SERVICE" = "1" ] || restart_services || exit 1
       show_summary
       exit 0
     fi
@@ -282,7 +311,11 @@ echo "下载 $URL"
 curl -fsSL -o "$TMP/$FILE" "$URL"
 curl -fsSL -o "$TMP/SHA256SUMS" "https://github.com/$REPO/releases/download/$VERSION/SHA256SUMS"
 echo "校验 SHA-256…"
-(cd "$TMP" && grep " $FILE\$" SHA256SUMS | sha256sum -c - 2>/dev/null || (command -v shasum >/dev/null && (cd "$TMP" && grep " $FILE\$" SHA256SUMS | shasum -a 256 -c -)) || { echo "SHA-256 校验失败"; exit 1; })
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "$TMP" && grep " $FILE\$" SHA256SUMS | sha256sum -c -) || { echo "SHA-256 校验失败"; exit 1; }
+else
+  (cd "$TMP" && grep " $FILE\$" SHA256SUMS | shasum -a 256 -c -) || { echo "SHA-256 校验失败"; exit 1; }
+fi
 
 tar -xzf "$TMP/$FILE" -C "$TMP"
 # 包内布局：顶层目录 muse-iptv-<版本>-<os>-<arch>/ 下是
@@ -304,7 +337,7 @@ if [ "$INSTALLED" = "1" ] && [ "$NO_SERVICE" = "0" ] && [ "$OS_ID" = "linux" ] &
   echo "升级：先停止五个服务再覆盖二进制…"
   systemctl stop muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || sudo systemctl stop muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || echo "警告：服务停止失败，覆盖二进制可能报 Text file busy"
 fi
-if [ -w "$BIN_DIR" ]; then
+if [ -w "$BIN_DIR" ] || { [ ! -e "$BIN_DIR" ] && [ -w "$PREFIX" ]; }; then
   INSTALL_BIN="$BIN_DIR"
 else
   echo "$BIN_DIR 不可写，改用 sudo 安装（或用 --prefix 指定可写目录）"
@@ -312,6 +345,10 @@ else
   INSTALL_BIN="$BIN_DIR"
   sudo cp "$PKG_DIR/iptv-api" "$PKG_DIR/iptv-worker" "$PKG_DIR/iptv-portal" "$PKG_DIR/iptv-admin" "$PKG_DIR/iptv-gateway" "$INSTALL_BIN/"
   sudo chmod +x "$INSTALL_BIN/iptv-api" "$INSTALL_BIN/iptv-worker" "$INSTALL_BIN/iptv-portal" "$INSTALL_BIN/iptv-admin" "$INSTALL_BIN/iptv-gateway"
+  if [ -d "$PKG_DIR/site" ]; then
+    sudo rm -rf "$INSTALL_BIN/site"
+    sudo cp -r "$PKG_DIR/site" "$INSTALL_BIN/site"
+  fi
   echo "二进制已装到 $INSTALL_BIN"
   # 配置仍继续（sudo 部分已完成）
   BIN_DIR="$INSTALL_BIN"
@@ -359,6 +396,7 @@ else
   if grep -q '^BIND_ADDR=0.0.0.0:' "$CONF_DIR/.env"; then
     set_env_key "$CONF_DIR/.env" "BIND_ADDR" "127.0.0.1:8080"
   fi
+  migrate_internal_bindings
   if grep -q '^PORTAL_BASE_URL=http://127.0.0.1:808' "$CONF_DIR/.env"; then
     set_env_key "$CONF_DIR/.env" "PORTAL_BASE_URL" "http://127.0.0.1:$PORT"
   fi
@@ -368,14 +406,14 @@ else
   fi
   echo "配置文件已存在：$CONF_DIR/.env（保留原密钥与管理员密码，已按单端口布局迁移）"
 fi
-echo "$VERSION" > "$CONF_DIR/version"
 
 # 服务
 if [ "$NO_SERVICE" = "1" ]; then
+  echo "$VERSION" > "$CONF_DIR/version"
   echo "跳过服务安装。手动启动："
   echo "  set -a; . $CONF_DIR/.env; set +a"
   echo "  $BIN_DIR/iptv-worker & $BIN_DIR/iptv-api &"
-  echo "  LEPTOS_SITE_ADDR=0.0.0.0:18081 $BIN_DIR/iptv-portal & LEPTOS_SITE_ADDR=0.0.0.0:18082 $BIN_DIR/iptv-admin &"
+  echo "  LEPTOS_SITE_ADDR=127.0.0.1:18081 $BIN_DIR/iptv-portal & LEPTOS_SITE_ADDR=127.0.0.1:18082 $BIN_DIR/iptv-admin &"
   echo "  IPTV_PORTAL_BASE=http://127.0.0.1:18081 IPTV_ADMIN_BASE=http://127.0.0.1:18082 $BIN_DIR/iptv-gateway"
   show_summary
   echo "安装完成：Muse-IPTV $VERSION"
@@ -424,7 +462,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=$CONF_DIR/.env
-Environment=LEPTOS_SITE_ADDR=0.0.0.0:18081
+Environment=LEPTOS_SITE_ADDR=127.0.0.1:18081
 ExecStart=$BIN_DIR/iptv-portal
 Restart=on-failure
 RestartSec=5
@@ -440,7 +478,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=$CONF_DIR/.env
-Environment=LEPTOS_SITE_ADDR=0.0.0.0:18082
+Environment=LEPTOS_SITE_ADDR=127.0.0.1:18082
 ExecStart=$BIN_DIR/iptv-admin
 Restart=on-failure
 RestartSec=5
@@ -483,13 +521,18 @@ EOF
   fi
   # 升级时 running 的还是旧二进制，必须重启才生效；全新安装刚启动的也是新二进制，重启无害。
   sleep 2
-  restart_services
+  if ! restart_services; then
+    echo "错误：健康检查未通过，未写入版本号 $VERSION，请查看服务日志后重跑脚本。"
+    exit 1
+  fi
+  echo "$VERSION" > "$CONF_DIR/version"
   echo "管理服务：systemctl status|restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway"
 else
+  echo "$VERSION" > "$CONF_DIR/version"
   echo "未检测到 systemd（或为 macOS），请手动启动："
   echo "  set -a; . $CONF_DIR/.env; set +a"
   echo "  $BIN_DIR/iptv-worker & $BIN_DIR/iptv-api &"
-  echo "  LEPTOS_SITE_ADDR=0.0.0.0:18081 $BIN_DIR/iptv-portal & LEPTOS_SITE_ADDR=0.0.0.0:18082 $BIN_DIR/iptv-admin &"
+  echo "  LEPTOS_SITE_ADDR=127.0.0.1:18081 $BIN_DIR/iptv-portal & LEPTOS_SITE_ADDR=127.0.0.1:18082 $BIN_DIR/iptv-admin &"
   echo "  IPTV_PORTAL_BASE=http://127.0.0.1:18081 IPTV_ADMIN_BASE=http://127.0.0.1:18082 $BIN_DIR/iptv-gateway"
   echo "健康检查：curl http://127.0.0.1:$PORT/healthz"
 fi

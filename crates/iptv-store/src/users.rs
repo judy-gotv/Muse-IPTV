@@ -317,8 +317,9 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// 只更新请求里提供的字段。username 规范化小写；email 同步维护
-    /// `email_normalized`。密码与订阅 Token 走专用方法，不在此处理。
+    /// 只更新请求里提供的字段（动态 SET，未提供列绝不回写快照，
+    /// 避免并发扣费后被旧积分余额覆盖）。username 规范化小写；
+    /// email 同步维护 `email_normalized`。密码与订阅 Token 走专用方法。
     pub async fn update_user(
         &self,
         id: i64,
@@ -327,62 +328,107 @@ impl Store {
         let Some(cur) = self.get_user(id).await? else {
             return Ok(None);
         };
-        let now = Utc::now();
         let username = req
             .username
             .as_deref()
             .map(iptv_core::normalize_username)
-            .filter(|v| !v.is_empty())
-            .or(cur.username);
-        let display_name = req.display_name.clone().unwrap_or(cur.display_name);
+            .filter(|v| !v.is_empty());
         let email = req
             .email
             .as_deref()
             .map(|e| e.trim().to_string())
-            .filter(|e| !e.is_empty())
-            .or_else(|| cur.email.clone());
+            .filter(|e| !e.is_empty());
         // 存量重复邮箱迁移时只有首行保留 email_normalized，其余为 NULL。
-        // 邮箱未变时必须保留现值，否则编辑积分/备注等无关字段也会因
-        // 唯一索引冲突失败。
-        let email_normalized = if email == cur.email {
-            sqlx::query_scalar(&ph(
+        // 邮箱未变时保留现值，否则无关编辑也会撞唯一索引。
+        let email_normalized = match &email {
+            Some(e) if Some(e) == cur.email.as_ref() => sqlx::query_scalar(&ph(
                 "SELECT email_normalized FROM app_user WHERE id = ?",
                 self.dialect,
             ))
             .bind(id)
             .fetch_optional(&self.pool)
             .await?
-            .flatten()
-        } else {
-            normalize_email(email.as_deref())
+            .flatten(),
+            Some(e) => normalize_email(Some(e)),
+            None => None,
         };
-        let phone = req.phone.clone().or(cur.phone);
-        let plan_id = req.plan_id.or(cur.plan_id);
-        let status = req.status.clone().unwrap_or(cur.status);
-        let locale = req.locale.clone().unwrap_or(cur.locale);
-        let theme = req.theme.clone().unwrap_or(cur.theme);
-        let remark = req.remark.clone().or(cur.remark);
-        let expires_at = req.expires_at.or(cur.expires_at);
-        let points_balance = req.points_balance.unwrap_or(cur.points_balance);
-        sqlx::query(
-            &ph("UPDATE app_user SET username = ?, display_name = ?, email = ?, email_normalized = ?, phone = ?, plan_id = ?, status = ?, locale = ?, theme = ?, remark = ?, expires_at = ?, points_balance = ?, updated_at = ? WHERE id = ?", self.dialect),
-        )
-        .bind(username)
-        .bind(display_name)
-        .bind(email)
-        .bind(email_normalized)
-        .bind(phone)
-        .bind(plan_id)
-        .bind(status_str(&status))
-        .bind(locale)
-        .bind(theme)
-        .bind(remark)
-        .bind(expires_at.map(epoch))
-        .bind(points_balance)
-        .bind(epoch(now))
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
+        let mut sets: Vec<&str> = Vec::new();
+        if username.is_some() {
+            sets.push("username = ?");
+        }
+        if req.display_name.is_some() {
+            sets.push("display_name = ?");
+        }
+        if email.is_some() {
+            sets.push("email = ?");
+            sets.push("email_normalized = ?");
+        }
+        if req.phone.is_some() {
+            sets.push("phone = ?");
+        }
+        if req.plan_id.is_some() {
+            sets.push("plan_id = ?");
+        }
+        if req.status.is_some() {
+            sets.push("status = ?");
+        }
+        if req.locale.is_some() {
+            sets.push("locale = ?");
+        }
+        if req.theme.is_some() {
+            sets.push("theme = ?");
+        }
+        if req.remark.is_some() {
+            sets.push("remark = ?");
+        }
+        if req.expires_at.is_some() {
+            sets.push("expires_at = ?");
+        }
+        if req.points_balance.is_some() {
+            sets.push("points_balance = ?");
+        }
+        sets.push("updated_at = ?");
+        let sql = format!("UPDATE app_user SET {} WHERE id = ?", sets.join(", "));
+        let sql = ph(&sql, self.dialect);
+        let mut q = sqlx::query(&sql);
+        if let Some(v) = username {
+            q = q.bind(v);
+        }
+        if let Some(v) = &req.display_name {
+            q = q.bind(v.clone());
+        }
+        if let Some(v) = email {
+            q = q.bind(v);
+            q = q.bind(email_normalized);
+        }
+        if let Some(v) = &req.phone {
+            q = q.bind(v.clone());
+        }
+        if let Some(v) = req.plan_id {
+            q = q.bind(v);
+        }
+        if let Some(v) = &req.status {
+            q = q.bind(status_str(v));
+        }
+        if let Some(v) = &req.locale {
+            q = q.bind(v.clone());
+        }
+        if let Some(v) = &req.theme {
+            q = q.bind(v.clone());
+        }
+        if let Some(v) = &req.remark {
+            q = q.bind(v.clone());
+        }
+        if let Some(v) = req.expires_at {
+            q = q.bind(epoch(v));
+        }
+        if let Some(v) = req.points_balance {
+            q = q.bind(v);
+        }
+        q.bind(epoch(Utc::now()))
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         self.get_user(id).await
     }
 
@@ -400,8 +446,10 @@ impl Store {
             .map(iptv_core::normalize_username)
             .filter(|v| !v.is_empty())
             .or(cur.user.username);
-        sqlx::query(&ph(
-            "UPDATE app_user SET username = ?, password_hash = ?, updated_at = ? WHERE id = ?",
+        // 守卫：仅 account_setup_required（username 或密码缺失）时可用，
+        // 条件写在 UPDATE 里防并发重复补设覆盖已设密码。
+        let n = sqlx::query(&ph(
+            "UPDATE app_user SET username = ?, password_hash = ?, updated_at = ? WHERE id = ? AND (username IS NULL OR password_hash IS NULL)",
             self.dialect,
         ))
         .bind(username)
@@ -409,7 +457,11 @@ impl Store {
         .bind(epoch(Utc::now()))
         .bind(user_id)
         .execute(&self.pool)
-        .await?;
+        .await?
+        .rows_affected();
+        if n == 0 {
+            return Ok(None);
+        }
         self.get_user_account(user_id).await
     }
 

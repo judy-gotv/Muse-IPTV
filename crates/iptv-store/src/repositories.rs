@@ -183,6 +183,7 @@ pub trait EpgRepository: Send + Sync {
     ) -> anyhow::Result<EpgChannelMap>;
     async fn delete_epg_channel_map(&self, id: i64) -> anyhow::Result<bool>;
     async fn upsert_epg_programs(&self, items: Vec<EpgProgramInput>) -> anyhow::Result<u64>;
+    async fn update_epg_source_sync(&self, id: i64, status: &str) -> anyhow::Result<()>;
     async fn programs_for_channel(
         &self,
         channel_id: i64,
@@ -457,6 +458,9 @@ impl EpgRepository for Store {
     }
     async fn upsert_epg_programs(&self, items: Vec<EpgProgramInput>) -> anyhow::Result<u64> {
         self.upsert_epg_programs(items).await
+    }
+    async fn update_epg_source_sync(&self, id: i64, status: &str) -> anyhow::Result<()> {
+        self.update_epg_source_sync(id, status).await
     }
     async fn programs_for_channel(
         &self,

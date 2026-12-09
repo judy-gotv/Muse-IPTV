@@ -1571,7 +1571,7 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
 name = "iptv-admin"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "axum",
  "chrono",
@@ -1602,7 +1602,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-api"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "axum",
@@ -1640,7 +1640,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-auth"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "argon2",
  "hex",
@@ -1653,7 +1653,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-core"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1675,7 +1675,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-design"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "leptos",
  "serde",
@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-dto"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "chrono",
  "serde",
@@ -1695,7 +1695,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-epg"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "chrono",
  "quick-xml",
@@ -1706,19 +1706,21 @@ dependencies = [
 
 [[package]]
 name = "iptv-gateway"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "axum",
  "dotenvy",
  "reqwest",
  "tokio",
+ "tower",
+ "tower-http",
  "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "iptv-i18n"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1732,7 +1734,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-m3u"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "iptv-dto",
  "serde",
@@ -1741,7 +1743,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-portal"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "axum",
  "chrono",
@@ -1771,7 +1773,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-store"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1788,7 +1790,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-ui"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "chrono",
  "fluent-bundle",
@@ -1805,7 +1807,7 @@ dependencies = [
 
 [[package]]
 name = "iptv-worker"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "chrono",
