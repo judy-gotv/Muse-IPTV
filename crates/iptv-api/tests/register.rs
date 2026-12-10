@@ -15,6 +15,15 @@ use std::sync::Arc;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// v0.1.17：Argon2 全局信号量默认只放 2 个并发——本文件 5 个测试并行
+/// 跑时密码哈希会互相挤占、超限 503。测试内用同一把锁串行化，
+/// 各测试仍独立建库、互不干扰，只是不同时哈希。
+static ARGON2_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    ARGON2_SERIAL.lock().await
+}
+
 struct Fixture {
     state: Arc<AppState>,
     path: std::path::PathBuf,
@@ -84,6 +93,7 @@ async fn register_once(
 
 #[tokio::test]
 async fn register_creates_account_subscription_token_and_session() {
+    let _serial = serial().await;
     let fx = setup().await;
     let state = fx.state.clone();
     let res = register_once(&state, "NewUser", Some("reg1@test.example"))
@@ -165,6 +175,7 @@ async fn register_creates_account_subscription_token_and_session() {
 
 #[tokio::test]
 async fn register_rate_limited_after_five_per_minute() {
+    let _serial = serial().await;
     let fx = setup().await;
     let state = fx.state.clone();
     for i in 0..5 {
@@ -178,6 +189,7 @@ async fn register_rate_limited_after_five_per_minute() {
 
 #[tokio::test]
 async fn register_duplicate_email_conflicts_not_500() {
+    let _serial = serial().await;
     let fx = setup().await;
     let state = fx.state.clone();
     let _ = register_once(&state, "dup-a", Some("dup@test.example"))
@@ -197,6 +209,7 @@ async fn register_duplicate_email_conflicts_not_500() {
 
 #[tokio::test]
 async fn register_rejected_when_switch_off_and_status_reflects_it() {
+    let _serial = serial().await;
     let fx = setup().await;
     let state = fx.state.clone();
 
@@ -234,6 +247,7 @@ async fn register_rejected_when_switch_off_and_status_reflects_it() {
 
 #[tokio::test]
 async fn register_duplicate_username_and_invalid_input() {
+    let _serial = serial().await;
     let fx = setup().await;
     let state = fx.state.clone();
     register_once(&state, "same-name", None).await.unwrap();

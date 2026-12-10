@@ -182,7 +182,7 @@ async fn dyn_user_plan_group_crud() {
                 theme: None,
                 remark: None,
                 expires_at: None,
-                points_balance: None,
+                points_delta: None,
             },
         )
         .await

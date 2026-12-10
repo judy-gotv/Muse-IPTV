@@ -59,7 +59,8 @@ async fn main() -> anyhow::Result<()> {
             std::env::var("IPTV_ADMIN_USER"),
             std::env::var("IPTV_ADMIN_PASSWORD"),
         ) {
-            let hash = iptv_auth::hash_password(&pass)
+            let hash = iptv_auth::hash_password_async(&pass)
+                .await
                 .map_err(|e| anyhow::anyhow!("hash admin password: {e}"))?;
             let admin = state
                 .store

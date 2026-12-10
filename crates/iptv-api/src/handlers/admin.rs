@@ -10,7 +10,9 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{Duration, Utc};
-use iptv_auth::{generate_totp_secret, hash_password, verify_password, Totp};
+use iptv_auth::{
+    generate_totp_secret, hash_password_async, verify_password_async, Argon2Outcome, Totp,
+};
 use iptv_core::{mirror_logo_if_configured, S3Config, LOGO_MIRROR_PER_SYNC};
 use iptv_dto::{
     AdminLoginRequest, AdminRole, AdminUser, AppUser, AuditLog, BatchChannelsResult,
@@ -137,17 +139,23 @@ pub async fn login(
     let Some((admin, password_hash, totp_secret)) = found else {
         // N12：用户不存在也对固定假哈希跑一次校验再返回，拉平与“用户
         // 存在”路径的耗时，否则可用响应时间差枚举管理员用户名。
-        let _ = verify_password(iptv_auth::DUMMY_PASSWORD_HASH, &req.password);
+        // v0.1.17：异步校验；超限也不影响 401 结论（只烧时间），直接返回。
+        let _ = verify_password_async(iptv_auth::DUMMY_PASSWORD_HASH, &req.password).await;
         return Err(ApiError::new(
             ErrorCode::AdminAuthFailed,
             "invalid username or password",
         ));
     };
-    if !verify_password(&password_hash, &req.password) {
-        return Err(ApiError::new(
-            ErrorCode::AdminAuthFailed,
-            "invalid username or password",
-        ));
+    match verify_password_async(&password_hash, &req.password).await {
+        Argon2Outcome::Ok(true) => {}
+        Argon2Outcome::Ok(false) => {
+            return Err(ApiError::new(
+                ErrorCode::AdminAuthFailed,
+                "invalid username or password",
+            ));
+        }
+        // 信号量满：返回 503（不伪装成密码错误）。
+        Argon2Outcome::Overloaded => return Err(crate::argon2_overloaded()),
     }
     // TOTP 门：以 totp_enabled（是否已启用）为准，不以 secret 是否存在为准。
     // create_admin 在 totp_required 时当场 stage 密钥，secret 从一开始就非 NULL；
@@ -331,8 +339,9 @@ pub async fn create_user(
                 ));
             }
             Some(
-                hash_password(password)
-                    .map_err(|_| ApiError::new(ErrorCode::Internal, "password hash failed"))?,
+                hash_password_async(password)
+                    .await
+                    .map_err(crate::argon2_error)?,
             )
         }
         None => None,
@@ -399,15 +408,6 @@ pub async fn update_user(
         &[AdminRole::SuperAdmin, AdminRole::Operator],
         "update users",
     )?;
-    // v0.1.11：积分余额不能为负（绝对值设定）。
-    if let Some(p) = req.points_balance {
-        if p < 0 {
-            return Err(ApiError::new(
-                ErrorCode::ValidationFailed,
-                "points_balance must be >= 0",
-            ));
-        }
-    }
     if let Some(username) = req.username.as_deref().filter(|v| !v.trim().is_empty()) {
         let username = iptv_core::normalize_username(username);
         if !iptv_core::validate_username(&username) {
@@ -453,12 +453,38 @@ pub async fn update_user(
         }
     }
     let before = state.store.get_user(id).await.map_err(ApiError::from)?;
-    let user = state
+    let mut user = state
         .store
         .update_user(id, &req)
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "user not found"))?;
+    // v0.1.17：积分编辑只走增量接口 `adjust_points`（原子 UPDATE，
+    // 余额不得小于 0）；绝对值 `points_balance` 已从 DTO 删除。
+    if let Some(delta) = req.points_delta {
+        match state
+            .store
+            .adjust_points(id, delta)
+            .await
+            .map_err(ApiError::from)?
+        {
+            Some(_) => {
+                user = state
+                    .store
+                    .get_user(id)
+                    .await
+                    .map_err(ApiError::from)?
+                    .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "user not found"))?;
+            }
+            // 用户刚由 update_user 查到，故 None 只可能是余额不足。
+            None => {
+                return Err(ApiError::new(
+                    ErrorCode::ValidationFailed,
+                    "insufficient points",
+                ));
+            }
+        }
+    }
     audit(
         &state,
         &admin,
@@ -508,7 +534,7 @@ pub async fn delete_user(
 
 /// POST /api/v1/admin/users/points/distribute（v0.1.11）：批量分发积分——
 /// 给全部用户各加 `amount` 点（不是只当前页；单用户加减改余额走
-/// `PATCH /api/v1/admin/users/{id}` 的 `points_balance` 绝对值设定）。
+/// `PATCH /api/v1/admin/users/{id}` 的 `points_delta` 增量设定）。
 /// 仅 SuperAdmin；`amount` 必须 > 0。返回 `{distributed_to, amount}`。
 #[utoipa::path(post, path = "/api/v1/admin/users/points/distribute", tag = "admin", request_body = DistributePointsRequest, responses((status = 200, description = "批量分发积分（{distributed_to, amount}）")))]
 pub async fn distribute_points(
@@ -578,8 +604,9 @@ pub async fn reset_user_password(
     {
         return Err(ApiError::new(ErrorCode::NotFound, "user not found"));
     }
-    let password_hash = hash_password(&req.password)
-        .map_err(|_| ApiError::new(ErrorCode::Internal, "password hash failed"))?;
+    let password_hash = hash_password_async(&req.password)
+        .await
+        .map_err(crate::argon2_error)?;
     state
         .store
         .set_user_password_hash(id, &password_hash)
@@ -589,6 +616,13 @@ pub async fn reset_user_password(
     state
         .store
         .revoke_all_portal_sessions(id, None)
+        .await
+        .map_err(ApiError::from)?;
+    // v0.1.17：重置同步结束该用户全部 active 播放租约（旧密码播出的
+    // 分片地址随租约失效，不再继续扣费/出流）。
+    state
+        .store
+        .end_active_playback_leases(id)
         .await
         .map_err(ApiError::from)?;
     audit(
@@ -1304,6 +1338,8 @@ pub async fn upload_m3u(
     let mut tmp_path: Option<std::path::PathBuf> = None;
     let mut filename = "upload.m3u".to_string();
     let mut source_id: Option<i64> = None;
+    // v0.1.17：骤降守卫放行确认（multipart `force` 字段，缺省 false）。
+    let mut force = false;
     while let Some(mut field) = multipart
         .next_field()
         .await
@@ -1351,6 +1387,10 @@ pub async fn upload_m3u(
         } else if name == "source_id" {
             let v = field.text().await.unwrap_or_default();
             source_id = v.trim().parse().ok();
+        } else if name == "force" {
+            // v0.1.17：骤降守卫放行确认（见 run_upload_task）。
+            let v = field.text().await.unwrap_or_default();
+            force = matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes");
         }
     }
     let tmp_path =
@@ -1379,6 +1419,7 @@ pub async fn upload_m3u(
         bg_admin,
         bg_ip,
         "source.upload",
+        force,
     ));
     ok(UploadTaskCreated { task_id })
 }
@@ -1440,8 +1481,27 @@ where
     }
 }
 
-/// 8 参数是上传任务的固有输入（状态/任务/输入/文件名/源/操作者/IP/审计
-/// 动作），两处调用点（上传、粘贴）共用同一签名，故放行。
+/// v0.1.17：上传/粘贴骤降守卫（与 Worker `source_sync_rejection`
+/// 同款纯函数；API 不能依赖 worker crate，故在此复刻逻辑，两边用
+/// 同一组测试向量约束一致）——拉到 0 台一律拒绝；原有 >=100 台且
+/// 新量不足一半拒绝本轮、保留旧数据（上游错误页/截断不许清空频道库）。
+/// 返回 `Some(原因)` 表示拒绝，`None` 表示放行。
+pub(crate) fn upload_sync_rejection(existing: i64, fetched: i64) -> Option<String> {
+    if fetched <= 0 {
+        return Some(format!(
+            "订阅源拉取结果为 0 台，拒绝本轮同步并保留原有 {existing} 台"
+        ));
+    }
+    if existing >= 100 && fetched * 2 < existing {
+        return Some(format!(
+            "订阅源频道骤降（原有 {existing} 台，本轮仅 {fetched} 台），拒绝本轮同步并保留旧数据"
+        ));
+    }
+    None
+}
+
+/// 9 参数是上传任务的固有输入（状态/任务/输入/文件名/源/操作者/IP/审计
+/// 动作/骤降放行），两处调用点（上传、粘贴）共用同一签名，故放行。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_upload_task(
     state: Arc<AppState>,
@@ -1452,6 +1512,8 @@ pub(crate) async fn run_upload_task(
     admin: AdminAuth,
     ip: Option<String>,
     audit_action: &'static str,
+    // v0.1.17：骤降守卫放行确认（管理员显式确认后才入库，放行记审计）。
+    force: bool,
 ) {
     let tasks = state.upload_tasks.clone();
     let _ = tasks
@@ -1613,6 +1675,50 @@ pub(crate) async fn run_upload_task(
         .await;
         return;
     }
+    // v0.1.17：骤降守卫（与 Worker 同款规则，见 `upload_sync_rejection`）：
+    // 认领成功后、upsert 前校验——0 台或原有 >=100 且新量不足一半时拒绝
+    // 本轮、保留旧数据；认领随即释放（`update_source_sync` 写回 failed）。
+    // 管理员显式 `force=true` 时放行，并记一条警告日志 + 审计备注。
+    let fetched = outcome.channels.len() as i64;
+    match state.store.count_channels_for_source(source.id).await {
+        Ok(existing) => {
+            if let Some(reason) = upload_sync_rejection(existing, fetched) {
+                if force {
+                    tracing::warn!(
+                        "upload task {task_id}: 骤降守卫被管理员显式放行（source={}）：{reason}",
+                        source.id
+                    );
+                } else {
+                    retry_terminal_write("update_source_sync rejected", || async {
+                        state
+                            .store
+                            .update_source_sync(
+                                source.id,
+                                Utc::now() + sync_interval,
+                                "failed",
+                                Some(&reason),
+                            )
+                            .await
+                    })
+                    .await;
+                    let msg = reason.clone();
+                    retry_terminal_write("upload task fail: source sync rejected", || async {
+                        tasks.fail(&task_id, msg.clone()).await.map(|_| ())
+                    })
+                    .await;
+                    return;
+                }
+            }
+        }
+        Err(e) => {
+            let msg = format!("count existing channels failed: {e}");
+            retry_terminal_write("upload task fail: count channels failed", || async {
+                tasks.fail(&task_id, msg.clone()).await.map(|_| ())
+            })
+            .await;
+            return;
+        }
+    }
     let sync = match state
         .store
         .upsert_channels(source.id, outcome.channels.clone())
@@ -1666,7 +1772,7 @@ pub(crate) async fn run_upload_task(
         "source",
         &source.id.to_string(),
         None,
-        Some(serde_json::json!({ "added": sync.added, "updated": sync.updated })),
+        Some(serde_json::json!({ "added": sync.added, "updated": sync.updated, "force": force })),
         ip.as_deref(),
     )
     .await;
@@ -2252,8 +2358,9 @@ pub async fn create_admin(
             "username already exists",
         ));
     }
-    let hash = hash_password(&req.password)
-        .map_err(|_| ApiError::new(ErrorCode::Internal, "hash password failed"))?;
+    let hash = hash_password_async(&req.password)
+        .await
+        .map_err(crate::argon2_error)?;
     let created = state
         .store
         .create_admin(&req.username, &hash, req.role, req.totp_required)
@@ -2808,5 +2915,22 @@ mod tests {
         assert_eq!(csv_field("a,b"), "\"a,b\"");
         assert_eq!(csv_field("=a,b"), "\"'=a,b\"");
         assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+    }
+
+    #[test]
+    fn upload_sync_rejection_vectors() {
+        // v0.1.17：与 Worker `source_sync_rejection` 同一组测试向量，
+        // 两边逻辑须一致（0 台拒、原有 >=100 且新量不足一半拒、其余放行）。
+        assert!(upload_sync_rejection(2900, 0).is_some());
+        assert!(upload_sync_rejection(0, 0).is_some());
+        assert!(upload_sync_rejection(2900, 1000).is_some());
+        assert!(upload_sync_rejection(2900, 1450).is_none());
+        assert!(upload_sync_rejection(50, 10).is_none());
+        assert!(upload_sync_rejection(2900, 2900).is_none());
+        // 边界：恰好一半放行（fetched*2 == existing 不算不足一半）。
+        assert!(upload_sync_rejection(100, 50).is_none());
+        assert!(upload_sync_rejection(100, 49).is_some());
+        // 原有 <100 时只拦 0 台。
+        assert!(upload_sync_rejection(99, 1).is_none());
     }
 }

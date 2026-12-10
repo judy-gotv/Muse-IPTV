@@ -168,7 +168,7 @@ async fn user_account_and_subscription_token_roundtrip() {
                 theme: None,
                 remark: None,
                 expires_at: None,
-                points_balance: None,
+                points_delta: None,
             },
         )
         .await
@@ -885,7 +885,11 @@ async fn public_channels_ignore_groups_and_visibility_rules() {
 #[tokio::test]
 async fn v5_migration_updates_existing_default_locale() {
     // V5：线上旧库的 default_locale 是 V2 种子写死的 zh-Hant-TW；
-    // migrate 重跑必须把它改成 zh-Hans-CN，且反复跑结果相同（幂等）。
+    // 全新库 migrate 时 V5 把它改成 zh-Hans-CN。
+    // v0.1.17 版本化迁移：V5 只跑一次。已记录版本后再次 migrate
+    // 不再重跑 V5——手动改回旧值不会被“修复”（与旧版全量重跑不同，
+    // 旧测试断言的重跑修复行为已被版本化取代）；管理员改成 en 后
+    // 重跑 migrate 也不得覆写。
     // 注意：migrate() 直接跑 SQL，不清 settings 缓存，故这里用
     // list_settings()（直读表）断言，不用带缓存的 get_setting()。
     async fn db_value(s: &Store, key: &str) -> serde_json::Value {
@@ -904,7 +908,7 @@ async fn v5_migration_updates_existing_default_locale() {
         serde_json::json!("zh-Hans-CN"),
         "新库种子应为简体中文"
     );
-    // 模拟线上旧库：改回旧值，再跑一次 migrate。
+    // 模拟线上旧库：改回旧值，再跑一次 migrate——版本化后 V5 不重跑。
     s.set_setting("default_locale", &serde_json::json!("zh-Hant-TW"))
         .await
         .unwrap();
@@ -915,16 +919,16 @@ async fn v5_migration_updates_existing_default_locale() {
     s.migrate().await.expect("re-migrate");
     assert_eq!(
         db_value(s, "default_locale").await,
-        serde_json::json!("zh-Hans-CN"),
-        "V5 应把旧值改成简体中文"
+        serde_json::json!("zh-Hant-TW"),
+        "V5 已记录版本，重跑 migrate 不得再改写"
     );
     // 再跑一次：幂等。
     s.migrate().await.expect("re-migrate again");
     assert_eq!(
         db_value(s, "default_locale").await,
-        serde_json::json!("zh-Hans-CN")
+        serde_json::json!("zh-Hant-TW")
     );
-    // 管理员已改默认语言：V5 条件更新不得覆写。
+    // 管理员已改默认语言：重跑 migrate 不得覆写。
     s.set_setting("default_locale", &serde_json::json!("en"))
         .await
         .unwrap();
@@ -953,7 +957,7 @@ async fn v6_user_theme_persists_and_setting_updated_at_rewritten() {
                 theme: Some("dark".to_string()),
                 remark: None,
                 expires_at: None,
-                points_balance: None,
+                points_delta: None,
             },
         )
         .await
@@ -973,37 +977,39 @@ async fn v6_user_theme_persists_and_setting_updated_at_rewritten() {
 
 /// v0.1.14：point_charge claim/release/deduct 与 worker 清理的 store 基础。
 #[tokio::test]
-async fn point_charge_claim_release_deduct_and_cleanup() {
+async fn adjust_points_atomic_and_no_overdraft_and_cleanup() {
     let fx = setup().await;
     let s = &fx.store;
     let mut req = user_req("points-user");
     req.points_balance = Some(3);
     let user = s.create_user(&req, None).await.unwrap();
 
-    assert!(s.claim_point_charge("scope-1", user.id, 1).await.unwrap());
-    // 第二次 claim 同 scope 返回已占位，不报错。
-    assert!(!s.claim_point_charge("scope-1", user.id, 1).await.unwrap());
-    s.release_point_charge("scope-1").await.unwrap();
-    assert!(s.claim_point_charge("scope-1", user.id, 1).await.unwrap());
-
-    assert!(s.deduct_points(user.id, 2).await.unwrap());
+    // 增量扣 2 点 → 1；再扣 2 点余额不足，返回 None 且不透支。
+    assert_eq!(s.adjust_points(user.id, -2).await.unwrap(), Some(1));
+    assert_eq!(s.adjust_points(user.id, -2).await.unwrap(), None);
     assert_eq!(
         s.get_user(user.id).await.unwrap().unwrap().points_balance,
         1
     );
-    assert!(!s.deduct_points(user.id, 2).await.unwrap());
-    assert_eq!(
-        s.get_user(user.id).await.unwrap().unwrap().points_balance,
-        1
-    );
+    // 加 5 点 → 6；delta 0 只读不写，返回当前余额。
+    assert_eq!(s.adjust_points(user.id, 5).await.unwrap(), Some(6));
+    assert_eq!(s.adjust_points(user.id, 0).await.unwrap(), Some(6));
 
     // 清理保留期外的 point_charge；cutoff 在未来时旧记录被删。
+    let old = Utc::now().timestamp() - 40 * 24 * 3600;
+    sqlx::query(
+        "INSERT INTO point_charge (scope_key, user_id, amount, created_at) VALUES ('scope-1', ?, 1, ?)",
+    )
+    .bind(user.id)
+    .bind(old)
+    .execute(s.pool())
+    .await
+    .unwrap();
     let outcome = s
         .cleanup_expired_records(Utc::now() + Duration::days(1))
         .await
         .unwrap();
     assert_eq!(outcome.point_charges, 1);
-    assert!(s.claim_point_charge("scope-1", user.id, 1).await.unwrap());
 }
 
 #[tokio::test]
@@ -1068,12 +1074,16 @@ async fn i18n_override_crud() {
     assert_eq!(s.list_i18n_overrides().await.unwrap().len(), 1);
 }
 
-/// v0.1.16：update_user 只 SET 提供列，未提供 points_balance 时不回写积分。
+/// v0.1.17：`update_user` 不再接受绝对值积分；`points_delta` 只由
+/// API 层经 `adjust_points` 应用，store 层忽略该字段——备注编辑不
+/// 回写积分余额，`points_delta` 也不会被 store 层误写。
 #[tokio::test]
 async fn update_user_does_not_rewrite_points_snapshot() {
     let fx = setup().await;
     let s = &fx.store;
-    let user = s.create_user(&user_req("points-user"), None).await.unwrap();
+    let mut req = user_req("points-user");
+    req.points_balance = Some(499);
+    let user = s.create_user(&req, None).await.unwrap();
     let blank = UpdateUserRequest {
         username: None,
         display_name: None,
@@ -1085,13 +1095,313 @@ async fn update_user_does_not_rewrite_points_snapshot() {
         theme: None,
         remark: None,
         expires_at: None,
-        points_balance: Some(499),
+        points_delta: Some(100),
     };
-    s.update_user(user.id, &blank).await.unwrap().unwrap();
+    let upd = s.update_user(user.id, &blank).await.unwrap().unwrap();
+    assert_eq!(upd.points_balance, 499);
     let mut remark_only = blank.clone();
-    remark_only.points_balance = None;
+    remark_only.points_delta = None;
     remark_only.remark = Some("备注".to_string());
     let upd = s.update_user(user.id, &remark_only).await.unwrap().unwrap();
     assert_eq!(upd.points_balance, 499);
     assert_eq!(upd.remark.as_deref(), Some("备注"));
+}
+
+/// v0.1.17：版本化迁移——重复 migrate 成功，`schema_migrations` 恰好
+/// 13 行（版本 1–13），V13 的认领列与新索引存在。
+#[tokio::test]
+async fn migrate_twice_records_thirteen_versions() {
+    let fx = setup().await;
+    let s = &fx.store;
+    s.migrate().await.unwrap();
+    s.migrate().await.unwrap();
+    let versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version ASC")
+            .fetch_all(s.pool())
+            .await
+            .unwrap();
+    assert_eq!(versions, (1..=13).collect::<Vec<_>>());
+    // V13 认领列存在。
+    let col: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('playlist_source') WHERE name = 'sync_claim_token'",
+    )
+    .fetch_one(s.pool())
+    .await
+    .unwrap();
+    assert_eq!(col, 1);
+    let col: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('epg_source') WHERE name = 'sync_claimed_at'",
+    )
+    .fetch_one(s.pool())
+    .await
+    .unwrap();
+    assert_eq!(col, 1);
+    // V13 新索引存在。
+    for index in [
+        "idx_audit_log_created_at",
+        "idx_channel_status_vis_weight",
+        "idx_playback_session_status_started",
+    ] {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
+        )
+        .bind(index)
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+        assert_eq!(n, 1, "索引 {index} 缺失");
+    }
+}
+
+/// v0.1.17：老库引导——剥掉 V13 产物（版本表、认领列、新索引）模拟
+/// 旧版库，再 migrate：只补 V13，不丢已有用户/订阅源数据。
+#[tokio::test]
+async fn legacy_bootstrap_keeps_data_and_applies_v13_only() {
+    let fx = setup().await;
+    let s = &fx.store;
+    let user = s.create_user(&user_req("legacy-user"), None).await.unwrap();
+    let src = s
+        .create_source(&CreateSourceRequest {
+            name: "引导源".to_string(),
+            url: Some("https://example.com/list.m3u".to_string()),
+            sync_interval_sec: None,
+            http_headers: None,
+            epg_url: None,
+            on_missing: None,
+            auto_enable_new: None,
+            enabled: None,
+        })
+        .await
+        .unwrap();
+    // 剥掉 V13 产物，模拟旧版（V1–V12）库。
+    sqlx::query("DROP TABLE schema_migrations")
+        .execute(s.pool())
+        .await
+        .unwrap();
+    for stmt in [
+        "ALTER TABLE playlist_source DROP COLUMN sync_claim_token",
+        "ALTER TABLE playlist_source DROP COLUMN sync_claimed_at",
+        "ALTER TABLE epg_source DROP COLUMN sync_claim_token",
+        "ALTER TABLE epg_source DROP COLUMN sync_claimed_at",
+        "DROP INDEX idx_audit_log_created_at",
+        "DROP INDEX idx_channel_status_vis_weight",
+        "DROP INDEX idx_playback_session_status_started",
+    ] {
+        sqlx::query(stmt).execute(s.pool()).await.unwrap();
+    }
+    s.migrate().await.unwrap();
+    // 数据完好，版本表恢复 13 行。
+    assert_eq!(
+        s.get_user(user.id).await.unwrap().unwrap().display_name,
+        "legacy-user"
+    );
+    assert_eq!(s.get_source(src.id).await.unwrap().unwrap().name, "引导源");
+    let versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version ASC")
+            .fetch_all(s.pool())
+            .await
+            .unwrap();
+    assert_eq!(versions, (1..=13).collect::<Vec<_>>());
+}
+
+async fn search_channel_names(s: &Store, q: &str) -> Vec<String> {
+    s.list_channels(
+        &PageQuery {
+            page: 1,
+            page_size: 20,
+            q: Some(q.to_string()),
+        },
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .items
+    .into_iter()
+    .map(|c| c.name)
+    .collect()
+}
+
+/// v0.1.17：LIKE 转义——`%`/`_`/`\` 只作字面量，不作通配符。
+#[tokio::test]
+async fn like_query_escapes_wildcards() {
+    let fx = setup().await;
+    let s = &fx.store;
+    for (name, tvg) in [
+        ("100%live", "pct.cn"),
+        ("100Xlive", "x.cn"),
+        ("100_live", "under.cn"),
+        ("100Xlive2", "x2.cn"),
+        ("100\\live", "bs.cn"),
+    ] {
+        s.create_channel(&channel_req(
+            name,
+            "测试",
+            &format!("https://x.example/{tvg}"),
+        ))
+        .await
+        .unwrap();
+    }
+    // "%" 不展开：只命中字面含 "100%" 的一台。
+    assert_eq!(
+        search_channel_names(s, "100%").await,
+        vec!["100%live".to_string()]
+    );
+    // "_" 不展开：只命中字面含 "100_" 的一台。
+    assert_eq!(
+        search_channel_names(s, "100_").await,
+        vec!["100_live".to_string()]
+    );
+    // 反斜杠本身也是字面量。
+    assert_eq!(
+        search_channel_names(s, "100\\").await,
+        vec!["100\\live".to_string()]
+    );
+    // 用户搜索同款：用户名含 "_" 不被当通配符。
+    s.create_user(&user_req("a_b"), None).await.unwrap();
+    s.create_user(&user_req("axb"), None).await.unwrap();
+    let users = s
+        .list_users(
+            &PageQuery {
+                page: 1,
+                page_size: 20,
+                q: Some("a_b".to_string()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(users.total, 1);
+    assert_eq!(users.items[0].username.as_deref(), Some("a_b"));
+}
+
+/// v0.1.17：同步认领 token——认领成功发 token，错 token 不回写，
+/// 对 token 回写成功并清 token；EPG 源同款。
+#[tokio::test]
+async fn sync_claim_token_flow() {
+    let fx = setup().await;
+    let s = &fx.store;
+    let src = s
+        .create_source(&CreateSourceRequest {
+            name: "认领源".to_string(),
+            url: Some("https://example.com/list.m3u".to_string()),
+            sync_interval_sec: None,
+            http_headers: None,
+            epg_url: None,
+            on_missing: None,
+            auto_enable_new: None,
+            enabled: None,
+        })
+        .await
+        .unwrap();
+    let (claimed, token) = s
+        .claim_source_sync_token(src.id, Utc::now() + Duration::seconds(3600))
+        .await
+        .unwrap();
+    assert!(claimed);
+    let token = token.unwrap();
+    assert_eq!(token.len(), 32);
+    // 已认领时第二次认领失败。
+    assert!(
+        !s.claim_source_sync_token(src.id, Utc::now() + Duration::seconds(3600))
+            .await
+            .unwrap()
+            .0
+    );
+    // 错 token 不回写。
+    assert!(!s
+        .update_source_sync_claimed(
+            src.id,
+            "wrong-token",
+            Utc::now() + Duration::seconds(3600),
+            "ok",
+            None,
+        )
+        .await
+        .unwrap());
+    // 对 token 回写成功；回写后可再次认领。
+    assert!(s
+        .update_source_sync_claimed(
+            src.id,
+            &token,
+            Utc::now() + Duration::seconds(3600),
+            "ok",
+            None,
+        )
+        .await
+        .unwrap());
+    assert!(
+        s.claim_source_sync_token(src.id, Utc::now() + Duration::seconds(3600))
+            .await
+            .unwrap()
+            .0
+    );
+
+    // EPG 源同款。
+    let epg = s
+        .create_epg_source("认领 EPG", "https://example.com/epg.xml")
+        .await
+        .unwrap();
+    let (claimed, token) = s.claim_epg_source_sync(epg.id).await.unwrap();
+    assert!(claimed);
+    let token = token.unwrap();
+    assert!(!s
+        .update_epg_source_sync_claimed(epg.id, "wrong-token", "ok")
+        .await
+        .unwrap());
+    assert!(s
+        .update_epg_source_sync_claimed(epg.id, &token, "ok")
+        .await
+        .unwrap());
+    assert!(s.claim_epg_source_sync(epg.id).await.unwrap().0);
+}
+
+/// v0.1.17：并发租约获取（循环重试路径）只建一个实例。
+/// 自建 Arc<Store>（Fixture 的 Store 不能移出带 Drop 的 Fixture）。
+#[tokio::test]
+async fn concurrent_acquire_lease_yields_single_instance() {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = std::env::temp_dir().join(format!(
+        "iptv-store-test-lease-{}-{}.db",
+        std::process::id(),
+        n
+    ));
+    let url = format!("sqlite://{}?mode=rwc", path.display());
+    let s = std::sync::Arc::new(Store::connect(&url).await.unwrap());
+    s.migrate().await.unwrap();
+    let user = s.create_user(&user_req("lease-user"), None).await.unwrap();
+    let channel = s
+        .create_channel(&channel_req(
+            "LeaseChan",
+            "测试",
+            "https://x.example/lease.m3u8",
+        ))
+        .await
+        .unwrap();
+    let version = user.subscription_token_version;
+    let now = Utc::now();
+    let mut handles = Vec::new();
+    for _ in 0..16 {
+        let store = s.clone();
+        let (uid, cid) = (user.id, channel.id);
+        handles.push(tokio::spawn(async move {
+            store
+                .acquire_playback_lease(uid, cid, "fp-1", version, None, "dev", None, None, now)
+                .await
+        }));
+    }
+    let mut instances = Vec::new();
+    let mut created = 0;
+    for h in handles {
+        let lease = h.await.unwrap().unwrap();
+        if lease.created {
+            created += 1;
+        }
+        instances.push(lease.instance_uid);
+    }
+    instances.sort();
+    instances.dedup();
+    assert_eq!(instances.len(), 1);
+    assert_eq!(created, 1);
+    let _ = std::fs::remove_file(&path);
 }

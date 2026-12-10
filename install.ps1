@@ -87,15 +87,30 @@ function Show-Summary($Port) {
   Write-Host "==================================================="
   Write-Host ""
 }
+function Get-InternalPort($Key, $Default) {
+  # .env 里 IPTV_PORTAL_ADDR/IPTV_ADMIN_ADDR 被改过时读它的端口，否则用默认值。
+  $v = Get-EnvValue $EnvFile $Key
+  if ($v -match ':([0-9]+)$' -and (Test-ValidPort $Matches[1])) { return $Matches[1] }
+  return $Default
+}
 function Test-Health($Port) {
-  try {
-    $h = Invoke-RestMethod "http://127.0.0.1:$Port/healthz"
-    Write-Host "健康检查通过：$($h.status)"
-    return $true
-  } catch {
-    Write-Host "健康检查未通过（端口 $Port），请检查计划任务 Muse-IPTV Gateway"
-    return $false
+  # 三路健康检查（网关 /healthz + 直连门户/后台 /healthz），重试 15 次，
+  # 三路都通才算通过。
+  $portalPort = Get-InternalPort "IPTV_PORTAL_ADDR" "18081"
+  $adminPort = Get-InternalPort "IPTV_ADMIN_ADDR" "18082"
+  for ($i = 0; $i -lt 15; $i++) {
+    try {
+      Invoke-RestMethod "http://127.0.0.1:$Port/healthz" -TimeoutSec 5 | Out-Null
+      Invoke-RestMethod "http://127.0.0.1:$portalPort/healthz" -TimeoutSec 5 | Out-Null
+      Invoke-RestMethod "http://127.0.0.1:$adminPort/healthz" -TimeoutSec 5 | Out-Null
+      Write-Host "健康检查通过：网关 :$Port + 门户 :$portalPort + 后台 :$adminPort"
+      return $true
+    } catch {
+      Start-Sleep -Seconds 1
+    }
   }
+  Write-Host "健康检查未通过（端口 $Port，门户/后台直连也须通过），请检查计划任务 Muse-IPTV Gateway"
+  return $false
 }
 function Restart-Tasks {
   foreach ($t in $TaskNames) {
@@ -138,7 +153,7 @@ if ($installed -and $Port -and -not $Version -and -not $Reinstall) {
   }
   Set-EnvValue $EnvFile "GATEWAY_BIND_ADDR" "0.0.0.0:$Port"
   Write-Host "端口已改成 $Port。"
-  if (-not $NoService) { Restart-Tasks; Test-Health $Port | Out-Null }
+  if (-not $NoService) { Restart-Tasks; if (-not (Test-Health $Port)) { throw "改端口后健康检查未通过（端口 $Port），请检查计划任务 Muse-IPTV Gateway。" } }
   else { Write-Host "已跳过服务操作，请手动重启任务生效。" }
   Show-Summary $Port
   exit 0
@@ -158,7 +173,7 @@ if ($installed -and $Version -eq $installedVersion -and -not $Reinstall) {
     if ($Port -ne $currentPort) {
       Set-EnvValue $EnvFile "GATEWAY_BIND_ADDR" "0.0.0.0:$Port"
       Write-Host "已是最新版本 $Version，端口已改成 $Port。"
-      if (-not $NoService) { Restart-Tasks; Test-Health $Port | Out-Null }
+      if (-not $NoService) { Restart-Tasks; if (-not (Test-Health $Port)) { throw "改端口后健康检查未通过（端口 $Port），请检查计划任务 Muse-IPTV Gateway。" } }
       Show-Summary $Port
     } else {
       Write-Host "已是最新版本 $Version，端口已经是 $Port。"
@@ -169,7 +184,7 @@ if ($installed -and $Version -eq $installedVersion -and -not $Reinstall) {
   if ($newPort -ne $currentPort) {
     Set-EnvValue $EnvFile "GATEWAY_BIND_ADDR" "0.0.0.0:$newPort"
     Write-Host "已是最新版本 $Version，端口已改成 $newPort。"
-    if (-not $NoService) { Restart-Tasks; Test-Health $newPort | Out-Null }
+    if (-not $NoService) { Restart-Tasks; if (-not (Test-Health $newPort)) { throw "改端口后健康检查未通过（端口 $newPort），请检查计划任务 Muse-IPTV Gateway。" } }
     Show-Summary $newPort
     exit 0
   }

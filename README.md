@@ -1,4 +1,4 @@
-# Muse-IPTV — 全 Rust IPTV 播放平台（v0.1.16）
+# Muse-IPTV — 全 Rust IPTV 播放平台（v0.1.17）
 
 > 基础架构源自开发文档 v1.2（`~/workspace/user/files/IPTV____________Rust.md`）；
 > v0.1.14 的账号、订阅 Token 与积分播放语义以本文件及 `docs/` 为准，

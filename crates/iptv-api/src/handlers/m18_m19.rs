@@ -125,6 +125,7 @@ pub async fn paste_m3u(
         bg_admin,
         bg_ip,
         "source.paste",
+        req.force.unwrap_or(false),
     ));
     ok(UploadTaskCreated { task_id })
 }

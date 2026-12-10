@@ -492,6 +492,40 @@ fn AdminLayout(
 ) -> impl IntoView {
     let collapsed = RwSignal::new(false);
     let mobile_open = RwSignal::new(false);
+    // v0.1.17：汉堡按钮引用（Esc 关闭抽屉后焦点回此按钮）。
+    let nav_toggle = NodeRef::<leptos::html::Button>::new();
+    // v0.1.17：抽屉行为——Esc 关闭、打开时锁定 body 滚动。
+    // 监听挂在 window 上（焦点在 body 时外层 div 的 on:keydown 收不到
+    // 冒泡）；Effect 只在浏览器端执行，SSR 渲染不受影响。
+    // 每次 mobile_open 变化重注册监听，旧监听由 on_cleanup 移除。
+    Effect::new(move |_| {
+        let open = mobile_open.get();
+        #[cfg(target_arch = "wasm32")]
+        {
+            // body 滚动锁定（CSS：`body.no-scroll { overflow: hidden; }`）。
+            if let Some(body) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.body())
+            {
+                let _ = body.class_list().toggle_with_force("no-scroll", open);
+            }
+            let listener =
+                window_event_listener(leptos::ev::keydown, move |ev: leptos::ev::KeyboardEvent| {
+                    if ev.key() == "Escape" && mobile_open.get() {
+                        mobile_open.set(false);
+                        // 焦点回汉堡按钮（键盘用户不丢焦点位置）。
+                        if let Some(btn) = nav_toggle.get() {
+                            let _ = btn.focus();
+                        }
+                    }
+                });
+            on_cleanup(move || listener.remove());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = open;
+        }
+    });
     let items = vec![
         NavItem::new(
             t_or("admin.dashboard", "Dashboard"),
@@ -568,7 +602,7 @@ fn AdminLayout(
             <Sidebar title=t_or("common.app-name", "IPTV Platform") items=items collapsed=collapsed mobile_open=mobile_open on_toggle=toggle on_navigate=close_mobile/>
             <div class="app-main">
                 <Toolbar title=title>
-                    <button class="btn btn-plain mobile-nav-toggle" type="button" aria-label=t_or("common.open-navigation", "打开导航菜单") aria-expanded=move || mobile_open.get().to_string() aria-controls="admin-sidebar" on:click=move |_| mobile_open.update(|v| *v = !*v)>"☰"</button>
+                    <button class="btn btn-plain mobile-nav-toggle" type="button" node_ref=nav_toggle aria-label=t_or("common.open-navigation", "打开导航菜单") aria-expanded=move || mobile_open.get().to_string() aria-controls="admin-sidebar" on:click=move |_| mobile_open.update(|v| *v = !*v)>"☰"</button>
                     {(!role_text.is_empty()).then(|| view! { <Badge text=role_text.clone() tone=BadgeTone::Muted/> })}
                     <LanguageSwitcher action="/admin/locale" redirect_to="/admin"/>
                     <form method="post" action="/admin/logout" style="display:inline">

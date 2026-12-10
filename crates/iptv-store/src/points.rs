@@ -10,68 +10,43 @@ use super::playback::PLAYBACK_IDLE_WINDOW_SECS;
 use super::*;
 
 impl Store {
-    /// 占位：该 `scope_key` 未扣过时写一行并返回 true；已存在返回 false。
-    /// 并发唯一键冲突也返回 false（已占位），不抛 500。
-    pub async fn claim_point_charge(
-        &self,
-        scope_key: &str,
-        user_id: i64,
-        amount: i64,
-    ) -> anyhow::Result<bool> {
-        let now = Utc::now();
-        let result = sqlx::query(&ph(
-            "INSERT INTO point_charge (scope_key, user_id, amount, created_at) SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM point_charge WHERE scope_key = ?)",
-            self.dialect,
-        ))
-        .bind(scope_key)
-        .bind(user_id)
-        .bind(amount)
-        .bind(epoch(now))
-        .bind(scope_key)
-        .execute(&self.pool)
-        .await;
-        match result {
-            Ok(done) => Ok(done.rows_affected() > 0),
-            Err(e) => {
-                let err = anyhow::Error::from(e);
-                if is_unique_violation_error(&err) {
-                    Ok(false)
-                } else {
-                    Err(err)
-                }
-            }
-        }
-    }
-
-    /// 删占位行（扣减失败时调用：本路尚未扣费，下次重试仍可扣）。
-    pub async fn release_point_charge(&self, scope_key: &str) -> anyhow::Result<()> {
-        sqlx::query(&ph(
-            "DELETE FROM point_charge WHERE scope_key = ?",
-            self.dialect,
-        ))
-        .bind(scope_key)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// 原子扣减：余额够时减 `amount` 并返回 true；余额不足返回 false
-    ///（不扣、不透支）。`amount <= 0` 时不写库，直接返回 true。
-    pub async fn deduct_points(&self, user_id: i64, amount: i64) -> anyhow::Result<bool> {
-        if amount <= 0 {
-            return Ok(true);
+    /// 原子增量调分（v0.1.17）：`delta` 可正可负；余额不得小于 0，
+    /// 守卫不满足时不写库，返回 `None`（用户不存在时也返回 `None`，
+    /// 调用方须先确认用户存在再区分“余额不足”与“用户不存在”）。
+    /// 成功返回 `Some(新余额)`。单条 UPDATE，禁止绝对值回写覆盖并发扣费。
+    pub async fn adjust_points(&self, user_id: i64, delta: i64) -> anyhow::Result<Option<i64>> {
+        if delta == 0 {
+            let balance: Option<i64> = sqlx::query_scalar(&ph(
+                "SELECT points_balance FROM app_user WHERE id = ?",
+                self.dialect,
+            ))
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            return Ok(balance);
         }
         let n = sqlx::query(&ph(
-            "UPDATE app_user SET points_balance = points_balance - ? WHERE id = ? AND points_balance >= ?",
+            "UPDATE app_user SET points_balance = points_balance + ?, updated_at = ? WHERE id = ? AND points_balance + ? >= 0",
             self.dialect,
         ))
-        .bind(amount)
+        .bind(delta)
+        .bind(epoch(Utc::now()))
         .bind(user_id)
-        .bind(amount)
+        .bind(delta)
         .execute(&self.pool)
         .await?
         .rows_affected();
-        Ok(n > 0)
+        if n == 0 {
+            return Ok(None);
+        }
+        let balance: i64 = sqlx::query_scalar(&ph(
+            "SELECT points_balance FROM app_user WHERE id = ?",
+            self.dialect,
+        ))
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(Some(balance))
     }
 
     /// 首个成功分片扣费（事务版，见模块头）。`now` 为请求开始时间，
@@ -86,6 +61,19 @@ impl Store {
         amount: i64,
         now: DateTime<Utc>,
     ) -> anyhow::Result<ChargeOutcome> {
+        // v0.1.17 写放大节流：已扣实例先读快查，不开写事务。
+        if self
+            .already_charged_fast_path(
+                instance_uid,
+                user_id,
+                channel_id,
+                subscription_token_version,
+                now,
+            )
+            .await?
+        {
+            return Ok(ChargeOutcome::AlreadyCharged);
+        }
         let scope_key = format!("playback:{instance_uid}");
         let mut conn = self.pool.acquire().await?;
         begin_write_tx(&mut conn, self.dialect).await?;
@@ -117,7 +105,8 @@ impl Store {
                 return Ok(ChargeOutcome::StaleInstance);
             }
             if r_opt_i64(&row, "charged_at")?.is_some() {
-                Self::touch_lease_tx(&mut conn, self.dialect, instance_uid, now).await?;
+                // 已扣：直接返回，不再 touch 写库（写放大节流；快查已
+                // 挡住绝大多数重复分片请求，此处是竞态下的兜底）。
                 return Ok(ChargeOutcome::AlreadyCharged);
             }
             // 已有扣费凭据但租约未标记（旧流程残留/手工修复）：同步标记，
@@ -198,30 +187,41 @@ impl Store {
         }
     }
 
-    async fn touch_lease_tx(
-        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
-        dialect: Dialect,
+    /// 已扣快查（v0.1.17）：读租约一行，实例匹配、仍 active、新鲜
+    /// （120 秒窗口内）且 `charged_at` 有值时返回 true。`charged_at`
+    /// 一经写入不再清除，快查结果不受并发影响；其余情况返回 false，
+    /// 调用方走原事务流程判定 NotFound/Stale/Insufficient。
+    async fn already_charged_fast_path(
+        &self,
         instance_uid: &str,
+        user_id: i64,
+        channel_id: i64,
+        subscription_token_version: i64,
         now: DateTime<Utc>,
-    ) -> anyhow::Result<()> {
-        sqlx::query(&ph(
-            "UPDATE playback_lease SET last_activity_at = ?, updated_at = ? WHERE instance_uid = ?",
-            dialect,
+    ) -> anyhow::Result<bool> {
+        let row = sqlx::query(&ph(
+            "SELECT user_id, channel_id, subscription_token_version, status, last_activity_at, charged_at FROM playback_lease WHERE instance_uid = ?",
+            self.dialect,
         ))
-        .bind(epoch(now))
-        .bind(epoch(now))
         .bind(instance_uid)
-        .execute(&mut **conn)
+        .fetch_optional(&self.pool)
         .await?;
-        sqlx::query(&ph(
-            "UPDATE playback_session SET last_heartbeat_at = ? WHERE session_uid = ? AND status = 'active'",
-            dialect,
-        ))
-        .bind(epoch(now))
-        .bind(instance_uid)
-        .execute(&mut **conn)
-        .await?;
-        Ok(())
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        if r_i64(&row, "user_id")? != user_id
+            || r_i64(&row, "channel_id")? != channel_id
+            || r_i64(&row, "subscription_token_version")? != subscription_token_version
+        {
+            return Ok(false);
+        }
+        if r_string(&row, "status")? != "active" {
+            return Ok(false);
+        }
+        if epoch(now) - r_i64(&row, "last_activity_at")? > PLAYBACK_IDLE_WINDOW_SECS {
+            return Ok(false);
+        }
+        Ok(r_opt_i64(&row, "charged_at")?.is_some())
     }
 
     async fn mark_charged_tx(

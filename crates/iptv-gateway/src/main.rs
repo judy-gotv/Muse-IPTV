@@ -107,6 +107,7 @@ fn route_for(path: &str, headers: &header::HeaderMap) -> Upstream {
         || path.starts_with("/api/v1/")
         || path == "/p"
         || path.starts_with("/p/")
+        || path == "/sub"
         || path.starts_with("/sub/")
         || path == "/healthz"
         || path == "/metrics"
@@ -125,6 +126,30 @@ fn route_for(path: &str, headers: &header::HeaderMap) -> Upstream {
     } else {
         Upstream::Portal
     }
+}
+
+/// 双斜杠归一（v0.1.17，纯函数）：把连续斜杠压成一个
+///（`/me//x` → `/me/x`）；裸 `//` 归一为根 `/`；其余以 `//` 开头
+/// 的路径是 protocol-relative（`///evil.com/`），返回 `None`，调用方
+/// 直接 400，不转发（禁止借双斜杠跳转到站外）。
+fn normalize_path(path: &str) -> Option<String> {
+    if path.starts_with("//") && path != "//" {
+        return None;
+    }
+    let mut out = String::with_capacity(path.len());
+    let mut prev_slash = false;
+    for c in path.chars() {
+        if c == '/' {
+            if prev_slash {
+                continue;
+            }
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+        }
+        out.push(c);
+    }
+    Some(out)
 }
 
 /// 尾斜杠归一目标（纯函数）：仅页面 GET/HEAD；`/api/`、`/sub/`、`/p/`、
@@ -159,20 +184,42 @@ fn trailing_slash_redirect(method: &Method, path: &str, query: Option<&str>) -> 
     })
 }
 
-/// 静态资源缓存头（纯函数）：pkg 与 css 给一天公开缓存；文件名不带
-/// 内容哈希，故不标 immutable，升级后最迟一天刷新。
+/// 静态资源缓存头（纯函数）：pkg 与 css 给一小时公开缓存；
+/// 文件名不带内容哈希，故不标 immutable，升级后最迟一小时刷新，
+/// 并加 must-revalidate（v0.1.17：max-age 从 86400 缩到 3600）。
 fn static_cache_control(path: &str) -> Option<&'static str> {
     if path.starts_with("/pkg/") || path.ends_with(".css") {
-        Some("public, max-age=86400")
+        Some("public, max-age=3600, must-revalidate")
     } else {
         None
     }
 }
 
+/// 缓存头补发判定（v0.1.17，纯函数）：只在上游 2xx 时才补静态缓存头；
+/// 非 2xx（404/5xx）补缓存头会让错误页被 CDN/浏览器缓存。
+fn cache_control_for(status: StatusCode, path: &str) -> Option<&'static str> {
+    if !status.is_success() {
+        return None;
+    }
+    static_cache_control(path)
+}
+
+/// 压缩跳过判定（v0.1.17，纯函数）：播放路径 `/p/*` 与订阅 `/sub/*`
+///（`*.m3u` / `*.m3u8`）不压——分片流式透传，压缩会缓冲并增加
+/// 首帧延迟；订阅清单每次动态生成，压了也省不下什么。
+fn skip_compression(path: &str) -> bool {
+    path == "/p"
+        || path.starts_with("/p/")
+        || path == "/sub"
+        || path.starts_with("/sub/")
+        || path.ends_with(".m3u")
+        || path.ends_with(".m3u8")
+}
+
 /// 全站 gzip 压缩，但排除播放路径 `/p/*`：分片流式透传，压缩会缓冲
 /// 并增加首帧延迟。谓词用 tower-http 默认（小响应/图片/SSE 不压）。
 async fn compression_middleware(req: Request, next: Next) -> Response {
-    if req.uri().path() == "/p" || req.uri().path().starts_with("/p/") {
+    if skip_compression(req.uri().path()) {
         return next.run(req).await;
     }
     let service = CompressionLayer::new().gzip(true).layer(next);
@@ -184,6 +231,9 @@ async fn compression_middleware(req: Request, next: Next) -> Response {
 
 struct Gate {
     client: reqwest::Client,
+    /// v0.1.17：`/p/*` 专用客户端——不设总超时（300 秒包裹在 `proxy`
+    /// 的 send 外层），只设连接超时 5 秒；分片慢速出流不被总超时误杀。
+    p_client: reqwest::Client,
     api: String,
     portal: String,
     admin: String,
@@ -223,6 +273,32 @@ fn normalize_ip(ip: IpAddr) -> IpAddr {
 fn peer_is_trusted(peer_ip: IpAddr, trusted: &[IpAddr]) -> bool {
     let peer = normalize_ip(peer_ip);
     trusted.iter().any(|t| normalize_ip(*t) == peer)
+}
+
+/// 出站 X-Forwarded-Proto 取值（v0.1.17，纯函数）：网关无 TLS，默认
+/// 写 `http`；只有对端在可信反代白名单内、且入站头声明 https 时才写
+/// `https`（客户端直连时自带的 proto 头一律不信任）。
+fn forwarded_proto(peer_trusted: bool, incoming: Option<&str>) -> &'static str {
+    if peer_trusted && incoming.is_some_and(|p| p.trim().eq_ignore_ascii_case("https")) {
+        "https"
+    } else {
+        "http"
+    }
+}
+
+/// 上游客户端（v0.1.17）：非 `/p/` 总超时 60 秒；`/p/` 不设总超时
+///（300 秒包裹在 `proxy` 的 send 外层），只设连接超时 5 秒。
+/// 两者都不跟随重定向：登录/票据兑换都是 302/303，网关必须把
+/// 重定向原样交回浏览器，跟随了会把 303 吃成 200 登录页、
+/// 还会丢掉 303 上的 Set-Cookie，会话永远建不起来。
+fn build_upstream_client(total_timeout: Option<std::time::Duration>) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(t) = total_timeout {
+        builder = builder.timeout(t);
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
 impl Gate {
@@ -288,7 +364,7 @@ fn upstream_response(res: reqwest::Response, path: &str) -> Response {
         out = out.header(name, value);
     }
     if !headers.contains_key(header::CACHE_CONTROL) {
-        if let Some(cc) = static_cache_control(path) {
+        if let Some(cc) = cache_control_for(status, path) {
             out = out.header(header::CACHE_CONTROL, cc);
         }
     }
@@ -309,12 +385,21 @@ async fn proxy(
 ) -> Response {
     let method = req.method().clone();
     let uri = req.uri().clone();
-    let path = uri.path();
+    // v0.1.17：双斜杠归一——`//` 开头的 protocol-relative 路径直接
+    // 400，不转发；其余连续斜杠压成一个后再路由/归一/转发。
+    let Some(normalized) = normalize_path(uri.path()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "gateway: protocol-relative path rejected",
+        )
+            .into_response();
+    };
+    let path = normalized.as_str();
     if path == "/favicon.ico" {
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "image/svg+xml")
-            .header(header::CACHE_CONTROL, "public, max-age=86400")
+            .header(header::CACHE_CONTROL, "public, max-age=3600")
             .body(Body::from(FAVICON_SVG))
             .unwrap_or_else(|_| (StatusCode::OK, FAVICON_SVG).into_response());
     }
@@ -333,8 +418,17 @@ async fn proxy(
     }
 
     let (parts, body) = req.into_parts();
+    // v0.1.17：`/p/*` 走专用客户端（无总超时，300 秒包裹在 send 外层，
+    // 见下）；其余走 60 秒总超时客户端。
+    let is_p = path == "/p" || path.starts_with("/p/");
     let mut out = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
-        Ok(m) => gate.client.request(m, &url),
+        Ok(m) => {
+            if is_p {
+                gate.p_client.request(m, &url)
+            } else {
+                gate.client.request(m, &url)
+            }
+        }
         Err(_) => {
             return (StatusCode::BAD_GATEWAY, "gateway: unsupported method").into_response();
         }
@@ -342,8 +436,9 @@ async fn proxy(
 
     // 透传请求头：去掉 Host（reqwest 按上游 URL 自己写）与逐跳头；
     // Content-Length 去掉，流式 body 由 reqwest 用 chunked 发送。
-    // x-forwarded-for 与 x-forwarded-host 由网关覆盖写入（客户端自带
-    // 的不可信，见下），这里先跳过。
+    // x-forwarded-for / x-forwarded-host / x-real-ip /
+    // x-forwarded-proto 由网关覆盖写入（客户端自带的不可信，见下），
+    // 这里先跳过。
     let incoming_host = parts
         .headers
         .get(header::HOST)
@@ -354,12 +449,19 @@ async fn proxy(
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+    let incoming_proto = parts
+        .headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
     for (name, value) in parts.headers.iter() {
         let n = name.as_str();
         if n == "host"
             || n == "content-length"
             || n == "x-forwarded-for"
             || n == "x-forwarded-host"
+            || n == "x-real-ip"
+            || n == "x-forwarded-proto"
             || is_hop_by_hop(n)
         {
             continue;
@@ -390,15 +492,20 @@ async fn proxy(
             out = out.header("x-forwarded-host", v);
         }
     }
-    if parts.headers.get("x-real-ip").is_none() {
-        if let Ok(v) = HeaderValue::from_str(&peer.ip().to_string()) {
-            out = out.header("x-real-ip", v);
-        }
+    // X-Real-IP：无条件覆写为直连对端 IP（v0.1.17：客户端自带的值
+    // 不可信；旧 `is_none()` 守卫会让伪造值直通上游）。
+    if let Ok(v) = HeaderValue::from_str(&peer.ip().to_string()) {
+        out = out.header("x-real-ip", v);
     }
-    if parts.headers.get("x-forwarded-proto").is_none() {
-        if let Ok(v) = HeaderValue::from_str("http") {
-            out = out.header("x-forwarded-proto", v);
-        }
+    // X-Forwarded-Proto：无条件覆写（v0.1.17，同上）。网关本身无 TLS，
+    // 默认写 `http`；只有对端在 `GATEWAY_TRUSTED_PROXIES` 白名单内、
+    // 且反代声明入站为 https 时才写 `https`。
+    let proto = forwarded_proto(
+        peer_is_trusted(peer.ip(), &gate.trusted_proxies),
+        incoming_proto.as_deref(),
+    );
+    if let Ok(v) = HeaderValue::from_str(proto) {
+        out = out.header("x-forwarded-proto", v);
     }
 
     // 流式转发 body（不缓冲；空 body 的 GET/HEAD 同样走这条路）。
@@ -409,7 +516,20 @@ async fn proxy(
         out = out.body(reqwest::Body::wrap_stream(body.into_data_stream()));
     }
 
-    match out.send().await {
+    // v0.1.17：`/p/*` 的 send 包 300 秒总超时（分片慢速出流不被
+    // 60 秒客户端总超时误杀）；其余请求由客户端 60 秒总超时覆盖。
+    let res = if is_p {
+        match tokio::time::timeout(std::time::Duration::from_secs(300), out.send()).await {
+            Ok(r) => r,
+            Err(_) => {
+                return (StatusCode::GATEWAY_TIMEOUT, "gateway: upstream timed out")
+                    .into_response();
+            }
+        }
+    } else {
+        out.send().await
+    };
+    match res {
         Ok(res) => upstream_response(res, path),
         Err(e) => {
             tracing::warn!("gateway: upstream {target:?} {method} {path} failed: {e}");
@@ -444,14 +564,8 @@ async fn main() {
         &std::env::var("IPTV_ADMIN_BASE").unwrap_or_else(|_| "http://127.0.0.1:18082".to_string()),
     );
     let gate = Arc::new(Gate {
-        client: reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(5))
-            // 绝不能跟随重定向：登录/票据兑换都是 302/303，网关必须把
-            // 重定向原样交回浏览器，跟随了会把 303 吃成 200 登录页、
-            // 还会丢掉 303 上的 Set-Cookie，会话永远建不起来。
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new()),
+        client: build_upstream_client(Some(std::time::Duration::from_secs(60))),
+        p_client: build_upstream_client(None),
         api,
         portal,
         admin,
@@ -684,9 +798,87 @@ mod tests {
 
     #[test]
     fn static_cache_headers() {
-        assert!(static_cache_control("/pkg/iptv-portal.wasm").is_some());
-        assert!(static_cache_control("/design.css").is_some());
+        assert_eq!(
+            static_cache_control("/pkg/iptv-portal.wasm"),
+            Some("public, max-age=3600, must-revalidate")
+        );
+        assert_eq!(
+            static_cache_control("/design.css"),
+            Some("public, max-age=3600, must-revalidate")
+        );
         assert!(static_cache_control("/me").is_none());
         assert!(static_cache_control("/p/seg").is_none());
+    }
+
+    #[test]
+    fn double_slash_normalization() {
+        // v0.1.17：连续斜杠压成一个；裸 `//` 归一为根；其余 `//` 开头
+        // 是 protocol-relative，返回 None（调用方直接 400，不转发）。
+        assert_eq!(normalize_path("/me//x").as_deref(), Some("/me/x"));
+        assert_eq!(
+            normalize_path("/admin///users/").as_deref(),
+            Some("/admin/users/")
+        );
+        assert_eq!(normalize_path("//").as_deref(), Some("/"));
+        assert_eq!(normalize_path("/me").as_deref(), Some("/me"));
+        assert_eq!(normalize_path("/").as_deref(), Some("/"));
+        assert_eq!(normalize_path("//evil.com/x"), None);
+        assert_eq!(normalize_path("///evil.com/"), None);
+        assert_eq!(normalize_path("//me/"), None);
+    }
+
+    #[test]
+    fn routes_bare_sub_to_api() {
+        // v0.1.17：`/sub` 裸路径归 API（此前只有 `/sub/*` 归 API，
+        // 裸 `/sub` 会落到门户 404）。
+        let h = no_headers();
+        assert_eq!(route_for("/sub", &h), Upstream::Api);
+        assert_eq!(route_for("/sub/", &h), Upstream::Api);
+        assert_eq!(route_for("/sub/abcdefgh.m3u", &h), Upstream::Api);
+    }
+
+    #[test]
+    fn forwarded_proto_values() {
+        // v0.1.17：默认 http；只有可信反代 + 入站声明 https 才写 https；
+        // 客户端直连时自带的 proto 头一律不信任。
+        assert_eq!(forwarded_proto(false, Some("https")), "http");
+        assert_eq!(forwarded_proto(false, None), "http");
+        assert_eq!(forwarded_proto(true, None), "http");
+        assert_eq!(forwarded_proto(true, Some("http")), "http");
+        assert_eq!(forwarded_proto(true, Some("https")), "https");
+        assert_eq!(forwarded_proto(true, Some("HTTPS")), "https");
+        assert_eq!(forwarded_proto(true, Some(" https ")), "https");
+    }
+
+    #[test]
+    fn cache_control_only_on_2xx() {
+        // v0.1.17：缓存头只在上游 2xx 才补；404/5xx 不补。
+        assert_eq!(
+            cache_control_for(StatusCode::OK, "/pkg/x.wasm"),
+            Some("public, max-age=3600, must-revalidate")
+        );
+        assert_eq!(
+            cache_control_for(StatusCode::NOT_FOUND, "/pkg/x.wasm"),
+            None
+        );
+        assert_eq!(
+            cache_control_for(StatusCode::INTERNAL_SERVER_ERROR, "/pkg/x.wasm"),
+            None
+        );
+        assert_eq!(cache_control_for(StatusCode::OK, "/me"), None);
+    }
+
+    #[test]
+    fn compression_skip_paths() {
+        // v0.1.17：压缩排除扩到 /sub/ 与 *.m3u/*.m3u8。
+        assert!(skip_compression("/p/seg.ts"));
+        assert!(skip_compression("/p"));
+        assert!(skip_compression("/sub/abcdefgh.m3u"));
+        assert!(skip_compression("/sub"));
+        assert!(skip_compression("/live/master.m3u8"));
+        assert!(skip_compression("/x.m3u"));
+        assert!(!skip_compression("/me"));
+        assert!(!skip_compression("/design.css"));
+        assert!(!skip_compression("/subx"));
     }
 }

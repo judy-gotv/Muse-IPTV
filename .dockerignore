@@ -1,0 +1,6 @@
+# Muse-IPTV Docker 构建上下文忽略列表（v0.1.17）
+# 作者: Passwd Word
+.git
+target/
+*.log
+.env

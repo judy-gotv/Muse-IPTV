@@ -219,6 +219,51 @@ impl Store {
         Ok(())
     }
 
+    /// 带 token 的条件同步完成：只有持有当前认领 token 的一方能回写，
+    /// token 不匹配返回 false、不回写（防过期持有者覆盖新认领者的状态）。
+    /// 成功时清掉认领 token（同步已结束，不再有持有者）。
+    pub async fn update_source_sync_claimed(
+        &self,
+        id: i64,
+        token: &str,
+        next_sync_at: DateTime<Utc>,
+        last_status: &str,
+        last_error: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let now = Utc::now();
+        // 心跳（status="syncing"）保留 token 并刷新 sync_claimed_at，
+        // 否则一次心跳就消耗认领；完成回写才清 token。
+        let (clear_sql, claimed_bind): (&str, Option<i64>) = if last_status == "syncing" {
+            (
+                "sync_claim_token = sync_claim_token, sync_claimed_at = ?",
+                Some(epoch(now)),
+            )
+        } else {
+            ("sync_claim_token = NULL, sync_claimed_at = NULL", None)
+        };
+        let sql = format!(
+            "UPDATE playlist_source SET last_sync_at = ?, next_sync_at = ?, last_status = ?, last_error = ?, {clear_sql}, updated_at = ? WHERE id = ? AND sync_claim_token = ?"
+        );
+        let ph_sql = ph(&sql, self.dialect);
+        let mut q = sqlx::query(&ph_sql);
+        q = q
+            .bind(epoch(now))
+            .bind(epoch(next_sync_at))
+            .bind(last_status)
+            .bind(last_error);
+        if let Some(v) = claimed_bind {
+            q = q.bind(v);
+        }
+        let n = q
+            .bind(epoch(now))
+            .bind(id)
+            .bind(token)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(n > 0)
+    }
+
     /// 原子认领同步任务（M6）：只有未认领、或认领超过 15 分钟未更新
     /// （持有者已崩溃）的源才能被认领；返回 true 表示本次认领成功。
     /// 先查后置的旧写法会让多实例重复跑、崩溃后永久卡 syncing。
@@ -226,25 +271,46 @@ impl Store {
     /// `sync_source` 与 API `run_upload_task`（upsert 前）都调本函数，
     /// 未认领到的一方直接失败/跳过，不再各跑各的 `upsert_channels`；
     /// `trigger_sync` 用 `is_source_syncing` 读同一状态，认领被占住时回 409。
+    /// v0.1.17：内部转调 `claim_source_sync_token`，只返回是否认领成功。
     pub async fn claim_source_sync(
         &self,
         id: i64,
         next_sync_at: DateTime<Utc>,
     ) -> anyhow::Result<bool> {
+        Ok(self.claim_source_sync_token(id, next_sync_at).await?.0)
+    }
+
+    /// 带 token 的原子认领（v0.1.17）：认领成功时生成 32 位 URL 安全随机
+    /// token 写入 `sync_claim_token`/`sync_claimed_at` 并返回
+    /// `(true, Some(token))`；未认领到返回 `(false, None)`。
+    /// 认领期间的心跳与完成回写须用 `update_source_sync_claimed` 带
+    /// token 条件执行，token 对不上说明已被他人接管，不得回写。
+    pub async fn claim_source_sync_token(
+        &self,
+        id: i64,
+        next_sync_at: DateTime<Utc>,
+    ) -> anyhow::Result<(bool, Option<String>)> {
         let now = Utc::now();
+        let token = iptv_core::generate_subscription_token();
         let stale_before = epoch(now - Duration::seconds(15 * 60));
         let n = sqlx::query(
-            &ph("UPDATE playlist_source SET last_sync_at = ?, next_sync_at = ?, last_status = 'syncing', last_error = NULL, updated_at = ? WHERE id = ? AND (last_status IS NULL OR last_status <> 'syncing' OR updated_at < ?)", self.dialect),
+            &ph("UPDATE playlist_source SET last_sync_at = ?, next_sync_at = ?, last_status = 'syncing', last_error = NULL, sync_claim_token = ?, sync_claimed_at = ?, updated_at = ? WHERE id = ? AND (last_status IS NULL OR last_status <> 'syncing' OR updated_at < ?)", self.dialect),
         )
         .bind(epoch(now))
         .bind(epoch(next_sync_at))
+        .bind(&token)
+        .bind(epoch(now))
         .bind(epoch(now))
         .bind(id)
         .bind(stale_before)
         .execute(&self.pool)
         .await?
         .rows_affected();
-        Ok(n > 0)
+        if n > 0 {
+            Ok((true, Some(token)))
+        } else {
+            Ok((false, None))
+        }
     }
 
     /// M-D（v0.1.6）：源是否正被认领同步中（上传/同步/手动触发三路共用的

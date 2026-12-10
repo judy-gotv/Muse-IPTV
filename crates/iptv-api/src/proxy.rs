@@ -12,7 +12,9 @@ use crate::{ApiError, AppState};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
+use bytes::Bytes;
 use chrono::Utc;
+use futures_util::{Stream, StreamExt};
 use iptv_core::{
     pin_target, redirect_allowed, resolve_checked_ip, resolve_segment_ip, sign_segment_url,
     verify_segment_url, verify_user_play_url,
@@ -21,6 +23,7 @@ use iptv_dto::ErrorCode;
 use iptv_store::{ChargeOutcome, NewAuditLog, PlaybackLease, UserAccount};
 use serde::Deserialize;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct PlayQuery {
@@ -120,6 +123,13 @@ pub async fn proxy_manifest(
     }
     let account = load_playable_account(&state, q.u, q.v).await?;
     ensure_public_channel(&state, channel_id).await?;
+    // v0.1.17：清单限流（用户+IP，600/分钟）——签名/鉴权之后、建租约
+    // （扣费前）之前；超限返回 42903。
+    let ip_for_limit = crate::client_ip(&headers, None).unwrap_or_else(|| "unknown".to_string());
+    crate::check_playback_limit(
+        &state.manifest_limiter,
+        &format!("manifest:{}:{ip_for_limit}", q.u),
+    )?;
     let fingerprint = crate::client_fingerprint(&headers, None);
     let ip = crate::client_ip(&headers, None);
     let ua = headers
@@ -165,7 +175,9 @@ pub async fn proxy_manifest(
     let body = String::from_utf8_lossy(&bytes).into_owned();
     let base = reqwest::Url::parse(&final_url)
         .map_err(|_| ApiError::new(iptv_dto::ErrorCode::SourceUnavailable, "bad upstream url"))?;
-    let segment_exp = q.exp.max(now.timestamp() + 300);
+    // v0.1.17：分片签名有效期取 min（播放地址 exp，now+300）——旧
+    // `max` 会把过期地址的有效期反向延长到 now+300 之外。
+    let segment_exp = q.exp.min(now.timestamp() + 300);
     let rewritten = rewrite_manifest(&body, &base, &state, &lease, segment_exp);
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -198,7 +210,7 @@ async fn fetch_checked(url: &str) -> Result<(reqwest::Response, String), ApiErro
         let parsed = reqwest::Url::parse(&current).map_err(|_| {
             ApiError::new(iptv_dto::ErrorCode::SourceUnavailable, "bad upstream url")
         })?;
-        let client = pinned_client(&parsed, ip, 15);
+        let client = pinned_client(&parsed, ip);
         let resp = client.get(&current).send().await.map_err(|_| {
             ApiError::new(
                 iptv_dto::ErrorCode::SourceUnavailable,
@@ -237,12 +249,72 @@ async fn fetch_checked(url: &str) -> Result<(reqwest::Response, String), ApiErro
     ))
 }
 
+/// 上游 body 读空闲超时（v0.1.17）：每 chunk 间 30 秒无数据即断流。
+/// 分片 30 秒总超时改为空闲超时——慢速但持续出流的源不被误杀，
+///  stall 的连接不再无限占住工作线程。
+const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 分片单请求字节上限（v0.1.17）：256MB，超限断流（扣费语义不变——
+/// 扣费在首个分片送达时已发生，断流只停本请求）。
+pub const SEGMENT_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// 分片字节上限累计（纯函数）：未超限返回累计值，超限返回 `None`。
+fn segment_cap_add(total: u64, chunk_len: usize) -> Option<u64> {
+    let next = total.checked_add(chunk_len as u64)?;
+    if next > SEGMENT_MAX_BYTES {
+        None
+    } else {
+        Some(next)
+    }
+}
+
+/// 分片 body 流包装（v0.1.17）：每 chunk 间 30 秒无数据即断流；累计
+/// 超 256MB 即断流。断流时流以一次 `Err` 终止后结束（axum 随即中断
+/// 响应，客户端看到截断的 body 而非挂起）。
+fn segment_body_stream<S, E>(stream: S) -> impl Stream<Item = Result<Bytes, std::io::Error>>
+where
+    S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    use futures_util::stream::unfold;
+    unfold((stream, 0u64, false), |(mut s, total, done)| async move {
+        if done {
+            return None;
+        }
+        match tokio::time::timeout(BODY_IDLE_TIMEOUT, s.next()).await {
+            Ok(Some(Ok(chunk))) => match segment_cap_add(total, chunk.len()) {
+                Some(next) => Some((Ok(chunk), (s, next, false))),
+                None => Some((
+                    Err(std::io::Error::other("segment exceeds 256MB limit")),
+                    (s, total, true),
+                )),
+            },
+            Ok(Some(Err(e))) => Some((Err(std::io::Error::other(e)), (s, total, true))),
+            Ok(None) => None,
+            Err(_) => Some((
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "segment upstream idle timeout",
+                )),
+                (s, total, true),
+            )),
+        }
+    })
+}
+
 /// 流式读响应体，累计超 `limit` 立即报错中断，不继续消费上游。
 async fn read_capped(resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, ApiError> {
-    use futures_util::StreamExt;
     let mut buf = Vec::new();
     let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = tokio::time::timeout(BODY_IDLE_TIMEOUT, stream.next())
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                iptv_dto::ErrorCode::SourceUnavailable,
+                "upstream read timed out",
+            )
+        })?
+    {
         let chunk = chunk.map_err(|_| {
             ApiError::new(
                 iptv_dto::ErrorCode::SourceUnavailable,
@@ -480,6 +552,13 @@ pub async fn proxy_segment(
             "playback instance expired, refresh manifest",
         ));
     }
+    // v0.1.17：分片限流（用户+IP，1800/分钟）——签名/租约校验之后、
+    // 扣费之前；超限返回 42903。
+    let ip_for_limit = crate::client_ip(&headers, None).unwrap_or_else(|| "unknown".to_string());
+    crate::check_playback_limit(
+        &state.segment_limiter,
+        &format!("segment:{}:{ip_for_limit}", q.u),
+    )?;
     // 未扣费且余额明显不足时先拒，避免无谓回源；并发竞态由扣费事务兜底。
     let cost = state
         .store
@@ -538,7 +617,8 @@ pub async fn proxy_segment(
     let content_length = resp.headers().get(header::CONTENT_LENGTH).cloned();
     let content_range = resp.headers().get(header::CONTENT_RANGE).cloned();
     let accept_ranges = resp.headers().get(header::ACCEPT_RANGES).cloned();
-    let stream = resp.bytes_stream();
+    // v0.1.17：分片流加空闲超时（30s 无数据断流）与 256MB 单请求上限。
+    let stream = segment_body_stream(resp.bytes_stream());
     let mut builder = Response::builder()
         .status(status)
         .header(header::CACHE_CONTROL, "no-store")
@@ -584,9 +664,12 @@ async fn check_segment_target(
 /// N2：按校验过的 IP 建客户端（`ClientBuilder::resolve` 覆盖本次 DNS
 /// 解析；字面 IP 主机无需固定，见 `pin_target`）。重定向目标 host
 /// 不同故每跳新建。
-fn pinned_client(url: &reqwest::Url, ip: std::net::IpAddr, timeout_secs: u64) -> reqwest::Client {
+/// v0.1.17：30 秒总超时改 `connect_timeout` 5 秒——读侧改空闲超时
+///（`read_capped` / `segment_body_stream` 每 chunk 间 30 秒），
+/// 总超时不再误杀慢速但持续出流的上游。
+fn pinned_client(url: &reqwest::Url, ip: std::net::IpAddr) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .connect_timeout(std::time::Duration::from_secs(5))
         .user_agent(format!("Muse-IPTV/{}", iptv_core::VERSION))
         // M-E：强制直连，禁用环境代理（reqwest 默认读 http_proxy 等；
         // 走 CONNECT 隧道时 DNS 由代理做，`resolve` 的固定值不生效，
@@ -615,7 +698,7 @@ async fn fetch_segment_checked(
         let ip = resolve_segment_ip(upstream, &current).await.map_err(|_| {
             ApiError::new(iptv_dto::ErrorCode::Forbidden, "segment host not allowed")
         })?;
-        let client = pinned_client(&current, ip, 30);
+        let client = pinned_client(&current, ip);
         let mut req = client.get(current.clone());
         if let Some(range) = &range {
             req = req.header(header::RANGE, range.clone());
@@ -820,7 +903,7 @@ mod tests {
         let loopback = std::net::IpAddr::from([127, 0, 0, 1]);
         let addr = spawn_stub(loopback, http_ok("pinned-ok")).await;
         let url = reqwest::Url::parse(&format!("http://pinned.test:{}/x", addr.port())).unwrap();
-        let client = pinned_client(&url, addr.ip(), 15);
+        let client = pinned_client(&url, addr.ip());
         let resp = client.get(url).send().await.unwrap();
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.text().await.unwrap(), "pinned-ok");
@@ -1077,5 +1160,45 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("URI=\"audio.m3u8\""), "{out}");
+    }
+
+    #[test]
+    fn segment_cap_add_vectors() {
+        // v0.1.17：分片 256MB 单请求上限（纯函数级）。
+        assert_eq!(segment_cap_add(0, 1024), Some(1024));
+        assert_eq!(
+            segment_cap_add(SEGMENT_MAX_BYTES - 1, 1),
+            Some(SEGMENT_MAX_BYTES)
+        );
+        assert_eq!(segment_cap_add(SEGMENT_MAX_BYTES, 1), None);
+        assert_eq!(segment_cap_add(SEGMENT_MAX_BYTES - 10, 11), None);
+        assert_eq!(segment_cap_add(u64::MAX, 1), None);
+    }
+
+    #[tokio::test]
+    async fn segment_body_stream_caps_at_256mb() {
+        // v0.1.17：累计超 256MB 的流以一次 Err 终止后结束，不再继续出数据。
+        let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from(vec![0u8; 200 * 1024 * 1024])),
+            Ok(Bytes::from(vec![0u8; 100 * 1024 * 1024])),
+            Ok(Bytes::from_static(b"tail")),
+        ];
+        let stream = segment_body_stream(futures_util::stream::iter(chunks));
+        let items: Vec<_> = stream.collect().await;
+        assert_eq!(items.len(), 2, "首 chunk 正常 + 一次超限 Err 后结束");
+        assert!(items[0].is_ok());
+        assert!(items[1].is_err());
+        assert!(items[1].as_ref().unwrap_err().to_string().contains("256MB"));
+    }
+
+    #[tokio::test]
+    async fn segment_body_stream_passes_through_small_stream() {
+        let chunks: Vec<Result<Bytes, std::io::Error>> =
+            vec![Ok(Bytes::from_static(b"a")), Ok(Bytes::from_static(b"b"))];
+        let stream = segment_body_stream(futures_util::stream::iter(chunks));
+        let items: Vec<_> = stream.collect().await;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].as_ref().unwrap().as_ref(), b"a");
+        assert_eq!(items[1].as_ref().unwrap().as_ref(), b"b");
     }
 }

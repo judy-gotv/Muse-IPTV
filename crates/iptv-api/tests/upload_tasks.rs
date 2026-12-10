@@ -79,6 +79,7 @@ async fn upload(
     body: &str,
     filename: &str,
     source_id: Option<i64>,
+    force: bool,
 ) -> UploadTaskCreated {
     use axum::response::IntoResponse;
     use tower::ServiceExt;
@@ -87,6 +88,11 @@ async fn upload(
     if let Some(id) = source_id {
         parts.push_str(&format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"source_id\"\r\n\r\n{id}\r\n"
+        ));
+    }
+    if force {
+        parts.push_str(&format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"force\"\r\n\r\ntrue\r\n"
         ));
     }
     parts.push_str(&format!(
@@ -170,7 +176,7 @@ async fn poll_until_terminal(
 async fn upload_returns_task_id_immediately_and_finishes() {
     let fx = setup().await;
     let body = gen_m3u(3);
-    let created = upload(&fx.state, &body, "small.m3u", None).await;
+    let created = upload(&fx.state, &body, "small.m3u", None, false).await;
     assert!(!created.task_id.is_empty());
     // 立即就能查到任务（queued 或 running），不必等解析完成。
     let first = get_task(&fx.state, &created.task_id).await;
@@ -204,7 +210,7 @@ async fn upload_duplicate_tvg_id_within_file_dedupes() {
         https://example.com/live/b.m3u8\n\
         #EXTINF:-1 tvg-id=\"other\",Other\n\
         https://example.com/live/c.m3u8\n";
-    let created = upload(&fx.state, body, "dup.m3u", None).await;
+    let created = upload(&fx.state, body, "dup.m3u", None, false).await;
     let (_, done) = poll_until_terminal(&fx.state, &created.task_id, 30_000).await;
     assert_eq!(
         done.status,
@@ -237,7 +243,7 @@ async fn upload_duplicate_tvg_id_within_file_dedupes() {
 async fn upload_to_missing_source_fails_with_error() {
     let fx = setup().await;
     let body = gen_m3u(2);
-    let created = upload(&fx.state, &body, "bad-source.m3u", Some(999_999)).await;
+    let created = upload(&fx.state, &body, "bad-source.m3u", Some(999_999), false).await;
     let (_, done) = poll_until_terminal(&fx.state, &created.task_id, 30_000).await;
     assert_eq!(done.status, UploadTaskStatus::Failed);
     assert!(done
@@ -270,7 +276,7 @@ async fn large_upload_shows_running_mid_state() {
         "fixture < 10MB: {}",
         body.len()
     );
-    let created = upload(&fx.state, &body, "big.m3u", None).await;
+    let created = upload(&fx.state, &body, "big.m3u", None, false).await;
     // 5ms 轮询抓中间态：解析/入库期间应至少观测到一次 running 且已解析行数 >0。
     let mut saw_running_with_lines = false;
     let start = std::time::Instant::now();
@@ -310,7 +316,7 @@ async fn large_upload_shows_running_mid_state() {
 async fn upload_task_survives_appstate_restart() {
     let fx = setup().await;
     let body = gen_m3u(3);
-    let created = upload(&fx.state, &body, "small.m3u", None).await;
+    let created = upload(&fx.state, &body, "small.m3u", None, false).await;
     let (_, done) = poll_until_terminal(&fx.state, &created.task_id, 30_000).await;
     assert_eq!(done.status, UploadTaskStatus::Done);
     // “重启”：同一库文件上新 AppState。
@@ -333,7 +339,7 @@ async fn upload_task_survives_appstate_restart() {
 async fn expired_upload_task_is_404_and_purged() {
     let fx = setup().await;
     let body = gen_m3u(2);
-    let created = upload(&fx.state, &body, "small.m3u", None).await;
+    let created = upload(&fx.state, &body, "small.m3u", None, false).await;
     let (_, done) = poll_until_terminal(&fx.state, &created.task_id, 30_000).await;
     assert_eq!(done.status, UploadTaskStatus::Done);
     // 把 updated_at 回拨 25 小时（模拟完成已久的任务）。
@@ -354,4 +360,77 @@ async fn expired_upload_task_is_404_and_purged() {
     assert_eq!(err.code, ErrorCode::NotFound);
     assert_eq!(fx.state.upload_tasks.purge_expired().await.unwrap(), 1);
     assert_eq!(fx.state.store.count_upload_tasks().await.unwrap(), 0);
+}
+
+/// v0.1.17：上传骤降守卫——原有 150 台、再传 10 台时拒绝（保留旧数据），
+/// 管理员显式 force=true 时放行入库。
+#[tokio::test]
+async fn upload_drop_guard_rejects_and_force_allows() {
+    let fx = setup().await;
+    let first = upload(&fx.state, &gen_m3u(150), "base.m3u", None, false).await;
+    let (_, done) = poll_until_terminal(&fx.state, &first.task_id, 30_000).await;
+    assert_eq!(
+        done.status,
+        UploadTaskStatus::Done,
+        "task failed: {:?}",
+        done.error
+    );
+    let source_id = done.source_id.expect("source_id");
+    assert_eq!(
+        fx.state
+            .store
+            .count_channels_for_source(source_id)
+            .await
+            .unwrap(),
+        150
+    );
+    // 骤降：10 台（不足一半）且无 force → 任务 Failed，旧数据保留。
+    let dropped = upload(&fx.state, &gen_m3u(10), "drop.m3u", Some(source_id), false).await;
+    let (_, failed) = poll_until_terminal(&fx.state, &dropped.task_id, 30_000).await;
+    assert_eq!(failed.status, UploadTaskStatus::Failed);
+    assert!(
+        failed.error.as_deref().unwrap_or_default().contains("骤降"),
+        "unexpected error: {:?}",
+        failed.error
+    );
+    assert_eq!(
+        fx.state
+            .store
+            .count_channels_for_source(source_id)
+            .await
+            .unwrap(),
+        150,
+        "拒绝后旧频道必须保留"
+    );
+    // 显式 force → 放行入库（10 台为原有子集，计数仍为 150）。
+    let forced = upload(&fx.state, &gen_m3u(10), "drop.m3u", Some(source_id), true).await;
+    let (_, ok) = poll_until_terminal(&fx.state, &forced.task_id, 30_000).await;
+    assert_eq!(
+        ok.status,
+        UploadTaskStatus::Done,
+        "task failed: {:?}",
+        ok.error
+    );
+    assert_eq!(
+        fx.state
+            .store
+            .count_channels_for_source(source_id)
+            .await
+            .unwrap(),
+        150
+    );
+}
+
+/// v0.1.17：0 台上传一律拒绝（即使是新建源）。
+#[tokio::test]
+async fn upload_zero_channels_rejected() {
+    let fx = setup().await;
+    let created = upload(&fx.state, "#EXTM3U\n", "empty.m3u", None, false).await;
+    let (_, failed) = poll_until_terminal(&fx.state, &created.task_id, 30_000).await;
+    assert_eq!(failed.status, UploadTaskStatus::Failed);
+    assert!(
+        failed.error.as_deref().unwrap_or_default().contains("0 台"),
+        "unexpected error: {:?}",
+        failed.error
+    );
 }

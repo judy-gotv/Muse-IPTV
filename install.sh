@@ -105,16 +105,33 @@ set_env_key() { # set_env_key 文件 KEY VALUE（没有则追加；可移植写�
 }
 
 # --- 服务 ---
-check_health() { # $PORT 已定：curl 健康检查（重试约 15 秒），返回 0/1
+internal_health_port() { # internal_health_port KEY 默认端口 -> 端口（.env 里
+  # IPTV_PORTAL_ADDR/IPTV_ADMIN_ADDR 被改过时读它的端口，否则用默认值）
+  _v="$(env_val "$CONF_DIR/.env" "$1" 2>/dev/null)"
+  case "$_v" in
+    *:*)
+      _p="${_v##*:}"
+      if valid_port "$_p"; then echo "$_p"; return 0; fi
+      ;;
+  esac
+  echo "$2"
+}
+check_health() { # $PORT 已定：三路健康检查（网关 /healthz + 直连门户/后台
+  # /healthz），重试约 15 秒，三路都通才算通过，返回 0/1
   _i=0
   while [ "$_i" -lt 15 ]; do
     if curl -fsSL "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then
-      echo "健康检查通过：http://127.0.0.1:$PORT/healthz"
-      return 0
+      _pp="$(internal_health_port IPTV_PORTAL_ADDR 18081)"
+      _ap="$(internal_health_port IPTV_ADMIN_ADDR 18082)"
+      if curl -fsSL "http://127.0.0.1:$_pp/healthz" >/dev/null 2>&1 \
+        && curl -fsSL "http://127.0.0.1:$_ap/healthz" >/dev/null 2>&1; then
+        echo "健康检查通过：网关 http://127.0.0.1:$PORT/healthz + 门户 :$_pp + 后台 :$_ap"
+        return 0
+      fi
     fi
     _i=$((_i + 1)); sleep 1
   done
-  echo "健康检查未通过（端口 $PORT），请查看：systemctl status muse-iptv-gateway --no-pager"
+  echo "健康检查未通过（端口 $PORT，门户/后台直连也须通过），请查看：systemctl status muse-iptv-gateway --no-pager"
   return 1
 }
 restart_services() { # 重启全部五个服务并做健康检查（改端口 / 升级后调用）
@@ -127,6 +144,38 @@ restart_services() { # 重启全部五个服务并做健康检查（改端口 / 
     echo "未检测到 systemd，请手动重启五个服务生效。"
     return 0
   fi
+}
+wait_for_binaries_exit() { # 轮询最多 10 秒，确认 5 个二进制进程都不在，返回 0/1
+  _w=0
+  while [ "$_w" -lt 10 ]; do
+    _running=0
+    for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
+      if pgrep -x "$_b" >/dev/null 2>&1 || pidof "$_b" >/dev/null 2>&1; then _running=1; break; fi
+    done
+    [ "$_running" = "0" ] && return 0
+    _w=$((_w + 1)); sleep 1
+  done
+  return 1
+}
+rollback_upgrade() { # rollback_upgrade 原因：还原备份目录、重启服务、非零退出
+  echo "错误：$1"
+  if [ "${BACKUP_OK:-0}" = "1" ] && [ -n "${BACKUP_DIR:-}" ] && [ -d "$BACKUP_DIR" ]; then
+    echo "正在还原备份：$BACKUP_DIR -> $BIN_DIR …"
+    if [ "${NEED_SUDO:-0}" = "1" ]; then
+      sudo rm -rf "$BIN_DIR"
+      sudo mv "$BACKUP_DIR" "$BIN_DIR" || { echo "错误：还原备份失败，请手动从 $BACKUP_DIR 恢复"; exit 1; }
+    else
+      rm -rf "$BIN_DIR"
+      mv "$BACKUP_DIR" "$BIN_DIR" || { echo "错误：还原备份失败，请手动从 $BACKUP_DIR 恢复"; exit 1; }
+    fi
+  elif [ -n "${BACKUP_DIR:-}" ] && [ -d "$BACKUP_DIR" ]; then
+    rm -rf "$BACKUP_DIR" 2>/dev/null || sudo rm -rf "$BACKUP_DIR" 2>/dev/null || true
+  fi
+  if [ "${SERVICES_STOPPED:-0}" = "1" ] && [ "$OS_ID" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
+    echo "正在重启服务（回滚后恢复旧版本）…"
+    systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || sudo systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || echo "警告：回滚后服务重启失败，请手动执行 systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway"
+  fi
+  exit 1
 }
 show_summary() { # 打印端口/账号与访问地址；密码仅首次安装打印，升级/改端口不回显
   _u="$(env_val "$CONF_DIR/.env" IPTV_ADMIN_USER)"
@@ -146,19 +195,29 @@ show_summary() { # 打印端口/账号与访问地址；密码仅首次安装打
   echo ""
 }
 
-# 内部端口迁移：已有 .env/unit 中的 0.0.0.0:18081/18082 改绑 127.0.0.1。
+# 内部端口迁移：已有 .env/unit 中的 0.0.0.0:<任意端口> 改绑 127.0.0.1:<同端口>。
+# 只在已安装检测后调一次（幂等）；临时文件用 mktemp，mv 失败报错退出。
 migrate_internal_bindings() {
   [ -f "$CONF_DIR/.env" ] || return 0
-  for _kv in "IPTV_PORTAL_ADDR 127.0.0.1:18081" "IPTV_ADMIN_ADDR 127.0.0.1:18082" "LEPTOS_SITE_ADDR 127.0.0.1:18081"; do
-    _k="${_kv%% *}"; _v="${_kv#* }"
+  for _k in IPTV_PORTAL_ADDR IPTV_ADMIN_ADDR LEPTOS_SITE_ADDR; do
     _cur="$(env_val "$CONF_DIR/.env" "$_k")"
-    case "$_cur" in 0.0.0.0:18081|0.0.0.0:18082) set_env_key "$CONF_DIR/.env" "$_k" "$_v" ;; esac
+    case "$_cur" in
+      0.0.0.0:*)
+        _port="${_cur#0.0.0.0:}"
+        set_env_key "$CONF_DIR/.env" "$_k" "127.0.0.1:$_port"
+        ;;
+    esac
   done
   for _unit in /etc/systemd/system/muse-iptv-portal.service /etc/systemd/system/muse-iptv-admin.service; do
     [ -f "$_unit" ] || continue
-    if grep -q 'LEPTOS_SITE_ADDR=0.0.0.0:1808' "$_unit"; then
-      sed 's/LEPTOS_SITE_ADDR=0\.0\.0\.0:18081/LEPTOS_SITE_ADDR=127.0.0.1:18081/g; s/LEPTOS_SITE_ADDR=0\.0\.0\.0:18082/LEPTOS_SITE_ADDR=127.0.0.1:18082/g' "$_unit" > /tmp/muse-iptv-unit.tmp 2>/dev/null || continue
-      if [ -w "$_unit" ]; then mv /tmp/muse-iptv-unit.tmp "$_unit"; else sudo mv /tmp/muse-iptv-unit.tmp "$_unit" 2>/dev/null || true; fi
+    if grep -q 'LEPTOS_SITE_ADDR=0\.0\.0\.0:' "$_unit"; then
+      _tmp="$(mktemp)" || { echo "错误：无法创建临时文件，内部端口迁移失败"; return 1; }
+      sed -E 's/LEPTOS_SITE_ADDR=0\.0\.0\.0:([0-9]+)/LEPTOS_SITE_ADDR=127.0.0.1:\1/g' "$_unit" > "$_tmp" 2>/dev/null || { echo "错误：读取 $_unit 失败，内部端口迁移失败"; rm -f "$_tmp"; return 1; }
+      if [ -w "$_unit" ]; then
+        mv "$_tmp" "$_unit" || { echo "错误：无法写入 $_unit，内部端口迁移失败"; rm -f "$_tmp"; return 1; }
+      else
+        sudo mv "$_tmp" "$_unit" || { echo "错误：无法写入 $_unit（sudo 失败），内部端口迁移失败"; rm -f "$_tmp"; return 1; }
+      fi
     fi
   done
   if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload 2>/dev/null || sudo systemctl daemon-reload 2>/dev/null || true; fi
@@ -198,6 +257,9 @@ if [ -f "$CONF_DIR/.env" ]; then
   valid_port "$_cp" && CURRENT_PORT="$_cp"
 fi
 
+# v0.1.17：内部端口迁移只在这里调一次（幂等），任何分支之前；各分支不再重复调。
+migrate_internal_bindings
+
 # --- 只改端口（已安装 + --port，不下载不升级） ---
 if [ "$INSTALLED" = "1" ] && [ -n "$REQ_PORT" ] && [ -z "$VERSION" ] && [ "$REINSTALL" = "0" ]; then
   if [ "$REQ_PORT" = "$CURRENT_PORT" ]; then
@@ -211,7 +273,6 @@ if [ "$INSTALLED" = "1" ] && [ -n "$REQ_PORT" ] && [ -z "$VERSION" ] && [ "$REIN
     fi
   fi
   set_env_key "$CONF_DIR/.env" "GATEWAY_BIND_ADDR" "0.0.0.0:$REQ_PORT"
-  migrate_internal_bindings
   PORT="$REQ_PORT"
   echo "端口已改成 $REQ_PORT。"
   if [ "$NO_SERVICE" = "1" ]; then
@@ -328,26 +389,61 @@ for b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
   [ -f "$PKG_DIR/$b" ] || { echo "错误：Release 包 $FILE 里没有 $b（该版本太旧，不含单端口网关），请用更新的版本。"; exit 1; }
 done
 BIN_DIR="$PREFIX/bin"
+SERVICES_STOPPED=0
+BACKUP_DIR=""
+BACKUP_OK=0
+NEED_SUDO=0
+if [ -w "$BIN_DIR" ] || { [ ! -e "$BIN_DIR" ] && [ -w "$PREFIX" ]; }; then
+  NEED_SUDO=0
+else
+  NEED_SUDO=1
+fi
 # v0.1.11：升级时先停服务再覆盖二进制——直接 cp 运行中的二进制会报
 # Text file busy（2026-12-03 实测 5 个全失败）。只停升级路径
 # （INSTALLED=1），首次安装不动；--no-service 时不由脚本接管服务，
 # 也不停（用户自行管理）；无 systemctl 时不处理。脚本末尾的
 # restart_services 会用新二进制把服务拉起来（改端口/升级后调用）。
+# v0.1.17：停服务后轮询确认 5 个进程都退出才继续；升级前先把整个 BIN_DIR
+# 备份到 $BIN_DIR.bak-<已装版本或时间戳>（含 site/），覆盖逐个原子 mv，
+# 任一步失败还原备份、重启服务、非零退出。
 if [ "$INSTALLED" = "1" ] && [ "$NO_SERVICE" = "0" ] && [ "$OS_ID" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
   echo "升级：先停止五个服务再覆盖二进制…"
-  systemctl stop muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || sudo systemctl stop muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || echo "警告：服务停止失败，覆盖二进制可能报 Text file busy"
+  systemctl stop muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || sudo systemctl stop muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || echo "警告：systemctl stop 返回失败，继续确认进程是否已退出"
+  SERVICES_STOPPED=1
+  if ! wait_for_binaries_exit; then
+    echo "错误：停止服务后 10 秒内仍有二进制进程在运行，放弃升级（未覆盖任何文件），请检查：systemctl status muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway --no-pager"
+    exit 1
+  fi
+  echo "五个服务进程已全部退出。"
 fi
-if [ -w "$BIN_DIR" ] || { [ ! -e "$BIN_DIR" ] && [ -w "$PREFIX" ]; }; then
-  INSTALL_BIN="$BIN_DIR"
-else
+if [ "$INSTALLED" = "1" ] && [ -d "$BIN_DIR" ]; then
+  _stamp="${INSTALLED_VERSION:-$(date +%Y%m%d%H%M%S)}"
+  BACKUP_DIR="$BIN_DIR.bak-$_stamp"
+  [ -e "$BACKUP_DIR" ] && BACKUP_DIR="$BIN_DIR.bak-$_stamp-$(date +%Y%m%d%H%M%S)"
+  echo "升级：备份旧二进制 $BIN_DIR -> $BACKUP_DIR …"
+  if [ "$NEED_SUDO" = "1" ]; then
+    sudo cp -a "$BIN_DIR" "$BACKUP_DIR" || rollback_upgrade "备份 $BIN_DIR 到 $BACKUP_DIR 失败"
+  else
+    cp -a "$BIN_DIR" "$BACKUP_DIR" || rollback_upgrade "备份 $BIN_DIR 到 $BACKUP_DIR 失败"
+  fi
+  BACKUP_OK=1
+  echo "备份完成：$BACKUP_DIR"
+fi
+if [ "$NEED_SUDO" = "1" ]; then
   echo "$BIN_DIR 不可写，改用 sudo 安装（或用 --prefix 指定可写目录）"
   sudo mkdir -p "$BIN_DIR"
   INSTALL_BIN="$BIN_DIR"
-  sudo cp "$PKG_DIR/iptv-api" "$PKG_DIR/iptv-worker" "$PKG_DIR/iptv-portal" "$PKG_DIR/iptv-admin" "$PKG_DIR/iptv-gateway" "$INSTALL_BIN/"
-  sudo chmod +x "$INSTALL_BIN/iptv-api" "$INSTALL_BIN/iptv-worker" "$INSTALL_BIN/iptv-portal" "$INSTALL_BIN/iptv-admin" "$INSTALL_BIN/iptv-gateway"
+  for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
+    sudo cp "$PKG_DIR/$_b" "$INSTALL_BIN/.new-$_b" || rollback_upgrade "复制新二进制 $_b 到临时文件失败"
+    sudo chmod +x "$INSTALL_BIN/.new-$_b" || rollback_upgrade "设置 $_b 可执行权限失败"
+    sudo mv "$INSTALL_BIN/.new-$_b" "$INSTALL_BIN/$_b" || rollback_upgrade "原子替换 $_b 失败"
+  done
   if [ -d "$PKG_DIR/site" ]; then
-    sudo rm -rf "$INSTALL_BIN/site"
-    sudo cp -r "$PKG_DIR/site" "$INSTALL_BIN/site"
+    sudo cp -r "$PKG_DIR/site" "$INSTALL_BIN/.new-site" || rollback_upgrade "复制新 site/ 到临时目录失败"
+    if [ -d "$INSTALL_BIN/site" ]; then
+      sudo mv "$INSTALL_BIN/site" "$BACKUP_DIR/site-replaced" 2>/dev/null || rollback_upgrade "移走旧 site/ 失败"
+    fi
+    sudo mv "$INSTALL_BIN/.new-site" "$INSTALL_BIN/site" || rollback_upgrade "原子替换 site/ 失败"
   fi
   echo "二进制已装到 $INSTALL_BIN"
   # 配置仍继续（sudo 部分已完成）
@@ -355,14 +451,20 @@ else
   SKIP_CP=1
 fi
 if [ "${SKIP_CP:-0}" != "1" ]; then
-  mkdir -p "$BIN_DIR"
-  cp "$PKG_DIR/iptv-api" "$PKG_DIR/iptv-worker" "$PKG_DIR/iptv-portal" "$PKG_DIR/iptv-admin" "$PKG_DIR/iptv-gateway" "$BIN_DIR/"
-  chmod +x "$BIN_DIR/iptv-api" "$BIN_DIR/iptv-worker" "$BIN_DIR/iptv-portal" "$BIN_DIR/iptv-admin" "$BIN_DIR/iptv-gateway"
+  mkdir -p "$BIN_DIR" || rollback_upgrade "创建 $BIN_DIR 失败"
+  for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
+    cp "$PKG_DIR/$_b" "$BIN_DIR/.new-$_b" || rollback_upgrade "复制新二进制 $_b 到临时文件失败"
+    chmod +x "$BIN_DIR/.new-$_b" || rollback_upgrade "设置 $_b 可执行权限失败"
+    mv "$BIN_DIR/.new-$_b" "$BIN_DIR/$_b" || rollback_upgrade "原子替换 $_b 失败"
+  done
   # B4：前端 hydrate 产物（包内 site/pkg/*.js）。旧包没有 site/ 时跳过，
   # 门户/后台退回 SSR-only（语言切换等 WASM 交互不可用，见 v0.1.1 教训）。
   if [ -d "$PKG_DIR/site" ]; then
-    rm -rf "$BIN_DIR/site"
-    cp -r "$PKG_DIR/site" "$BIN_DIR/site"
+    cp -r "$PKG_DIR/site" "$BIN_DIR/.new-site" || rollback_upgrade "复制新 site/ 到临时目录失败"
+    if [ -d "$BIN_DIR/site" ]; then
+      mv "$BIN_DIR/site" "$BACKUP_DIR/site-replaced" || rollback_upgrade "移走旧 site/ 失败"
+    fi
+    mv "$BIN_DIR/.new-site" "$BIN_DIR/site" || rollback_upgrade "原子替换 site/ 失败"
   fi
 fi
 
@@ -379,6 +481,8 @@ ADMIN_SECRET=$ADMIN_SECRET
 PORTAL_BASE_URL=http://127.0.0.1:$PORT
 BIND_ADDR=127.0.0.1:8080
 GATEWAY_BIND_ADDR=0.0.0.0:$PORT
+IPTV_PORTAL_ADDR=127.0.0.1:18081
+IPTV_ADMIN_ADDR=127.0.0.1:18082
 # B4：前端 hydrate 产物位置（portal/admin 由此找 site/pkg/*.js）。
 LEPTOS_SITE_ROOT=$BIN_DIR/site
 IPTV_ADMIN_USER=$ADMIN_USER
@@ -396,7 +500,6 @@ else
   if grep -q '^BIND_ADDR=0.0.0.0:' "$CONF_DIR/.env"; then
     set_env_key "$CONF_DIR/.env" "BIND_ADDR" "127.0.0.1:8080"
   fi
-  migrate_internal_bindings
   if grep -q '^PORTAL_BASE_URL=http://127.0.0.1:808' "$CONF_DIR/.env"; then
     set_env_key "$CONF_DIR/.env" "PORTAL_BASE_URL" "http://127.0.0.1:$PORT"
   fi

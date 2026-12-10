@@ -250,26 +250,21 @@ async fn manifest_segment(
     }
 }
 
+/// 测试辅助：把用户余额设为绝对值 `points`（现余额与目标的差值走
+/// 增量接口 `adjust_points`；绝对值设定已删除）。
 async fn set_points(state: &Arc<AppState>, user_id: i64, points: i64) {
+    let current = state
+        .store
+        .get_user(user_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .points_balance;
     state
         .store
-        .update_user(
-            user_id,
-            &UpdateUserRequest {
-                username: None,
-                display_name: None,
-                email: None,
-                phone: None,
-                plan_id: None,
-                status: None,
-                locale: None,
-                theme: None,
-                remark: None,
-                expires_at: None,
-                points_balance: Some(points),
-            },
-        )
+        .adjust_points(user_id, points - current)
         .await
+        .unwrap()
         .unwrap();
 }
 

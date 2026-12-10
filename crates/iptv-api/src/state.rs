@@ -10,7 +10,8 @@
 //!   `install.sh` 首次安装写入 `.env`。轮换：删持久文件 + 重启，
 //!   全体会话随之失效。
 //! - `PORTAL_BASE_URL`：无 Host 头时生成订阅地址的回退 origin。
-//! - `BIND_ADDR`：默认 `0.0.0.0:8080`。
+//! - `BIND_ADDR`：默认 `127.0.0.1:8080`（v0.1.17：API 只绑回环，
+//!   对外只走网关；旧默认 `0.0.0.0:8080` 会把 API 直接暴露公网）。
 //! - `IPTV_CORS_ORIGINS`：m14，逗号分隔的允许跨域源列表（§13）；默认空 =
 //!   只同源，浏览器跨域调用一律不放行。注意：即使配了源，也绝不配
 //!   `allow_credentials`——会话 Cookie 只走同源网关（SameSite=Lax），
@@ -76,7 +77,7 @@ impl Config {
             admin_secret,
             portal_base_url: std::env::var("PORTAL_BASE_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:8081".to_string()),
-            bind_addr: std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string()),
+            bind_addr: std::env::var("BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string()),
             cors_origins: std::env::var("IPTV_CORS_ORIGINS")
                 .map(|v| parse_cors_origins(&v))
                 .unwrap_or_default(),
@@ -105,6 +106,15 @@ pub struct AppState {
     /// 不分桶时全站每分钟只能登录 5 人次。
     pub login_limiter: Arc<iptv_auth::RateLimiter>,
     pub login_ip_limiter: Arc<iptv_auth::RateLimiter>,
+    /// v0.1.17：订阅/播放限流（§13，三只桶分开计，互不挤占）：
+    /// - `sub_limiter`：`/sub/{token}.m3u` 按 IP+Token，60 次/分钟；
+    /// - `manifest_limiter`：`/p/*.m3u8` 清单按用户+IP，600 次/分钟；
+    /// - `segment_limiter`：`/p/seg` 分片按用户+IP，1800 次/分钟。
+    ///
+    /// 超限一律 42903（`ErrorCode::RateLimited`）。
+    pub sub_limiter: Arc<iptv_auth::RateLimiter>,
+    pub manifest_limiter: Arc<iptv_auth::RateLimiter>,
+    pub segment_limiter: Arc<iptv_auth::RateLimiter>,
     /// m-uptask + N5 (v0.1.6)：异步上传任务注册表已落库（`upload_task` 表，
     /// V8 迁移）；`UploadTaskRegistry` 只持 `Arc<Store>`，自身无内存任务表，
     /// 重启后进度仍可查，过期任务由 API 进程后台任务定期清理。
@@ -130,6 +140,9 @@ impl AppState {
             // 防单 IP 在多账号间轮换刷登录。
             login_limiter: Arc::new(iptv_auth::RateLimiter::new(5, 60)),
             login_ip_limiter: Arc::new(iptv_auth::RateLimiter::new(30, 60)),
+            sub_limiter: Arc::new(iptv_auth::RateLimiter::new(60, 60)),
+            manifest_limiter: Arc::new(iptv_auth::RateLimiter::new(600, 60)),
+            segment_limiter: Arc::new(iptv_auth::RateLimiter::new(1800, 60)),
             upload_tasks: crate::upload_tasks::UploadTaskRegistry::new(store.clone()),
         })
     }

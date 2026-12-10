@@ -272,6 +272,36 @@ pub fn reset_login_limit(state: &AppState, key: &str) {
     state.login_limiter.reset(key);
 }
 
+/// v0.1.17：Argon2 信号量满时返回的 503（`ErrorCode::SourceUnavailable`，
+/// 沿用现有 503 响应形状）。
+pub fn argon2_overloaded() -> ApiError {
+    ApiError::new(
+        ErrorCode::SourceUnavailable,
+        "argon2 overloaded, try again later",
+    )
+}
+
+/// v0.1.17：Argon2 异步哈希失败映射——信号量满（`"argon2 overloaded"`）
+/// 返回 503（`ErrorCode::SourceUnavailable`，沿用现有 503 响应形状），
+/// 其余哈希失败返回 500。
+pub fn argon2_error(e: anyhow::Error) -> ApiError {
+    if e.to_string() == "argon2 overloaded" {
+        argon2_overloaded()
+    } else {
+        ApiError::new(ErrorCode::Internal, "password hash failed")
+    }
+}
+
+/// v0.1.17：订阅/播放限流检查——命中一次，超限返回 42903。
+/// 调用点在 handler 入口、鉴权/签名校验之后、扣费之前。
+pub fn check_playback_limit(limiter: &iptv_auth::RateLimiter, key: &str) -> Result<(), ApiError> {
+    if limiter.check(key) {
+        Ok(())
+    } else {
+        Err(ApiError::new(ErrorCode::RateLimited, "too many requests"))
+    }
+}
+
 /// m14 CSRF 双提交 Cookie（§13）+ Origin / Sec-Fetch-Site 兜底。
 ///
 /// 双提交：会话建立后，SSR 层给浏览器发 `iptv_csrf` Cookie（非 HttpOnly、
@@ -589,10 +619,18 @@ impl FromRequestParts<Arc<AppState>> for PortalAuth {
                 ApiError::new(ErrorCode::Internal, "portal_session_ttl_days out of range")
             })?)
         .min(cap);
-        let _ = state
-            .store
-            .touch_portal_session(session.id, now, new_exp)
-            .await;
+        // v0.1.17 写放大节流：60 秒内已 touch 过直接跳过，不写库；
+        // 滑动续期最多延迟 60 秒，会话有效期（默认 7 天）不受影响。
+        if now
+            .signed_duration_since(session.last_seen_at)
+            .num_seconds()
+            >= 60
+        {
+            let _ = state
+                .store
+                .touch_portal_session(session.id, now, new_exp)
+                .await;
+        }
         Ok(Self {
             user_id: user.id,
             session_id: session.id,

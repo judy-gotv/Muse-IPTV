@@ -1,4 +1,4 @@
-# 验收矩阵（v0.1.16 + 开发文档 §16/§0–§15 对照）
+# 验收矩阵（v0.1.17 + 开发文档 §16/§0–§15 对照）
 
 > 状态：✅ 已实现并有测试/实测；🟡 已实现但受限或待本轮验证（见备注）；
 > ⬜ 路线图（M7，按需）。本文件随实现更新；“已实现”以测试或实测证据
@@ -24,6 +24,33 @@
 | `get_i18n_override` 补 `ph()` | 🟡 | 代码已改；PostgreSQL 占位符靠 CI 契约，本地未实测 PG |
 | V5 迁移条件更新不覆写管理员默认语言 | ✅ | `v5_migration_updates_existing_default_locale` 含管理员改 en 后重跑不覆写 |
 | EPG 6 小时间隔、状态更新、失败 1 小时退避、空频道丢弃、500 条分批事务 | ✅ | `source_sync_guard_and_epg_due` + 空频道断言；入库分批事务代码 |
+
+## v0.1.17 优化修复批验收
+
+| 验收项 | 状态 | 证据/待验证 |
+|---|---|---|
+| 迁移版本表 V13（schema_migrations + 跨进程锁，老库引导记 1–12、新库顺序执行，重复版本报错；V12 收尾只跑一次） | 🟡 | `migrate_twice_records_thirteen_versions`、`legacy_bootstrap_keeps_data_and_applies_v13_only`；PG/MySQL 锁与 DDL 靠 CI 契约，本地仅 SQLite 实测 |
+| Worker 解耦（五步独立捕获继续、清理分频 60 秒/每天；EPG 单源失败不中断整轮） | ✅ | `run_once_step_failure_isolated`、`cleanup_steps_throttled_within_interval` |
+| Argon2 spawn_blocking + 信号量（默认 2），超限 503，假哈希时序拉平保留 | ✅ | `argon2_semaphore_overload`、`argon2_overload_login_returns_503` |
+| DNS 超时 5 秒；check_url_allowed 收敛到同一解析路径 | ✅ | `dns_lookup_timeout` 单测 |
+| 同步认领续租（token 心跳保留 token、完成回写清 token；EPG 同款） | ✅ | `sync_claim_heartbeat_consumes_token_and_finish_falls_back` 等；长同步 upsert 单步内无法中途续租 |
+| 网关双斜杠归一，`//evil.com/` 400，禁止 protocol-relative 跳转 | ✅ | `double_slash_normalization`；网关实机冒烟 `//evil.com/x` → 400 |
+| 订阅/播放限流（/sub 60/分钟，清单 600/分钟，分片 1800/分钟，超限 42903） | ✅ | `sub_rate_limit_returns_429` |
+| setup_account 吊销其他会话；改密/重置/logout-all 结束全部 active 播放租约 | ✅ | `change_password_ends_playback_leases` |
+| 上传骤降守卫（0 台或骤降拒绝，force=true 显式放行并审计） | ✅ | `upload_drop_guard_rejects_and_force_allows` |
+| SQLite LIKE 加 ESCAPE；缺失索引（audit_log、channel、playback_session） | ✅ | `like_query_escapes_wildcards`；V13 索引断言 |
+| 积分改增量接口 adjust_points（原子、不透支）；update_user 不再接受绝对值 | ✅ | `adjust_points_atomic_and_no_overdraft_and_cleanup` |
+| install 备份/回滚（整 BIN_DIR 备份、原子 mv、失败还原重启、停服务确认进程退出） | 🟡 | 函数级隔离测试通过；未做端到端升级演练，install.ps1 未实跑 |
+| 内部端口迁移幂等（只调一次、任意端口保端口、mktemp、新装模板补两行） | ✅ | 隔离测试通过 |
+| 健康检查三路（网关 + 直连 18081/18082）；install.ps1 重试 15 次、改端口失败 throw | 🟡 | 代码已改；服务器实测待升级后 |
+| 网关超时（非 /p/ 60s、/p/ 300s）；分片空闲超时 30s、单请求 256MB 上限、segment_exp 取 min | ✅ | `segment_body_stream_caps_at_256mb` 等 |
+| 抽屉滚动（overflow-y:auto、Esc 关闭、焦点回汉堡、body 滚动锁定） | 🟡 | wasm32 检查通过；真机点验待做 |
+| 缓存头仅 2xx 才补；压缩排除 /sub/ 与 *.m3u/*.m3u8；pkg max-age 3600 + must-revalidate | ✅ | `cache_control_only_on_2xx`、`compression_skip_paths` |
+| 网关无条件覆写 X-Real-IP 与 X-Forwarded-Proto；/sub 裸路径归 API；API 默认 BIND 127.0.0.1:8080 | ✅ | 网关实机冒烟伪造头被覆写 |
+| 写放大节流（已扣快查、lease touch 30s、PortalAuth 60s、清单续接 30s） | ✅ | 租约续接节流在 acquire 新鲜分支内 |
+| acquire 唯一冲突循环最多 5 次；set_setting 方言原生 upsert；旧积分原语已删除 | ✅ | `concurrent_acquire_lease_yields_single_instance` |
+| 构建（ci/docker concurrency、Dockerfile HEALTHCHECK、.dockerignore、manifest 30 分钟、CI smoke 15 秒轮询） | 🟡 | YAML 解析通过；待 CI 实测 |
+| SSRF IPv6 过渡前缀解包（6to4/Teredo/NAT64）后递归判段；MySQL JSON 列改 TEXT | 🟡 | `transition_prefix_unpacking`；MySQL TEXT 改动靠 CI 契约 |
 
 ## v0.1.14 账号 / 订阅 Token / 积分播放验收
 

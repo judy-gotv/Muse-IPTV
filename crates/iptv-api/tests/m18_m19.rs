@@ -239,6 +239,7 @@ async fn m18_paste_normal_text_imports_channels() {
             content: PASTE_OK.to_string(),
             source_id: None,
             name: Some("paste-test".to_string()),
+            force: None,
         },
     )
     .await;
@@ -287,6 +288,7 @@ async fn m18_paste_bad_lines_reported_per_line() {
             content: PASTE_BAD.to_string(),
             source_id: None,
             name: None,
+            force: None,
         },
     )
     .await;
@@ -314,6 +316,7 @@ async fn m18_paste_uses_same_parser_as_parse_m3u() {
             content: PASTE_BAD.to_string(),
             source_id: None,
             name: None,
+            force: None,
         },
     )
     .await;
@@ -349,6 +352,7 @@ async fn m18_paste_empty_content_rejected() {
             content: "  \n".to_string(),
             source_id: None,
             name: None,
+            force: None,
         }),
     )
     .await
@@ -386,6 +390,7 @@ async fn m18_paste_into_existing_source() {
             content: PASTE_OK.to_string(),
             source_id: Some(src.id),
             name: Some("ignored-name".to_string()),
+            force: None,
         },
     )
     .await;
@@ -412,6 +417,7 @@ async fn m18_paste_into_existing_source() {
             content: PASTE_OK.to_string(),
             source_id: Some(src.id + 999),
             name: None,
+            force: None,
         },
     )
     .await;
@@ -442,6 +448,7 @@ async fn m18_paste_large_text_returns_task_id_immediately() {
             content: body,
             source_id: None,
             name: Some("paste-large".to_string()),
+            force: None,
         },
     )
     .await;
@@ -476,6 +483,7 @@ async fn m18_paste_matches_upload_same_text() {
             content: PASTE_BAD.to_string(),
             source_id: None,
             name: Some("paste-parity".to_string()),
+            force: None,
         },
     )
     .await;

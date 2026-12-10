@@ -2,6 +2,7 @@
 // 作者: Passwd Word
 
 use super::*;
+use chrono::Duration;
 
 pub(crate) fn row_to_epg_source(row: &AnyRow) -> anyhow::Result<EpgSource> {
     Ok(EpgSource {
@@ -252,6 +253,68 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// 带 token 的原子认领（v0.1.17，与订阅源 `claim_source_sync_token`
+    /// 同款）：认领成功写入 32 位 URL 安全随机 token 并返回
+    /// `(true, Some(token))`，未认领到返回 `(false, None)`。
+    /// `epg_source` 没有 `updated_at`，陈旧判定用 `last_sync_at`：
+    /// 未认领、或认领超过 15 分钟未更新（持有者已崩溃）才能被认领。
+    pub async fn claim_epg_source_sync(&self, id: i64) -> anyhow::Result<(bool, Option<String>)> {
+        let now = Utc::now();
+        let token = iptv_core::generate_subscription_token();
+        let stale_before = epoch(now - Duration::seconds(15 * 60));
+        let n = sqlx::query(
+            &ph("UPDATE epg_source SET last_sync_at = ?, last_status = 'syncing', sync_claim_token = ?, sync_claimed_at = ? WHERE id = ? AND (last_status IS NULL OR last_status <> 'syncing' OR last_sync_at IS NULL OR last_sync_at < ?)", self.dialect),
+        )
+        .bind(epoch(now))
+        .bind(&token)
+        .bind(epoch(now))
+        .bind(id)
+        .bind(stale_before)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if n > 0 {
+            Ok((true, Some(token)))
+        } else {
+            Ok((false, None))
+        }
+    }
+
+    /// 带 token 的条件同步完成（v0.1.17）：只有持有当前认领 token 的
+    /// 一方能回写，token 不匹配返回 false、不回写；成功时清掉认领 token。
+    pub async fn update_epg_source_sync_claimed(
+        &self,
+        id: i64,
+        token: &str,
+        status: &str,
+    ) -> anyhow::Result<bool> {
+        // 心跳（status="syncing"）保留 token 并刷新 sync_claimed_at。
+        let (clear_sql, claimed_bind): (&str, Option<i64>) = if status == "syncing" {
+            (
+                "sync_claim_token = sync_claim_token, sync_claimed_at = ?",
+                Some(epoch(Utc::now())),
+            )
+        } else {
+            ("sync_claim_token = NULL, sync_claimed_at = NULL", None)
+        };
+        let sql = format!(
+            "UPDATE epg_source SET last_sync_at = ?, last_status = ?, {clear_sql} WHERE id = ? AND sync_claim_token = ?"
+        );
+        let ph_sql = ph(&sql, self.dialect);
+        let mut q = sqlx::query(&ph_sql);
+        q = q.bind(epoch(Utc::now())).bind(status);
+        if let Some(v) = claimed_bind {
+            q = q.bind(v);
+        }
+        let n = q
+            .bind(id)
+            .bind(token)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(n > 0)
     }
 
     /// 按 (channel_id, start_at) 去重后写入：先删同键旧节目再插新节目。

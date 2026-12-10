@@ -75,28 +75,38 @@ async fn make_channel(store: &Store, name: &str) -> Channel {
 }
 
 #[tokio::test]
-async fn concurrent_claim_and_lease_and_charge_only_once() {
+async fn concurrent_adjust_points_and_lease_and_charge_only_once() {
     let fx = setup().await;
     let store = fx.store.clone();
     let user = make_user(&store, "concurrent-user", 1).await;
     let channel = make_channel(&store, "ConcurrentChan").await;
     let version = user.subscription_token_version;
 
-    // 并发 claim 同一 scope：恰好一个占位成功，其余返回已占位，不报错。
+    // 并发 adjust_points 同一用户各扣 1 点（余额 1）：恰好一个成功，
+    // 其余返回 None（余额不足），不透支、不报错。
+    let adjust_user = make_user(&store, "concurrent-adjust-user", 1).await;
     let mut handles = Vec::new();
     for _ in 0..16 {
         let s = store.clone();
-        handles.push(tokio::spawn(async move {
-            s.claim_point_charge("concurrent-scope", user.id, 1).await
-        }));
+        let uid = adjust_user.id;
+        handles.push(tokio::spawn(async move { s.adjust_points(uid, -1).await }));
     }
-    let mut claimed = 0;
+    let mut adjusted = 0;
     for h in handles {
-        if h.await.unwrap().unwrap() {
-            claimed += 1;
+        if h.await.unwrap().unwrap().is_some() {
+            adjusted += 1;
         }
     }
-    assert_eq!(claimed, 1);
+    assert_eq!(adjusted, 1);
+    assert_eq!(
+        store
+            .get_user(adjust_user.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .points_balance,
+        0
+    );
 
     // 并发清单同 user/channel/指纹：只建一个播放实例。
     let now = Utc::now();
@@ -315,25 +325,7 @@ async fn playback_identity_idle_window_and_insufficient_points() {
         .unwrap()
         .charged_at
         .is_none());
-    store
-        .update_user(
-            poor.id,
-            &UpdateUserRequest {
-                username: None,
-                display_name: None,
-                email: None,
-                phone: None,
-                plan_id: None,
-                status: None,
-                locale: None,
-                theme: None,
-                remark: None,
-                expires_at: None,
-                points_balance: Some(1),
-            },
-        )
-        .await
-        .unwrap();
+    assert_eq!(store.adjust_points(poor.id, 1).await.unwrap(), Some(1));
     assert_eq!(
         store
             .charge_playback_instance(
@@ -388,15 +380,14 @@ async fn cleanup_expired_records_removes_old_rows() {
     let now = Utc::now();
     let old = now.timestamp() - 40 * 24 * 3600;
 
-    assert!(store
-        .claim_point_charge("old-scope", user.id, 1)
-        .await
-        .unwrap());
-    sqlx::query("UPDATE point_charge SET created_at = ? WHERE scope_key = 'old-scope'")
-        .bind(old)
-        .execute(store.pool())
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO point_charge (scope_key, user_id, amount, created_at) VALUES ('old-scope', ?, 1, ?)",
+    )
+    .bind(user.id)
+    .bind(old)
+    .execute(store.pool())
+    .await
+    .unwrap();
 
     let portal = store
         .create_portal_session(
@@ -440,10 +431,6 @@ async fn cleanup_expired_records_removes_old_rows() {
     assert_eq!(outcome.portal_sessions, 1);
     assert_eq!(outcome.playback_leases, 1);
     assert_eq!(outcome.playback_sessions, 1);
-    assert!(store
-        .claim_point_charge("old-scope", user.id, 1)
-        .await
-        .unwrap());
 }
 
 #[tokio::test]
@@ -601,13 +588,23 @@ async fn sqlite_legacy_v11_migrates_sessions_and_subscription_token() {
                 theme: None,
                 remark: None,
                 expires_at: None,
-                points_balance: Some(9),
+                points_delta: None,
             },
         )
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(updated_duplicate.points_balance, 9);
+    // 存量重复用户余额为 0（见上文原始 SQL），增量 +9。
+    assert_eq!(store.adjust_points(duplicate_id, 9).await.unwrap(), Some(9));
+    assert_eq!(
+        store
+            .get_user(duplicate_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .points_balance,
+        9
+    );
     assert_eq!(
         updated_duplicate.email.as_deref(),
         Some("legacy@example.COM")

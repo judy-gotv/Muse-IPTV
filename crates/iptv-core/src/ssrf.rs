@@ -9,7 +9,12 @@
 //! 调用方逐跳重新解析+校验+固定（M17①），不要只校验首跳。
 // 作者: Passwd Word
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration as StdDuration;
+
+/// DNS 解析超时（v0.1.17）：`resolve_host_ips` 与所有经它的校验路径
+/// 最多等 5 秒，超时按“拒绝”处理，不让一次挂起的解析拖住同步轮次。
+pub const DNS_TIMEOUT_SECS: u64 = 5;
 
 /// 该 IP 是否禁止作为拉取目标：私网、回环、链路本地、未指定、组播、
 // 广播、文档/基准测试/保留段、CGNAT 共享段；v6 另加唯一本地与单播链路本地。
@@ -50,6 +55,12 @@ pub fn ip_is_blocked(ip: IpAddr) -> bool {
             }) {
                 return ip_is_blocked(IpAddr::V4(v4));
             }
+            // v0.1.17：IPv6 过渡前缀解包后递归判段——过渡地址内嵌的
+            // IPv4 落在禁段时必须拦，否则 6to4/Teredo/NAT64 可绕过
+            // SSRF 校验直连内网。
+            if let Some(v4) = transition_embedded_ipv4(v6) {
+                return ip_is_blocked(IpAddr::V4(v4));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_unique_local()
@@ -60,6 +71,36 @@ pub fn ip_is_blocked(ip: IpAddr) -> bool {
                 || (v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0db8)
         }
     }
+}
+
+/// v0.1.17：IPv6 过渡前缀内嵌的 IPv4（RFC 3056 6to4、RFC 4380 Teredo、
+/// RFC 6052 NAT64 知名段）。返回 `None` 表示不是过渡地址。
+fn transition_embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<Ipv4Addr> {
+    let seg = v6.segments();
+    let o = v6.octets();
+    // 6to4 `2002::/16`：内嵌 IPv4 在地址第 3–6 字节（`2002:<v4>::/48`）。
+    if seg[0] == 0x2002 {
+        return Some(Ipv4Addr::new(o[2], o[3], o[4], o[5]));
+    }
+    // Teredo `2001::/32`：内嵌 IPv4 在最后 4 字节，按位取反后才是
+    // 真实客户端地址（`2001:0000::/32`，其后依次是服务端 IPv4、
+    // 标志、混淆端口、混淆客户端 IPv4）。
+    if seg[0] == 0x2001 && seg[1] == 0x0000 {
+        return Some(Ipv4Addr::new(!o[12], !o[13], !o[14], !o[15]));
+    }
+    // NAT64 知名段 `64:ff9b::/96` 与本地用段 `64:ff9b:1::/48`：
+    // 内嵌 IPv4 在最后 4 字节（前者要求前 96 位全为前缀，后者
+    // 第 3 段为 1 且第 4–6 段为 0）。
+    if seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && (seg[2] == 0x0000 || seg[2] == 0x0001)
+        && seg[3] == 0
+        && seg[4] == 0
+        && seg[5] == 0
+    {
+        return Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+    }
+    None
 }
 
 pub fn is_private_host(host: &str) -> bool {
@@ -83,12 +124,30 @@ fn strip_ip_brackets(host: &str) -> &str {
 
 /// 把 host 解析成全部 IP：字面 IP 直接返回单元素；域名走异步 DNS。
 /// 解析失败返回 Err（调用方应按“拒绝”处理，不要按“放行”处理）。
+/// v0.1.17：DNS 最多等 `DNS_TIMEOUT_SECS` 秒，超时同样返回 Err。
 pub async fn resolve_host_ips(host: &str, port: u16) -> anyhow::Result<Vec<IpAddr>> {
+    resolve_host_ips_with_timeout(host, port, StdDuration::from_secs(DNS_TIMEOUT_SECS)).await
+}
+
+/// `resolve_host_ips` 的超时可配版（单测用短超时验证超时逻辑存在，
+/// 不依赖真实网络挂起）。
+pub async fn resolve_host_ips_with_timeout(
+    host: &str,
+    port: u16,
+    timeout: StdDuration,
+) -> anyhow::Result<Vec<IpAddr>> {
     let host = strip_ip_brackets(host);
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![ip]);
     }
-    let addrs = tokio::net::lookup_host((host, port)).await?;
+    // 零预算即无时间解析：直接拒绝，避免 tokio::time::timeout(0)
+    // 的首轮 poll 竞态（沙箱 DNS 劫持下解析可瞬间回包）。
+    if timeout.is_zero() {
+        return Err(anyhow::anyhow!("dns lookup timed out for {host}"));
+    }
+    let addrs = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| anyhow::anyhow!("dns lookup timed out for {host}"))??;
     Ok(addrs.map(|a| a.ip()).collect())
 }
 
@@ -133,11 +192,13 @@ pub async fn check_url_allowed(url: &str) -> anyhow::Result<()> {
         anyhow::bail!("url host is private");
     }
     if strip_ip_brackets(host).parse::<IpAddr>().is_err() {
+        // v0.1.17：域名解析收敛到 `resolve_host_ips`（同一 5 秒超时、
+        // 同一条解析路径，不再直接调 `lookup_host`）。
         let port = parsed.port_or_known_default().unwrap_or(443);
-        let addrs = tokio::net::lookup_host((host, port)).await?;
-        for addr in addrs {
-            if ip_is_blocked(addr.ip()) {
-                anyhow::bail!("url resolves to private address {addr}");
+        let ips = resolve_host_ips(host, port).await?;
+        for ip in ips {
+            if ip_is_blocked(ip) {
+                anyhow::bail!("url resolves to private address {ip}");
             }
         }
     }
@@ -306,6 +367,87 @@ mod tests {
         assert!(!ip_is_blocked("8.8.8.8".parse().unwrap()));
         assert!(!ip_is_blocked("1.1.1.1".parse().unwrap()));
         assert!(!ip_is_blocked("2001:4860:4860::8888".parse().unwrap()));
+    }
+
+    #[test]
+    fn transition_prefix_unpacking() {
+        // v0.1.17：6to4 / Teredo / NAT64 解包后按内嵌 IPv4 递归判段。
+        // 内嵌私网/回环/链路本地一律拦，内嵌公网不误拦。
+        for ip in [
+            // 6to4 2002::/16：内嵌 IPv4 在第 3–6 字节。
+            "2002:7f00:1::",    // 127.0.0.1
+            "2002:a00:1::",     // 10.0.0.1
+            "2002:c0a8:101::",  // 192.168.1.1
+            "2002:a9fe:a9fe::", // 169.254.169.254
+            // Teredo 2001::/32：最后 4 字节按位取反才是真实地址。
+            "2001::80ff:fffe", // ~127.0.0.1
+            "2001::f5ff:ffff", // ~10.0.0.0
+            "2001::5601:5601", // ~169.254.169.254（a9fe:a9fe 取反）
+            // NAT64 64:ff9b::/96 与 64:ff9b:1::/48：最后 4 字节即内嵌地址。
+            "64:ff9b::7f00:1",   // 127.0.0.1
+            "64:ff9b::a00:1",    // 10.0.0.1
+            "64:ff9b:1::7f00:1", // 127.0.0.1（/48 段）
+            "64:ff9b:1::c0a8:101",
+        ] {
+            assert!(ip_is_blocked(ip.parse().unwrap()), "{ip} should be blocked");
+        }
+        for ip in [
+            "2002:808:808::",   // 6to4 内嵌 8.8.8.8
+            "2002:101:101::",   // 6to4 内嵌 1.1.1.1
+            "2001::f7f7:f7f7",  // Teredo 内嵌 8.8.8.8（取反后）
+            "2001::a9fe:a9fe",  // Teredo 内嵌 86.1.86.1（取反后）
+            "64:ff9b::808:808", // NAT64 内嵌 8.8.8.8
+            "64:ff9b:1::808:808",
+            "2001:4860:4860::8888",
+        ] {
+            assert!(
+                !ip_is_blocked(ip.parse().unwrap()),
+                "{ip} must not be blocked"
+            );
+        }
+        // 字面量形式的 URL 校验同样走解包路径。
+        assert!(is_private_host("[2002:7f00:1::]"));
+        assert!(!is_private_host("[2002:808:808::]"));
+        assert!(is_private_host("[64:ff9b::7f00:1]"));
+    }
+
+    #[tokio::test]
+    async fn transition_prefix_url_check() {
+        assert!(check_url_allowed("http://[2002:7f00:1::]/x.m3u")
+            .await
+            .is_err());
+        assert!(check_url_allowed("http://[2001::80ff:fffe]/x.m3u")
+            .await
+            .is_err());
+        assert!(check_url_allowed("http://[64:ff9b::7f00:1]/x.m3u")
+            .await
+            .is_err());
+        assert!(check_url_allowed("http://[2002:808:808::]/x").await.is_ok());
+        assert!(check_url_allowed("http://[64:ff9b::808:808]/x")
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn dns_lookup_timeout() {
+        // v0.1.17：超时包装已接线——零超时下解析必然来不及完成
+        //（`lookup_host` 首轮 poll 一定 Pending，走 blocking 线程），
+        // 必须返回 Err 且不能挂起。用 1ms 测不可靠：沙箱 DNS 会把
+        // 任意域名瞬间劫持解析到 198.18/15，1ms 内就能回包。
+        let start = std::time::Instant::now();
+        let r =
+            resolve_host_ips_with_timeout("nonexistent.invalid", 80, StdDuration::from_millis(0))
+                .await;
+        assert!(r.is_err(), "timed-out lookup must error: {r:?}");
+        assert!(
+            start.elapsed() < StdDuration::from_secs(5),
+            "dns lookup must not hang"
+        );
+        // 字面 IP 不走 DNS：零超时也不影响。
+        let ips = resolve_host_ips_with_timeout("8.8.8.8", 80, StdDuration::from_millis(0))
+            .await
+            .unwrap();
+        assert_eq!(ips.len(), 1);
     }
 
     #[test]

@@ -247,6 +247,7 @@ fn bind_batch_filter<'q>(mut q: AnyQuery<'q>, binds: Vec<BatchBind>) -> AnyQuery
 /// 注意：调用方必须保证至少一个选择器非空；全空时返回的 `1 = 1` 会匹配
 /// 全表，`batch_move/delete_channels` 会先拦下（见各自的守卫）。
 fn batch_filter_sql(
+    dialect: Dialect,
     ids: &[i64],
     group: &Option<String>,
     source_id: &Option<i64>,
@@ -270,7 +271,10 @@ fn batch_filter_sql(
         binds.push(BatchBind::I(*sid));
     }
     if let Some(pat) = like_pattern(q) {
-        sql.push_str(" AND (name LIKE ? OR tvg_id LIKE ?)");
+        sql.push_str(&format!(
+            " AND (name LIKE ?{esc} OR tvg_id LIKE ?{esc})",
+            esc = like_escape(dialect)
+        ));
         binds.push(BatchBind::S(pat.clone()));
         binds.push(BatchBind::S(pat));
     }
@@ -371,8 +375,9 @@ impl Store {
             list_sql.push_str(" AND status = ?");
         }
         if pat.is_some() {
-            count_sql.push_str(" AND (name LIKE ? OR tvg_id LIKE ?)");
-            list_sql.push_str(" AND (name LIKE ? OR tvg_id LIKE ?)");
+            let esc = like_escape(self.dialect);
+            count_sql.push_str(&format!(" AND (name LIKE ?{esc} OR tvg_id LIKE ?{esc})"));
+            list_sql.push_str(&format!(" AND (name LIKE ?{esc} OR tvg_id LIKE ?{esc})"));
         }
         let count_sql = ph(&count_sql, self.dialect);
         let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
@@ -553,8 +558,13 @@ impl Store {
         {
             anyhow::bail!("batch selector required");
         }
-        let (where_sql, binds) =
-            batch_filter_sql(&req.channel_ids, &req.group_title, &req.source_id, &req.q);
+        let (where_sql, binds) = batch_filter_sql(
+            self.dialect,
+            &req.channel_ids,
+            &req.group_title,
+            &req.source_id,
+            &req.q,
+        );
         let raw = format!("UPDATE channel SET group_title = ?, updated_at = ? WHERE {where_sql}");
         let sql = ph(&raw, self.dialect);
         let mut q = sqlx::query(&sql)
@@ -577,8 +587,13 @@ impl Store {
         {
             anyhow::bail!("batch selector required");
         }
-        let (where_sql, binds) =
-            batch_filter_sql(&req.channel_ids, &req.group_title, &req.source_id, &req.q);
+        let (where_sql, binds) = batch_filter_sql(
+            self.dialect,
+            &req.channel_ids,
+            &req.group_title,
+            &req.source_id,
+            &req.q,
+        );
         let raw = format!(
             "DELETE FROM channel_endpoint WHERE channel_id IN (SELECT id FROM channel WHERE {where_sql})"
         );
@@ -699,12 +714,13 @@ impl Store {
             list_sql.push_str(" AND group_title = ?");
         }
         if pat.is_some() {
-            count_sql.push_str(
-                " AND (name LIKE ? OR tvg_id LIKE ? OR id IN (SELECT channel_id FROM channel_i18n WHERE name LIKE ?))",
-            );
-            list_sql.push_str(
-                " AND (name LIKE ? OR tvg_id LIKE ? OR id IN (SELECT channel_id FROM channel_i18n WHERE name LIKE ?))",
-            );
+            let esc = like_escape(self.dialect);
+            count_sql.push_str(&format!(
+                " AND (name LIKE ?{esc} OR tvg_id LIKE ?{esc} OR id IN (SELECT channel_id FROM channel_i18n WHERE name LIKE ?{esc}))"
+            ));
+            list_sql.push_str(&format!(
+                " AND (name LIKE ?{esc} OR tvg_id LIKE ?{esc} OR id IN (SELECT channel_id FROM channel_i18n WHERE name LIKE ?{esc}))"
+            ));
         }
         let count_sql = ph(&count_sql, self.dialect);
         let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);

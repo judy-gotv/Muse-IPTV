@@ -11,6 +11,11 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# v0.1.17：同一 ref 的新推送取消进行中的旧构建，避免旧 CI 与新推送互相覆盖结论。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     name: fmt / clippy / test (SQLite)
@@ -36,10 +41,15 @@ jobs:
           cargo build --release -p iptv-api -p iptv-worker
           mkdir -p /tmp/iptv-smoke
           cd /tmp/iptv-smoke
-          DATABASE_URL=sqlite://./iptv.db IPTV_ADMIN_USER=admin IPTV_ADMIN_PASSWORD='smoke-test-123' PLAY_SECRET='smoke-test-play-secret' ADMIN_SECRET='smoke-test-admin-secret' BIND_ADDR=127.0.0.1:18080 timeout 15 ${{ github.workspace }}/target/release/iptv-api &
+          DATABASE_URL=sqlite://./iptv.db IPTV_ADMIN_USER=admin IPTV_ADMIN_PASSWORD='smoke-test-123' PLAY_SECRET='smoke-test-play-secret' ADMIN_SECRET='smoke-test-admin-secret' BIND_ADDR=127.0.0.1:18080 timeout 30 ${{ github.workspace }}/target/release/iptv-api &
           API_PID=$!
-          sleep 6
-          curl -fsSL http://127.0.0.1:18080/healthz
+          # v0.1.17：15 秒轮询等 /healthz（原 sleep 6 只试一次，启动稍慢就误红）。
+          _i=0
+          until curl -fsSL http://127.0.0.1:18080/healthz; do
+            _i=$((_i + 1))
+            [ "$_i" -ge 15 ] && { echo "smoke 健康检查 15 秒内未通过"; kill $API_PID || true; exit 1; }
+            sleep 1
+          done
           curl -fsSL http://127.0.0.1:18080/api/v1/openapi.json | head -c 200
           kill $API_PID || true
 

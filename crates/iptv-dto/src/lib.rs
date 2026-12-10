@@ -234,8 +234,11 @@ pub struct UpdateUserRequest {
     pub theme: Option<String>,
     pub remark: Option<String>,
     pub expires_at: Option<DateTime<Utc>>,
-    /// v0.1.11：管理员改余额（绝对值；给了就覆盖原值）。
-    pub points_balance: Option<i64>,
+    /// v0.1.17：管理员改积分只接受增量（可正可负；`adjust_points`
+    /// 原子执行，余额不得小于 0）。绝对值设定已删除——绝对值回写会
+    /// 覆盖并发扣费（旧 `points_balance` 字段的竞态）。
+    #[serde(default)]
+    pub points_delta: Option<i64>,
 }
 
 /// v0.1.11：批量分发积分请求——给全部用户各加 `amount` 点（不是只
@@ -614,6 +617,10 @@ pub struct PasteM3uRequest {
     pub content: String,
     pub source_id: Option<i64>,
     pub name: Option<String>,
+    /// v0.1.17：骤降守卫放行确认（0 台或骤降时 `force=true` 才入库，
+    /// 并写审计；缺省/ false 时拒绝）。
+    #[serde(default)]
+    pub force: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------

@@ -112,7 +112,7 @@ async fn m19a_delete_user_revokes_sessions() {
                 theme: None,
                 remark: Some("改过备注".to_string()),
                 expires_at: None,
-                points_balance: None,
+                points_delta: None,
             }),
         )
         .await

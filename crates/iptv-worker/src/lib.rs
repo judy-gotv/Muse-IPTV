@@ -19,7 +19,7 @@ use iptv_core::{
 use iptv_epg::parse_xmltv;
 use iptv_m3u::parse_m3u;
 use iptv_store::{ChannelRepository, EpgProgramInput, EpgRepository, NewAuditLog, Store};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 use tokio_cron_scheduler::{Job, JobScheduler};
@@ -30,6 +30,30 @@ pub const WORKER_CRON_SCHEDULE: &str = "*/15 * * * * *";
 
 /// N6：连续跳过多少轮升级为 error 日志 + 计一次告警（见 `skip_alerts`）。
 pub const SKIP_ALERT_THRESHOLD: u64 = 3;
+
+/// v0.1.17 清理分频：`expire_stale_sessions` 最多每 60 秒跑一次
+/// （调度每 15 秒一档，函数内凭上次执行时间戳节流）。
+pub const EXPIRE_SESSIONS_INTERVAL_SECS: i64 = 60;
+
+/// v0.1.17 清理分频：`cleanup_audit` 与 `cleanup_expired_records`
+/// 每天最多跑一次。
+pub const DAILY_CLEANUP_INTERVAL_SECS: i64 = 86400;
+
+/// v0.1.17 认领心跳间隔：同步进行中每 5 分钟续租一次。
+pub const CLAIM_HEARTBEAT_SECS: u64 = 300;
+
+/// v0.1.17 认领陈旧窗口：与 store 的 15 分钟规则一致——持有者
+/// 超过此时长未更新即视为崩溃，认领可被他人接管；心跳消耗 token
+/// 后，租约也靠同一窗口的 `updated_at`/`last_sync_at` 继续保护。
+pub const CLAIM_STALE_SECS: u64 = 900;
+
+/// v0.1.17 单步故障注入位（仅测试）：`run_once_inner` 每步先查
+/// 对应位，置位即模拟该步失败，验证其余步不受影响。
+pub const STEP_SYNC_SOURCES: u64 = 1 << 0;
+pub const STEP_SYNC_EPG: u64 = 1 << 1;
+pub const STEP_EXPIRE_SESSIONS: u64 = 1 << 2;
+pub const STEP_CLEANUP_AUDIT: u64 = 1 << 3;
+pub const STEP_CLEANUP_EXPIRED: u64 = 1 << 4;
 
 #[derive(Clone)]
 pub struct Worker {
@@ -48,6 +72,14 @@ pub struct Worker {
     consecutive_skips: Arc<AtomicU64>,
     /// N6：连续跳过达到 `SKIP_ALERT_THRESHOLD` 而记 error 的次数。
     skip_alerts: Arc<AtomicU64>,
+    /// v0.1.17 清理分频：三类清理各自上次执行时间戳（Unix 秒，
+    /// 0 = 未执行过），`claim_throttle_slot` 凭它节流。
+    last_expire_sessions: Arc<AtomicI64>,
+    last_cleanup_audit: Arc<AtomicI64>,
+    last_cleanup_expired: Arc<AtomicI64>,
+    /// v0.1.17 单步故障注入（仅测试）：置位见 `STEP_*` 常量。
+    #[cfg(test)]
+    fail_steps: Arc<AtomicU64>,
     /// N6 故障注入（仅测试）：下一轮 `run_once_inner` 开头强制 panic，
     /// 用于验证 panic 后标志复位、下一轮仍能跑。
     #[cfg(test)]
@@ -66,6 +98,150 @@ impl Drop for RoundGuard {
     }
 }
 
+/// v0.1.17 清理分频节流槽：上次执行距今不足 `interval_secs` 返回
+/// false（本轮跳过，不算失败）；否则以 CAS 占下本次执行权返回 true。
+/// 并发调用只一人得手；占槽后执行失败也不回滚——下次执行仍按间隔来。
+fn claim_throttle_slot(last: &AtomicI64, interval_secs: i64) -> bool {
+    let now = Utc::now().timestamp();
+    let prev = last.load(Ordering::SeqCst);
+    if now - prev < interval_secs {
+        return false;
+    }
+    last.compare_exchange(prev, now, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
+/// v0.1.17 同步认领租约（订阅源）：`claim_source_sync_token` 发的
+/// token 在同步期间持有；心跳与完成回写都经
+/// `update_source_sync_claimed` 带 token 条件执行，token 对不上
+/// 说明已被他人接管，不得回写。
+///
+/// store 的 `update_source_sync_claimed` 在 status="syncing" 时保留
+/// token 并刷新 `sync_claimed_at`，只有完成回写才清 token；因此心跳
+/// 可反复用同一 token 续租，token 失效（返回 false）说明已被他人
+/// 接管，调用方须中止同步。
+struct SourceSyncClaim {
+    store: Arc<Store>,
+    id: i64,
+    token: String,
+    /// 同步周期：心跳时 `next_sync_at` 续到 now + interval。
+    interval: Duration,
+    last_heartbeat: std::time::Instant,
+}
+
+impl SourceSyncClaim {
+    fn new(store: Arc<Store>, id: i64, token: String, interval: Duration) -> Self {
+        Self {
+            store,
+            id,
+            token,
+            interval,
+            last_heartbeat: std::time::Instant::now(),
+        }
+    }
+
+    /// 条件心跳：距上次心跳不足 5 分钟直接返回；否则调
+    /// `update_source_sync_claimed(..., "syncing")` 续租。token 失效
+    /// （返回 false）时返回 Err，调用方须中止同步。
+    async fn maybe_heartbeat(&mut self) -> anyhow::Result<()> {
+        if self.last_heartbeat.elapsed() < StdDuration::from_secs(CLAIM_HEARTBEAT_SECS) {
+            return Ok(());
+        }
+        let ok = self
+            .store
+            .update_source_sync_claimed(
+                self.id,
+                &self.token,
+                Utc::now() + self.interval,
+                "syncing",
+                None,
+            )
+            .await?;
+        if !ok {
+            anyhow::bail!("sync claim token lost for source {}", self.id);
+        }
+        self.last_heartbeat = std::time::Instant::now();
+        Ok(())
+    }
+
+    /// 完成回写（只记日志，不返回 Err——写回失败不改变同步本身的结果，
+    /// `sync_log` 里已有结论）。始终走带 token 的条件写回。
+    async fn finish(&self, status: &str, error: Option<&str>, next: chrono::DateTime<Utc>) {
+        match self
+            .store
+            .update_source_sync_claimed(self.id, &self.token, next, status, error)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!(
+                "sync claim token lost for source {}, status {status} not written back",
+                self.id
+            ),
+            Err(e) => {
+                tracing::warn!("sync status writeback for source {} failed: {e:#}", self.id)
+            }
+        }
+    }
+}
+
+/// v0.1.17 同步认领租约（EPG 源）：与 `SourceSyncClaim` 同款逻辑，
+/// 差别只在 store 接口（EPG 没有同步周期，`next` 不参与认领；
+/// 陈旧判定用 `last_sync_at`）。心跳保留 token，见上。
+struct EpgSyncClaim {
+    store: Arc<Store>,
+    id: i64,
+    token: String,
+    last_heartbeat: std::time::Instant,
+}
+
+impl EpgSyncClaim {
+    fn new(store: Arc<Store>, id: i64, token: String) -> Self {
+        Self {
+            store,
+            id,
+            token,
+            last_heartbeat: std::time::Instant::now(),
+        }
+    }
+
+    /// 条件心跳（同 `SourceSyncClaim::maybe_heartbeat`）：5 分钟未到
+    /// 直接返回；到期调 `update_epg_source_sync_claimed(..., "syncing")`
+    /// 续租；token 失效返回 Err，调用方须中止本源导入。
+    async fn maybe_heartbeat(&mut self) -> anyhow::Result<()> {
+        if self.last_heartbeat.elapsed() < StdDuration::from_secs(CLAIM_HEARTBEAT_SECS) {
+            return Ok(());
+        }
+        let ok = self
+            .store
+            .update_epg_source_sync_claimed(self.id, &self.token, "syncing")
+            .await?;
+        if !ok {
+            anyhow::bail!("epg sync claim token lost for source {}", self.id);
+        }
+        self.last_heartbeat = std::time::Instant::now();
+        Ok(())
+    }
+
+    /// 完成回写（同 `SourceSyncClaim::finish`：只记日志，不返回 Err）。
+    async fn finish(&self, status: &str) {
+        match self
+            .store
+            .update_epg_source_sync_claimed(self.id, &self.token, status)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!(
+                "epg sync claim token lost for source {}, status {status} not written back",
+                self.id
+            ),
+            Err(e) => tracing::warn!(
+                "epg sync status writeback for source {} failed: {e:#}",
+                self.id
+            ),
+        }
+    }
+}
+
 impl Worker {
     pub fn new(store: Arc<Store>) -> Self {
         Self {
@@ -76,6 +252,11 @@ impl Worker {
             skipped_rounds: Arc::new(AtomicU64::new(0)),
             consecutive_skips: Arc::new(AtomicU64::new(0)),
             skip_alerts: Arc::new(AtomicU64::new(0)),
+            last_expire_sessions: Arc::new(AtomicI64::new(0)),
+            last_cleanup_audit: Arc::new(AtomicI64::new(0)),
+            last_cleanup_expired: Arc::new(AtomicI64::new(0)),
+            #[cfg(test)]
+            fail_steps: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             panic_next_round: Arc::new(AtomicBool::new(false)),
         }
@@ -99,6 +280,31 @@ impl Worker {
     /// N6：连续跳过达到 `SKIP_ALERT_THRESHOLD` 而记 error 的次数。
     pub fn skip_alerts(&self) -> u64 {
         self.skip_alerts.load(Ordering::Relaxed)
+    }
+
+    /// v0.1.17（仅测试）：上次过期会话清理时间戳（Unix 秒）。
+    #[cfg(test)]
+    fn last_expire_sessions_ts(&self) -> i64 {
+        self.last_expire_sessions.load(Ordering::Relaxed)
+    }
+
+    /// v0.1.17（仅测试）：上次审计清理时间戳（Unix 秒）。
+    #[cfg(test)]
+    fn last_cleanup_audit_ts(&self) -> i64 {
+        self.last_cleanup_audit.load(Ordering::Relaxed)
+    }
+
+    /// v0.1.17（仅测试）：上次过期记录清理时间戳（Unix 秒）。
+    #[cfg(test)]
+    fn last_cleanup_expired_ts(&self) -> i64 {
+        self.last_cleanup_expired.load(Ordering::Relaxed)
+    }
+
+    /// v0.1.17（仅测试）：模拟某步失败（`STEP_*` 位），下一轮
+    /// `run_once_inner` 里该步直接返回注入错误。
+    #[cfg(test)]
+    fn fail_step(&self, bit: u64) {
+        self.fail_steps.fetch_or(bit, Ordering::SeqCst);
     }
 
     /// N6 故障注入（仅测试）：让下一轮 `run_once_inner` 开头 panic。
@@ -329,17 +535,89 @@ impl Worker {
         }
     }
 
+    /// v0.1.17：跑一轮里的某一步。测试注入位（`STEP_*`）置位时直接
+    /// 返回注入错误（不执行该步）；其余情况执行传入的 future。
+    async fn run_step<F>(&self, name: &str, bit: u64, fut: F) -> anyhow::Result<()>
+    where
+        F: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        self.maybe_fail_step(bit, name).await?;
+        fut.await
+    }
+
+    /// v0.1.17（仅测试）：`fail_steps` 对应位置位即模拟该步失败。
+    #[cfg(test)]
+    async fn maybe_fail_step(&self, bit: u64, name: &str) -> anyhow::Result<()> {
+        if self.fail_steps.load(Ordering::Relaxed) & bit != 0 {
+            anyhow::bail!("injected failure of step {name} (test)");
+        }
+        Ok(())
+    }
+
+    /// 生产构建的空实现（与测试版同签名，`run_step` 两边共用）。
+    #[cfg(not(test))]
+    async fn maybe_fail_step(&self, _bit: u64, _name: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     async fn run_once_inner(&self) -> anyhow::Result<()> {
         // N6 故障注入（仅测试，见 `inject_panic_once`）。
         #[cfg(test)]
         if self.panic_next_round.swap(false, Ordering::SeqCst) {
             panic!("injected worker round panic (N6 fault-injection test)");
         }
-        self.sync_due_sources().await?;
-        self.sync_due_epg().await?;
-        self.expire_stale_sessions().await?;
-        self.cleanup_audit().await?;
-        self.cleanup_expired_records().await?;
+        // v0.1.17：五步各自独立捕获错误记 error 日志继续，不再用 `?`
+        // 串联——一步失败（DB 瞬断、单源异常）不再连累整轮；只有五步
+        // 全失败才返回 Err（调度器才认为本轮失败）。
+        let mut failures: Vec<String> = Vec::new();
+        if let Err(e) = self
+            .run_step(
+                "sync_due_sources",
+                STEP_SYNC_SOURCES,
+                self.sync_due_sources(),
+            )
+            .await
+        {
+            failures.push(format!("sync_due_sources: {e:#}"));
+        }
+        if let Err(e) = self
+            .run_step("sync_due_epg", STEP_SYNC_EPG, self.sync_due_epg())
+            .await
+        {
+            failures.push(format!("sync_due_epg: {e:#}"));
+        }
+        if let Err(e) = self
+            .run_step(
+                "expire_stale_sessions",
+                STEP_EXPIRE_SESSIONS,
+                self.expire_stale_sessions(),
+            )
+            .await
+        {
+            failures.push(format!("expire_stale_sessions: {e:#}"));
+        }
+        if let Err(e) = self
+            .run_step("cleanup_audit", STEP_CLEANUP_AUDIT, self.cleanup_audit())
+            .await
+        {
+            failures.push(format!("cleanup_audit: {e:#}"));
+        }
+        if let Err(e) = self
+            .run_step(
+                "cleanup_expired_records",
+                STEP_CLEANUP_EXPIRED,
+                self.cleanup_expired_records(),
+            )
+            .await
+        {
+            failures.push(format!("cleanup_expired_records: {e:#}"));
+        }
+        for f in &failures {
+            tracing::error!("worker step failed: {f}");
+        }
+        if failures.len() == 5 {
+            anyhow::bail!("all worker steps failed: {}", failures.join("; "));
+        }
         Ok(())
     }
 
@@ -377,24 +655,29 @@ impl Worker {
             )
         })?;
         let log_id = self.store.create_sync_log(source.id).await?;
-        // 认领：原子置为 syncing（M6），认领失败说明另一实例正在同步。
-        let claimed = self
+        // v0.1.17：带 token 原子认领（`claim_source_sync_token`）——
+        // 认领失败说明另一实例正在同步；成功后同步期间的心跳与完成
+        // 回写都经 `SourceSyncClaim` 带 token 条件执行。
+        let (claimed, token) = self
             .store
-            .claim_source_sync(source.id, Utc::now() + interval)
+            .claim_source_sync_token(source.id, Utc::now() + interval)
             .await?;
         if !claimed {
             return Ok(());
         }
-        let result = self.sync_source_inner(source, &url).await;
+        let Some(token) = token else {
+            tracing::warn!("source {} claimed without token", source.id);
+            return Ok(());
+        };
+        let mut claim = SourceSyncClaim::new(self.store.clone(), source.id, token, interval);
+        let result = self.sync_source_inner(source, &url, &mut claim).await;
         match result {
             Ok((added, updated, removed)) => {
                 self.record_success(source.id);
                 self.store
                     .finish_sync_log(log_id, "ok", added, updated, removed, None)
                     .await?;
-                self.store
-                    .update_source_sync(source.id, Utc::now() + interval, "ok", None)
-                    .await?;
+                claim.finish("ok", None, Utc::now() + interval).await;
             }
             Err(e) => {
                 let msg = e.to_string();
@@ -407,14 +690,9 @@ impl Worker {
                     // 下次同步推迟 30 天（人工“立即同步”可恢复）；写审计留痕。
                     let capped_msg =
                         format!("连续失败 {failures} 次，已停止自动同步（上限 6 次）: {msg}");
-                    self.store
-                        .update_source_sync(
-                            source.id,
-                            Utc::now() + Duration::days(30),
-                            "failed",
-                            Some(&capped_msg),
-                        )
-                        .await?;
+                    claim
+                        .finish("failed", Some(&capped_msg), Utc::now() + Duration::days(30))
+                        .await;
                     let _ = self
                         .store
                         .write_audit(&NewAuditLog {
@@ -460,14 +738,13 @@ impl Worker {
                 }
                 // 失败退避：1m → 5m → 30m → 2h（按连续失败次数取档）。
                 let backoff = self.backoff_for(source.id).await;
-                self.store
-                    .update_source_sync(
-                        source.id,
-                        Utc::now() + Duration::seconds(backoff),
+                claim
+                    .finish(
                         "failed",
                         Some(&msg),
+                        Utc::now() + Duration::seconds(backoff),
                     )
-                    .await?;
+                    .await;
                 return Err(e);
             }
         }
@@ -478,6 +755,7 @@ impl Worker {
         &self,
         source: &iptv_dto::PlaylistSource,
         url: &str,
+        claim: &mut SourceSyncClaim,
     ) -> anyhow::Result<(i64, i64, i64)> {
         // SSRF 校验（§13）+ 逐跳重校验在 `fetch_checked` 内做（M17①）：
         // 仅 http/https，解析后目标 IP 不在私网段，重定向目标同款重验。
@@ -488,6 +766,9 @@ impl Worker {
         }
         // M4：边读边累计上限（20 MB），超限立即断流，不先整包进内存再判。
         let bytes = read_capped(resp, FETCH_MAX_BYTES).await?;
+        // v0.1.17：拉取完成即条件心跳——token 已失效（被他人接管）
+        // 时在此中止，不再继续解析/入库。
+        claim.maybe_heartbeat().await?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
         let outcome = parse_m3u(&text);
         let existing = self.store.count_channels_for_source(source.id).await?;
@@ -498,21 +779,31 @@ impl Worker {
             .store
             .upsert_channels(source.id, outcome.channels)
             .await?;
+        // v0.1.17：每批 upsert 完成时条件心跳续租（upsert 是单次
+        // store 调用，批内无法续租；心跳只在距上次满 5 分钟时真调库）。
+        claim.maybe_heartbeat().await?;
         // m9：新增/变更频道的台标转存对象存储（§7.2）。未配置存储时
         // `mirror_logos` 直接返回，直链行为不变；单张转存失败只记日志、
-        // 保留直链，不影响同步结果。
-        self.mirror_logos(&sync).await;
+        // 保留直链，不影响同步结果。转存是长过程，每张后条件心跳。
+        self.mirror_logos(&sync, claim).await?;
         // 抽样健康探测（§7.3 第 7 步）：前 5 个新增/变更频道 HEAD + manifest 前 1 KB。
         // m20：以 `ChannelRepository` trait 为依赖（泛型约束），不依赖具体 `Store`。
         probe_sample(&*self.store, &sync.added_channels).await;
+        claim.maybe_heartbeat().await?;
         Ok((sync.added, sync.updated, sync.removed))
     }
 
     /// m9 台标转存：只处理本轮新增/变更且带 `logo_url` 的频道，去重后
     /// 最多 `LOGO_MIRROR_PER_SYNC` 张；转存成功才写回 `logo_url`。
-    async fn mirror_logos(&self, sync: &iptv_store::SyncOutcome) {
+    /// v0.1.17：每张转存后条件心跳续租；心跳返回 Err（token 失效）
+    /// 即向上传播、中止本轮同步（单张转存失败本身仍只记日志）。
+    async fn mirror_logos(
+        &self,
+        sync: &iptv_store::SyncOutcome,
+        claim: &mut SourceSyncClaim,
+    ) -> anyhow::Result<()> {
         let Some(cfg) = iptv_core::S3Config::from_env() else {
-            return;
+            return Ok(());
         };
         let mut seen = std::collections::HashSet::new();
         let candidates: Vec<&iptv_dto::Channel> = sync
@@ -528,7 +819,7 @@ impl Worker {
             .take(iptv_core::logo_store::LOGO_MIRROR_PER_SYNC)
             .collect();
         if candidates.is_empty() {
-            return;
+            return Ok(());
         }
         for ch in candidates {
             let logo_url = ch.logo_url.clone().unwrap_or_default();
@@ -542,7 +833,9 @@ impl Worker {
                     tracing::info!("logo kept direct for channel {}: {logo_url}", ch.id);
                 }
             }
+            claim.maybe_heartbeat().await?;
         }
+        Ok(())
     }
 
     /// 单张台标：下载走本 crate 的 `fetch_checked`（N2：解析一次、连接
@@ -582,6 +875,9 @@ impl Worker {
     }
 
     /// EPG 同步：拉 XMLTV → 按 tvg-id 匹配频道 → 入库。
+    /// v0.1.17：每源带 token 认领（`claim_epg_source_sync`），单源
+    /// 失败（拉取/解析/入库/心跳）只记日志、标 failed，继续下一个源；
+    /// 只有列源本身失败才返回 Err（由 `run_once_inner` 记为一步失败）。
     pub async fn sync_due_epg(&self) -> anyhow::Result<()> {
         // 先查源列表：没有 EPG 源时直接返回，不加载全部频道匹配键。
         // 否则每轮（15 秒）都要全表扫一次频道（82 万台时 4–8 秒），既浪费
@@ -606,19 +902,32 @@ impl Worker {
             }
         }
         for source in sources {
-            // m20：单源导入只依赖 `EpgRepository` trait（泛型约束），
-            // 不依赖具体 `Store`；拉取/解析失败只跳过该源（函数内 Ok），
-            // 入库层报错才向上传播（与原循环内 `?` 的语义一致）。
-            match import_epg_source(&*self.store, &source, &by_tvg_id, &match_keys).await {
-                Ok(true) => {
-                    let _ = self.store.update_epg_source_sync(source.id, "ok").await;
-                }
-                Ok(false) => {
-                    let _ = self.store.update_epg_source_sync(source.id, "failed").await;
-                }
+            // v0.1.17：认领失败（另一实例正在同步该源）或认领本身出错
+            // 都跳过该源、继续下一个；认领成功才导入，导入结束带 token
+            // 条件回写（`EpgSyncClaim::finish`）。
+            let (claimed, token) = match self.store.claim_epg_source_sync(source.id).await {
+                Ok(v) => v,
                 Err(e) => {
-                    let _ = self.store.update_epg_source_sync(source.id, "failed").await;
-                    return Err(e);
+                    tracing::error!("epg claim source {} failed: {e:#}", source.id);
+                    continue;
+                }
+            };
+            if !claimed {
+                continue;
+            }
+            let Some(token) = token else {
+                tracing::warn!("epg source {} claimed without token", source.id);
+                continue;
+            };
+            let mut claim = EpgSyncClaim::new(self.store.clone(), source.id, token);
+            match import_epg_source(&*self.store, &source, &by_tvg_id, &match_keys, &mut claim)
+                .await
+            {
+                Ok(true) => claim.finish("ok").await,
+                Ok(false) => claim.finish("failed").await,
+                Err(e) => {
+                    tracing::error!("epg source {} failed: {e:#}", source.id);
+                    claim.finish("failed").await;
                 }
             }
         }
@@ -627,7 +936,12 @@ impl Worker {
 
     /// 播放实例空闲超时标 `expired`：取 `session_timeout_sec` 与
     /// 120 秒一次播放窗口的较大者，避免第三方播放器在窗口内被提前过期。
+    /// v0.1.17 清理分频：最多每 60 秒跑一次（调度每 15 秒一档，
+    /// 函数内凭上次执行时间戳节流；跳过返回 Ok，不算失败）。
     pub async fn expire_stale_sessions(&self) -> anyhow::Result<()> {
+        if !claim_throttle_slot(&self.last_expire_sessions, EXPIRE_SESSIONS_INTERVAL_SECS) {
+            return Ok(());
+        }
         let timeout = self.store.get_setting_i64("session_timeout_sec").await;
         // N10：设置值须能换算成 Duration——超大旧值回退到默认值并告警，
         // 不 panic（本函数失败会连累整轮同步，故不用 Err 中断）。
@@ -647,7 +961,11 @@ impl Worker {
     }
 
     /// 审计保留 `audit_retention_days`（§13；默认 180 天，读系统设置）。
+    /// v0.1.17 清理分频：每天最多跑一次（函数内节流；跳过返回 Ok）。
     pub async fn cleanup_audit(&self) -> anyhow::Result<()> {
+        if !claim_throttle_slot(&self.last_cleanup_audit, DAILY_CLEANUP_INTERVAL_SECS) {
+            return Ok(());
+        }
         let days = self.store.get_setting_i64("audit_retention_days").await;
         // N10：同上，超大旧值回退到默认值 180 天并告警，不 panic。
         let days_d = match Duration::try_days(days.max(1)) {
@@ -669,7 +987,11 @@ impl Worker {
 
     /// 清理保留期外的扣费凭据、播放实例/会话与门户会话。
     /// 保留 30 天，长于 7 天订阅播放签名，避免删凭据后旧地址重扣/免费续播。
+    /// v0.1.17 清理分频：每天最多跑一次（函数内节流；跳过返回 Ok）。
     pub async fn cleanup_expired_records(&self) -> anyhow::Result<()> {
+        if !claim_throttle_slot(&self.last_cleanup_expired, DAILY_CLEANUP_INTERVAL_SECS) {
+            return Ok(());
+        }
         let cutoff = Utc::now() - Duration::days(30);
         let outcome = self.store.cleanup_expired_records(cutoff).await?;
         if outcome.point_charges > 0
@@ -767,13 +1089,16 @@ async fn fetch_manifest_head_ok(url: &str) -> bool {
 
 /// 单个 EPG 源的拉取 → 匹配 → 入库（m20）：存储访问只经 `EpgRepository`
 /// trait（泛型约束），频道匹配键由调用方一次查出传入（M7 内存匹配）。
-/// 拉取/解析失败只跳过该源（返回 `Ok`）；映射查询与节目入库报错才向
-/// 上传播（与原 `sync_due_epg` 循环体内 `?` 的语义一致）。
+/// 拉取/解析失败只跳过该源（返回 `Ok(false)`）；映射查询、节目入库
+/// 与认领心跳失败返回 Err（调用方标 failed 并继续下一个源）。
+/// v0.1.17：节目分批入库（每批 500 条，与 store 内部分批一致），
+/// 每批后条件心跳续租；token 失效即中止本源导入。
 async fn import_epg_source<E: EpgRepository>(
     epg: &E,
     source: &iptv_dto::EpgSource,
     by_tvg_id: &std::collections::HashMap<String, i64>,
     match_keys: &[(i64, Option<String>, String, i64)],
+    claim: &mut EpgSyncClaim,
 ) -> anyhow::Result<bool> {
     // M3/M17①：EPG 拉取与订阅同款逐跳 SSRF 校验（此前完全无校验，
     // 之后只验首跳；现每跳重验，失败即跳过该源）。
@@ -832,11 +1157,24 @@ async fn import_epg_source<E: EpgRepository>(
         }
     }
     if !inputs.is_empty() {
-        let n = epg.upsert_epg_programs(inputs).await?;
-        tracing::info!("epg {} imported {} programmes", source.url, n);
+        // v0.1.17：拉取+解析+匹配完成即条件心跳一次（大 XMLTV 解析
+        // 本身就可能耗时），再分批入库、每批后条件心跳续租。
+        claim.maybe_heartbeat().await?;
+        let mut total: u64 = 0;
+        let mut rest = inputs;
+        while !rest.is_empty() {
+            let n = rest.len().min(EPG_IMPORT_BATCH);
+            let chunk: Vec<EpgProgramInput> = rest.drain(..n).collect();
+            total += epg.upsert_epg_programs(chunk).await?;
+            claim.maybe_heartbeat().await?;
+        }
+        tracing::info!("epg {} imported {} programmes", source.url, total);
     }
     Ok(true)
 }
+
+/// v0.1.17：EPG 单源分批入库的每批大小（与 store 内部分批一致）。
+pub const EPG_IMPORT_BATCH: usize = 500;
 
 /// 订阅源骤降守卫：拉到 0 台一律拒绝；原有 >=100 台且新量不足一半
 /// 拒绝本轮、保留旧数据（上游错误页/截断不许清空频道库）。
@@ -1400,6 +1738,381 @@ mod tests {
             None
         );
     }
+    /// v0.1.17：节流槽——区间内第二次调用不占槽；上次执行超过
+    /// 间隔后可再次占槽；每天一次的清理同款逻辑（86400 秒）。
+    #[test]
+    fn throttle_slot_claims_once_per_interval() {
+        let last = AtomicI64::new(0);
+        assert!(claim_throttle_slot(&last, 60));
+        assert!(!claim_throttle_slot(&last, 60));
+        last.store(Utc::now().timestamp() - 61, Ordering::SeqCst);
+        assert!(claim_throttle_slot(&last, 60));
+        assert!(!claim_throttle_slot(&last, 60));
+        let daily = AtomicI64::new(0);
+        assert!(claim_throttle_slot(&daily, 86400));
+        assert!(!claim_throttle_slot(&daily, 86400));
+    }
+
+    /// v0.1.17：单步失败不中断其余步——只让订阅同步一步失败时本轮
+    /// 仍 Ok 并计轮数；五步全失败时本轮返回 Err、不计轮数。
+    #[tokio::test]
+    async fn run_once_step_failure_isolated() {
+        let (worker, path) = empty_worker().await;
+        worker.fail_step(STEP_SYNC_SOURCES);
+        assert!(worker.run_once().await.is_ok());
+        assert_eq!(worker.rounds_completed(), 1);
+        worker.fail_step(STEP_SYNC_EPG);
+        worker.fail_step(STEP_EXPIRE_SESSIONS);
+        worker.fail_step(STEP_CLEANUP_AUDIT);
+        worker.fail_step(STEP_CLEANUP_EXPIRED);
+        assert!(worker.run_once().await.is_err());
+        assert_eq!(worker.rounds_completed(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// v0.1.17：清理分频节流——60 秒/每天一次的清理在间隔内再次
+    /// 调用时直接返回 Ok 且不推进上次执行时间戳。
+    #[tokio::test]
+    async fn cleanup_steps_throttled_within_interval() {
+        let (worker, path) = empty_worker().await;
+        assert_eq!(worker.last_expire_sessions_ts(), 0);
+        worker.expire_stale_sessions().await.unwrap();
+        let t1 = worker.last_expire_sessions_ts();
+        assert!(t1 > 0);
+        worker.expire_stale_sessions().await.unwrap();
+        assert_eq!(worker.last_expire_sessions_ts(), t1);
+        worker.cleanup_audit().await.unwrap();
+        let a1 = worker.last_cleanup_audit_ts();
+        assert!(a1 > 0);
+        worker.cleanup_audit().await.unwrap();
+        assert_eq!(worker.last_cleanup_audit_ts(), a1);
+        worker.cleanup_expired_records().await.unwrap();
+        let e1 = worker.last_cleanup_expired_ts();
+        assert!(e1 > 0);
+        worker.cleanup_expired_records().await.unwrap();
+        assert_eq!(worker.last_cleanup_expired_ts(), e1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// v0.1.17 认领测试固件：建一个远程订阅源并认领，返回（源 id，token）。
+    async fn claim_test_source(store: &Arc<Store>) -> (i64, String) {
+        let src = store
+            .create_source(&iptv_dto::CreateSourceRequest {
+                name: "认领测试源".to_string(),
+                url: Some("https://example.com/list.m3u".to_string()),
+                sync_interval_sec: Some(3600),
+                http_headers: None,
+                epg_url: None,
+                on_missing: None,
+                auto_enable_new: None,
+                enabled: Some(true),
+            })
+            .await
+            .unwrap();
+        let (claimed, token) = store
+            .claim_source_sync_token(src.id, Utc::now() + Duration::seconds(3600))
+            .await
+            .unwrap();
+        assert!(claimed);
+        (src.id, token.unwrap())
+    }
+
+    /// v0.1.17：把认领行的 `updated_at` 拨旧 `secs_ago` 秒（模拟
+    /// 持有者长时间未更新），验证超期后重新认领。仅测试用原始 SQL。
+    async fn age_source_claim_row(store: &Arc<Store>, id: i64, secs_ago: i64) {
+        let ts = Utc::now().timestamp() - secs_ago;
+        sqlx::query("UPDATE playlist_source SET updated_at = ? WHERE id = ?")
+            .bind(ts)
+            .bind(id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+
+    /// v0.1.17：把 EPG 认领行的 `last_sync_at` 拨旧（陈旧判定用它）。
+    async fn age_epg_claim_row(store: &Arc<Store>, id: i64, secs_ago: i64) {
+        let ts = Utc::now().timestamp() - secs_ago;
+        sqlx::query("UPDATE epg_source SET last_sync_at = ? WHERE id = ?")
+            .bind(ts)
+            .bind(id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+
+    /// v0.1.17：心跳续租成功（但 store 的 claimed 写回会清掉 token），
+    /// 心跳（status="syncing"）保留 token：续租后原 token 仍可完成回写。
+    #[tokio::test]
+    async fn sync_claim_heartbeat_preserves_token_and_finish_succeeds() {
+        let (worker, path) = empty_worker().await;
+        let store = worker.store.clone();
+        let (id, token) = claim_test_source(&store).await;
+        let mut claim =
+            SourceSyncClaim::new(store.clone(), id, token.clone(), Duration::seconds(3600));
+        // 未到 5 分钟：心跳是空操作。
+        claim.maybe_heartbeat().await.unwrap();
+        // 强制到 5 分钟后：心跳续租成功，token 保留。
+        claim.last_heartbeat = std::time::Instant::now() - StdDuration::from_secs(301);
+        claim.maybe_heartbeat().await.unwrap();
+        assert_eq!(claim.token, token);
+        // 原 token 仍可带条件写回（完成回写会清 token）。
+        assert!(store
+            .update_source_sync_claimed(
+                id,
+                &token,
+                Utc::now() + Duration::seconds(3600),
+                "ok",
+                None
+            )
+            .await
+            .unwrap());
+        // token 已被完成回写清掉：claim.finish 再写回失败只记日志，
+        // 源状态已是 ok。
+        claim
+            .finish("ok", None, Utc::now() + Duration::seconds(3600))
+            .await;
+        let src = store
+            .list_sources()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == id)
+            .unwrap();
+        assert_eq!(src.last_status.as_deref(), Some("ok"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// v0.1.17：token 已失效（被他人/别路写回消耗）时心跳返回 Err，
+    /// 调用方须中止同步。
+    #[tokio::test]
+    async fn sync_claim_token_loss_aborts_heartbeat() {
+        let (worker, path) = empty_worker().await;
+        let store = worker.store.clone();
+        let (id, token) = claim_test_source(&store).await;
+        // 模拟 token 失效：该 token 已被一次 claimed 写回消耗掉。
+        assert!(store
+            .update_source_sync_claimed(
+                id,
+                &token,
+                Utc::now() + Duration::seconds(3600),
+                "ok",
+                None
+            )
+            .await
+            .unwrap());
+        let mut claim = SourceSyncClaim::new(store.clone(), id, token, Duration::seconds(3600));
+        claim.last_heartbeat = std::time::Instant::now() - StdDuration::from_secs(301);
+        assert!(claim.maybe_heartbeat().await.is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// v0.1.17：心跳保留 token，即使认领行被拨旧 901 秒（过 15 分钟
+    /// 保护窗口），同一 token 仍可续租并完成回写。
+    #[tokio::test]
+    async fn sync_claim_reclaims_after_stale_window() {
+        let (worker, path) = empty_worker().await;
+        let store = worker.store.clone();
+        let (id, token) = claim_test_source(&store).await;
+        let mut claim =
+            SourceSyncClaim::new(store.clone(), id, token.clone(), Duration::seconds(3600));
+        claim.last_heartbeat = std::time::Instant::now() - StdDuration::from_secs(301);
+        claim.maybe_heartbeat().await.unwrap();
+        // 心跳刚把 updated_at 刷成现在：先把它拨旧到 901 秒前，
+        // 模拟保护窗口已过、尚无人接管。
+        age_source_claim_row(&store, id, 901).await;
+        claim.last_heartbeat = std::time::Instant::now() - StdDuration::from_secs(901);
+        claim.maybe_heartbeat().await.unwrap();
+        assert_eq!(claim.token, token);
+        claim
+            .finish("ok", None, Utc::now() + Duration::seconds(3600))
+            .await;
+        let src = store
+            .list_sources()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == id)
+            .unwrap();
+        assert_eq!(src.last_status.as_deref(), Some("ok"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// v0.1.17：EPG 认领同款——心跳保留 token，原 token 仍可完成回写；
+    /// token 失效时心跳返回 Err。
+    #[tokio::test]
+    async fn epg_claim_heartbeat_and_token_loss() {
+        let (worker, path) = empty_worker().await;
+        let store = worker.store.clone();
+        let epg = store
+            .create_epg_source("认领 EPG", "https://example.com/epg.xml")
+            .await
+            .unwrap();
+        let (claimed, token) = store.claim_epg_source_sync(epg.id).await.unwrap();
+        assert!(claimed);
+        let token = token.unwrap();
+        let mut claim = EpgSyncClaim::new(store.clone(), epg.id, token.clone());
+        claim.last_heartbeat = std::time::Instant::now() - StdDuration::from_secs(301);
+        claim.maybe_heartbeat().await.unwrap();
+        assert_eq!(claim.token, token);
+        assert!(store
+            .update_epg_source_sync_claimed(epg.id, &token, "ok")
+            .await
+            .unwrap());
+        claim.finish("ok").await;
+        let src = store
+            .list_epg_sources()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == epg.id)
+            .unwrap();
+        assert_eq!(src.last_status.as_deref(), Some("ok"));
+
+        // token 失效分支：另建一源，token 被消耗后心跳必须 Err。
+        let epg2 = store
+            .create_epg_source("认领 EPG 2", "https://example.com/epg2.xml")
+            .await
+            .unwrap();
+        let (claimed, token2) = store.claim_epg_source_sync(epg2.id).await.unwrap();
+        assert!(claimed);
+        let token2 = token2.unwrap();
+        assert!(store
+            .update_epg_source_sync_claimed(epg2.id, &token2, "ok")
+            .await
+            .unwrap());
+        let mut claim2 = EpgSyncClaim::new(store.clone(), epg2.id, token2);
+        claim2.last_heartbeat = std::time::Instant::now() - StdDuration::from_secs(301);
+        assert!(claim2.maybe_heartbeat().await.is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// v0.1.17：EPG 认领行拨旧 901 秒后，同一 token 仍可续租并完成回写。
+    #[tokio::test]
+    async fn epg_claim_reclaims_after_stale_window() {
+        let (worker, path) = empty_worker().await;
+        let store = worker.store.clone();
+        let epg = store
+            .create_epg_source("认领 EPG", "https://example.com/epg.xml")
+            .await
+            .unwrap();
+        let (claimed, token) = store.claim_epg_source_sync(epg.id).await.unwrap();
+        assert!(claimed);
+        let token = token.unwrap();
+        let mut claim = EpgSyncClaim::new(store.clone(), epg.id, token.clone());
+        claim.last_heartbeat = std::time::Instant::now() - StdDuration::from_secs(301);
+        claim.maybe_heartbeat().await.unwrap();
+        age_epg_claim_row(&store, epg.id, 901).await;
+        claim.last_heartbeat = std::time::Instant::now() - StdDuration::from_secs(901);
+        claim.maybe_heartbeat().await.unwrap();
+        assert_eq!(claim.token, token);
+        claim.finish("ok").await;
+        let src = store
+            .list_epg_sources()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == epg.id)
+            .unwrap();
+        assert_eq!(src.last_status.as_deref(), Some("ok"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// v0.1.17：`sync_source_inner` 在拉取完成后先条件心跳——token
+    /// 已失效时在入库前中止，不写任何频道。
+    #[tokio::test]
+    async fn sync_source_inner_aborts_on_lost_token() {
+        let _env = ENV_TEST_LOCK.lock().await;
+        let _switch = TestSwitchGuard::set();
+        let (worker, path) = empty_worker().await;
+        let store = worker.store.clone();
+        let v4 = std::net::IpAddr::from([127, 0, 0, 1]);
+        let m3u = "#EXTM3U\n#EXTINF:-1,CCTV-1\nhttp://example.com/1.m3u8\n";
+        let addr = spawn_stub(v4, http_ok(m3u)).await;
+        let url = format!("http://127.0.0.1:{}/list.m3u", addr.port());
+        let src = store
+            .create_source(&iptv_dto::CreateSourceRequest {
+                name: "内层中止源".to_string(),
+                url: Some(url.clone()),
+                sync_interval_sec: Some(3600),
+                http_headers: None,
+                epg_url: None,
+                on_missing: None,
+                auto_enable_new: None,
+                enabled: Some(true),
+            })
+            .await
+            .unwrap();
+        let (claimed, token) = store
+            .claim_source_sync_token(src.id, Utc::now() + Duration::seconds(3600))
+            .await
+            .unwrap();
+        assert!(claimed);
+        let token = token.unwrap();
+        // 模拟 token 失效：该 token 已被一次 claimed 写回消耗掉。
+        assert!(store
+            .update_source_sync_claimed(
+                src.id,
+                &token,
+                Utc::now() + Duration::seconds(3600),
+                "ok",
+                None
+            )
+            .await
+            .unwrap());
+        let mut claim = SourceSyncClaim::new(store.clone(), src.id, token, Duration::seconds(3600));
+        claim.last_heartbeat = std::time::Instant::now() - StdDuration::from_secs(301);
+        let r = worker.sync_source_inner(&src, &url, &mut claim).await;
+        assert!(r.is_err(), "lost token must abort the sync: {r:?}");
+        assert_eq!(store.count_channels_for_source(src.id).await.unwrap(), 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// v0.1.17：EPG 单源失败不中断整轮——第一个源拉取失败（连接被拒）
+    /// 标 failed，第二个源（有效 XMLTV、无匹配频道）仍导入并标 ok，
+    /// `sync_due_epg` 本身返回 Ok。
+    #[tokio::test]
+    async fn sync_due_epg_single_source_failure_does_not_stop_round() {
+        let _env = ENV_TEST_LOCK.lock().await;
+        let _switch = TestSwitchGuard::set();
+        let (worker, path) = empty_worker().await;
+        let store = worker.store.clone();
+        let bad = store
+            .create_epg_source("坏 EPG", "http://127.0.0.1:1/epg.xml")
+            .await
+            .unwrap();
+        let v4 = std::net::IpAddr::from([127, 0, 0, 1]);
+        let xmltv = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tv>
+<channel id="cctv1"><display-name>CCTV-1</display-name></channel>
+<programme start="20261210000000 +0000" stop="20261210010000 +0000" channel="cctv1"><title>News</title></programme>
+</tv>"#;
+        let addr = spawn_stub(v4, http_ok(xmltv)).await;
+        let good = store
+            .create_epg_source(
+                "好 EPG",
+                &format!("http://127.0.0.1:{}/epg.xml", addr.port()),
+            )
+            .await
+            .unwrap();
+        assert!(worker.sync_due_epg().await.is_ok());
+        let sources = store.list_epg_sources().await.unwrap();
+        let bad_status = sources
+            .iter()
+            .find(|s| s.id == bad.id)
+            .unwrap()
+            .last_status
+            .clone();
+        let good_status = sources
+            .iter()
+            .find(|s| s.id == good.id)
+            .unwrap()
+            .last_status
+            .clone();
+        assert_eq!(bad_status.as_deref(), Some("failed"));
+        assert_eq!(good_status.as_deref(), Some("ok"));
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn source_sync_guard_and_epg_due() {
         assert!(source_sync_rejection(2900, 0).is_some());

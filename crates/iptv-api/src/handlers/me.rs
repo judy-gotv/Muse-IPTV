@@ -11,7 +11,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
 use chrono::Utc;
-use iptv_auth::{hash_password, verify_password};
+use iptv_auth::{hash_password_async, verify_password_async, Argon2Outcome};
 use iptv_core::sign_user_play_url;
 use iptv_dto::{
     ChangePasswordRequest, Channel, DeviceView, ErrorCode, MePlan, MeResponse, MeSettingsPatch,
@@ -206,14 +206,21 @@ pub async fn setup_account(
             vec![],
         ));
     }
-    let password_hash = hash_password(&req.password)
-        .map_err(|_| ApiError::new(ErrorCode::Internal, "password hash failed"))?;
+    let password_hash = hash_password_async(&req.password)
+        .await
+        .map_err(crate::argon2_error)?;
     let updated = state
         .store
         .setup_account(auth.user_id, Some(&username), &password_hash)
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "user not found"))?;
+    // v0.1.17：setup_account 成功后吊销该用户其他门户会话（当前会话保留）。
+    state
+        .store
+        .revoke_all_portal_sessions(auth.user_id, Some(auth.session_id))
+        .await
+        .map_err(ApiError::from)?;
     audit_user(&state, auth.user_id, "user.account_setup", &headers).await;
     ok(serde_json::json!({
         "username": updated.user.username,
@@ -232,13 +239,18 @@ pub async fn change_password(
     let account = load_account(&state, auth.user_id).await?;
     if let Some(current_hash) = account.password_hash.as_deref() {
         let current = req.current_password.as_deref().unwrap_or("");
-        if !verify_password(current_hash, current) {
-            return Err(ApiError::with_key(
-                ErrorCode::Unauthorized,
-                "errors.current-password-invalid",
-                "current password invalid",
-                vec![],
-            ));
+        match verify_password_async(current_hash, current).await {
+            Argon2Outcome::Ok(true) => {}
+            Argon2Outcome::Ok(false) => {
+                return Err(ApiError::with_key(
+                    ErrorCode::Unauthorized,
+                    "errors.current-password-invalid",
+                    "current password invalid",
+                    vec![],
+                ));
+            }
+            // 信号量满：返回 503（不伪装成密码错误）。
+            Argon2Outcome::Overloaded => return Err(crate::argon2_overloaded()),
         }
     }
     if req.new_password.chars().count() < 8 {
@@ -249,8 +261,9 @@ pub async fn change_password(
             vec![],
         ));
     }
-    let password_hash = hash_password(&req.new_password)
-        .map_err(|_| ApiError::new(ErrorCode::Internal, "password hash failed"))?;
+    let password_hash = hash_password_async(&req.new_password)
+        .await
+        .map_err(crate::argon2_error)?;
     state
         .store
         .set_user_password_hash(auth.user_id, &password_hash)
@@ -260,6 +273,12 @@ pub async fn change_password(
     state
         .store
         .revoke_all_portal_sessions(auth.user_id, Some(auth.session_id))
+        .await
+        .map_err(ApiError::from)?;
+    // v0.1.17：改密同步结束该用户全部 active 播放租约。
+    state
+        .store
+        .end_active_playback_leases(auth.user_id)
         .await
         .map_err(ApiError::from)?;
     audit_user(&state, auth.user_id, "user.password_change", &headers).await;
@@ -354,6 +373,10 @@ pub async fn subscription_m3u(
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "subscription not found"))?;
     iptv_core::ensure_user_can_play(&account.user, Utc::now()).map_err(ApiError::from_core)?;
+    // v0.1.17：订阅限流（IP+Token，60/分钟）——鉴权之后、拉频道之前；
+    // 超限返回 42903。
+    let ip = crate::client_ip(&headers, None).unwrap_or_else(|| "unknown".to_string());
+    crate::check_playback_limit(&state.sub_limiter, &format!("sub:{ip}:{token}"))?;
     let channels = state
         .store
         .list_all_public_channels()
@@ -533,7 +556,7 @@ pub async fn patch_settings(
                     theme,
                     remark: None,
                     expires_at: None,
-                    points_balance: None,
+                    points_delta: None,
                 },
             )
             .await

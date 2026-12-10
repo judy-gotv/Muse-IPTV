@@ -71,4 +71,7 @@ ENV LEPTOS_SITE_ROOT=/app/site
 ENV MODE=all
 # 对外只暴露网关一个端口 :8081；API :8080 与门户/后台内部门口 :18081/:18082 不对外。
 EXPOSE 8081
+# v0.1.17：容器健康检查（运行时镜像只有 wget，没有 curl）。
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -q -O /dev/null http://127.0.0.1:8081/healthz || exit 1
 ENTRYPOINT ["/entrypoint.sh"]

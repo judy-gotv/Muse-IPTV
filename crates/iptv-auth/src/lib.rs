@@ -43,6 +43,70 @@ pub fn verify_password(hash: &str, password: &str) -> bool {
 pub const DUMMY_PASSWORD_HASH: &str =
     "$argon2id$v=19$m=19456,t=2,p=1$yYwjos7APi/1yaj3RIGKoA$fD7OTeuU0u7scg5JWCBvM7uR8Vwl8aOVW3FN3LWCSY0";
 
+// ---------------------------------------------------------------------------
+// Argon2 异步接口（v0.1.17）：Argon2id 是纯 CPU 活，直接在 async handler
+// 里跑会占住 tokio 工作线程、拖垮整站；一律走 `spawn_blocking`，并用
+// 全局信号量限流（默认 2 并发，`IPTV_ARGON2_CONCURRENCY` 可覆盖
+// 1..=8，非法值回落默认）。信号量满时立即返回，不排队：调用方按
+// 503 处理（登录/注册/改密/建管理员），不让登录口成为放大器。
+// ---------------------------------------------------------------------------
+
+/// `verify_password_async` 的结果：`Ok(bool)` 为校验结论，
+/// `Overloaded` 为信号量已满（调用方返回 503）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Argon2Outcome {
+    Ok(bool),
+    Overloaded,
+}
+
+/// Argon2 信号量并发数（进程内只读一次环境变量，后续调用共用）。
+fn argon2_permits() -> usize {
+    std::env::var("IPTV_ARGON2_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| (1..=8).contains(n))
+        .unwrap_or(2)
+}
+
+fn argon2_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(argon2_permits()))
+}
+
+/// 异步哈希密码：信号量满时立即 `Err(anyhow!("argon2 overloaded"))`。
+pub async fn hash_password_async(password: &str) -> anyhow::Result<String> {
+    let permit = argon2_semaphore()
+        .try_acquire()
+        .map_err(|_| anyhow::anyhow!("argon2 overloaded"))?;
+    let password = password.to_string();
+    tokio::task::spawn_blocking(move || {
+        // permit 带进阻塞线程：哈希跑完才释放，限流覆盖整段 CPU 活。
+        let _permit = permit;
+        hash_password(&password).map_err(|e| anyhow::anyhow!("argon2 hash failed: {e}"))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("argon2 task failed: {e}"))?
+}
+
+/// 异步校验密码：信号量满时返回 `Argon2Outcome::Overloaded`（不抛错，
+/// 调用方据此返回 503；哈希损坏仍返回 `Ok(false)`，与同步版一致）。
+pub async fn verify_password_async(hash: &str, password: &str) -> Argon2Outcome {
+    let Ok(permit) = argon2_semaphore().try_acquire() else {
+        return Argon2Outcome::Overloaded;
+    };
+    let hash = hash.to_string();
+    let password = password.to_string();
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        verify_password(&hash, &password)
+    })
+    .await
+    {
+        Ok(matched) => Argon2Outcome::Ok(matched),
+        Err(_) => Argon2Outcome::Ok(false),
+    }
+}
+
 /// SHA-256 hex（会话哈希与客户端指纹用）。
 pub fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -244,12 +308,67 @@ impl RateLimiter {
 mod tests {
     use super::*;
 
+    /// 两个 async Argon2 单测共用全局信号量（默认 2 许可），并行跑会
+    /// 互相挤占致假失败；用测试内互斥锁串行化。
+    fn argon2_test_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
     #[test]
     fn password_roundtrip() {
         let h = hash_password("correct horse battery staple").unwrap();
         assert!(verify_password(&h, "correct horse battery staple"));
         assert!(!verify_password(&h, "wrong"));
         assert!(!verify_password("not-a-hash", "x"));
+    }
+
+    #[tokio::test]
+    async fn password_async_roundtrip() {
+        let _guard = argon2_test_lock().lock().await;
+        let h = hash_password_async("correct horse battery staple")
+            .await
+            .unwrap();
+        assert!(matches!(
+            verify_password_async(&h, "correct horse battery staple").await,
+            Argon2Outcome::Ok(true)
+        ));
+        assert!(matches!(
+            verify_password_async(&h, "wrong").await,
+            Argon2Outcome::Ok(false)
+        ));
+        assert!(matches!(
+            verify_password_async("not-a-hash", "x").await,
+            Argon2Outcome::Ok(false)
+        ));
+    }
+
+    #[tokio::test]
+    async fn argon2_semaphore_overload() {
+        let _guard = argon2_test_lock().lock().await;
+        // v0.1.17：占满全部许可后，下一次 verify 立即 Overloaded（不排队）。
+        // 并行单测可能偷占许可：占满失败就重试，最多 5 轮。
+        let permits = std::env::var("IPTV_ARGON2_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| (1..=8).contains(n))
+            .unwrap_or(2);
+        for _ in 0..5 {
+            let mut holders = Vec::new();
+            for _ in 0..permits {
+                holders.push(tokio::spawn(hash_password_async("overload-holder")));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let outcome = verify_password_async(DUMMY_PASSWORD_HASH, "x").await;
+            // 回收占位任务（无论成败都 join，避免泄漏到下一轮）。
+            for h in holders {
+                let _ = h.await;
+            }
+            if outcome == Argon2Outcome::Overloaded {
+                return;
+            }
+        }
+        panic!("argon2 semaphore never reported Overloaded with {permits} permits held");
     }
 
     #[test]

@@ -10,7 +10,9 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{Duration, Utc};
-use iptv_auth::{hash_password, sha256_hex, verify_password, DUMMY_PASSWORD_HASH};
+use iptv_auth::{
+    hash_password_async, sha256_hex, verify_password_async, Argon2Outcome, DUMMY_PASSWORD_HASH,
+};
 use iptv_core::generate_session_value;
 use iptv_dto::{
     CreateUserRequest, Envelope, ErrorCode, LoginRequest, LoginResponse, RegisterRequest,
@@ -122,7 +124,8 @@ pub async fn login(
     };
     let Some(account) = account else {
         // 时序拉平：账号不存在也跑一次 Argon2id 校验。
-        let _ = verify_password(DUMMY_PASSWORD_HASH, &req.password);
+        // v0.1.17：异步校验；超限也不影响 401 结论，直接返回。
+        let _ = verify_password_async(DUMMY_PASSWORD_HASH, &req.password).await;
         return Err(ApiError::with_key(
             ErrorCode::Unauthorized,
             "errors.invalid-credentials",
@@ -131,7 +134,7 @@ pub async fn login(
         ));
     };
     let Some(password_hash) = account.password_hash.as_deref() else {
-        let _ = verify_password(DUMMY_PASSWORD_HASH, &req.password);
+        let _ = verify_password_async(DUMMY_PASSWORD_HASH, &req.password).await;
         return Err(ApiError::with_key(
             ErrorCode::Unauthorized,
             "errors.invalid-credentials",
@@ -139,13 +142,18 @@ pub async fn login(
             vec![],
         ));
     };
-    if !verify_password(password_hash, &req.password) {
-        return Err(ApiError::with_key(
-            ErrorCode::Unauthorized,
-            "errors.invalid-credentials",
-            "invalid username or password",
-            vec![],
-        ));
+    match verify_password_async(password_hash, &req.password).await {
+        Argon2Outcome::Ok(true) => {}
+        Argon2Outcome::Ok(false) => {
+            return Err(ApiError::with_key(
+                ErrorCode::Unauthorized,
+                "errors.invalid-credentials",
+                "invalid username or password",
+                vec![],
+            ));
+        }
+        // 信号量满：返回 503（不伪装成密码错误）。
+        Argon2Outcome::Overloaded => return Err(crate::argon2_overloaded()),
     }
     let ua = headers
         .get(header::USER_AGENT)
@@ -296,8 +304,9 @@ pub async fn register(
         .get_setting_i64("default_registration_points")
         .await
         .max(0);
-    let password_hash = hash_password(&req.password)
-        .map_err(|_| ApiError::new(ErrorCode::Internal, "password hash failed"))?;
+    let password_hash = hash_password_async(&req.password)
+        .await
+        .map_err(crate::argon2_error)?;
     let user = state
         .store
         .create_user(
@@ -403,6 +412,12 @@ pub async fn logout_all(
     let n = state
         .store
         .revoke_all_portal_sessions(auth.user_id, None)
+        .await
+        .map_err(ApiError::from)?;
+    // v0.1.17：logout-all 同步结束该用户全部 active 播放租约。
+    state
+        .store
+        .end_active_playback_leases(auth.user_id)
         .await
         .map_err(ApiError::from)?;
     let _ = state

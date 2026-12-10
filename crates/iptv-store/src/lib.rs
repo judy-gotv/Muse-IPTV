@@ -159,75 +159,408 @@ impl Store {
         })
     }
 
-    /// 按方言依次执行内嵌的 V1–V12 迁移（`migrations/{dialect}/`）。
-    /// 幂等：V1 用 `CREATE TABLE IF NOT EXISTS` + `CREATE INDEX IF NOT EXISTS`
-    /// （MySQL 不支持索引的 `IF NOT EXISTS` 语法，见 `exec_script` 的
-    /// 重复索引容忍），V2 种子用各方言的忽略冲突写法，V5 是单条 UPDATE，
-    /// 重复执行不会产生重复数据。API 与 Worker 启动都调本函数，先后启动必须都成功。
+    /// 版本化迁移（v0.1.17）：按 `schema_migrations` 记录逐版执行
+    /// V1–V13（`migrations/{dialect}/`），每版成功后记一行；已记录的
+    /// 版本跳过，不再全量重跑。
+    ///
+    /// - 老库引导：`schema_migrations` 不存在且 `app_user` 已存在时，
+    ///   只写入 1–12，不重跑脚本、不跑 `finish_v12_migration`，随后
+    ///   只执行 V13 并记 13。例外：`app_user.subscription_token` 列
+    ///   缺失说明是 V11 半迁移库，此时补跑 V12 脚本 + 收尾再记版本
+    ///   （见 `migrate_locked`），否则列与数据会对不上。
+    /// - 全新库：顺序执行 V1–V13，V12 后跑 `finish_v12_migration()`。
+    /// - 跨进程锁：同一连接上 PG 用 `pg_advisory_xact_lock(20261210)`
+    ///   （事务内，COMMIT/ROLLBACK 后释放）、MySQL 用
+    ///   `GET_LOCK('muse_iptv_migrate', 10)`、SQLite 用
+    ///   `BEGIN IMMEDIATE`；API 与 Worker 先后启动必须都成功。
+    /// - 同一版本重复记录（唯一冲突）直接返回 Err，不静默跳过。
     pub async fn migrate(&self) -> anyhow::Result<()> {
-        let files: &[&str] = match self.dialect {
+        let files: &[(i64, &str)] = match self.dialect {
             Dialect::Postgres => &[
-                include_str!("../../../migrations/postgres/V1__init.sql"),
-                include_str!("../../../migrations/postgres/V2__seed.sql"),
-                include_str!("../../../migrations/postgres/V3__i18n_tables.sql"),
-                include_str!("../../../migrations/postgres/V4__drop_max_upload_mb.sql"),
-                include_str!("../../../migrations/postgres/V5__default_locale_zh_hans.sql"),
-                include_str!(
-                    "../../../migrations/postgres/V6__settings_updated_at_and_user_theme.sql"
+                (1, include_str!("../../../migrations/postgres/V1__init.sql")),
+                (2, include_str!("../../../migrations/postgres/V2__seed.sql")),
+                (
+                    3,
+                    include_str!("../../../migrations/postgres/V3__i18n_tables.sql"),
                 ),
-                include_str!("../../../migrations/postgres/V7__login_tickets.sql"),
-                include_str!("../../../migrations/postgres/V8__upload_tasks.sql"),
-                include_str!("../../../migrations/postgres/V9__sync_diff.sql"),
-                include_str!("../../../migrations/postgres/V10__points.sql"),
-                include_str!("../../../migrations/postgres/V11__points_settings.sql"),
-                include_str!("../../../migrations/postgres/V12__accounts_subscription_token.sql"),
+                (
+                    4,
+                    include_str!("../../../migrations/postgres/V4__drop_max_upload_mb.sql"),
+                ),
+                (
+                    5,
+                    include_str!("../../../migrations/postgres/V5__default_locale_zh_hans.sql"),
+                ),
+                (
+                    6,
+                    include_str!(
+                        "../../../migrations/postgres/V6__settings_updated_at_and_user_theme.sql"
+                    ),
+                ),
+                (
+                    7,
+                    include_str!("../../../migrations/postgres/V7__login_tickets.sql"),
+                ),
+                (
+                    8,
+                    include_str!("../../../migrations/postgres/V8__upload_tasks.sql"),
+                ),
+                (
+                    9,
+                    include_str!("../../../migrations/postgres/V9__sync_diff.sql"),
+                ),
+                (
+                    10,
+                    include_str!("../../../migrations/postgres/V10__points.sql"),
+                ),
+                (
+                    11,
+                    include_str!("../../../migrations/postgres/V11__points_settings.sql"),
+                ),
+                (
+                    12,
+                    include_str!(
+                        "../../../migrations/postgres/V12__accounts_subscription_token.sql"
+                    ),
+                ),
+                (
+                    13,
+                    include_str!(
+                        "../../../migrations/postgres/V13__schema_migrations_and_claims.sql"
+                    ),
+                ),
             ],
             Dialect::MySql => &[
-                include_str!("../../../migrations/mysql/V1__init.sql"),
-                include_str!("../../../migrations/mysql/V2__seed.sql"),
-                include_str!("../../../migrations/mysql/V3__i18n_tables.sql"),
-                include_str!("../../../migrations/mysql/V4__drop_max_upload_mb.sql"),
-                include_str!("../../../migrations/mysql/V5__default_locale_zh_hans.sql"),
-                include_str!(
-                    "../../../migrations/mysql/V6__settings_updated_at_and_user_theme.sql"
+                (1, include_str!("../../../migrations/mysql/V1__init.sql")),
+                (2, include_str!("../../../migrations/mysql/V2__seed.sql")),
+                (
+                    3,
+                    include_str!("../../../migrations/mysql/V3__i18n_tables.sql"),
                 ),
-                include_str!("../../../migrations/mysql/V7__login_tickets.sql"),
-                include_str!("../../../migrations/mysql/V8__upload_tasks.sql"),
-                include_str!("../../../migrations/mysql/V9__sync_diff.sql"),
-                include_str!("../../../migrations/mysql/V10__points.sql"),
-                include_str!("../../../migrations/mysql/V11__points_settings.sql"),
-                include_str!("../../../migrations/mysql/V12__accounts_subscription_token.sql"),
+                (
+                    4,
+                    include_str!("../../../migrations/mysql/V4__drop_max_upload_mb.sql"),
+                ),
+                (
+                    5,
+                    include_str!("../../../migrations/mysql/V5__default_locale_zh_hans.sql"),
+                ),
+                (
+                    6,
+                    include_str!(
+                        "../../../migrations/mysql/V6__settings_updated_at_and_user_theme.sql"
+                    ),
+                ),
+                (
+                    7,
+                    include_str!("../../../migrations/mysql/V7__login_tickets.sql"),
+                ),
+                (
+                    8,
+                    include_str!("../../../migrations/mysql/V8__upload_tasks.sql"),
+                ),
+                (
+                    9,
+                    include_str!("../../../migrations/mysql/V9__sync_diff.sql"),
+                ),
+                (
+                    10,
+                    include_str!("../../../migrations/mysql/V10__points.sql"),
+                ),
+                (
+                    11,
+                    include_str!("../../../migrations/mysql/V11__points_settings.sql"),
+                ),
+                (
+                    12,
+                    include_str!("../../../migrations/mysql/V12__accounts_subscription_token.sql"),
+                ),
+                (
+                    13,
+                    include_str!("../../../migrations/mysql/V13__schema_migrations_and_claims.sql"),
+                ),
             ],
             Dialect::Sqlite => &[
-                include_str!("../../../migrations/sqlite/V1__init.sql"),
-                include_str!("../../../migrations/sqlite/V2__seed.sql"),
-                include_str!("../../../migrations/sqlite/V3__i18n_tables.sql"),
-                include_str!("../../../migrations/sqlite/V4__drop_max_upload_mb.sql"),
-                include_str!("../../../migrations/sqlite/V5__default_locale_zh_hans.sql"),
-                include_str!(
-                    "../../../migrations/sqlite/V6__settings_updated_at_and_user_theme.sql"
+                (1, include_str!("../../../migrations/sqlite/V1__init.sql")),
+                (2, include_str!("../../../migrations/sqlite/V2__seed.sql")),
+                (
+                    3,
+                    include_str!("../../../migrations/sqlite/V3__i18n_tables.sql"),
                 ),
-                include_str!("../../../migrations/sqlite/V7__login_tickets.sql"),
-                include_str!("../../../migrations/sqlite/V8__upload_tasks.sql"),
-                include_str!("../../../migrations/sqlite/V9__sync_diff.sql"),
-                include_str!("../../../migrations/sqlite/V10__points.sql"),
-                include_str!("../../../migrations/sqlite/V11__points_settings.sql"),
-                include_str!("../../../migrations/sqlite/V12__accounts_subscription_token.sql"),
+                (
+                    4,
+                    include_str!("../../../migrations/sqlite/V4__drop_max_upload_mb.sql"),
+                ),
+                (
+                    5,
+                    include_str!("../../../migrations/sqlite/V5__default_locale_zh_hans.sql"),
+                ),
+                (
+                    6,
+                    include_str!(
+                        "../../../migrations/sqlite/V6__settings_updated_at_and_user_theme.sql"
+                    ),
+                ),
+                (
+                    7,
+                    include_str!("../../../migrations/sqlite/V7__login_tickets.sql"),
+                ),
+                (
+                    8,
+                    include_str!("../../../migrations/sqlite/V8__upload_tasks.sql"),
+                ),
+                (
+                    9,
+                    include_str!("../../../migrations/sqlite/V9__sync_diff.sql"),
+                ),
+                (
+                    10,
+                    include_str!("../../../migrations/sqlite/V10__points.sql"),
+                ),
+                (
+                    11,
+                    include_str!("../../../migrations/sqlite/V11__points_settings.sql"),
+                ),
+                (
+                    12,
+                    include_str!("../../../migrations/sqlite/V12__accounts_subscription_token.sql"),
+                ),
+                (
+                    13,
+                    include_str!(
+                        "../../../migrations/sqlite/V13__schema_migrations_and_claims.sql"
+                    ),
+                ),
             ],
         };
+        let mut conn = self.pool.acquire().await?;
+        // 跨进程锁（同一连接持有到迁移结束；见 migrate() 文档）。
+        // MySQL 的 DDL 会隐式提交，故不走事务，只靠连接级 GET_LOCK；
+        // PG/SQLite 走单事务，锁随 COMMIT/ROLLBACK 释放。
+        match self.dialect {
+            Dialect::Postgres => {
+                (&mut *conn).execute("BEGIN").await?;
+                (&mut *conn)
+                    .execute("SELECT pg_advisory_xact_lock(20261210)")
+                    .await?;
+            }
+            Dialect::MySql => {
+                let locked: Option<i64> =
+                    sqlx::query_scalar("SELECT GET_LOCK('muse_iptv_migrate', 10)")
+                        .fetch_one(&mut *conn)
+                        .await?;
+                if locked != Some(1) {
+                    anyhow::bail!("迁移锁获取失败（GET_LOCK 10 秒超时或被占用）");
+                }
+            }
+            Dialect::Sqlite => {
+                // PRAGMA foreign_keys 在事务内是 no-op，故先关再 BEGIN；
+                // finish_v12 的 SQLite 表重建需 FK 关闭，结束后恢复 ON。
+                sqlx::query("PRAGMA foreign_keys = OFF")
+                    .execute(&mut *conn)
+                    .await?;
+                (&mut *conn).execute("BEGIN IMMEDIATE").await?;
+            }
+        }
+        let result = self.migrate_locked(&mut conn, files).await;
+        match self.dialect {
+            Dialect::Postgres | Dialect::Sqlite => {
+                if result.is_ok() {
+                    (&mut *conn).execute("COMMIT").await?;
+                } else {
+                    let _ = (&mut *conn).execute("ROLLBACK").await;
+                }
+            }
+            Dialect::MySql => {
+                let _ = sqlx::query("SELECT RELEASE_LOCK('muse_iptv_migrate')")
+                    .execute(&mut *conn)
+                    .await;
+            }
+        }
         if self.dialect == Dialect::Sqlite {
-            sqlx::query("PRAGMA foreign_keys = ON")
-                .execute(&self.pool)
+            let _ = sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&mut *conn)
+                .await;
+        }
+        result
+    }
+
+    /// 持锁后在同一连接上执行版本化迁移（见 `migrate()`）。
+    async fn migrate_locked(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        files: &[(i64, &str)],
+    ) -> anyhow::Result<()> {
+        if !self.table_exists(conn, "schema_migrations").await? {
+            sqlx::query(&self.schema_migrations_ddl())
+                .execute(&mut **conn)
                 .await?;
+            if self.table_exists(conn, "app_user").await? {
+                // 老库引导：1–12 已由旧版全量迁移跑过，只记版本不重跑。
+                // 例外：V12 是否已应用以 `app_user.subscription_token`
+                // 列为准——旧版每次启动都全量重跑，生产库自 v0.1.14 起
+                // 都有 V12；只有 V11 半迁移库（回归测试构造）缺该列，
+                // 此时补跑 V12 脚本 + 收尾再记版本，否则数据会丢列。
+                if !self
+                    .column_exists(conn, "app_user", "subscription_token")
+                    .await?
+                {
+                    let (_, v12) = files
+                        .iter()
+                        .find(|(v, _)| *v == 12)
+                        .ok_or_else(|| anyhow::anyhow!("V12 迁移脚本缺失"))?;
+                    self.exec_script_strict(conn, v12).await?;
+                    self.finish_v12_migration(conn).await?;
+                }
+                for version in 1..=12 {
+                    self.record_version(conn, version).await?;
+                }
+                let (_, v13) = files
+                    .iter()
+                    .find(|(v, _)| *v == 13)
+                    .ok_or_else(|| anyhow::anyhow!("V13 迁移脚本缺失"))?;
+                self.exec_script_strict(conn, v13).await?;
+                self.record_version(conn, 13).await?;
+                return Ok(());
+            }
+            // 全新库：顺序执行 V1–V13，V12 后跑收尾。
+            for (version, sql) in files {
+                self.exec_script_strict(conn, sql).await?;
+                if *version == 12 {
+                    self.finish_v12_migration(conn).await?;
+                }
+                self.record_version(conn, *version).await?;
+            }
+            return Ok(());
         }
-        for sql in files {
-            self.exec_script(sql).await?;
+        // 已有版本表：只跑未记录版本（V12 已记时不再跑收尾——旧版每次
+        // 启动都跑过收尾，幂等已保证）。
+        let recorded: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version ASC")
+                .fetch_all(&mut **conn)
+                .await?;
+        for (version, sql) in files {
+            if recorded.contains(version) {
+                continue;
+            }
+            self.exec_script_strict(conn, sql).await?;
+            if *version == 12 {
+                self.finish_v12_migration(conn).await?;
+            }
+            self.record_version(conn, *version).await?;
         }
-        self.finish_v12_migration().await?;
         Ok(())
     }
 
-    /// V12 的 Rust 收尾：静态 SQL 无法可靠完成的部分。
+    /// `schema_migrations` 建表 DDL（引导期建表用；V13 脚本里也有
+    /// `IF NOT EXISTS` 的同一建表，两处保持一致）。
+    fn schema_migrations_ddl(&self) -> String {
+        match self.dialect {
+            Dialect::MySql => "CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, applied_at BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci".to_string(),
+            _ => "CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, applied_at BIGINT NOT NULL)".to_string(),
+        }
+    }
+
+    /// 记一版已应用。唯一冲突（重复执行同一版本）直接返回 Err，
+    /// 不静默跳过——调用方须当作迁移失败处理。
+    async fn record_version(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        version: i64,
+    ) -> anyhow::Result<()> {
+        sqlx::query(&ph(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+            self.dialect,
+        ))
+        .bind(version)
+        .bind(epoch(Utc::now()))
+        .execute(&mut **conn)
+        .await?;
+        Ok(())
+    }
+
+    /// 列是否存在（V12 应用检测用：`app_user.subscription_token`）。
+    async fn column_exists(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        table: &str,
+        column: &str,
+    ) -> anyhow::Result<bool> {
+        match self.dialect {
+            Dialect::Sqlite => {
+                let cols = sqlx::query(&format!("PRAGMA table_info({table})"))
+                    .fetch_all(&mut **conn)
+                    .await?;
+                Ok(cols
+                    .iter()
+                    .any(|row| r_string(row, "name").ok().as_deref() == Some(column)))
+            }
+            Dialect::Postgres => {
+                let n: i64 = sqlx::query_scalar(&ph(
+                    "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = ? AND column_name = ?",
+                    self.dialect,
+                ))
+                .bind(table)
+                .bind(column)
+                .fetch_one(&mut **conn)
+                .await?;
+                Ok(n > 0)
+            }
+            Dialect::MySql => {
+                let n: i64 = sqlx::query_scalar(&ph(
+                    "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?",
+                    self.dialect,
+                ))
+                .bind(table)
+                .bind(column)
+                .fetch_one(&mut **conn)
+                .await?;
+                Ok(n > 0)
+            }
+        }
+    }
+
+    /// 表是否存在（方言相关系统表查询）。
+    async fn table_exists(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        table: &str,
+    ) -> anyhow::Result<bool> {
+        let n: i64 = match self.dialect {
+            Dialect::Sqlite => {
+                sqlx::query_scalar(&ph(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+                    self.dialect,
+                ))
+                .bind(table)
+                .fetch_one(&mut **conn)
+                .await?
+            }
+            Dialect::Postgres => {
+                sqlx::query_scalar(&ph(
+                    "SELECT COUNT(*) FROM pg_catalog.pg_tables WHERE tablename = ?",
+                    self.dialect,
+                ))
+                .bind(table)
+                .fetch_one(&mut **conn)
+                .await?
+            }
+            Dialect::MySql => {
+                sqlx::query_scalar(&ph(
+                    "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?",
+                    self.dialect,
+                ))
+                .bind(table)
+                .fetch_one(&mut **conn)
+                .await?
+            }
+        };
+        Ok(n > 0)
+    }
+
+    /// V12 的 Rust 收尾：静态 SQL 无法可靠完成的部分。只在 V12 脚本
+    /// 执行后、记 12 之前跑一次；调用方（`migrate_locked`）已持跨进程
+    /// 锁与写事务，全部语句走同一连接，不得另取连接或开关事务。
     ///
     /// - 存量用户逐个生成随机订阅 Token（唯一冲突重试；并发启动的另一
     ///   进程已填时条件更新命中 0 行，不覆盖）。
@@ -236,11 +569,14 @@ impl Store {
     ///   随后建唯一索引（MySQL 无 `IF NOT EXISTS`，重复名容忍）。
     /// - SQLite 把旧 `token_id` 改为可空需重建表；PG/MySQL 已在 V12
     ///   脚本里 ALTER。历史值保留，新行只写 `user_id`。
-    async fn finish_v12_migration(&self) -> anyhow::Result<()> {
+    async fn finish_v12_migration(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+    ) -> anyhow::Result<()> {
         let missing: Vec<i64> = sqlx::query_scalar(
             "SELECT id FROM app_user WHERE subscription_token IS NULL OR subscription_token = '' ORDER BY id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut **conn)
         .await?;
         for user_id in missing {
             for _ in 0..16 {
@@ -251,7 +587,7 @@ impl Store {
                 ))
                 .bind(&token)
                 .bind(user_id)
-                .execute(&self.pool)
+                .execute(&mut **conn)
                 .await;
                 match result {
                     Ok(_) => break,
@@ -267,7 +603,7 @@ impl Store {
         }
 
         let rows = sqlx::query("SELECT id, email, email_normalized FROM app_user ORDER BY id")
-            .fetch_all(&self.pool)
+            .fetch_all(&mut **conn)
             .await?;
         let mut seen = std::collections::HashSet::new();
         for row in &rows {
@@ -289,7 +625,7 @@ impl Store {
                 ))
                 .bind(desired)
                 .bind(id)
-                .execute(&self.pool)
+                .execute(&mut **conn)
                 .await?;
             }
         }
@@ -301,7 +637,7 @@ impl Store {
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_app_user_email_normalized ON app_user(email_normalized)"
             }
         };
-        if let Err(e) = sqlx::query(index_sql).execute(&self.pool).await {
+        if let Err(e) = sqlx::query(index_sql).execute(&mut **conn).await {
             let msg = e.to_string().to_ascii_lowercase();
             if !(msg.contains("already exists") || msg.contains("duplicate key")) {
                 return Err(e.into());
@@ -309,19 +645,23 @@ impl Store {
         }
 
         if self.dialect == Dialect::Sqlite {
-            self.sqlite_make_legacy_token_id_nullable().await?;
+            self.sqlite_make_legacy_token_id_nullable(conn).await?;
         }
         Ok(())
     }
 
     /// SQLite 重建三张带旧 `token_id NOT NULL` 的表为可空列。
     /// 只在检测到 NOT NULL 时执行；已重建的库每次启动直接跳过。
-    async fn sqlite_make_legacy_token_id_nullable(&self) -> anyhow::Result<()> {
-        let mut conn = self.pool.acquire().await?;
+    /// 调用方已持写事务并关掉 FK 约束（`PRAGMA foreign_keys` 在事务内
+    /// 是 no-op），本函数不开关事务、不碰 PRAGMA。
+    async fn sqlite_make_legacy_token_id_nullable(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+    ) -> anyhow::Result<()> {
         let mut tables = Vec::new();
         for table in ["portal_session", "playback_session", "playback_event"] {
             let cols = sqlx::query(&format!("PRAGMA table_info({table})"))
-                .fetch_all(&mut *conn)
+                .fetch_all(&mut **conn)
                 .await?;
             let needs = cols.iter().any(|row| {
                 r_string(row, "name").ok().as_deref() == Some("token_id")
@@ -334,86 +674,73 @@ impl Store {
         if tables.is_empty() {
             return Ok(());
         }
-        sqlx::query("PRAGMA foreign_keys = OFF")
-            .execute(&mut *conn)
+        for table in tables {
+            let create_sql: String = sqlx::query_scalar(&ph(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+                self.dialect,
+            ))
+            .bind(table)
+            .fetch_one(&mut **conn)
             .await?;
-        let result = async {
-            (&mut *conn).execute("BEGIN IMMEDIATE").await?;
-            for table in tables {
-                let create_sql: String = sqlx::query_scalar(&ph(
-                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
-                    self.dialect,
-                ))
-                .bind(table)
-                .fetch_one(&mut *conn)
+            let cols = sqlx::query(&format!("PRAGMA table_info({table})"))
+                .fetch_all(&mut **conn)
                 .await?;
-                let cols = sqlx::query(&format!("PRAGMA table_info({table})"))
-                    .fetch_all(&mut *conn)
-                    .await?;
-                let col_names: Vec<String> = cols
-                    .iter()
-                    .map(|row| r_string(row, "name"))
-                    .collect::<anyhow::Result<Vec<_>>>()?;
-                let index_sqls: Vec<String> = sqlx::query_scalar(&ph(
-                    "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
-                    self.dialect,
-                ))
-                .bind(table)
-                .fetch_all(&mut *conn)
+            let col_names: Vec<String> = cols
+                .iter()
+                .map(|row| r_string(row, "name"))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let index_sqls: Vec<String> = sqlx::query_scalar(&ph(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
+                self.dialect,
+            ))
+            .bind(table)
+            .fetch_all(&mut **conn)
+            .await?;
+            let new_table = format!("{table}__v12_new");
+            let new_create = create_sql
+                .replacen(
+                    &format!("CREATE TABLE IF NOT EXISTS {table}"),
+                    &format!("CREATE TABLE {new_table}"),
+                    1,
+                )
+                .replacen(
+                    &format!("CREATE TABLE {table}"),
+                    &format!("CREATE TABLE {new_table}"),
+                    1,
+                )
+                .replace("token_id BIGINT NOT NULL", "token_id BIGINT")
+                .replace("token_id INTEGER NOT NULL", "token_id INTEGER");
+            sqlx::query(&new_create).execute(&mut **conn).await?;
+            let cols_sql = col_names.join(", ");
+            sqlx::query(&format!(
+                "INSERT INTO {new_table} ({cols_sql}) SELECT {cols_sql} FROM {table}"
+            ))
+            .execute(&mut **conn)
+            .await?;
+            sqlx::query(&format!("DROP TABLE {table}"))
+                .execute(&mut **conn)
                 .await?;
-                let new_table = format!("{table}__v12_new");
-                let new_create = create_sql
-                    .replacen(
-                        &format!("CREATE TABLE IF NOT EXISTS {table}"),
-                        &format!("CREATE TABLE {new_table}"),
-                        1,
-                    )
-                    .replacen(
-                        &format!("CREATE TABLE {table}"),
-                        &format!("CREATE TABLE {new_table}"),
-                        1,
-                    )
-                    .replace("token_id BIGINT NOT NULL", "token_id BIGINT")
-                    .replace("token_id INTEGER NOT NULL", "token_id INTEGER");
-                sqlx::query(&new_create).execute(&mut *conn).await?;
-                let cols_sql = col_names.join(", ");
-                sqlx::query(&format!(
-                    "INSERT INTO {new_table} ({cols_sql}) SELECT {cols_sql} FROM {table}"
-                ))
-                .execute(&mut *conn)
+            sqlx::query(&format!("ALTER TABLE {new_table} RENAME TO {table}"))
+                .execute(&mut **conn)
                 .await?;
-                sqlx::query(&format!("DROP TABLE {table}"))
-                    .execute(&mut *conn)
-                    .await?;
-                sqlx::query(&format!("ALTER TABLE {new_table} RENAME TO {table}"))
-                    .execute(&mut *conn)
-                    .await?;
-                for index_sql in index_sqls {
-                    sqlx::query(&index_sql).execute(&mut *conn).await?;
-                }
+            for index_sql in index_sqls {
+                sqlx::query(&index_sql).execute(&mut **conn).await?;
             }
-            (&mut *conn).execute("COMMIT").await?;
-            Ok::<(), anyhow::Error>(())
         }
-        .await;
-        if result.is_err() {
-            let _ = (&mut *conn).execute("ROLLBACK").await;
-        }
-        let _ = sqlx::query("PRAGMA foreign_keys = ON")
-            .execute(&mut *conn)
-            .await;
-        result
+        Ok(())
     }
 
     /// 逐条执行迁移脚本（按 `;` 切分；脚本内不得在字符串字面量里写 `;`）。
     ///
-    /// 幂等容忍：MySQL 没有 `CREATE INDEX IF NOT EXISTS` 语法（MariaDB
-    /// 才有），同一条 `CREATE [UNIQUE] INDEX` 第二次执行会报
-    /// `Duplicate key name`；SQLite/PG 虽已用 `IF NOT EXISTS`，但索引
-    /// 若已存在且定义不同也会报错。因此仅对 `CREATE INDEX` /
-    /// `CREATE UNIQUE INDEX` 语句，把“已存在”类错误当作已应用跳过，
-    /// 其他语句的任何错误仍原样返回。
-    async fn exec_script(&self, sql: &str) -> anyhow::Result<()> {
+    /// 严格模式：任何错误都原样返回，不做字符串容忍。版本化迁移保证
+    /// 每版只跑一次，重复执行同一版本是调用方错误（`record_version`
+    /// 的唯一冲突会先报错），不再需要旧 `exec_script` 对重复
+    /// `CREATE INDEX` / `ADD COLUMN` 的字符串匹配跳过。
+    async fn exec_script_strict(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        sql: &str,
+    ) -> anyhow::Result<()> {
         for chunk in sql.split(';') {
             let cleaned: String = chunk
                 .lines()
@@ -424,29 +751,7 @@ impl Store {
             if stmt.is_empty() {
                 continue;
             }
-            if let Err(e) = sqlx::query(stmt).execute(&self.pool).await {
-                let upper = stmt.trim_start().to_ascii_uppercase();
-                let is_create_index =
-                    upper.starts_with("CREATE INDEX") || upper.starts_with("CREATE UNIQUE INDEX");
-                let msg = e.to_string().to_ascii_lowercase();
-                let duplicate = msg.contains("already exists")
-                    || msg.contains("duplicate key name")
-                    || msg.contains("duplicate key");
-                if is_create_index && duplicate {
-                    continue;
-                }
-                // V6 起的 ALTER TABLE ADD COLUMN：migrate() 每次启动都全量重跑，
-                // 列已存在时三方言分别报 "duplicate column name"（SQLite/MySQL）
-                // 或 "already exists"（PG），属于重复执行，直接跳过。
-                let is_alter_add_column =
-                    upper.starts_with("ALTER TABLE") && upper.contains("ADD COLUMN");
-                if is_alter_add_column
-                    && (msg.contains("duplicate column") || msg.contains("already exists"))
-                {
-                    continue;
-                }
-                return Err(e.into());
-            }
+            sqlx::query(stmt).execute(&mut **conn).await?;
         }
         Ok(())
     }
@@ -710,8 +1015,26 @@ pub(crate) fn page_bounds(q: &PageQuery) -> (i64, i64) {
 }
 
 pub(crate) fn like_pattern(q: &Option<String>) -> Option<String> {
-    q.as_ref()
-        .map(|s| format!("%{}%", s.replace('%', "\\%").replace('_', "\\_")))
+    q.as_ref().map(|s| {
+        format!(
+            "%{}%",
+            s.replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        )
+    })
+}
+
+/// LIKE 的 ESCAPE 子句（`like_pattern` 用 `\` 转义，须配套声明）。
+/// MySQL 字符串字面量里 `\` 本身是转义符，SQL 文本须写 `'\\'` 才表示
+/// 一个反斜杠；PG/SQLite 的 `'\'` 已是一个反斜杠（PG 默认
+/// `standard_conforming_strings=on`，`'\\'` 会是两个字符而报错）。
+pub(crate) fn like_escape(dialect: Dialect) -> &'static str {
+    if dialect == Dialect::MySql {
+        " ESCAPE '\\\\'"
+    } else {
+        " ESCAPE '\\'"
+    }
 }
 
 // ---------------------------------------------------------------------------

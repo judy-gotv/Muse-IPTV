@@ -69,8 +69,56 @@ fn lease_key(user_id: i64, channel_id: i64, fingerprint: &str) -> String {
 impl Store {
     /// 创建或续接播放实例。并发请求同一租约时靠唯一行 + 行锁/BEGIN
     /// IMMEDIATE 串行化，只会得到同一个 instance_uid。
+    /// 唯一冲突（并发首建撞 lease_key）循环重试最多 5 次（v0.1.17，
+    /// 原 Box::pin 递归无上限），超限返回 Err，不再无界递归。
     #[allow(clippy::too_many_arguments)]
     pub async fn acquire_playback_lease(
+        &self,
+        user_id: i64,
+        channel_id: i64,
+        client_fingerprint: &str,
+        subscription_token_version: i64,
+        quality: Option<&str>,
+        device_id: &str,
+        ip: Option<&str>,
+        user_agent: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<PlaybackLease> {
+        let mut last_err = None;
+        for _ in 0..5 {
+            match self
+                .acquire_playback_lease_attempt(
+                    user_id,
+                    channel_id,
+                    client_fingerprint,
+                    subscription_token_version,
+                    quality,
+                    device_id,
+                    ip,
+                    user_agent,
+                    now,
+                )
+                .await
+            {
+                Ok(lease) => return Ok(lease),
+                Err(e) if is_unique_violation_error(&e) => {
+                    // PG/MySQL 并发首建同一 lease_key 时唯一冲突：重试，
+                    // 下一轮回读现有租约并续接，避免并发清单建出两个实例。
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            anyhow::anyhow!("acquire playback lease: 唯一冲突重试 5 次仍未成功")
+        }))
+    }
+
+    /// 单次租约获取尝试（事务内：查现租约 → 新鲜续接 / 过期换新 /
+    /// 首建）。唯一冲突由调用方 `acquire_playback_lease` 循环重试。
+    #[allow(clippy::too_many_arguments)]
+    async fn acquire_playback_lease_attempt(
         &self,
         user_id: i64,
         channel_id: i64,
@@ -101,6 +149,11 @@ impl Store {
                 let fresh = lease.status == "active"
                     && epoch(now) - epoch(lease.last_activity_at) <= PLAYBACK_IDLE_WINDOW_SECS;
                 if fresh {
+                    // 清单续接节流：30 秒内重复续接直接返回现有租约，
+                    // 不写库（播放器每几秒刷一次清单时不再每刷一写）。
+                    if epoch(now) - epoch(lease.last_activity_at) < 30 {
+                        return Ok(lease);
+                    }
                     sqlx::query(&ph(
                         "UPDATE playback_lease SET last_activity_at = ?, subscription_token_version = ?, quality = ?, device_id = ?, ip_address = ?, user_agent = ?, updated_at = ? WHERE lease_key = ?",
                         self.dialect,
@@ -238,22 +291,6 @@ impl Store {
             }
             Err(e) => {
                 let _ = (&mut *conn).execute("ROLLBACK").await;
-                // PG/MySQL 并发首建同一 lease_key 时唯一冲突：回读现有租约
-                // 并续接，避免并发清单建出两个实例。
-                if is_unique_violation_error(&e) {
-                    return Box::pin(self.acquire_playback_lease(
-                        user_id,
-                        channel_id,
-                        client_fingerprint,
-                        subscription_token_version,
-                        quality,
-                        device_id,
-                        ip,
-                        user_agent,
-                        now,
-                    ))
-                    .await;
-                }
                 Err(e)
             }
         }
@@ -321,6 +358,10 @@ impl Store {
         };
         if lease.status != "active" || epoch(lease.last_activity_at) < cutoff {
             return Ok(false);
+        }
+        // v0.1.17 写放大节流：30 秒内已 touch 过直接返回，不写库。
+        if epoch(now) - epoch(lease.last_activity_at) < 30 {
+            return Ok(true);
         }
         sqlx::query(&ph(
             "UPDATE playback_lease SET last_activity_at = ?, updated_at = ? WHERE instance_uid = ? AND status = 'active' AND last_activity_at >= ?",
@@ -514,6 +555,32 @@ impl Store {
         ))
         .bind(epoch(cutoff))
         .bind(epoch(cutoff))
+        .execute(&self.pool)
+        .await?;
+        Ok(leases)
+    }
+
+    /// v0.1.17：改密 / 管理员重置 / logout-all 时同步结束该用户全部
+    /// active 播放租约与播放会话（租约与会话 status 改 `expired`、
+    /// `ended_at` = now）。返回结束的租约数。
+    pub async fn end_active_playback_leases(&self, user_id: i64) -> anyhow::Result<u64> {
+        let now = Utc::now();
+        let leases = sqlx::query(&ph(
+            "UPDATE playback_lease SET status = 'expired', ended_at = ?, updated_at = ? WHERE user_id = ? AND status = 'active'",
+            self.dialect,
+        ))
+        .bind(epoch(now))
+        .bind(epoch(now))
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        sqlx::query(&ph(
+            "UPDATE playback_session SET status = 'expired', ended_at = ? WHERE user_id = ? AND status = 'active'",
+            self.dialect,
+        ))
+        .bind(epoch(now))
+        .bind(user_id)
         .execute(&self.pool)
         .await?;
         Ok(leases)

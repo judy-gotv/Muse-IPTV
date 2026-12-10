@@ -27,3 +27,6 @@ dotenvy = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
+# 认领续租单测用：直接把 playlist_source/epg_source 行的 updated_at /
+# last_sync_at 拨旧，验证超期后重新认领（仅测试，不进生产依赖）。
+sqlx = { workspace = true }

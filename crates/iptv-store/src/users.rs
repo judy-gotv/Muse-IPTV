@@ -246,8 +246,13 @@ impl Store {
             list_sql.push_str(" AND status = ?");
         }
         if pat.is_some() {
-            count_sql.push_str(" AND (display_name LIKE ? OR email LIKE ? OR username LIKE ?)");
-            list_sql.push_str(" AND (display_name LIKE ? OR email LIKE ? OR username LIKE ?)");
+            let esc = like_escape(self.dialect);
+            count_sql.push_str(&format!(
+                " AND (display_name LIKE ?{esc} OR email LIKE ?{esc} OR username LIKE ?{esc})"
+            ));
+            list_sql.push_str(&format!(
+                " AND (display_name LIKE ?{esc} OR email LIKE ?{esc} OR username LIKE ?{esc})"
+            ));
         }
         let count_sql = ph(&count_sql, self.dialect);
         let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
@@ -384,9 +389,6 @@ impl Store {
         if req.expires_at.is_some() {
             sets.push("expires_at = ?");
         }
-        if req.points_balance.is_some() {
-            sets.push("points_balance = ?");
-        }
         sets.push("updated_at = ?");
         let sql = format!("UPDATE app_user SET {} WHERE id = ?", sets.join(", "));
         let sql = ph(&sql, self.dialect);
@@ -421,9 +423,6 @@ impl Store {
         }
         if let Some(v) = req.expires_at {
             q = q.bind(epoch(v));
-        }
-        if let Some(v) = req.points_balance {
-            q = q.bind(v);
         }
         q.bind(epoch(Utc::now()))
             .bind(id)

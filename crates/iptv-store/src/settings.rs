@@ -93,29 +93,36 @@ impl Store {
             .unwrap_or_default()
     }
 
-    /// 先 UPDATE，命中 0 行再 INSERT（三种方言都没有统一的 UPSERT 语法，
-    /// §10.2 坑 #5 同源问题；单键更新竞态可接受，见 `set_setting` 注释）。
+    /// 方言原生 upsert（v0.1.17）：`setting_key` 是三方言主键。
+    /// SQLite/Postgres 用 `ON CONFLICT … DO UPDATE`，MySQL 用
+    /// `ON DUPLICATE KEY UPDATE`；不再用 UPDATE 行数判 INSERT，
+    /// 并发写同一键不再因竞态报唯一冲突 500。
     pub async fn set_setting(&self, key: &str, value: &serde_json::Value) -> anyhow::Result<()> {
         let now = Utc::now();
-        let n = sqlx::query(&ph(
-            "UPDATE system_setting SET setting_value = ?, updated_at = ? WHERE setting_key = ?",
-            self.dialect,
-        ))
-        .bind(json_text(value))
-        .bind(epoch(now))
-        .bind(key)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        if n == 0 {
-            sqlx::query(
-                &ph("INSERT INTO system_setting (setting_key, setting_value, updated_at) VALUES (?, ?, ?)", self.dialect),
-            )
-            .bind(key)
-            .bind(json_text(value))
-            .bind(epoch(now))
-            .execute(&self.pool)
-            .await?;
+        let value_text = json_text(value);
+        match self.dialect {
+            Dialect::MySql => {
+                sqlx::query(&ph(
+                    "INSERT INTO system_setting (setting_key, setting_value, updated_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), updated_at = VALUES(updated_at)",
+                    self.dialect,
+                ))
+                .bind(key)
+                .bind(&value_text)
+                .bind(epoch(now))
+                .execute(&self.pool)
+                .await?;
+            }
+            _ => {
+                sqlx::query(&ph(
+                    "INSERT INTO system_setting (setting_key, setting_value, updated_at) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = excluded.updated_at",
+                    self.dialect,
+                ))
+                .bind(key)
+                .bind(&value_text)
+                .bind(epoch(now))
+                .execute(&self.pool)
+                .await?;
+            }
         }
         // 写后清空本进程缓存，下次读重新加载（跨进程最多 stale 60 秒）。
         if let Ok(mut cache) = self.settings_cache.write() {
