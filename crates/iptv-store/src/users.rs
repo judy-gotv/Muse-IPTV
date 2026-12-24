@@ -33,6 +33,14 @@ pub(crate) fn row_to_user(row: &AnyRow) -> anyhow::Result<AppUser> {
         has_password,
         subscription_token_masked: iptv_core::mask_subscription_token(&subscription_token),
         subscription_token_version: r_opt_i64(row, "subscription_token_version")?.unwrap_or(1),
+        // v0.1.18 H1：列由 V14 迁移添加；USER_COLS 未选该列时
+        // try_get 报错，这里按 1 处理，真实值由 get_user_account 等
+        // 入口经 load_play_credential_version 另查回填。
+        play_credential_version: row
+            .try_get::<Option<i64>, _>("play_credential_version")
+            .ok()
+            .flatten()
+            .unwrap_or(1),
         created_at: r_ts(row, "created_at")?,
         updated_at: r_ts(row, "updated_at")?,
     })
@@ -60,6 +68,16 @@ fn normalize_email(email: Option<&str>) -> Option<String> {
     email
         .map(|e| e.trim().to_ascii_lowercase())
         .filter(|e| !e.is_empty())
+}
+
+/// v0.1.18 H1 兼容兜底：`play_credential_version` 列由 V14 迁移添加
+///（见 `repair_v14`）；以下读写把“列不存在”当作版本 1 / 递增 no-op，
+/// 防止尚未跑完 V14 迁移的库在改密等路径上 500。
+fn is_missing_play_credential_column(e: &anyhow::Error) -> bool {
+    let msg = e.to_string();
+    msg.contains("no such column") // SQLite
+        || msg.contains("Unknown column") // MySQL
+        || msg.contains("does not exist") // PostgreSQL
 }
 
 impl Store {
@@ -137,7 +155,68 @@ impl Store {
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
-        row.map(|r| row_to_account(&r)).transpose()
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let account = row_to_account(&row)?;
+        Ok(Some(self.hydrate_play_credential_version(account).await?))
+    }
+
+    /// v0.1.18 H1：读用户当前播放凭据版本；列不存在（V14 未落地）
+    /// 时返回 1。调用方（验签）以此为准，旧地址随版本递增失效。
+    pub async fn load_play_credential_version(&self, user_id: i64) -> anyhow::Result<i64> {
+        match sqlx::query_scalar::<_, Option<i64>>(&ph(
+            "SELECT play_credential_version FROM app_user WHERE id = ?",
+            self.dialect,
+        ))
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        {
+            Ok(v) => Ok(v.flatten().unwrap_or(1)),
+            Err(e) => {
+                let e = anyhow::Error::new(e);
+                if is_missing_play_credential_column(&e) {
+                    Ok(1)
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    /// v0.1.18 H1：播放凭据版本 +1，使此前签发的播放地址全部失效。
+    /// 列不存在（V14 未落地）时返回 `Ok(false)`、不报错；用户存在
+    /// 且列存在时返回 `Ok(true)`。
+    pub async fn bump_play_credential_version(&self, user_id: i64) -> anyhow::Result<bool> {
+        match sqlx::query(&ph(
+            "UPDATE app_user SET play_credential_version = play_credential_version + 1, updated_at = ? WHERE id = ?",
+            self.dialect,
+        ))
+        .bind(epoch(Utc::now()))
+        .bind(user_id)
+        .execute(&self.pool)
+        .await
+        {
+            Ok(r) => Ok(r.rows_affected() > 0),
+            Err(e) => {
+                let e = anyhow::Error::new(e);
+                if is_missing_play_credential_column(&e) {
+                    Ok(false)
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    async fn hydrate_play_credential_version(
+        &self,
+        mut account: UserAccount,
+    ) -> anyhow::Result<UserAccount> {
+        account.user.play_credential_version =
+            self.load_play_credential_version(account.user.id).await?;
+        Ok(account)
     }
 
     pub async fn find_user_by_username(
@@ -152,7 +231,11 @@ impl Store {
         .bind(username)
         .fetch_optional(&self.pool)
         .await?;
-        row.map(|r| row_to_account(&r)).transpose()
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let account = row_to_account(&row)?;
+        Ok(Some(self.hydrate_play_credential_version(account).await?))
     }
 
     /// 按邮箱精确查找（大小写不敏感）。登录走 `email_normalized` 唯一列；
@@ -178,7 +261,11 @@ impl Store {
         .bind(email_normalized)
         .fetch_optional(&self.pool)
         .await?;
-        row.map(|r| row_to_account(&r)).transpose()
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let account = row_to_account(&row)?;
+        Ok(Some(self.hydrate_play_credential_version(account).await?))
     }
 
     /// 邮箱是否已被任一用户使用（大小写不敏感，含存量重复邮箱行）。
@@ -229,7 +316,11 @@ impl Store {
         .bind(token)
         .fetch_optional(&self.pool)
         .await?;
-        row.map(|r| row_to_account(&r)).transpose()
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let account = row_to_account(&row)?;
+        Ok(Some(self.hydrate_play_credential_version(account).await?))
     }
 
     pub async fn list_users(
@@ -428,6 +519,15 @@ impl Store {
             .bind(id)
             .execute(&self.pool)
             .await?;
+        // v0.1.18 M2/H1：状态改为非 Active 时吊销该用户全部门户会话、
+        // 结束播放租约、递增播放凭据版本（已签发播放地址随之失效）。
+        if let Some(new_status) = &req.status {
+            if *new_status != UserStatus::Active {
+                self.revoke_all_portal_sessions(id, None).await?;
+                self.end_active_playback_leases(id).await?;
+                self.bump_play_credential_version(id).await?;
+            }
+        }
         self.get_user(id).await
     }
 
@@ -461,6 +561,10 @@ impl Store {
         if n == 0 {
             return Ok(None);
         }
+        // v0.1.18 H1/M3：补设密码即新凭据生效，递增播放凭据版本，
+        // 使补设前签发的播放地址失效；租约结束由 API 层补调
+        // `end_active_playback_leases`（见 handlers/me.rs）。
+        self.bump_play_credential_version(user_id).await?;
         self.get_user_account(user_id).await
     }
 
@@ -479,6 +583,11 @@ impl Store {
         .execute(&self.pool)
         .await?
         .rows_affected();
+        // v0.1.18 H1：改密/管理员重置即递增播放凭据版本，使旧播放
+        // 地址失效（调用方另行吊销会话、结束租约）。
+        if n > 0 {
+            self.bump_play_credential_version(user_id).await?;
+        }
         Ok(n > 0)
     }
 

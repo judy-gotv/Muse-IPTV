@@ -59,6 +59,7 @@ admin-points-amount = 지급할 포인트
 admin-points-balance = 포인트 잔액
 admin-points-distribute = 모든 사용자에게 포인트 지급
 admin-points-distribute-hint = 모든 사용자에게 지정된 포인트를 지급합니다(현재 페이지만 해당되지 않음).
+admin-points-distribute-confirm = 모든 사용자에게 { $amount } 포인트를 지급하시겠습니까? 현재 페이지뿐만 아니라 모든 사용자에게 영향을 미칩니다.
 admin-add-plan = 요금제 추가
 admin-add-admin = 관리자 추가
 admin-permission-matrix = 권한 매트릭스(§5.3)

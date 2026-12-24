@@ -1,0 +1,10 @@
+-- V14: v0.1.18 存储层：H1 播放凭据版本列 + 幂等修复半迁移的 V13。
+-- MySQL 既没有 ADD COLUMN IF NOT EXISTS，也没有 CREATE INDEX IF NOT
+-- EXISTS，本文件故意只留注释：全部修复在 Rust 里做
+-- （Store::repair_v14：按 information_schema 存在性检测后补加，
+-- 缺失才补，可重跑）；裸 DDL 写在这里会在半迁移库上重跑时报
+-- Duplicate column name / Duplicate key name（H2 的根因）。
+-- H1 列 app_user.play_credential_version BIGINT NOT NULL DEFAULT 1
+-- 由 repair_v14 加（与并行实现的 H1 共用本列，改密/重置/logout-all
+-- 时递增，旧播放签名随即失效）。
+-- V1 的 14 个裸 CREATE INDEX 同样由 repair_v14 覆盖（L3）。

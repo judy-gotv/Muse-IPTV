@@ -94,6 +94,15 @@ async fn primary_url(state: &Arc<AppState>, channel_id: i64) -> Result<String, A
         })
 }
 
+/// 分片签名有效期钳制（v0.1.17 顶层清单、v0.1.18 嵌套清单共用，
+/// 纯函数）：取 `min（播放地址 exp，now+300）`——旧 `max` 会把
+/// 过期地址的有效期反向延长到 now+300 之外；`proxy_segment` 的
+/// 嵌套变体清单二次改写此前直接用原始 `q.exp`，可超过 now+300
+///（租约 120 秒无活动检查大幅收窄了实际风险，但仍须一致）。
+fn clamp_segment_exp(exp: i64, now_ts: i64) -> i64 {
+    exp.min(now_ts + 300)
+}
+
 /// GET /p/{channel_id}.m3u8（路由为 `/p/{*rest}`，此处拆 id 与后缀）。
 #[utoipa::path(get, path = "/p/{channel_id}.m3u8", tag = "playback", params(PlayQuery), responses((status = 200, description = "用户绑定签名播放清单代理")))]
 pub async fn proxy_manifest(
@@ -107,11 +116,16 @@ pub async fn proxy_manifest(
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| ApiError::new(iptv_dto::ErrorCode::NotFound, "bad manifest path"))?;
     let now = Utc::now();
+    // v0.1.18 H1：先取账号再验签——签名消息含播放凭据版本，该版本
+    // 只存在库里（URL 不新增参数），版本递增后旧地址验签即失败。
+    // `load_playable_account` 已校验订阅 Token 版本与账号可播状态。
+    let account = load_playable_account(&state, q.u, q.v).await?;
     if !verify_user_play_url(
         state.config.play_secret.as_bytes(),
         q.u,
         channel_id,
         q.v,
+        account.user.play_credential_version,
         q.exp,
         &q.sig,
         now.timestamp(),
@@ -121,7 +135,6 @@ pub async fn proxy_manifest(
             "invalid or expired play url",
         ));
     }
-    let account = load_playable_account(&state, q.u, q.v).await?;
     ensure_public_channel(&state, channel_id).await?;
     // v0.1.17：清单限流（用户+IP，600/分钟）——签名/鉴权之后、建租约
     // （扣费前）之前；超限返回 42903。
@@ -177,7 +190,7 @@ pub async fn proxy_manifest(
         .map_err(|_| ApiError::new(iptv_dto::ErrorCode::SourceUnavailable, "bad upstream url"))?;
     // v0.1.17：分片签名有效期取 min（播放地址 exp，now+300）——旧
     // `max` 会把过期地址的有效期反向延长到 now+300 之外。
-    let segment_exp = q.exp.min(now.timestamp() + 300);
+    let segment_exp = clamp_segment_exp(q.exp, now.timestamp());
     let rewritten = rewrite_manifest(&body, &base, &state, &lease, segment_exp);
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -582,6 +595,13 @@ pub async fn proxy_segment(
     // 上游 2xx 才扣；非 2xx 原样透传状态且不扣。扣费失败不送分片。
     if resp.status().is_success() {
         charge_first_segment(&state, &lease, &headers, now).await?;
+        // v0.1.18 H3：成功分片（含变体清单）刷新租约活动时间——只刷
+        // 变体清单的播放器不再因 120 秒无 heartbeat 而断流；30 秒
+        // 节流在 `touch_playback_lease` 内。
+        let _ = state
+            .store
+            .touch_playback_lease(&lease.instance_uid, now)
+            .await;
     }
     let status = resp.status();
     let raw_content_type = resp
@@ -594,7 +614,10 @@ pub async fn proxy_segment(
         let bytes = read_capped(resp, MANIFEST_MAX_BYTES).await?;
         let body = String::from_utf8_lossy(&bytes).into_owned();
         if body.trim_start().starts_with("#EXTM3U") {
-            let rewritten = rewrite_manifest(&body, &final_url, &state, &lease, q.exp);
+            // v0.1.18（G4）：嵌套变体清单二次改写同样用钳制后的
+            // segment_exp（与顶层清单一致），不用原始 q.exp。
+            let segment_exp = clamp_segment_exp(q.exp, now.timestamp());
+            let rewritten = rewrite_manifest(&body, &final_url, &state, &lease, segment_exp);
             return Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
@@ -1160,6 +1183,25 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("URI=\"audio.m3u8\""), "{out}");
+    }
+
+    #[test]
+    fn clamp_segment_exp_vectors() {
+        // v0.1.18（G4）：嵌套变体清单改写与顶层清单共用同一钳制——
+        // 长 exp 钳到 now+300，短 exp 原样保留，边界值不变。
+        assert_eq!(
+            clamp_segment_exp(1_700_000_000, 1_699_999_000),
+            1_699_999_300
+        );
+        assert_eq!(
+            clamp_segment_exp(1_699_999_100, 1_699_999_000),
+            1_699_999_100
+        );
+        assert_eq!(
+            clamp_segment_exp(1_699_999_300, 1_699_999_000),
+            1_699_999_300
+        );
+        assert_eq!(clamp_segment_exp(0, 1_699_999_000), 0);
     }
 
     #[test]

@@ -747,6 +747,98 @@ fn RegisterPage() -> impl IntoView {
     }
 }
 
+/// 复制成功后把 `copied` 复位（v0.1.18，F5）：2 秒后恢复“复制”文案；
+/// `seq` 防旧定时器把新一次复制的文案提前复位。
+#[cfg(not(feature = "ssr"))]
+fn mark_copied(copied: RwSignal<bool>, seq: RwSignal<u32>) {
+    copied.set(true);
+    let cur = seq.get() + 1;
+    seq.set(cur);
+    set_timeout(
+        move || {
+            if seq.get() == cur {
+                copied.set(false);
+            }
+        },
+        std::time::Duration::from_millis(2000),
+    );
+}
+
+/// `execCommand("copy")` 兜底（v0.1.18，F5）：明文 HTTP 非安全上下文
+/// 下 `navigator.clipboard` 不可用；选中调用方给的可见输入框
+///（订阅地址只读框 / Token 输入框）后复制，失败则置 `copy_failed`，
+/// 由调用方显示本地化错误提示。
+#[cfg(not(feature = "ssr"))]
+fn copy_via_exec_command(
+    fallback_input: Option<web_sys::HtmlInputElement>,
+    copied: RwSignal<bool>,
+    seq: RwSignal<u32>,
+    copy_failed: RwSignal<bool>,
+) {
+    use wasm_bindgen::JsCast;
+    let ok = fallback_input
+        .and_then(|input| {
+            input.select();
+            let document = web_sys::window()?.document()?;
+            js_sys::Reflect::get(&document, &wasm_bindgen::JsValue::from_str("execCommand"))
+                .ok()
+                .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+                .and_then(|f| {
+                    f.call1(&document, &wasm_bindgen::JsValue::from_str("copy"))
+                        .ok()
+                })
+                .and_then(|v| v.as_bool())
+        })
+        .unwrap_or(false);
+    if ok {
+        mark_copied(copied, seq);
+    } else {
+        copy_failed.set(true);
+    }
+}
+
+/// 安全上下文下的 Clipboard 对象（v0.1.18，F5）：`Navigator::clipboard()`
+/// 的绑定直接返回 `Clipboard`（非 `Option`），明文 HTTP 下该属性
+/// 是 undefined，直接调 `write_text` 会抛 JS 异常，故先用 Reflect
+/// 判存在再转换；不存在时返回 `None`，调用方走 `execCommand` 兜底。
+#[cfg(not(feature = "ssr"))]
+fn navigator_clipboard() -> Option<web_sys::Clipboard> {
+    use wasm_bindgen::JsCast;
+    let navigator = web_sys::window()?.navigator();
+    let value =
+        js_sys::Reflect::get(&navigator, &wasm_bindgen::JsValue::from_str("clipboard")).ok()?;
+    if value.is_undefined() || value.is_null() {
+        return None;
+    }
+    value.dyn_into::<web_sys::Clipboard>().ok()
+}
+
+/// 复制一段文本（v0.1.18，F5）：优先 `navigator.clipboard.writeText`
+///（安全上下文），失败/不可用时降级 `execCommand`，仍失败则置
+/// `copy_failed`，由调用方显示本地化错误提示。Clipboard API 不可用
+///（如明文 HTTP）时直接走兜底，不报错。
+#[cfg(not(feature = "ssr"))]
+fn copy_text(
+    text: String,
+    copied: RwSignal<bool>,
+    seq: RwSignal<u32>,
+    copy_failed: RwSignal<bool>,
+    fallback_input: Option<web_sys::HtmlInputElement>,
+) {
+    copy_failed.set(false);
+    if let Some(clipboard) = navigator_clipboard() {
+        let promise = clipboard.write_text(&text);
+        leptos::task::spawn_local(async move {
+            match wasm_bindgen_futures::JsFuture::from(promise).await {
+                Ok(_) => mark_copied(copied, seq),
+                Err(_) => copy_via_exec_command(fallback_input, copied, seq, copy_failed),
+            }
+        });
+        return;
+    }
+    copy_via_exec_command(fallback_input, copied, seq, copy_failed);
+}
+
 /// `/me`：账号、积分、订阅地址/Token、补设账号与改密码。
 #[component]
 fn MePage() -> impl IntoView {
@@ -754,34 +846,19 @@ fn MePage() -> impl IntoView {
     let query = use_query_map();
     let error = move || query.get().get("error").unwrap_or_default();
     let saved = move || query.get().get("saved").is_some();
-    // 订阅地址复制：只读输入 + 选中后 `execCommand("copy")`（明文 HTTP
-    // 非安全上下文下 `navigator.clipboard` 不可用，故保留兼容做法）。
+    // 订阅地址 / Token 复制（v0.1.18，F5）：优先 Clipboard API，
+    // 失败时降级 execCommand，仍失败显示本地化错误提示；成功文案
+    // 2 秒后复位。两个按钮各用一套 copied/seq 信号，错误提示共用。
     let url_ref = NodeRef::<leptos::html::Input>::new();
-    let copied = RwSignal::new(false);
-    let on_copy = move |_| {
-        #[cfg(not(feature = "ssr"))]
-        {
-            use wasm_bindgen::JsCast;
-            if let Some(input) = url_ref.get() {
-                input.select();
-                let ok = web_sys::window()
-                    .and_then(|w| w.document())
-                    .and_then(|d| {
-                        js_sys::Reflect::get(&d, &wasm_bindgen::JsValue::from_str("execCommand"))
-                            .ok()
-                            .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
-                            .and_then(|f| {
-                                f.call1(&d, &wasm_bindgen::JsValue::from_str("copy")).ok()
-                            })
-                            .and_then(|v| v.as_bool())
-                    })
-                    .unwrap_or(false);
-                copied.set(ok);
-            }
-        }
-        #[cfg(feature = "ssr")]
-        let _ = (url_ref, copied);
-    };
+    let copied_url = RwSignal::new(false);
+    let seq_url = RwSignal::new(0u32);
+    let copied_token = RwSignal::new(false);
+    let seq_token = RwSignal::new(0u32);
+    let copy_failed = RwSignal::new(false);
+    // 重置 Token 确认文案（v0.1.18，F6）：提交处理器在 Ok(Some(m))
+    // 的 arm 内定义（每轮渲染 clone 一份文案后挂 on:submit，取消
+    // 即 prevent_default，不提交；无 JS 时表单原样提交）。
+    let reset_msg = t_or("portal.subscription-token-reset-confirm", "Resetting the subscription token immediately invalidates the old subscription URL and issued playback URLs. Continue?");
     view! {
         <PortalLayout title=t_or("common.nav-me", "My Profile") active="me">
             {move || {
@@ -815,6 +892,61 @@ fn MePage() -> impl IntoView {
                             iptv_dto::UserStatus::Active => BadgeTone::Success,
                             _ => BadgeTone::Destructive,
                         };
+                        // 复制按钮（v0.1.18，F5）：在 arm 内定义，逐次渲染
+                        // 各取一份 clone；URL 兜底选中只读输入框，Token
+                        // 兜底按 id 找输入框（TextField 的 id 即 name）。
+                        let url_value = subscription_url.clone();
+                        let on_copy_url = move |_| {
+                            #[cfg(not(feature = "ssr"))]
+                            {
+                                copy_text(
+                                    url_value.clone(),
+                                    copied_url,
+                                    seq_url,
+                                    copy_failed,
+                                    url_ref.get(),
+                                );
+                            }
+                            #[cfg(feature = "ssr")]
+                            let _ = (url_value.clone(), copied_url, seq_url, copy_failed);
+                        };
+                        let token_value = m.subscription_token.clone();
+                        let on_copy_token = move |_| {
+                            #[cfg(not(feature = "ssr"))]
+                            {
+                                use wasm_bindgen::JsCast;
+                                let input = web_sys::window()
+                                    .and_then(|w| w.document())
+                                    .and_then(|d| d.get_element_by_id("subscription_token"))
+                                    .and_then(|el| {
+                                        el.dyn_into::<web_sys::HtmlInputElement>().ok()
+                                    });
+                                copy_text(
+                                    token_value.clone(),
+                                    copied_token,
+                                    seq_token,
+                                    copy_failed,
+                                    input,
+                                );
+                            }
+                            #[cfg(feature = "ssr")]
+                            let _ = (token_value.clone(), copied_token, seq_token, copy_failed);
+                        };
+                        // 重置确认（v0.1.18，F6）：每轮渲染 clone 一份文案。
+                        let reset_msg = reset_msg.clone();
+                        let on_reset_submit = move |ev: web_sys::SubmitEvent| {
+                            #[cfg(not(feature = "ssr"))]
+                            {
+                                let confirmed = web_sys::window()
+                                    .and_then(|w| w.confirm_with_message(&reset_msg).ok())
+                                    .unwrap_or(false);
+                                if !confirmed {
+                                    ev.prevent_default();
+                                }
+                            }
+                            #[cfg(feature = "ssr")]
+                            let _ = (ev, &reset_msg);
+                        };
                         view! {
                             <div class="card glass">
                                 <h2 style="margin-top:0">{m.user.display_name.clone()}</h2>
@@ -843,14 +975,20 @@ fn MePage() -> impl IntoView {
                                 <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("portal.subscription-hint", "Paste this URL into your player to get your channel list. The subscription token only fetches the subscription.")}</p>
                                 <div style="display:flex;gap:8px;flex-wrap:wrap">
                                     <input class="textfield mono" readonly value=subscription_url node_ref=url_ref style="flex:1;min-width:0"/>
-                                    <button class="btn btn-tinted" type="button" on:click=on_copy>{move || if copied.get() { t_or("portal.copied", "Copied") } else { t_or("portal.copy", "Copy") }}</button>
+                                    <button class="btn btn-tinted" type="button" on:click=on_copy_url>{move || if copied_url.get() { t_or("portal.copied", "Copied") } else { t_or("portal.copy", "Copy") }}</button>
                                 </div>
+                                {move || copy_failed.get().then(|| view! {
+                                    <div class="notice notice-error" role="alert" style="margin-top:8px">{t_or("portal.copy-failed", "Copy failed. Please select the text and copy it manually.")}</div>
+                                })}
                                 <form method="post" action="/me/subscription-token" style="margin-top:16px">
                                     <TextField label=t_or("portal.subscription-token-label", "Subscription token") name="subscription_token" value=m.subscription_token.clone() required=true autocomplete="off"/>
+                                    <div style="display:flex;gap:8px;flex-wrap:wrap">
+                                        <button class="btn btn-tinted" type="button" on:click=on_copy_token>{move || if copied_token.get() { t_or("portal.copied", "Copied") } else { t_or("portal.copy", "Copy") }}</button>
+                                    </div>
                                     <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("portal.subscription-token-hint", "8–64 letters, numbers, underscores or hyphens. Changing it immediately invalidates the old subscription URL and issued playback URLs.")}</p>
                                     <button class="btn btn-filled" type="submit">{t_or("portal.subscription-token-save", "Save subscription token")}</button>
                                 </form>
-                                <form method="post" action="/me/subscription-token/reset" style="margin-top:12px">
+                                <form method="post" action="/me/subscription-token/reset" style="margin-top:12px" on:submit=on_reset_submit>
                                     <button class="btn btn-destructive" type="submit">{t_or("portal.subscription-token-reset", "Reset subscription token randomly")}</button>
                                 </form>
                             </div>

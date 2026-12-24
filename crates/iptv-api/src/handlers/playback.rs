@@ -109,6 +109,7 @@ pub async fn start(
         auth.user_id,
         channel.id,
         account.user.subscription_token_version,
+        account.user.play_credential_version,
         exp,
     );
     state

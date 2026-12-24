@@ -258,14 +258,17 @@ impl Store {
     /// 带 token 的原子认领（v0.1.17，与订阅源 `claim_source_sync_token`
     /// 同款）：认领成功写入 32 位 URL 安全随机 token 并返回
     /// `(true, Some(token))`，未认领到返回 `(false, None)`。
-    /// `epg_source` 没有 `updated_at`，陈旧判定用 `last_sync_at`：
+    /// `epg_source` 没有 `updated_at`，陈旧判定用 `sync_claimed_at`
+    ///（v0.1.18 M11：此前用 `last_sync_at`，`update_epg_source_sync`
+    /// 的外部调用会刷新它、使崩溃持有者的认领被续命；心跳刷新的是
+    /// `sync_claimed_at`，认领判定与之对齐）。
     /// 未认领、或认领超过 15 分钟未更新（持有者已崩溃）才能被认领。
     pub async fn claim_epg_source_sync(&self, id: i64) -> anyhow::Result<(bool, Option<String>)> {
         let now = Utc::now();
         let token = iptv_core::generate_subscription_token();
         let stale_before = epoch(now - Duration::seconds(15 * 60));
         let n = sqlx::query(
-            &ph("UPDATE epg_source SET last_sync_at = ?, last_status = 'syncing', sync_claim_token = ?, sync_claimed_at = ? WHERE id = ? AND (last_status IS NULL OR last_status <> 'syncing' OR last_sync_at IS NULL OR last_sync_at < ?)", self.dialect),
+            &ph("UPDATE epg_source SET last_sync_at = ?, last_status = 'syncing', sync_claim_token = ?, sync_claimed_at = ? WHERE id = ? AND (last_status IS NULL OR last_status <> 'syncing' OR sync_claimed_at IS NULL OR sync_claimed_at < ?)", self.dialect),
         )
         .bind(epoch(now))
         .bind(&token)

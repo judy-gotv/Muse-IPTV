@@ -598,6 +598,15 @@ impl FromRequestParts<Arc<AppState>> for PortalAuth {
             .await
             .map_err(ApiError::from)?
             .ok_or_else(|| ApiError::new(ErrorCode::SessionExpired, "user not found"))?;
+        // v0.1.18 M2：停用/过期用户的门户会话无效——管理员封号后已登
+        // 录会话不再续期、不得再调任何 PortalAuth 接口（播放端另有
+        // `ensure_user_can_play` 挡着；此处补门户侧）。
+        if user.status != iptv_dto::UserStatus::Active {
+            return Err(ApiError::new(
+                ErrorCode::SessionExpired,
+                "account disabled or expired",
+            ));
+        }
         // m3：滑动续期——每次鉴权成功延长 `portal_session_ttl_days`
         // （默认 7 天），但总有效期不超过首次登录起
         // `remember_device_ttl_days`（默认 90 天）；此前每次都重置为

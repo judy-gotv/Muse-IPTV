@@ -157,17 +157,69 @@ wait_for_binaries_exit() { # 轮询最多 10 秒，确认 5 个二进制进程�
   done
   return 1
 }
-rollback_upgrade() { # rollback_upgrade 原因：还原备份目录、重启服务、非零退出
+abort_upgrade_after_stop_failure() { # B2（v0.1.18）：停服务后进程
+  # 10 秒未退出、放弃升级时调用。此时尚未覆盖任何文件，但 5 个
+  # 服务已被 stop（部分进程可能还挂着），直接 exit 会留站点停服；
+  # 先把 5 个服务 restart 回旧版本（已停的拉起、还挂着的由
+  # systemd 按 unit 超时处理），再非零退出。重启也失败时明确
+  # 提示手动恢复命令，绝不静默留停服。
+  echo "错误：停止服务后 10 秒内仍有二进制进程在运行，放弃升级（未覆盖任何文件）。"
+  echo "正在把五个服务重新启动回旧版本，避免站点停服…"
+  if systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || sudo systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null; then
+    echo "五个服务已恢复运行（旧版本，未升级）。请检查进程未退出的原因：systemctl status muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway --no-pager"
+  else
+    echo "警告：服务重启失败，站点可能仍处于停服状态，请立即手动执行：systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway"
+  fi
+  exit 1
+}
+prune_backups() { # v0.1.18（B5）：成功升级 + 健康检查通过后，只保留
+  # 最近 2 份 .bak-* 备份，删除更旧的（每次升级留一份完整副本，
+  # 无清理会逐次累积直至磁盘耗尽）。按修改时间倒序，计数超过 2
+  # 的删除；无备份或删除失败只警告，不影响已成功的升级。
+  _kept=0
+  for _d in $(ls -dt "$BIN_DIR".bak-* 2>/dev/null || true); do
+    _kept=$((_kept + 1))
+    if [ "$_kept" -gt 2 ]; then
+      echo "清理旧备份：$_d"
+      rm -rf "$_d" 2>/dev/null || sudo rm -rf "$_d" 2>/dev/null || echo "警告：无法删除旧备份 $_d，请手动清理"
+    fi
+  done
+}
+rollback_upgrade() { # rollback_upgrade 原因：逐个文件还原备份、清理
+  # 临时文件、重启服务、非零退出。
+  # v0.1.18（B1/B4）：只还原 5 个二进制 + site/，绝不 `rm -rf $BIN_DIR`
+  #（旧实现先删整个目录再 `mv` 恢复，`mv` 失败即系统工具全丢、
+  # 无任何二进制可恢复）；逐个 `mv` 回原位，某个失败只记警告并
+  # 继续还原其余文件，最后仍非零退出、提示手动从备份恢复。
   echo "错误：$1"
   if [ "${BACKUP_OK:-0}" = "1" ] && [ -n "${BACKUP_DIR:-}" ] && [ -d "$BACKUP_DIR" ]; then
-    echo "正在还原备份：$BACKUP_DIR -> $BIN_DIR …"
-    if [ "${NEED_SUDO:-0}" = "1" ]; then
-      sudo rm -rf "$BIN_DIR"
-      sudo mv "$BACKUP_DIR" "$BIN_DIR" || { echo "错误：还原备份失败，请手动从 $BACKUP_DIR 恢复"; exit 1; }
-    else
-      rm -rf "$BIN_DIR"
-      mv "$BACKUP_DIR" "$BIN_DIR" || { echo "错误：还原备份失败，请手动从 $BACKUP_DIR 恢复"; exit 1; }
+    echo "正在还原备份：$BACKUP_DIR -> $BIN_DIR（逐个文件，不删除 $BIN_DIR）…"
+    _restore_failed=0
+    for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
+      if [ -e "$BACKUP_DIR/$_b" ]; then
+        if [ "${NEED_SUDO:-0}" = "1" ]; then
+          sudo mv -f "$BACKUP_DIR/$_b" "$BIN_DIR/$_b" || { echo "警告：还原 $_b 失败，请手动从 $BACKUP_DIR 恢复"; _restore_failed=1; }
+        else
+          mv -f "$BACKUP_DIR/$_b" "$BIN_DIR/$_b" || { echo "警告：还原 $_b 失败，请手动从 $BACKUP_DIR 恢复"; _restore_failed=1; }
+        fi
+      fi
+    done
+    if [ -d "$BACKUP_DIR/site" ]; then
+      if [ "${NEED_SUDO:-0}" = "1" ]; then
+        sudo rm -rf "$BIN_DIR/site" 2>/dev/null || true
+        sudo mv "$BACKUP_DIR/site" "$BIN_DIR/site" || { echo "警告：还原 site/ 失败，请手动从 $BACKUP_DIR 恢复"; _restore_failed=1; }
+      else
+        rm -rf "$BIN_DIR/site" 2>/dev/null || true
+        mv "$BACKUP_DIR/site" "$BIN_DIR/site" || { echo "警告：还原 site/ 失败，请手动从 $BACKUP_DIR 恢复"; _restore_failed=1; }
+      fi
     fi
+    # 清理安装中途留下的临时文件/目录（.new-*、.old-site）。
+    if [ "${NEED_SUDO:-0}" = "1" ]; then
+      sudo rm -rf "$BIN_DIR/.new-site" "$BIN_DIR/.old-site" "$BIN_DIR/.new-iptv-api" "$BIN_DIR/.new-iptv-worker" "$BIN_DIR/.new-iptv-portal" "$BIN_DIR/.new-iptv-admin" "$BIN_DIR/.new-iptv-gateway" 2>/dev/null || true
+    else
+      rm -rf "$BIN_DIR/.new-site" "$BIN_DIR/.old-site" "$BIN_DIR/.new-iptv-api" "$BIN_DIR/.new-iptv-worker" "$BIN_DIR/.new-iptv-portal" "$BIN_DIR/.new-iptv-admin" "$BIN_DIR/.new-iptv-gateway" 2>/dev/null || true
+    fi
+    [ "$_restore_failed" = "1" ] && echo "警告：部分文件还原失败，备份残留在 $BACKUP_DIR，请手动核对恢复。"
   elif [ -n "${BACKUP_DIR:-}" ] && [ -d "$BACKUP_DIR" ]; then
     rm -rf "$BACKUP_DIR" 2>/dev/null || sudo rm -rf "$BACKUP_DIR" 2>/dev/null || true
   fi
@@ -403,16 +455,17 @@ fi
 # （INSTALLED=1），首次安装不动；--no-service 时不由脚本接管服务，
 # 也不停（用户自行管理）；无 systemctl 时不处理。脚本末尾的
 # restart_services 会用新二进制把服务拉起来（改端口/升级后调用）。
-# v0.1.17：停服务后轮询确认 5 个进程都退出才继续；升级前先把整个 BIN_DIR
-# 备份到 $BIN_DIR.bak-<已装版本或时间戳>（含 site/），覆盖逐个原子 mv，
-# 任一步失败还原备份、重启服务、非零退出。
+# v0.1.17：停服务后轮询确认 5 个进程都退出才继续；升级前先把 5 个
+# 二进制 + site/ 备份到 $BIN_DIR.bak-<已装版本或时间戳>（v0.1.18：
+# 不再备份整个 BIN_DIR），覆盖逐个原子 mv，任一步失败还原备份、
+# 重启服务、非零退出。
 if [ "$INSTALLED" = "1" ] && [ "$NO_SERVICE" = "0" ] && [ "$OS_ID" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
   echo "升级：先停止五个服务再覆盖二进制…"
   systemctl stop muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || sudo systemctl stop muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || echo "警告：systemctl stop 返回失败，继续确认进程是否已退出"
   SERVICES_STOPPED=1
   if ! wait_for_binaries_exit; then
-    echo "错误：停止服务后 10 秒内仍有二进制进程在运行，放弃升级（未覆盖任何文件），请检查：systemctl status muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway --no-pager"
-    exit 1
+    # B2：不直接 exit 留停服——先把服务 restart 回旧版本再退出。
+    abort_upgrade_after_stop_failure
   fi
   echo "五个服务进程已全部退出。"
 fi
@@ -420,11 +473,30 @@ if [ "$INSTALLED" = "1" ] && [ -d "$BIN_DIR" ]; then
   _stamp="${INSTALLED_VERSION:-$(date +%Y%m%d%H%M%S)}"
   BACKUP_DIR="$BIN_DIR.bak-$_stamp"
   [ -e "$BACKUP_DIR" ] && BACKUP_DIR="$BIN_DIR.bak-$_stamp-$(date +%Y%m%d%H%M%S)"
-  echo "升级：备份旧二进制 $BIN_DIR -> $BACKUP_DIR …"
+  echo "升级：备份旧二进制 $BIN_DIR -> $BACKUP_DIR（只备 5 个二进制 + site/）…"
+  # v0.1.18（B1）：只备份 5 个二进制 + site/，不再 `cp -a` 整个
+  # $BIN_DIR（宿主 /usr/local/bin 下的无关工具会被一并拷走，
+  # 回滚时也有被删的风险）；不存在的文件跳过（上次残缺安装时）。
   if [ "$NEED_SUDO" = "1" ]; then
-    sudo cp -a "$BIN_DIR" "$BACKUP_DIR" || rollback_upgrade "备份 $BIN_DIR 到 $BACKUP_DIR 失败"
+    sudo mkdir -p "$BACKUP_DIR" || rollback_upgrade "创建备份目录 $BACKUP_DIR 失败"
+    for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
+      if [ -e "$BIN_DIR/$_b" ]; then
+        sudo cp -a "$BIN_DIR/$_b" "$BACKUP_DIR/" || rollback_upgrade "备份 $_b 到 $BACKUP_DIR 失败"
+      fi
+    done
+    if [ -d "$BIN_DIR/site" ]; then
+      sudo cp -a "$BIN_DIR/site" "$BACKUP_DIR/" || rollback_upgrade "备份 site/ 到 $BACKUP_DIR 失败"
+    fi
   else
-    cp -a "$BIN_DIR" "$BACKUP_DIR" || rollback_upgrade "备份 $BIN_DIR 到 $BACKUP_DIR 失败"
+    mkdir -p "$BACKUP_DIR" || rollback_upgrade "创建备份目录 $BACKUP_DIR 失败"
+    for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
+      if [ -e "$BIN_DIR/$_b" ]; then
+        cp -a "$BIN_DIR/$_b" "$BACKUP_DIR/" || rollback_upgrade "备份 $_b 到 $BACKUP_DIR 失败"
+      fi
+    done
+    if [ -d "$BIN_DIR/site" ]; then
+      cp -a "$BIN_DIR/site" "$BACKUP_DIR/" || rollback_upgrade "备份 site/ 到 $BACKUP_DIR 失败"
+    fi
   fi
   BACKUP_OK=1
   echo "备份完成：$BACKUP_DIR"
@@ -441,9 +513,12 @@ if [ "$NEED_SUDO" = "1" ]; then
   if [ -d "$PKG_DIR/site" ]; then
     sudo cp -r "$PKG_DIR/site" "$INSTALL_BIN/.new-site" || rollback_upgrade "复制新 site/ 到临时目录失败"
     if [ -d "$INSTALL_BIN/site" ]; then
-      sudo mv "$INSTALL_BIN/site" "$BACKUP_DIR/site-replaced" 2>/dev/null || rollback_upgrade "移走旧 site/ 失败"
+      # v0.1.18（B4）：旧 site/ 不再移进备份目录（会残留 site-replaced，
+      # 且备份里已有副本）；改放同目录临时名，替换成功后删除。
+      sudo mv "$INSTALL_BIN/site" "$INSTALL_BIN/.old-site" || rollback_upgrade "移走旧 site/ 失败"
     fi
     sudo mv "$INSTALL_BIN/.new-site" "$INSTALL_BIN/site" || rollback_upgrade "原子替换 site/ 失败"
+    sudo rm -rf "$INSTALL_BIN/.old-site" 2>/dev/null || echo "警告：无法删除旧 site/ 临时目录 $INSTALL_BIN/.old-site，请手动清理"
   fi
   echo "二进制已装到 $INSTALL_BIN"
   # 配置仍继续（sudo 部分已完成）
@@ -462,9 +537,12 @@ if [ "${SKIP_CP:-0}" != "1" ]; then
   if [ -d "$PKG_DIR/site" ]; then
     cp -r "$PKG_DIR/site" "$BIN_DIR/.new-site" || rollback_upgrade "复制新 site/ 到临时目录失败"
     if [ -d "$BIN_DIR/site" ]; then
-      mv "$BIN_DIR/site" "$BACKUP_DIR/site-replaced" || rollback_upgrade "移走旧 site/ 失败"
+      # v0.1.18（B4）：旧 site/ 不再移进备份目录（会残留 site-replaced，
+      # 且备份里已有副本）；改放同目录临时名，替换成功后删除。
+      mv "$BIN_DIR/site" "$BIN_DIR/.old-site" || rollback_upgrade "移走旧 site/ 失败"
     fi
     mv "$BIN_DIR/.new-site" "$BIN_DIR/site" || rollback_upgrade "原子替换 site/ 失败"
+    rm -rf "$BIN_DIR/.old-site" 2>/dev/null || echo "警告：无法删除旧 site/ 临时目录 $BIN_DIR/.old-site，请手动清理"
   fi
 fi
 
@@ -629,6 +707,8 @@ EOF
     exit 1
   fi
   echo "$VERSION" > "$CONF_DIR/version"
+  # v0.1.18（B5）：健康检查通过后清理旧备份，只保留最近 2 份。
+  prune_backups
   echo "管理服务：systemctl status|restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway"
 else
   echo "$VERSION" > "$CONF_DIR/version"

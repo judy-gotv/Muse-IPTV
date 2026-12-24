@@ -637,9 +637,15 @@ impl Store {
 
     /// worker 清理：保留期外的扣费凭据、已结束播放实例/会话与门户会话。
     /// 保留期由调用方保证长于 7 天播放签名（现为 30 天）。
+    /// M1（v0.1.18）：另按 `log_cutoff`（`log_retention_days` 设置，
+    /// 默认 90 天）清理 `playback_event` 与 `sync_log`——此前两表无
+    /// 清理、无界增长。两表都分批删（按 id 每 1000 一窗），避免单条
+    /// 大 DELETE 长时间持 SQLite 写锁；`sync_log` 每个源另保留最近
+    /// 5 行（started_at DESC, id DESC）供排障，不随保留期删。
     pub async fn cleanup_expired_records(
         &self,
         retention_cutoff: DateTime<Utc>,
+        log_cutoff: DateTime<Utc>,
     ) -> anyhow::Result<CleanupOutcome> {
         let cutoff = epoch(retention_cutoff);
         let point_charges = sqlx::query(&ph(
@@ -675,12 +681,96 @@ impl Store {
         .execute(&self.pool)
         .await?
         .rows_affected();
+        let playback_events = self.delete_old_playback_events(log_cutoff).await?;
+        let sync_logs = self.delete_old_sync_logs(log_cutoff).await?;
         Ok(CleanupOutcome {
             point_charges,
             playback_leases,
             playback_sessions,
             portal_sessions,
+            playback_events,
+            sync_logs,
         })
+    }
+
+    /// M1：`playback_event` 按 `created_at < cutoff` 分批删（按 id
+    /// 每 1000 一窗，每窗一 DELETE，避免长写锁）。
+    async fn delete_old_playback_events(&self, cutoff: DateTime<Utc>) -> anyhow::Result<u64> {
+        self.delete_old_rows_batched("playback_event", "created_at", epoch(cutoff), None)
+            .await
+    }
+
+    /// M1：`sync_log` 按 `started_at < cutoff` 分批删，但每个源保留
+    /// 最近 5 行（started_at DESC, id DESC）供排障——保留集在 Rust
+    /// 里先算出（源数量少，一天一次可接受），再按 id 排除。
+    async fn delete_old_sync_logs(&self, cutoff: DateTime<Utc>) -> anyhow::Result<u64> {
+        let source_ids: Vec<i64> =
+            sqlx::query_scalar("SELECT DISTINCT source_id FROM sync_log ORDER BY source_id ASC")
+                .fetch_all(&self.pool)
+                .await?;
+        let mut keep: Vec<i64> = Vec::new();
+        for source_id in source_ids {
+            let ids: Vec<i64> = sqlx::query_scalar(&ph(
+                "SELECT id FROM sync_log WHERE source_id = ? ORDER BY started_at DESC, id DESC LIMIT ?",
+                self.dialect,
+            ))
+            .bind(source_id)
+            .bind(5i64)
+            .fetch_all(&self.pool)
+            .await?;
+            keep.extend(ids);
+        }
+        self.delete_old_rows_batched("sync_log", "started_at", epoch(cutoff), Some(&keep))
+            .await
+    }
+
+    /// 分批删通用实现：`{time_col} < cutoff`（且 id 不在 `keep` 里，
+    /// 有则排除）的行，按 id 每 1000 一窗删；返回删除行数。
+    /// `table` / `time_col` 是内部常量，非用户输入。
+    async fn delete_old_rows_batched(
+        &self,
+        table: &str,
+        time_col: &str,
+        cutoff: i64,
+        keep: Option<&[i64]>,
+    ) -> anyhow::Result<u64> {
+        let range: (Option<i64>, Option<i64>) = sqlx::query(&ph(
+            &format!(
+                "SELECT MIN(id) AS min_id, MAX(id) AS max_id FROM {table} WHERE {time_col} < ?"
+            ),
+            self.dialect,
+        ))
+        .bind(cutoff)
+        .fetch_one(&self.pool)
+        .await
+        .map(|row| {
+            (
+                r_opt_i64(&row, "min_id").unwrap_or(None),
+                r_opt_i64(&row, "max_id").unwrap_or(None),
+            )
+        })?;
+        let (Some(mut start), Some(max_id)) = range else {
+            return Ok(0);
+        };
+        let mut total: u64 = 0;
+        while start <= max_id {
+            let end = start.saturating_add(1000);
+            let mut sql =
+                format!("DELETE FROM {table} WHERE {time_col} < ? AND id >= ? AND id < ?");
+            if let Some(keep) = keep.filter(|k| !k.is_empty()) {
+                push_in_list(&mut sql, " AND id NOT IN (", keep.len());
+            }
+            let sql = ph(&sql, self.dialect);
+            let mut q = sqlx::query(&sql).bind(cutoff).bind(start).bind(end);
+            if let Some(keep) = keep.filter(|k| !k.is_empty()) {
+                for id in keep {
+                    q = q.bind(*id);
+                }
+            }
+            total += q.execute(&self.pool).await?.rows_affected();
+            start = end;
+        }
+        Ok(total)
     }
 }
 

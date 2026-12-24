@@ -293,8 +293,12 @@ impl Store {
         let now = Utc::now();
         let token = iptv_core::generate_subscription_token();
         let stale_before = epoch(now - Duration::seconds(15 * 60));
+        // v0.1.18 M11：陈旧判定用 `sync_claimed_at`（心跳刷新）而非
+        // `updated_at`——管理员编辑源会刷新 `updated_at`，曾使已崩溃
+        // 持有者的认领被“续命”最多 15 分钟；从未认领过的行
+        // `sync_claimed_at` 为 NULL，同样可认领。
         let n = sqlx::query(
-            &ph("UPDATE playlist_source SET last_sync_at = ?, next_sync_at = ?, last_status = 'syncing', last_error = NULL, sync_claim_token = ?, sync_claimed_at = ?, updated_at = ? WHERE id = ? AND (last_status IS NULL OR last_status <> 'syncing' OR updated_at < ?)", self.dialect),
+            &ph("UPDATE playlist_source SET last_sync_at = ?, next_sync_at = ?, last_status = 'syncing', last_error = NULL, sync_claim_token = ?, sync_claimed_at = ?, updated_at = ? WHERE id = ? AND (last_status IS NULL OR last_status <> 'syncing' OR sync_claimed_at IS NULL OR sync_claimed_at < ?)", self.dialect),
         )
         .bind(epoch(now))
         .bind(epoch(next_sync_at))
@@ -315,13 +319,15 @@ impl Store {
 
     /// M-D（v0.1.6）：源是否正被认领同步中（上传/同步/手动触发三路共用的
     /// 认领状态读端）。与 `claim_source_sync` 同一条陈旧规则：`last_status`
-    /// 为 `syncing` 且 `updated_at` 在 15 分钟内才算在同步中；超 15 分钟
+    /// 为 `syncing` 且 `sync_claimed_at` 在 15 分钟内才算在同步中；超 15 分钟
     /// 未更新视为持有者已崩溃，认领可被他人接管，本函数也返回 false。
+    /// v0.1.18 M11：陈旧判定用 `sync_claimed_at` 而非 `updated_at`
+    ///（管理员编辑源刷新 `updated_at` 会误判为仍在同步）。
     /// `trigger_sync` 靠它在认领已被上传/Worker 占住时回 409；源不存在
     /// 返回 false（调用方先做存在性校验）。
     pub async fn is_source_syncing(&self, id: i64) -> anyhow::Result<bool> {
         let row = sqlx::query(&ph(
-            "SELECT last_status, updated_at FROM playlist_source WHERE id = ?",
+            "SELECT last_status, sync_claimed_at FROM playlist_source WHERE id = ?",
             self.dialect,
         ))
         .bind(id)
@@ -334,9 +340,12 @@ impl Store {
         if status.as_deref() != Some("syncing") {
             return Ok(false);
         }
-        let updated_at = r_i64(&row, "updated_at")?;
+        let claimed_at = r_opt_i64(&row, "sync_claimed_at")?;
+        let Some(claimed_at) = claimed_at else {
+            return Ok(false);
+        };
         let stale_before = epoch(Utc::now() - Duration::seconds(15 * 60));
-        Ok(updated_at >= stale_before)
+        Ok(claimed_at >= stale_before)
     }
 
     pub async fn create_sync_log(&self, source_id: i64) -> anyhow::Result<i64> {
@@ -381,9 +390,9 @@ impl Store {
     }
 
     /// 最近连续失败次数（M18）：按 `sync_log` 从新到旧数 `failed` 行，
-    /// 遇到 `ok` 即中断；`running` 行跳过不中断——认领失败会留下一条
-    /// 永不完结的 `running` 行（`sync_source` 先建 log 后认领），
-    /// 崩溃中途的 `running` 行也不应把已计失败清零。
+    /// 遇到 `ok` 即中断；`running` 行跳过不中断——崩溃中途的 `running`
+    /// 行不应把已计失败清零（v0.1.18 起认领失败不再建 log 行，见
+    /// `sync_source`，孤儿 `running` 行只剩崩溃中途一种来源）。
     /// 成功后 `sync_log` 里最新行是 `ok`，故重启后恢复为 0，与
     /// `record_success` 清内存计数的语义一致。最多回溯 128 行。
     pub async fn consecutive_sync_failures(&self, source_id: i64) -> anyhow::Result<u32> {

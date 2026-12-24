@@ -59,6 +59,7 @@ admin-points-amount = 發放點數
 admin-points-balance = 積分餘額
 admin-points-distribute = 批次發放積分
 admin-points-distribute-hint = 為全部使用者各加指定點數（不限於目前頁面）。
+admin-points-distribute-confirm = 為全部使用者各加 { $amount } 點積分嗎？這會影響所有使用者，不只是目前頁面。
 admin-add-plan = 新增套餐
 admin-add-admin = 新增管理員
 admin-permission-matrix = 權限矩陣（§5.3）

@@ -160,15 +160,19 @@ impl Store {
     }
 
     /// 版本化迁移（v0.1.17）：按 `schema_migrations` 记录逐版执行
-    /// V1–V13（`migrations/{dialect}/`），每版成功后记一行；已记录的
+    /// V1–V14（`migrations/{dialect}/`），每版成功后记一行；已记录的
     /// 版本跳过，不再全量重跑。
     ///
     /// - 老库引导：`schema_migrations` 不存在且 `app_user` 已存在时，
     ///   只写入 1–12，不重跑脚本、不跑 `finish_v12_migration`，随后
-    ///   只执行 V13 并记 13。例外：`app_user.subscription_token` 列
+    ///   只执行 V13 与 V14 并记 13、14。例外：`app_user.subscription_token` 列
     ///   缺失说明是 V11 半迁移库，此时补跑 V12 脚本 + 收尾再记版本
     ///   （见 `migrate_locked`），否则列与数据会对不上。
-    /// - 全新库：顺序执行 V1–V13，V12 后跑 `finish_v12_migration()`。
+    /// - 全新库：顺序执行 V1–V14，V12 后跑 `finish_v12_migration()`。
+    /// - H2（v0.1.18）：MySQL 的 DDL 隐式提交，V13 中途被杀会留半迁移
+    ///   库；V13 本身用 `apply_v13` 重跑（先幂等补齐 4 列 + 3 索引，
+    ///   再容忍重复列/重复键错误重跑脚本），V14 用 `repair_v14`
+    ///   补齐 H1 列与 V1 的 MySQL 索引；两者都可重跑，第二遍是空操作。
     /// - 跨进程锁：同一连接上 PG 用 `pg_advisory_xact_lock(20261210)`
     ///   （事务内，COMMIT/ROLLBACK 后释放）、MySQL 用
     ///   `GET_LOCK('muse_iptv_migrate', 10)`、SQLite 用
@@ -229,6 +233,10 @@ impl Store {
                         "../../../migrations/postgres/V13__schema_migrations_and_claims.sql"
                     ),
                 ),
+                (
+                    14,
+                    include_str!("../../../migrations/postgres/V14__idempotent_v13_repair.sql"),
+                ),
             ],
             Dialect::MySql => &[
                 (1, include_str!("../../../migrations/mysql/V1__init.sql")),
@@ -278,6 +286,10 @@ impl Store {
                 (
                     13,
                     include_str!("../../../migrations/mysql/V13__schema_migrations_and_claims.sql"),
+                ),
+                (
+                    14,
+                    include_str!("../../../migrations/mysql/V14__idempotent_v13_repair.sql"),
                 ),
             ],
             Dialect::Sqlite => &[
@@ -330,6 +342,10 @@ impl Store {
                     include_str!(
                         "../../../migrations/sqlite/V13__schema_migrations_and_claims.sql"
                     ),
+                ),
+                (
+                    14,
+                    include_str!("../../../migrations/sqlite/V14__idempotent_v13_repair.sql"),
                 ),
             ],
         };
@@ -419,13 +435,19 @@ impl Store {
                     .iter()
                     .find(|(v, _)| *v == 13)
                     .ok_or_else(|| anyhow::anyhow!("V13 迁移脚本缺失"))?;
-                self.exec_script_strict(conn, v13).await?;
+                self.apply_v13(conn, v13).await?;
                 self.record_version(conn, 13).await?;
+                let (_, v14) = files
+                    .iter()
+                    .find(|(v, _)| *v == 14)
+                    .ok_or_else(|| anyhow::anyhow!("V14 迁移脚本缺失"))?;
+                self.apply_v14(conn, v14).await?;
+                self.record_version(conn, 14).await?;
                 return Ok(());
             }
-            // 全新库：顺序执行 V1–V13，V12 后跑收尾。
+            // 全新库：顺序执行 V1–V14，V12 后跑收尾。
             for (version, sql) in files {
-                self.exec_script_strict(conn, sql).await?;
+                self.apply_version(conn, *version, sql).await?;
                 if *version == 12 {
                     self.finish_v12_migration(conn).await?;
                 }
@@ -443,13 +465,205 @@ impl Store {
             if recorded.contains(version) {
                 continue;
             }
-            self.exec_script_strict(conn, sql).await?;
+            self.apply_version(conn, *version, sql).await?;
             if *version == 12 {
                 self.finish_v12_migration(conn).await?;
             }
             self.record_version(conn, *version).await?;
         }
         Ok(())
+    }
+
+    /// 按版本号执行单版迁移脚本（V13/V14 有特殊处理，见各自函数）。
+    async fn apply_version(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        version: i64,
+        sql: &str,
+    ) -> anyhow::Result<()> {
+        match version {
+            13 => self.apply_v13(conn, sql).await,
+            14 => self.apply_v14(conn, sql).await,
+            _ => self.exec_script_strict(conn, sql).await,
+        }
+    }
+
+    /// H2：V13 的幂等重跑。MySQL 上 V13 的 4 条 `ADD COLUMN` + 3 条
+    /// `CREATE INDEX` 是裸 DDL、无事务保护，中途被杀会留半迁移库；
+    /// 下次启动若直接重跑脚本，第一条已加过的列即报 `Duplicate column
+    /// name`，迁移永久失败、5 服务起不来。修法两步：先 `repair_v13_items`
+    /// 按存在性检测补齐缺失的列/索引，再容忍重复列/重复键错误重跑
+    /// 整个 V13 脚本（其余语句如 MySQL 的 `MODIFY TEXT` 重跑无害）。
+    /// SQLite/PG 的脚本本身已带 `IF NOT EXISTS`（SQLite 的列除外，
+    /// 但 SQLite 在同一事务内执行，中途被杀会整体回滚），走同一路径
+    /// 同样安全；第二遍是空操作。
+    async fn apply_v13(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        sql: &str,
+    ) -> anyhow::Result<()> {
+        self.repair_v13_items(conn).await?;
+        self.exec_script_tolerant_duplicates(conn, sql).await
+    }
+
+    /// H2：V14 的幂等应用。先跑 V14 脚本（PG 版是全套 `IF NOT EXISTS`
+    /// DDL；SQLite 版只有 `IF NOT EXISTS` 的索引；MySQL 版只有注释），
+    /// 再跑 Rust 修复 `repair_v14`（H1 列 + V13 残项 + V1 的 MySQL
+    /// 索引），成功后调用方才记版本 14；第二遍 `migrate()` 时 14 已
+    /// 记录，直接跳过，修复本身也可重跑。
+    async fn apply_v14(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        sql: &str,
+    ) -> anyhow::Result<()> {
+        self.exec_script_strict(conn, sql).await?;
+        self.repair_v14(conn).await
+    }
+
+    /// H2：V13 的 4 列 + 3 索引逐项存在性检测，缺失才补（幂等）。
+    /// （表，列，类型）与（索引名，`表（列…）`）的定义与 V13 脚本一致。
+    async fn repair_v13_items(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+    ) -> anyhow::Result<()> {
+        const COLUMNS: &[(&str, &str, &str)] = &[
+            ("playlist_source", "sync_claim_token", "VARCHAR(64)"),
+            ("playlist_source", "sync_claimed_at", "BIGINT"),
+            ("epg_source", "sync_claim_token", "VARCHAR(64)"),
+            ("epg_source", "sync_claimed_at", "BIGINT"),
+        ];
+        const INDEXES: &[(&str, &str)] = &[
+            ("idx_audit_log_created_at", "audit_log(created_at)"),
+            (
+                "idx_channel_status_vis_weight",
+                "channel(status, visibility, sort_weight DESC, id ASC)",
+            ),
+            (
+                "idx_playback_session_status_started",
+                "playback_session(status, started_at)",
+            ),
+        ];
+        for (table, column, col_type) in COLUMNS {
+            if !self.column_exists(conn, table, column).await? {
+                sqlx::query(&format!(
+                    "ALTER TABLE {table} ADD COLUMN {column} {col_type}"
+                ))
+                .execute(&mut **conn)
+                .await?;
+            }
+        }
+        for (name, def) in INDEXES {
+            self.create_index_if_missing(conn, name, def).await?;
+        }
+        Ok(())
+    }
+
+    /// H2：V14 的 Rust 修复步（幂等，可重跑）：
+    /// - 先补 V13 残项（13 已记但半迁移的极端情况也兜底）；
+    /// - H1 列 `app_user.play_credential_version BIGINT NOT NULL DEFAULT 1`
+    ///   （另一 agent 并行实现 H1 的签名版本校验，共用本列）；
+    /// - L3：仅 MySQL 补 V1 的 14 个裸 `CREATE INDEX`（MySQL 不支持
+    ///   `IF NOT EXISTS`，`schema_migrations` 已建但无记录时重跑 V1 必败；
+    ///   SQLite/PG 的 V1 索引自带 `IF NOT EXISTS`，不在此列）。
+    async fn repair_v14(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+    ) -> anyhow::Result<()> {
+        self.repair_v13_items(conn).await?;
+        if !self
+            .column_exists(conn, "app_user", "play_credential_version")
+            .await?
+        {
+            sqlx::query(
+                "ALTER TABLE app_user ADD COLUMN play_credential_version BIGINT NOT NULL DEFAULT 1",
+            )
+            .execute(&mut **conn)
+            .await?;
+        }
+        if self.dialect == Dialect::MySql {
+            const V1_INDEXES: &[(&str, &str)] = &[
+                ("idx_user_token_user", "user_token(user_id)"),
+                ("idx_portal_session_token", "portal_session(token_id)"),
+                ("idx_channel_source", "channel(source_id)"),
+                ("idx_channel_group", "channel(group_title)"),
+                ("idx_endpoint_channel", "channel_endpoint(channel_id)"),
+                (
+                    "idx_epg_program_channel",
+                    "epg_program(channel_id, start_at)",
+                ),
+                ("idx_ps_active", "playback_session(token_id, status)"),
+                (
+                    "idx_playback_event_token",
+                    "playback_event(token_id, created_at)",
+                ),
+                ("idx_playback_event_session", "playback_event(session_uid)"),
+                ("idx_sync_job_source", "sync_job(source_id, status)"),
+                ("idx_sync_log_source", "sync_log(source_id, started_at)"),
+                ("idx_subscription_user", "subscription(user_id)"),
+                ("idx_audit_actor", "audit_log(actor, created_at)"),
+                ("idx_audit_action", "audit_log(action, created_at)"),
+            ];
+            for (name, def) in V1_INDEXES {
+                self.create_index_if_missing(conn, name, def).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 索引不存在才建（`CREATE INDEX {name} ON {table(col…)}`）。
+    async fn create_index_if_missing(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        name: &str,
+        def: &str,
+    ) -> anyhow::Result<()> {
+        if !self.index_exists(conn, name).await? {
+            sqlx::query(&format!("CREATE INDEX {name} ON {def}"))
+                .execute(&mut **conn)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// 索引是否存在（方言相关系统表查询；`name` 是内部常量，非用户输入）。
+    async fn index_exists(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        name: &str,
+    ) -> anyhow::Result<bool> {
+        let n: i64 = match self.dialect {
+            Dialect::Sqlite => {
+                sqlx::query_scalar(&ph(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
+                    self.dialect,
+                ))
+                .bind(name)
+                .fetch_one(&mut **conn)
+                .await?
+            }
+            Dialect::Postgres => {
+                sqlx::query_scalar(&ph(
+                    "SELECT COUNT(*) FROM pg_catalog.pg_class WHERE relkind = 'i' AND relname = ?",
+                    self.dialect,
+                ))
+                .bind(name)
+                .fetch_one(&mut **conn)
+                .await?
+            }
+            Dialect::MySql => {
+                // `statistics` 按（表，索引）各列一行；只判索引名需
+                // 要表名——此处只传了索引名，故按索引名全局判重
+                // （本项目索引名全局唯一，见 V1/V13 脚本）。
+                sqlx::query_scalar(&ph(
+                    "SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name = ?",
+                    self.dialect,
+                ))
+                .bind(name)
+                .fetch_one(&mut **conn)
+                .await?
+            }
+        };
+        Ok(n > 0)
     }
 
     /// `schema_migrations` 建表 DDL（引导期建表用；V13 脚本里也有
@@ -752,6 +966,41 @@ impl Store {
                 continue;
             }
             sqlx::query(stmt).execute(&mut **conn).await?;
+        }
+        Ok(())
+    }
+
+    /// H2：V13 专用——与 `exec_script_strict` 同款切分，但容忍且仅容忍
+    /// “重复列 / 重复键 / 已存在”三类错误（半迁移库重跑 V13 时，
+    /// `repair_v13_items` 已补齐的 `ADD COLUMN` / `CREATE INDEX` 会
+    /// 再次命中：MySQL `Duplicate column name` / `Duplicate key name`，
+    /// SQLite `duplicate column name`）。其他错误原样返回，不掩盖
+    /// 真正的迁移失败。仅 V13 用，V14 及以后不走这里。
+    async fn exec_script_tolerant_duplicates(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        sql: &str,
+    ) -> anyhow::Result<()> {
+        for chunk in sql.split(';') {
+            let cleaned: String = chunk
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("--"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let stmt = cleaned.trim();
+            if stmt.is_empty() {
+                continue;
+            }
+            if let Err(e) = sqlx::query(stmt).execute(&mut **conn).await {
+                let msg = e.to_string().to_ascii_lowercase();
+                if msg.contains("duplicate column")
+                    || msg.contains("duplicate key")
+                    || msg.contains("already exists")
+                {
+                    continue;
+                }
+                return Err(e.into());
+            }
         }
         Ok(())
     }
@@ -1123,6 +1372,10 @@ pub struct CleanupOutcome {
     pub playback_leases: u64,
     pub playback_sessions: u64,
     pub portal_sessions: u64,
+    /// M1（v0.1.18）：保留期外的播放事件行数。
+    pub playback_events: u64,
+    /// M1（v0.1.18）：保留期外且不在每源最近 5 行保留集里的同步日志行数。
+    pub sync_logs: u64,
 }
 
 #[derive(Debug, Clone)]

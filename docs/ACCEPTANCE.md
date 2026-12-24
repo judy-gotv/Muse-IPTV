@@ -1,4 +1,4 @@
-# 验收矩阵（v0.1.17 + 开发文档 §16/§0–§15 对照）
+# 验收矩阵（v0.1.18 + 开发文档 §16/§0–§15 对照）
 
 > 状态：✅ 已实现并有测试/实测；🟡 已实现但受限或待本轮验证（见备注）；
 > ⬜ 路线图（M7，按需）。本文件随实现更新；“已实现”以测试或实测证据
@@ -51,6 +51,30 @@
 | acquire 唯一冲突循环最多 5 次；set_setting 方言原生 upsert；旧积分原语已删除 | ✅ | `concurrent_acquire_lease_yields_single_instance` |
 | 构建（ci/docker concurrency、Dockerfile HEALTHCHECK、.dockerignore、manifest 30 分钟、CI smoke 15 秒轮询） | 🟡 | YAML 解析通过；待 CI 实测 |
 | SSRF IPv6 过渡前缀解包（6to4/Teredo/NAT64）后递归判段；MySQL JSON 列改 TEXT | 🟡 | `transition_prefix_unpacking`；MySQL TEXT 改动靠 CI 契约 |
+
+## v0.1.18 优化修复批验收
+
+| 验收项 | 状态 | 证据/待验证 |
+|---|---|---|
+| 播放凭据版本 H1（改密/管理员重置/logout-all/封号递增，旧播放地址立即失效） | ✅ | `play_credential_bump_invalidates_old_play_url`、`v0118_play_credential.rs`；V14 加列 |
+| V14 迁移幂等 H2（半迁移 MySQL 可重入：V13 4 列 + 3 索引存在性检测补齐；V1 索引同款） | ✅ | `v14_repairs_half_applied_v13`；PG/MySQL 靠 CI 契约，本地仅 SQLite 实测 |
+| 分片 touch 租约 H3（/p/seg 成功后刷新 last_activity_at；AlreadyCharged 路径同款） | ✅ | `already_charged_refreshes_last_activity` |
+| 认领心跳后台任务化 H4（5 分钟后台续租；抢占后旧持有者写回前校验 token） | ✅ | `stale_claim_holder_does_not_write_back` |
+| PortalAuth 查用户状态 M2（停用用户会话失效；改状态吊销会话 + 结束租约） | ✅ | `update_user_suspend_revokes_sessions_and_leases` |
+| setup_account 结束播放租约 M3 | ✅ | `setup_account_bumps_play_credential_version` |
+| 并发首分片唯一冲突不误报 40201 M10（冲突后 75ms 重试一次） | ✅ | 代码路径 + 既有扣费测试；并发时序无确定性单测 |
+| 认领陈旧判定用 sync_claimed_at M11 | ✅ | 认领测试（管理员编辑不再续命） |
+| sync_log 认领失败不留 running 行；sync_log/playback_event 清理 M1（保留期可配默认 90 天，每源留最近 5 行） | ✅ | keep-5 清理测试 |
+| 复制按钮 Clipboard API 优先 + execCommand 回退 + 失败提示；Token 行加复制按钮 F5 | 🟡 | 342 key × 6 语；i18n-check 通过；真浏览器未验 |
+| 桌面端侧栏高度约束 F2（sticky + 100vh，overflow-y:auto 真生效） | 🟡 | CSS 代码；真浏览器未验 |
+| 压缩排除用归一化后路径 G1（//p/… 不再被 gzip） | ✅ | `compression_skip_paths` 含 `//p/seg.ts` |
+| /p/* body 流式空闲超时 G2（30 秒/chunk） | ✅ | 网关单测 |
+| 嵌套变体清单二次改写用钳制后 segment_exp G4 | ✅ | 网关/API 单测 |
+| install.sh 回滚只动 5 二进制 + site/，不 rm -rf BIN_DIR；site-replaced 残留清理 B1/B4 | 🟡 | 函数级隔离测试通过；未做端到端升级演练 |
+| 成功升级保留最近 2 个 .bak-* B5 | 🟡 | 隔离测试通过 |
+| Dockerfile 构建加 --locked（cargo leptos 用 --cargo-locked）B6 | 🟡 | 参数已核对；Docker 构建未跑 |
+| 订阅 Token 重置确认 F6；积分批量分发确认 F12 | 🟡 | 代码；真浏览器未验 |
+| CI 加 cargo leptos build B7 | 🟡 | YAML 有效；待 CI 实测 |
 
 ## v0.1.14 账号 / 订阅 Token / 积分播放验收
 

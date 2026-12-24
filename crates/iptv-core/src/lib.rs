@@ -59,6 +59,9 @@ pub fn default_settings() -> Vec<(String, serde_json::Value)> {
         ("portal_session_ttl_days".into(), serde_json::json!(7)),
         ("remember_device_ttl_days".into(), serde_json::json!(90)),
         ("audit_retention_days".into(), serde_json::json!(180)),
+        // v0.1.18 M1：同步日志 / 播放事件保留期（默认 90 天；`sync_log`
+        // 每个源另保留最近 5 行供排障，见 `cleanup_expired_records`）。
+        ("log_retention_days".into(), serde_json::json!(90)),
         // v0.1.10（问题 7）：是否允许公开自助注册（默认开；后台系统设置页
         // 有开关，`update_settings` 只允许本表里的键，见该 handler）。
         ("allow_public_registration".into(), serde_json::json!(true)),

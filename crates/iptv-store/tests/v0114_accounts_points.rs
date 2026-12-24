@@ -426,7 +426,7 @@ async fn cleanup_expired_records_removes_old_rows() {
         .await
         .unwrap());
 
-    let outcome = store.cleanup_expired_records(now).await.unwrap();
+    let outcome = store.cleanup_expired_records(now, now).await.unwrap();
     assert_eq!(outcome.point_charges, 1);
     assert_eq!(outcome.portal_sessions, 1);
     assert_eq!(outcome.playback_leases, 1);

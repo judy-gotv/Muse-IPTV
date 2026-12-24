@@ -59,6 +59,7 @@ admin-points-amount = Points to distribute
 admin-points-balance = Points balance
 admin-points-distribute = Distribute points to all users
 admin-points-distribute-hint = Add the given points to every user (not just the current page).
+admin-points-distribute-confirm = Add { $amount } points to every user? This affects all users, not just the current page.
 admin-add-plan = Add plan
 admin-add-admin = Add admin
 admin-permission-matrix = Permission matrix (§5.3)

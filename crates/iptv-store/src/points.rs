@@ -62,6 +62,9 @@ impl Store {
         now: DateTime<Utc>,
     ) -> anyhow::Result<ChargeOutcome> {
         // v0.1.17 写放大节流：已扣实例先读快查，不开写事务。
+        // v0.1.18 H3：快查命中已扣时刷新租约活动时间（30 秒节流在
+        // `touch_playback_lease` 内）——只刷变体清单的分片请求同样
+        // 续租约，不再 120 秒断流。
         if self
             .already_charged_fast_path(
                 instance_uid,
@@ -72,12 +75,16 @@ impl Store {
             )
             .await?
         {
+            let _ = self.touch_playback_lease(instance_uid, now).await;
             return Ok(ChargeOutcome::AlreadyCharged);
         }
         let scope_key = format!("playback:{instance_uid}");
-        let mut conn = self.pool.acquire().await?;
-        begin_write_tx(&mut conn, self.dialect).await?;
-        let result = async {
+        // v0.1.18 M10：唯一冲突重试循环（最多 2 次尝试）——见下方
+        // Err 分支的 sleep 后重试。
+        for attempt in 0..2 {
+            let mut conn = self.pool.acquire().await?;
+            begin_write_tx(&mut conn, self.dialect).await?;
+            let result = async {
             let row = sqlx::query(&ph(
                 &format!(
                     "SELECT user_id, channel_id, subscription_token_version, status, last_activity_at, charged_at, charged_amount FROM playback_lease WHERE instance_uid = ?{}",
@@ -161,30 +168,51 @@ impl Store {
             Ok(ChargeOutcome::Charged)
         }
         .await;
-        match result {
-            Ok(ChargeOutcome::InsufficientPoints) => {
-                (&mut *conn).execute("ROLLBACK").await?;
-                Ok(ChargeOutcome::InsufficientPoints)
-            }
-            Ok(outcome) => {
-                (&mut *conn).execute("COMMIT").await?;
-                Ok(outcome)
-            }
-            Err(e) => {
-                let _ = (&mut *conn).execute("ROLLBACK").await;
-                if is_unique_violation_error(&e) {
-                    // 租约行锁之外的唯一冲突（同 scope 凭据已被并发写入）：
-                    // 回读租约，已扣则放行，未扣则报余额不足语义由调用方重试。
-                    if let Some(lease) = self.get_playback_lease(instance_uid).await? {
-                        if lease.charged_at.is_some() {
-                            return Ok(ChargeOutcome::AlreadyCharged);
-                        }
-                    }
+            match result {
+                Ok(ChargeOutcome::InsufficientPoints) => {
+                    (&mut *conn).execute("ROLLBACK").await?;
                     return Ok(ChargeOutcome::InsufficientPoints);
                 }
-                Err(e)
+                Ok(outcome) => {
+                    (&mut *conn).execute("COMMIT").await?;
+                    // v0.1.18 H3：事务内走 AlreadyCharged 的路径（竞态兜底 /
+                    // 旧凭据同步标记）同样刷新活动时间，30 秒节流在 touch 内。
+                    // 注意：touch 内部要从池里再取连接，先 drop(conn) 归还，
+                    // 否则 16 路并发首分片会在池满（5 连接）时互相等死。
+                    drop(conn);
+                    if outcome == ChargeOutcome::AlreadyCharged {
+                        let _ = self.touch_playback_lease(instance_uid, now).await;
+                    }
+                    return Ok(outcome);
+                }
+                Err(e) => {
+                    let _ = (&mut *conn).execute("ROLLBACK").await;
+                    // 回读与 sleep 都要先归还连接：回读另取池连接，sleep
+                    // 期间也不占连接，否则并发冲突时池被占满等死。
+                    drop(conn);
+                    if is_unique_violation_error(&e) {
+                        // 租约行锁之外的唯一冲突（同 scope 凭据已被并发写入）。
+                        // v0.1.18 M10：A 的 INSERT 已执行但事务未提交时，B
+                        // 回读租约看不到已扣状态，会误报 InsufficientPoints；
+                        // 第一次冲突先 sleep 75ms 等 A 提交后重试一次，
+                        // 第二次仍冲突才按旧逻辑回读判定。
+                        if attempt == 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+                            continue;
+                        }
+                        if let Some(lease) = self.get_playback_lease(instance_uid).await? {
+                            if lease.charged_at.is_some() {
+                                let _ = self.touch_playback_lease(instance_uid, now).await;
+                                return Ok(ChargeOutcome::AlreadyCharged);
+                            }
+                        }
+                        return Ok(ChargeOutcome::InsufficientPoints);
+                    }
+                    return Err(e);
+                }
             }
         }
+        unreachable!("charge retry loop always returns")
     }
 
     /// 已扣快查（v0.1.17）：读租约一行，实例匹配、仍 active、新鲜

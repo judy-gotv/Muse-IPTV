@@ -196,6 +196,12 @@ pub struct AppUser {
     /// 订阅 Token 版本；改 Token 时递增，使已签发播放地址失效。
     #[serde(default)]
     pub subscription_token_version: i64,
+    /// v0.1.18（H1）：独立播放凭据版本；改密/管理员重置/logout-all/
+    /// 封号时递增，使已签发播放地址失效（订阅 Token 版本不变时也失效）。
+    /// 列由 V14 迁移添加（`play_credential_version BIGINT NOT NULL
+    /// DEFAULT 1`）；V14 落地前 store 层按 1 读取、递增为 no-op。
+    #[serde(default)]
+    pub play_credential_version: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

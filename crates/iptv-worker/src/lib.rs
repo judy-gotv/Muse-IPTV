@@ -120,6 +120,15 @@ fn claim_throttle_slot(last: &AtomicI64, interval_secs: i64) -> bool {
 /// token 并刷新 `sync_claimed_at`，只有完成回写才清 token；因此心跳
 /// 可反复用同一 token 续租，token 失效（返回 false）说明已被他人
 /// 接管，调用方须中止同步。
+///
+/// H4（v0.1.18）：心跳改为后台任务——认领成功即起一个每 5 分钟续租
+/// 一次的独立 task（长单步操作如 20 MB 拉取、50k 台 upsert 不再依赖
+/// 检查点续租）；主流程结束时取消 task。后台任务续租失败（DB 瞬断）
+/// 只记 warn 继续重试，不杀整轮同步；续租返回 false（token 被他人
+/// 接管）时置 `token_lost` 并退出，主流程在检查点读到即中止，且
+/// `finish` 不再写回陈旧状态。检查点的 `maybe_heartbeat` 保留作
+/// 兜底：后台任务已死时直接补一次续租（DB 错误同样 warn 继续，
+/// token 失效才中止）。
 struct SourceSyncClaim {
     store: Arc<Store>,
     id: i64,
@@ -127,27 +136,89 @@ struct SourceSyncClaim {
     /// 同步周期：心跳时 `next_sync_at` 续到 now + interval。
     interval: Duration,
     last_heartbeat: std::time::Instant,
+    /// 后台心跳任务共享的“token 已丢”标志。
+    token_lost: Arc<AtomicBool>,
+    /// 后台心跳任务句柄：`finish` / `Drop` 时 abort，避免同步结束
+    /// 后任务继续续租、把认领无限期占住。
+    heartbeat_task: Option<tokio::task::AbortHandle>,
+}
+
+/// H4：认领后台心跳任务：每 5 分钟调一次条件续租；DB 瞬断只记 warn
+/// 继续等下一轮（不杀同步）；续租返回 false 说明 token 已被他人
+/// 接管，置 `token_lost` 并退出，由主流程在检查点中止。
+/// `CLAIM_STALE_SECS=900` 的陈旧窗口不变：5 分钟一跳，15 分钟内
+/// 至少 3 次续租机会。
+fn spawn_claim_heartbeat(
+    store: Arc<Store>,
+    id: i64,
+    token: String,
+    interval: Duration,
+    token_lost: Arc<AtomicBool>,
+) -> tokio::task::AbortHandle {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(StdDuration::from_secs(CLAIM_HEARTBEAT_SECS)).await;
+            match store
+                .update_source_sync_claimed(id, &token, Utc::now() + interval, "syncing", None)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(
+                        "sync claim heartbeat: token lost for source {id}, stopping heartbeat"
+                    );
+                    token_lost.store(true, Ordering::SeqCst);
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!("sync claim heartbeat for source {id} failed: {e:#}");
+                }
+            }
+        }
+    })
+    .abort_handle()
 }
 
 impl SourceSyncClaim {
     fn new(store: Arc<Store>, id: i64, token: String, interval: Duration) -> Self {
+        let token_lost = Arc::new(AtomicBool::new(false));
+        let heartbeat_task = Some(spawn_claim_heartbeat(
+            store.clone(),
+            id,
+            token.clone(),
+            interval,
+            token_lost.clone(),
+        ));
         Self {
             store,
             id,
             token,
             interval,
             last_heartbeat: std::time::Instant::now(),
+            token_lost,
+            heartbeat_task,
         }
     }
 
-    /// 条件心跳：距上次心跳不足 5 分钟直接返回；否则调
-    /// `update_source_sync_claimed(..., "syncing")` 续租。token 失效
-    /// （返回 false）时返回 Err，调用方须中止同步。
+    /// 停掉后台心跳任务（`finish` 与 `Drop` 共用）。
+    fn stop_heartbeat(&mut self) {
+        if let Some(handle) = self.heartbeat_task.take() {
+            handle.abort();
+        }
+    }
+
+    /// 检查点心跳（H4）：后台任务负责每 5 分钟续租；这里只做两件事——
+    /// token 已丢（后台任务置位）即返回 Err 中止同步；距上次成功心跳
+    /// 满 5 分钟（后台任务可能已死）则直接补一次续租：DB 错误记 warn
+    /// 继续（一次 DB 抖动不再杀死整轮同步），token 失效返回 Err。
     async fn maybe_heartbeat(&mut self) -> anyhow::Result<()> {
+        if self.token_lost.load(Ordering::SeqCst) {
+            anyhow::bail!("sync claim token lost for source {}", self.id);
+        }
         if self.last_heartbeat.elapsed() < StdDuration::from_secs(CLAIM_HEARTBEAT_SECS) {
             return Ok(());
         }
-        let ok = self
+        match self
             .store
             .update_source_sync_claimed(
                 self.id,
@@ -156,17 +227,40 @@ impl SourceSyncClaim {
                 "syncing",
                 None,
             )
-            .await?;
-        if !ok {
-            anyhow::bail!("sync claim token lost for source {}", self.id);
+            .await
+        {
+            Ok(true) => {
+                self.last_heartbeat = std::time::Instant::now();
+                Ok(())
+            }
+            Ok(false) => {
+                self.token_lost.store(true, Ordering::SeqCst);
+                anyhow::bail!("sync claim token lost for source {}", self.id);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "sync claim heartbeat for source {} failed (continuing): {e:#}",
+                    self.id
+                );
+                Ok(())
+            }
         }
-        self.last_heartbeat = std::time::Instant::now();
-        Ok(())
     }
 
     /// 完成回写（只记日志，不返回 Err——写回失败不改变同步本身的结果，
-    /// `sync_log` 里已有结论）。始终走带 token 的条件写回。
-    async fn finish(&self, status: &str, error: Option<&str>, next: chrono::DateTime<Utc>) {
+    /// `sync_log` 里已有结论）。H4：先停后台心跳，再验 token 是否仍
+    /// 有效——已丢（被他人接管）时直接跳过写回（旧持有者不得覆盖新
+    /// 持有者的状态），只记 warn；未丢时仍走带 token 的条件写回，
+    /// 返回 false（写回瞬间被抢）同样只记 warn、不覆盖。
+    async fn finish(&mut self, status: &str, error: Option<&str>, next: chrono::DateTime<Utc>) {
+        self.stop_heartbeat();
+        if self.token_lost.load(Ordering::SeqCst) {
+            tracing::warn!(
+                "sync claim token lost for source {}, status {status} not written back (stale holder)",
+                self.id
+            );
+            return;
+        }
         match self
             .store
             .update_source_sync_claimed(self.id, &self.token, next, status, error)
@@ -181,6 +275,20 @@ impl SourceSyncClaim {
                 tracing::warn!("sync status writeback for source {} failed: {e:#}", self.id)
             }
         }
+    }
+
+    /// 仅测试：把上次心跳时间拨到 5 分钟前，强制下一次
+    /// `maybe_heartbeat` 真调库（验证 token 丢失时的中止路径）。
+    #[cfg(test)]
+    fn force_heartbeat_due(&mut self) {
+        self.last_heartbeat =
+            std::time::Instant::now() - StdDuration::from_secs(CLAIM_HEARTBEAT_SECS + 60);
+    }
+}
+
+impl Drop for SourceSyncClaim {
+    fn drop(&mut self) {
+        self.stop_heartbeat();
     }
 }
 
@@ -206,20 +314,32 @@ impl EpgSyncClaim {
 
     /// 条件心跳（同 `SourceSyncClaim::maybe_heartbeat`）：5 分钟未到
     /// 直接返回；到期调 `update_epg_source_sync_claimed(..., "syncing")`
-    /// 续租；token 失效返回 Err，调用方须中止本源导入。
+    /// 续租。H4：DB 错误记 warn 继续（一次 DB 抖动不再杀死整轮导入），
+    /// 只有 token 失效（返回 false）才返回 Err、调用方中止本源导入。
     async fn maybe_heartbeat(&mut self) -> anyhow::Result<()> {
         if self.last_heartbeat.elapsed() < StdDuration::from_secs(CLAIM_HEARTBEAT_SECS) {
             return Ok(());
         }
-        let ok = self
+        match self
             .store
             .update_epg_source_sync_claimed(self.id, &self.token, "syncing")
-            .await?;
-        if !ok {
-            anyhow::bail!("epg sync claim token lost for source {}", self.id);
+            .await
+        {
+            Ok(true) => {
+                self.last_heartbeat = std::time::Instant::now();
+                Ok(())
+            }
+            Ok(false) => {
+                anyhow::bail!("epg sync claim token lost for source {}", self.id);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "epg sync claim heartbeat for source {} failed (continuing): {e:#}",
+                    self.id
+                );
+                Ok(())
+            }
         }
-        self.last_heartbeat = std::time::Instant::now();
-        Ok(())
     }
 
     /// 完成回写（同 `SourceSyncClaim::finish`：只记日志，不返回 Err）。
@@ -654,10 +774,12 @@ impl Worker {
                 source.sync_interval_sec
             )
         })?;
-        let log_id = self.store.create_sync_log(source.id).await?;
         // v0.1.17：带 token 原子认领（`claim_source_sync_token`）——
         // 认领失败说明另一实例正在同步；成功后同步期间的心跳与完成
         // 回写都经 `SourceSyncClaim` 带 token 条件执行。
+        // M1（v0.1.18）：`sync_log` 在认领成功后才建——认领失败不再
+        // 留下一行永久 `running` 的孤儿日志（此前先建 log 后认领，
+        // 每轮认领失败都残留一行）。
         let (claimed, token) = self
             .store
             .claim_source_sync_token(source.id, Utc::now() + interval)
@@ -669,6 +791,7 @@ impl Worker {
             tracing::warn!("source {} claimed without token", source.id);
             return Ok(());
         };
+        let log_id = self.store.create_sync_log(source.id).await?;
         let mut claim = SourceSyncClaim::new(self.store.clone(), source.id, token, interval);
         let result = self.sync_source_inner(source, &url, &mut claim).await;
         match result {
@@ -987,24 +1110,45 @@ impl Worker {
 
     /// 清理保留期外的扣费凭据、播放实例/会话与门户会话。
     /// 保留 30 天，长于 7 天订阅播放签名，避免删凭据后旧地址重扣/免费续播。
+    /// M1（v0.1.18）：另按 `log_retention_days` 设置（默认 90 天）清理
+    /// `playback_event` 与 `sync_log`（`sync_log` 每源保留最近 5 行）。
     /// v0.1.17 清理分频：每天最多跑一次（函数内节流；跳过返回 Ok）。
     pub async fn cleanup_expired_records(&self) -> anyhow::Result<()> {
         if !claim_throttle_slot(&self.last_cleanup_expired, DAILY_CLEANUP_INTERVAL_SECS) {
             return Ok(());
         }
         let cutoff = Utc::now() - Duration::days(30);
-        let outcome = self.store.cleanup_expired_records(cutoff).await?;
+        let log_days = self.store.get_setting_i64("log_retention_days").await;
+        // N10：同 `cleanup_audit`，超大旧值回退到默认值 90 天并告警，不 panic。
+        let log_days_d = match Duration::try_days(log_days.max(1)) {
+            Some(d) => d,
+            None => {
+                tracing::warn!(
+                    "log_retention_days out of range ({log_days}), using default 90 days"
+                );
+                Duration::days(90)
+            }
+        };
+        let log_cutoff = Utc::now() - log_days_d;
+        let outcome = self
+            .store
+            .cleanup_expired_records(cutoff, log_cutoff)
+            .await?;
         if outcome.point_charges > 0
             || outcome.playback_leases > 0
             || outcome.playback_sessions > 0
             || outcome.portal_sessions > 0
+            || outcome.playback_events > 0
+            || outcome.sync_logs > 0
         {
             tracing::info!(
-                "cleaned expired records: point_charges={} playback_leases={} playback_sessions={} portal_sessions={}",
+                "cleaned expired records: point_charges={} playback_leases={} playback_sessions={} portal_sessions={} playback_events={} sync_logs={}",
                 outcome.point_charges,
                 outcome.playback_leases,
                 outcome.playback_sessions,
-                outcome.portal_sessions
+                outcome.portal_sessions,
+                outcome.playback_events,
+                outcome.sync_logs
             );
         }
         Ok(())
@@ -1903,6 +2047,40 @@ mod tests {
         let mut claim = SourceSyncClaim::new(store.clone(), id, token, Duration::seconds(3600));
         claim.last_heartbeat = std::time::Instant::now() - StdDuration::from_secs(301);
         assert!(claim.maybe_heartbeat().await.is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// v0.1.18 H4：认领被他人抢占（token 被换掉）后，旧持有者的
+    /// `finish` 不得写回状态（只记 warn）；`maybe_heartbeat` 在
+    /// token 丢失时返回 Err，中止同步。
+    #[tokio::test]
+    async fn stale_claim_holder_does_not_write_back() {
+        let (worker, path) = empty_worker().await;
+        let store = worker.store.clone();
+        let (id, token) = claim_test_source(&store).await;
+        let mut claim = SourceSyncClaim::new(store.clone(), id, token, Duration::seconds(3600));
+        // 模拟另一持有者抢占：直接把认领 token 换掉。
+        sqlx::query("UPDATE playlist_source SET sync_claim_token = 'stolen' WHERE id = ?")
+            .bind(id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        // finish 不得覆盖 last_status（仍为认领时的 'syncing'）。
+        claim
+            .finish("ok", None, Utc::now() + Duration::seconds(3600))
+            .await;
+        let src = store.get_source(id).await.unwrap().unwrap();
+        assert_eq!(src.last_status.as_deref(), Some("syncing"));
+        // 心跳检查点：token 已丢即中止（force_heartbeat_due 让它真调库）。
+        let mut claim2 = SourceSyncClaim::new(
+            store.clone(),
+            id,
+            "stale-token".to_string(),
+            Duration::seconds(3600),
+        );
+        claim2.force_heartbeat_due();
+        let r = claim2.maybe_heartbeat().await;
+        assert!(r.is_err(), "heartbeat with stolen token must abort: {r:?}");
         let _ = std::fs::remove_file(&path);
     }
 

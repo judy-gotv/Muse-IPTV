@@ -15,6 +15,7 @@ INSERT IGNORE INTO system_setting (setting_key, setting_value, updated_at) VALUE
 INSERT IGNORE INTO system_setting (setting_key, setting_value, updated_at) VALUES ('remember_device_ttl_days', '90', 0);
 INSERT IGNORE INTO system_setting (setting_key, setting_value, updated_at) VALUES ('ticket_ttl_sec', '60', 0);
 INSERT IGNORE INTO system_setting (setting_key, setting_value, updated_at) VALUES ('audit_retention_days', '180', 0);
+INSERT IGNORE INTO system_setting (setting_key, setting_value, updated_at) VALUES ('log_retention_days', '90', 0);
 INSERT IGNORE INTO system_setting (setting_key, setting_value, updated_at) VALUES ('allow_public_registration', 'true', 0);
 INSERT IGNORE INTO system_setting (setting_key, setting_value, updated_at) VALUES ('default_registration_points', '500', 0);
 INSERT IGNORE INTO system_setting (setting_key, setting_value, updated_at) VALUES ('points_cost_per_playback', '1', 0);

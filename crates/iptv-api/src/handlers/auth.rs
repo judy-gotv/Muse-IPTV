@@ -420,6 +420,13 @@ pub async fn logout_all(
         .end_active_playback_leases(auth.user_id)
         .await
         .map_err(ApiError::from)?;
+    // v0.1.18 H1：logout-all 递增播放凭据版本，使 logout 前签发的
+    // 播放地址失效（只杀租约不够，清单地址可建新租约）。
+    state
+        .store
+        .bump_play_credential_version(auth.user_id)
+        .await
+        .map_err(ApiError::from)?;
     let _ = state
         .store
         .write_audit(&NewAuditLog {

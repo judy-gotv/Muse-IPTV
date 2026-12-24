@@ -1054,6 +1054,54 @@ fn UsersPage() -> impl IntoView {
     // 问题 6：新建/编辑表单的套餐下拉共用同一套餐列表。
     let plans = Resource::new_blocking(|| (), |_| async move { admin_plans().await });
     let can_write = admin_role().map(|r| r.can_write_users()).unwrap_or(false);
+    // 批量分发积分确认（v0.1.18，F12）：读表单里的 amount，confirm
+    // 文案写明影响全部用户；取消即 prevent_default，不提交。
+    // 无 JS 时表单原样提交（服务端仍按全部用户执行，见 main.rs）。
+    let on_distribute_submit = move |ev: web_sys::SubmitEvent| {
+        #[cfg(not(feature = "ssr"))]
+        {
+            use wasm_bindgen::JsCast;
+            use web_sys::HtmlFormElement;
+            let amount = ev
+                .target()
+                .and_then(|t| t.dyn_into::<HtmlFormElement>().ok())
+                .and_then(|form| form.query_selector("input[name=\"amount\"]").ok().flatten())
+                .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
+                .map(|input| input.value())
+                .unwrap_or_default();
+            let msg = t_args_or(
+                "admin.points-distribute-confirm",
+                &[("amount", amount.clone())],
+                format!(
+                    "Add {amount} points to every user? This affects all users, not just the current page."
+                ),
+            );
+            let confirmed = web_sys::window()
+                .and_then(|w| w.confirm_with_message(&msg).ok())
+                .unwrap_or(false);
+            if !confirmed {
+                ev.prevent_default();
+            }
+        }
+        #[cfg(feature = "ssr")]
+        let _ = ev;
+    };
+    // 重置 Token 确认（v0.1.18，F6）：与门户 /me 的重置同一文案；
+    // 取消即 prevent_default，不提交。
+    let on_token_reset_submit = move |ev: web_sys::SubmitEvent| {
+        #[cfg(not(feature = "ssr"))]
+        {
+            let msg = t_or("portal.subscription-token-reset-confirm", "Resetting the subscription token immediately invalidates the old subscription URL and issued playback URLs. Continue?");
+            let confirmed = web_sys::window()
+                .and_then(|w| w.confirm_with_message(&msg).ok())
+                .unwrap_or(false);
+            if !confirmed {
+                ev.prevent_default();
+            }
+        }
+        #[cfg(feature = "ssr")]
+        let _ = ev;
+    };
     view! {
         <AdminLayout title=t_or("admin.users", "Users") active="users">
             <OpNotice/>
@@ -1099,7 +1147,7 @@ fn UsersPage() -> impl IntoView {
                 <div class="card">
                     <h3 style="margin-top:0">{t_or("admin.points-distribute", "Distribute points to all users")}</h3>
                     <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("admin.points-distribute-hint", "Add the given points to every user (not just the current page).")}</p>
-                    <form method="post" action="/admin/users/points/distribute">
+                    <form method="post" action="/admin/users/points/distribute" on:submit=on_distribute_submit>
                         <div class="form-grid">
                             <TextField label=t_or("admin.points-amount", "Points to distribute") name="amount" input_type="number" required=true/>
                         </div>
@@ -1182,7 +1230,7 @@ fn UsersPage() -> impl IntoView {
                                                                     <form method="post" action=format!("/admin/users/{uid}/subscription-token/view") style="display:inline">
                                                                         <button class="btn btn-tinted" type="submit">{t_or("admin.view-subscription-token", "View subscription token")}</button>
                                                                     </form>
-                                                                    <form method="post" action=format!("/admin/users/{uid}/subscription-token/reset") style="display:inline">
+                                                                    <form method="post" action=format!("/admin/users/{uid}/subscription-token/reset") style="display:inline" on:submit=on_token_reset_submit>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("portal.subscription-token-reset", "Reset subscription token randomly")}</button>
                                                                     </form>
                                                                     <form method="post" action=format!("/admin/users/{uid}/delete") style="display:inline">

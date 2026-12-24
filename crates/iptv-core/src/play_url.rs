@@ -1,7 +1,9 @@
 //! v0.1.14 用户绑定播放地址签名。
 //!
-//! 订阅中的频道地址绑定 user、channel、subscription_token_version 与 exp，
-//! 不包含订阅 Token；用户改 Token 后 version 递增，旧播放地址立即失效。
+//! 订阅中的频道地址绑定 user、channel、subscription_token_version、
+//! play_credential_version（v0.1.18 H1）与 exp，不包含订阅 Token；
+//! 用户改 Token 后 version 递增，改密/重置/logout-all/封号后凭据版本
+//! 递增，旧播放地址立即失效。
 //! 清单改写出的分片地址另绑定播放实例 uid，防止跨实例或跨频道复用。
 // 作者: Passwd Word
 
@@ -33,16 +35,21 @@ fn verify(secret: &[u8], message: &str, exp: i64, sig: &str, now_unix: i64) -> b
 
 /// 签发订阅/门户清单地址：
 /// `{base}?u={user_id}&v={version}&exp={exp}&sig={sig}`。
+/// 签名消息含 play_credential_version（v0.1.18 H1），但 URL 不新增
+/// 查询参数：校验时凭据版本取自当前用户记录（见 proxy 的验签顺序），
+/// 版本递增后旧地址签名即失效。
 pub fn sign_user_play_url(
     secret: &[u8],
     base: &str,
     user_id: i64,
     channel_id: i64,
     subscription_token_version: i64,
+    play_credential_version: i64,
     exp_unix: i64,
 ) -> String {
-    let message =
-        format!("user-play|{user_id}|{channel_id}|{subscription_token_version}|{exp_unix}");
+    let message = format!(
+        "user-play|{user_id}|{channel_id}|{subscription_token_version}|{play_credential_version}|{exp_unix}"
+    );
     format!(
         "{base}?u={user_id}&v={subscription_token_version}&exp={exp_unix}&sig={}",
         signature(secret, &message)
@@ -50,17 +57,20 @@ pub fn sign_user_play_url(
 }
 
 /// 校验用户绑定清单地址签名与有效期。
+#[allow(clippy::too_many_arguments)]
 pub fn verify_user_play_url(
     secret: &[u8],
     user_id: i64,
     channel_id: i64,
     subscription_token_version: i64,
+    play_credential_version: i64,
     exp_unix: i64,
     sig: &str,
     now_unix: i64,
 ) -> bool {
-    let message =
-        format!("user-play|{user_id}|{channel_id}|{subscription_token_version}|{exp_unix}");
+    let message = format!(
+        "user-play|{user_id}|{channel_id}|{subscription_token_version}|{play_credential_version}|{exp_unix}"
+    );
     verify(secret, &message, exp_unix, sig, now_unix)
 }
 
@@ -126,13 +136,14 @@ mod tests {
     #[test]
     fn user_play_url_binds_user_channel_version_and_exp() {
         let secret = b"test-secret";
-        let url = sign_user_play_url(secret, "/p/12.m3u8", 7, 12, 3, 1_700_000_300);
+        let url = sign_user_play_url(secret, "/p/12.m3u8", 7, 12, 3, 1, 1_700_000_300);
         let sig = url.rsplit("sig=").next().unwrap();
         assert!(verify_user_play_url(
             secret,
             7,
             12,
             3,
+            1,
             1_700_000_300,
             sig,
             1_700_000_000
@@ -142,6 +153,7 @@ mod tests {
             7,
             12,
             4,
+            1,
             1_700_000_300,
             sig,
             1_700_000_000
@@ -151,6 +163,7 @@ mod tests {
             8,
             12,
             3,
+            1,
             1_700_000_300,
             sig,
             1_700_000_000
@@ -160,6 +173,7 @@ mod tests {
             7,
             13,
             3,
+            1,
             1_700_000_300,
             sig,
             1_700_000_000
@@ -169,9 +183,54 @@ mod tests {
             7,
             12,
             3,
+            1,
             1_700_000_300,
             sig,
             1_700_000_301
+        ));
+    }
+
+    /// v0.1.18 H1 回归：签发后凭据版本递增，旧地址立即失效
+    ///（订阅 Token 版本不变也一样）；新版本签发的地址可正常校验。
+    #[test]
+    fn user_play_url_rejected_after_play_credential_version_bump() {
+        let secret = b"test-secret";
+        let url = sign_user_play_url(secret, "/p/12.m3u8", 7, 12, 3, 1, 1_700_000_300);
+        let sig = url.rsplit("sig=").next().unwrap();
+        // 凭据版本 1 → 2：旧地址被拒。
+        assert!(!verify_user_play_url(
+            secret,
+            7,
+            12,
+            3,
+            2,
+            1_700_000_300,
+            sig,
+            1_700_000_000
+        ));
+        // 用新版本重新签发：可校验。
+        let url2 = sign_user_play_url(secret, "/p/12.m3u8", 7, 12, 3, 2, 1_700_000_300);
+        let sig2 = url2.rsplit("sig=").next().unwrap();
+        assert!(verify_user_play_url(
+            secret,
+            7,
+            12,
+            3,
+            2,
+            1_700_000_300,
+            sig2,
+            1_700_000_000
+        ));
+        // 订阅 Token 版本不变、凭据版本回退到 1 时新地址同样被拒。
+        assert!(!verify_user_play_url(
+            secret,
+            7,
+            12,
+            3,
+            1,
+            1_700_000_300,
+            sig2,
+            1_700_000_000
         ));
     }
 

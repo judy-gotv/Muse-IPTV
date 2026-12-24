@@ -221,6 +221,14 @@ pub async fn setup_account(
         .revoke_all_portal_sessions(auth.user_id, Some(auth.session_id))
         .await
         .map_err(ApiError::from)?;
+    // v0.1.18 M3：补设账号同时结束该用户全部 active 播放租约（与
+    // 改密/管理员重置一致）；播放凭据版本已在 store 层 `setup_account`
+    // 内递增（H1），补设前签发的播放地址随之失效。
+    state
+        .store
+        .end_active_playback_leases(auth.user_id)
+        .await
+        .map_err(ApiError::from)?;
     audit_user(&state, auth.user_id, "user.account_setup", &headers).await;
     ok(serde_json::json!({
         "username": updated.user.username,
@@ -396,6 +404,7 @@ pub async fn subscription_m3u(
                 account.user.id,
                 ch.id,
                 account.user.subscription_token_version,
+                account.user.play_credential_version,
                 exp,
             )
         );

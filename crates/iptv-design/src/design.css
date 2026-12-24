@@ -173,6 +173,10 @@ img { max-width: 100%; }
   padding: var(--space-4) var(--space-3);
   gap: var(--space-1);
   /* v0.1.17：导航项多时侧栏自己滚动，不把整页顶出去；滚动链不外泄。 */
+  /* v0.1.18：桌面端给侧栏高度约束（sticky + 100vh），否则 flex 行内
+     侧栏高度被主内容区撑开，overflow-y:auto 永远不触发；移动端抽屉
+     （.sidebar.mobile-open）用 position:fixed 覆盖本条。 */
+  position: sticky; top: 0; height: 100vh;
   overflow-y: auto;
   overscroll-behavior: contain;
 }

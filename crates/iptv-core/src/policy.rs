@@ -58,6 +58,7 @@ mod tests {
             account_setup_required: false,
             subscription_token_masked: "ab****yz".into(),
             subscription_token_version: 1,
+            play_credential_version: 1,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

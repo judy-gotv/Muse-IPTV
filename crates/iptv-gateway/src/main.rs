@@ -46,9 +46,12 @@ use axum::{
     routing::any,
     Router,
 };
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 use tower::{Layer, ServiceExt};
 use tower_http::compression::CompressionLayer;
@@ -89,6 +92,16 @@ fn has_admin_cookie(headers: &header::HeaderMap) -> bool {
         })
 }
 
+/// 是否后台 hydrate 静态产物（F1，纯函数）：`/pkg/iptv-admin` 后须
+/// 紧跟 `.`（`.js`/`.wasm`/`.css`/`.d.ts`）、`_`（`_bg.wasm`）或
+/// 路径结束；`/pkg/iptv-administrator.js` 这类形似名不算后台产物。
+fn is_admin_pkg_asset(path: &str) -> bool {
+    match path.strip_prefix("/pkg/iptv-admin") {
+        Some(rest) => rest.is_empty() || rest.starts_with('.') || rest.starts_with('_'),
+        None => false,
+    }
+}
+
 /// 按请求路径决定分流目标（纯函数，见文末测试）。
 /// 注意边界：`/adminx`、`/apiary`、`/healthz2` 都不是后台/API 路径，
 /// 必须落到门户；`/p`、`/api` 这类无尾斜杠的裸前缀也归 API。
@@ -99,8 +112,14 @@ fn has_admin_cookie(headers: &header::HeaderMap) -> bool {
 /// server fn 请求不再被误送到后台（后台无此 fn 会返回 HTML 壳，门户
 /// WASM 反序列化失败）。旧的 `/api/<名><hash>` 路径（无前缀，历史
 /// 客户端/缓存）仍按管理员 Cookie 回退到后台/门户。
+/// F1（v0.1.18）：后台 hydrate 产物 `/pkg/iptv-admin.*`（js/wasm/css）
+/// 按文件名分流到后台，不再一律落门户——门户与后台分开部署（各用
+/// 各的 site 目录）时，门户目录里没有后台产物，旧分流会让后台
+/// hydrate 全部 404 静默失效；合并 site 目录部署时后台目录里同样
+/// 有这份文件，分流到后台不回归。门户产物 `/pkg/iptv-portal.*`
+/// 与其余 `/pkg/*` 仍落门户。
 fn route_for(path: &str, headers: &header::HeaderMap) -> Upstream {
-    if path == "/admin" || path.starts_with("/admin/") {
+    if is_admin_pkg_asset(path) || path == "/admin" || path.starts_with("/admin/") {
         Upstream::Admin
     } else if path == "/api"
         || path == "/api/v1"
@@ -128,14 +147,10 @@ fn route_for(path: &str, headers: &header::HeaderMap) -> Upstream {
     }
 }
 
-/// 双斜杠归一（v0.1.17，纯函数）：把连续斜杠压成一个
-///（`/me//x` → `/me/x`）；裸 `//` 归一为根 `/`；其余以 `//` 开头
-/// 的路径是 protocol-relative（`///evil.com/`），返回 `None`，调用方
-/// 直接 400，不转发（禁止借双斜杠跳转到站外）。
-fn normalize_path(path: &str) -> Option<String> {
-    if path.starts_with("//") && path != "//" {
-        return None;
-    }
+/// 连续斜杠折叠（v0.1.18，纯函数）：`/me//x` → `/me/x`。
+/// `normalize_path` 与 `skip_compression` 共用同一折叠逻辑，
+/// 避免压缩判定用的原始路径与路由用的归一化路径不一致（G1）。
+fn collapse_slashes(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     let mut prev_slash = false;
     for c in path.chars() {
@@ -149,7 +164,18 @@ fn normalize_path(path: &str) -> Option<String> {
         }
         out.push(c);
     }
-    Some(out)
+    out
+}
+
+/// 双斜杠归一（v0.1.17，纯函数）：把连续斜杠压成一个
+///（`/me//x` → `/me/x`）；裸 `//` 归一为根 `/`；其余以 `//` 开头
+/// 的路径是 protocol-relative（`///evil.com/`），返回 `None`，调用方
+/// 直接 400，不转发（禁止借双斜杠跳转到站外）。
+fn normalize_path(path: &str) -> Option<String> {
+    if path.starts_with("//") && path != "//" {
+        return None;
+    }
+    Some(collapse_slashes(path))
 }
 
 /// 尾斜杠归一目标（纯函数）：仅页面 GET/HEAD；`/api/`、`/sub/`、`/p/`、
@@ -207,7 +233,14 @@ fn cache_control_for(status: StatusCode, path: &str) -> Option<&'static str> {
 /// 压缩跳过判定（v0.1.17，纯函数）：播放路径 `/p/*` 与订阅 `/sub/*`
 ///（`*.m3u` / `*.m3u8`）不压——分片流式透传，压缩会缓冲并增加
 /// 首帧延迟；订阅清单每次动态生成，压了也省不下什么。
+/// v0.1.18（G1）：先按 `normalize_path` 同款折叠连续斜杠再判定，
+/// 否则 `//p/seg.ts` 在中间件里既不是 `/p` 也不以 `/p/` 开头，
+/// 会被 gzip，而 `proxy` 内归一后仍按 `/p/seg.ts` 转给 API。
+/// 注意：百分号编码（如 `/%70/seg.ts`，`%70`=`p`）不在归一化范围内，
+/// `normalize_path` 也不解码，故此处同样不跳过（见单测注释）。
 fn skip_compression(path: &str) -> bool {
+    let normalized = collapse_slashes(path);
+    let path = normalized.as_str();
     path == "/p"
         || path.starts_with("/p/")
         || path == "/sub"
@@ -231,8 +264,10 @@ async fn compression_middleware(req: Request, next: Next) -> Response {
 
 struct Gate {
     client: reqwest::Client,
-    /// v0.1.17：`/p/*` 专用客户端——不设总超时（300 秒包裹在 `proxy`
-    /// 的 send 外层），只设连接超时 5 秒；分片慢速出流不被总超时误杀。
+    /// v0.1.17：`/p/*` 专用客户端——不设总超时（300 秒只包 `proxy`
+    /// 的 send，即建连 + 响应头；响应头之后的 body 流由
+    /// `upstream_response` 的 30 秒空闲超时覆盖，见 G2），只设
+    /// 连接超时 5 秒；分片慢速出流不被总超时误杀。
     p_client: reqwest::Client,
     api: String,
     portal: String,
@@ -350,6 +385,43 @@ fn is_hop_by_hop(name: &str) -> bool {
     HOP_BY_HOP.contains(&name)
 }
 
+/// 上游 body 流空闲超时（v0.1.18，G2）：每 chunk 间 30 秒无数据即断流，
+/// 与 API 侧 `segment_body_stream` 的 `BODY_IDLE_TIMEOUT` 同值。
+/// 只用于 `/p/*`：`proxy` 的 300 秒超时只包 `send()`（等到响应头），
+/// 此后慢速滴漏的 body 在此之前能在网关无限挂起；非 `/p` 路径
+/// 仍走原样透传（本机上游，风险低），保持不变。
+const UPSTREAM_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 上游 body 流包一层空闲超时（纯组合子，见文末单测）：超时后流以
+/// 一次 `Err`（`TimedOut`）终止后结束，axum 随即中断响应，客户端
+/// 看到截断的 body 而非挂起；上游自身的错误原样转为 `io::Error`。
+fn idle_timeout_stream<S>(
+    stream: S,
+    timeout: Duration,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>>
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + Unpin + 'static,
+{
+    use futures_util::stream::unfold;
+    unfold((stream, false), move |(mut s, done)| async move {
+        if done {
+            return None;
+        }
+        match tokio::time::timeout(timeout, s.next()).await {
+            Ok(Some(Ok(chunk))) => Some((Ok(chunk), (s, false))),
+            Ok(Some(Err(e))) => Some((Err(std::io::Error::other(e)), (s, true))),
+            Ok(None) => None,
+            Err(_) => Some((
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "upstream body idle timeout",
+                )),
+                (s, true),
+            )),
+        }
+    })
+}
+
 /// 把一个上游响应原样流回客户端（只去掉逐跳头）。
 fn upstream_response(res: reqwest::Response, path: &str) -> Response {
     let status = res.status();
@@ -368,7 +440,15 @@ fn upstream_response(res: reqwest::Response, path: &str) -> Response {
             out = out.header(header::CACHE_CONTROL, cc);
         }
     }
-    match out.body(Body::from_stream(stream)) {
+    // v0.1.18（G2）：`/p/*` 的 body 流包 30 秒空闲超时再回传；
+    // 其余路径原样透传。
+    let is_p = path == "/p" || path.starts_with("/p/");
+    let body = if is_p {
+        Body::from_stream(idle_timeout_stream(stream, UPSTREAM_BODY_IDLE_TIMEOUT))
+    } else {
+        Body::from_stream(stream)
+    };
+    match out.body(body) {
         Ok(r) => r,
         Err(_) => (StatusCode::BAD_GATEWAY, "gateway: failed to build response").into_response(),
     }
@@ -516,8 +596,10 @@ async fn proxy(
         out = out.body(reqwest::Body::wrap_stream(body.into_data_stream()));
     }
 
-    // v0.1.17：`/p/*` 的 send 包 300 秒总超时（分片慢速出流不被
-    // 60 秒客户端总超时误杀）；其余请求由客户端 60 秒总超时覆盖。
+    // v0.1.17：`/p/*` 的 send 包 300 秒超时（只到响应头，分片慢速
+    // 出流不被 60 秒客户端总超时误杀；响应头之后的 body 流另有
+    // 30 秒空闲超时，见 `upstream_response`）；其余请求由客户端
+    // 60 秒总超时覆盖。
     let res = if is_p {
         match tokio::time::timeout(std::time::Duration::from_secs(300), out.send()).await {
             Ok(r) => r,
@@ -735,6 +817,35 @@ mod tests {
     }
 
     #[test]
+    fn routes_admin_pkg_assets_to_admin() {
+        // F1：后台 hydrate 产物按文件名分流到后台，门户产物与其余
+        // /pkg/* 仍落门户；形似名不误判。
+        let h = no_headers();
+        for p in [
+            "/pkg/iptv-admin.js",
+            "/pkg/iptv-admin.wasm",
+            "/pkg/iptv-admin_bg.wasm",
+            "/pkg/iptv-admin.css",
+            "/pkg/iptv-admin.d.ts",
+            "/pkg/iptv-admin_bg.wasm.d.ts",
+        ] {
+            assert_eq!(route_for(p, &h), Upstream::Admin, "{p}");
+        }
+        for p in [
+            "/pkg/iptv-portal.js",
+            "/pkg/iptv-portal.wasm",
+            "/pkg/iptv-portal_bg.wasm",
+            "/pkg/iptv-portal.css",
+            "/pkg/hls.min.js",
+            "/pkg/iptv-administrator.js",
+            "/pkg/iptv-adminx.js",
+            "/pkg/",
+        ] {
+            assert_eq!(route_for(p, &h), Upstream::Portal, "{p}");
+        }
+    }
+
+    #[test]
     fn trusted_proxies_parse() {
         // N17：逗号分隔、去空白、非法条目忽略、空串为空。
         assert_eq!(
@@ -880,5 +991,56 @@ mod tests {
         assert!(!skip_compression("/me"));
         assert!(!skip_compression("/design.css"));
         assert!(!skip_compression("/subx"));
+        // v0.1.18（G1）：判定前先按 normalize_path 同款折叠连续斜杠，
+        // 否则 `//p/seg.ts` 在中间件里会被 gzip（proxy 内归一后仍按
+        // /p/seg.ts 转给 API，与“/p/* 不压”的设计相悖）。
+        assert!(skip_compression("//p/seg.ts"));
+        assert!(skip_compression("//p"));
+        assert!(skip_compression("//sub/x"));
+        assert!(skip_compression("/p//seg.ts"));
+        assert!(skip_compression("//live/master.m3u8"));
+        assert!(!skip_compression("//me"));
+        // `/%70/seg.ts`（%70=`p`）：百分号解码不在归一化范围内
+        //（normalize_path 也不解码，见 G3），故此处不跳过；如需
+        // 覆盖须先做 live 实测再决定是否在网关做解码后归一。
+        assert!(!skip_compression("/%70/seg.ts"));
+        // 折叠结果与 normalize_path 一致（protocol-relative 除外，
+        // 那类路径在 proxy 里直接 400，压缩判定无意义）。
+        for p in ["/me//x", "/p//seg.ts", "/sub//a.m3u", "/live//master.m3u8"] {
+            assert_eq!(
+                skip_compression(p),
+                skip_compression(&normalize_path(p).unwrap()),
+                "{p}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_stream_passes_through() {
+        // 正常出流的 chunk 原样通过，不触发超时。
+        let stream = futures_util::stream::iter(vec![
+            Ok(Bytes::from_static(b"a")),
+            Ok(Bytes::from_static(b"b")),
+        ]);
+        let items: Vec<_> = idle_timeout_stream(stream, Duration::from_millis(100))
+            .collect()
+            .await;
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|i| i.is_ok()));
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_stream_cuts_stalled_stream() {
+        // 首 chunk 正常，随后永远不出数据：30 秒（测试用 50ms）空闲
+        // 后流以一次 TimedOut Err 终止后结束，不再挂起。
+        let stream = futures_util::stream::iter(vec![Ok(Bytes::from_static(b"a"))])
+            .chain(futures_util::stream::pending::<Result<Bytes, reqwest::Error>>());
+        let items: Vec<_> = idle_timeout_stream(stream, Duration::from_millis(50))
+            .collect()
+            .await;
+        assert_eq!(items.len(), 2, "首 chunk + 一次超时 Err 后结束");
+        assert!(items[0].is_ok());
+        let err = items[1].as_ref().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 }

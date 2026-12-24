@@ -14,9 +14,12 @@ COPY migrations ./migrations
 # 再构建其余三个二进制。没有这一步，shell 引用的 /pkg/*.js 全是 404，
 # 语言切换与全部 WASM 交互都是死的（v0.1.1 现场复现）。
 # 工具链须 ≥1.97（cargo-leptos 0.3.12 的 cargo-util-schemas 0.14.3 要
-# 1.97），rustc 1.89 下编译失败 exit 101（v0.1.2 首建全红）；--locked
-# 锁定其发布时 Cargo.lock，避免日后依赖再抬 MSRV 又红。版本见
-# rust-toolchain.toml（基础镜像 rust:1.100-bookworm 与之对应）。
+# 1.97），rustc 1.89 下编译失败 exit 101（v0.1.2 首建全红）；构建命令
+# 用 --cargo-locked / --locked 锁定 Cargo.lock，避免日后依赖再抬
+# MSRV 又红（v0.1.18：此前只有 cargo install 一行用了 --locked，
+# 三条构建命令都没加，注释声称的锁定并不成立；cargo leptos build
+# 本身不接受 --locked，须用它自己的 --cargo-locked 透传，见 --help）。
+# 版本见 rust-toolchain.toml（基础镜像 rust:1.100-bookworm 与之对应）。
 # B5（2026-11-26，用户选方案 B）：cargo-leptos 找不到 PATH 上的 wasm-bindgen
 # 时会下载预编译二进制，wasm-bindgen 0.2.130 的预编译版要求 GLIBC_2.38，
 # 而 bookworm 只有 glibc 2.36，cargo leptos build 在前端收尾阶段 exit 1，
@@ -40,9 +43,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends binaryen \
 RUN rustup target add wasm32-unknown-unknown \
     && cargo install cargo-leptos --version "=0.3.12" --locked \
     && cargo install wasm-bindgen-cli --version "=0.2.130" \
-    && cargo leptos build --release -p iptv-portal \
-    && cargo leptos build --release -p iptv-admin \
-    && cargo build --release -p iptv-api -p iptv-worker -p iptv-gateway
+    && cargo leptos build --release --cargo-locked -p iptv-portal \
+    && cargo leptos build --release --cargo-locked -p iptv-admin \
+    && cargo build --release --locked -p iptv-api -p iptv-worker -p iptv-gateway
 # 五个二进制 + 前端 site 目录（两项目各用各的 site-root，见各包 Cargo.toml
 # 的 [package.metadata.leptos]，这里把两边的 pkg/ 合并成一个 site/ 供运行时
 # LEPTOS_SITE_ROOT 指向；直接 COPY target/site 会丢其中一个项目，见 B4）。

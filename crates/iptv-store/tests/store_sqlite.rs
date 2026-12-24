@@ -1006,7 +1006,10 @@ async fn adjust_points_atomic_and_no_overdraft_and_cleanup() {
     .await
     .unwrap();
     let outcome = s
-        .cleanup_expired_records(Utc::now() + Duration::days(1))
+        .cleanup_expired_records(
+            Utc::now() + Duration::days(1),
+            Utc::now() + Duration::days(1),
+        )
         .await
         .unwrap();
     assert_eq!(outcome.point_charges, 1);
@@ -1107,10 +1110,10 @@ async fn update_user_does_not_rewrite_points_snapshot() {
     assert_eq!(upd.remark.as_deref(), Some("备注"));
 }
 
-/// v0.1.17：版本化迁移——重复 migrate 成功，`schema_migrations` 恰好
-/// 13 行（版本 1–13），V13 的认领列与新索引存在。
+/// v0.1.18：版本化迁移——重复 migrate 成功，`schema_migrations` 恰好
+/// 14 行（版本 1–14），V13 的认领列与新索引存在。
 #[tokio::test]
-async fn migrate_twice_records_thirteen_versions() {
+async fn migrate_twice_records_fourteen_versions() {
     let fx = setup().await;
     let s = &fx.store;
     s.migrate().await.unwrap();
@@ -1120,7 +1123,7 @@ async fn migrate_twice_records_thirteen_versions() {
             .fetch_all(s.pool())
             .await
             .unwrap();
-    assert_eq!(versions, (1..=13).collect::<Vec<_>>());
+    assert_eq!(versions, (1..=14).collect::<Vec<_>>());
     // V13 认领列存在。
     let col: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pragma_table_info('playlist_source') WHERE name = 'sync_claim_token'",
@@ -1153,10 +1156,10 @@ async fn migrate_twice_records_thirteen_versions() {
     }
 }
 
-/// v0.1.17：老库引导——剥掉 V13 产物（版本表、认领列、新索引）模拟
-/// 旧版库，再 migrate：只补 V13，不丢已有用户/订阅源数据。
+/// v0.1.18：老库引导——剥掉 V13 产物（版本表、认领列、新索引）模拟
+/// 旧版库，再 migrate：只补 V13 与 V14，不丢已有用户/订阅源数据。
 #[tokio::test]
-async fn legacy_bootstrap_keeps_data_and_applies_v13_only() {
+async fn legacy_bootstrap_keeps_data_and_applies_v13_and_v14() {
     let fx = setup().await;
     let s = &fx.store;
     let user = s.create_user(&user_req("legacy-user"), None).await.unwrap();
@@ -1190,7 +1193,7 @@ async fn legacy_bootstrap_keeps_data_and_applies_v13_only() {
         sqlx::query(stmt).execute(s.pool()).await.unwrap();
     }
     s.migrate().await.unwrap();
-    // 数据完好，版本表恢复 13 行。
+    // 数据完好，版本表恢复 14 行。
     assert_eq!(
         s.get_user(user.id).await.unwrap().unwrap().display_name,
         "legacy-user"
@@ -1201,7 +1204,7 @@ async fn legacy_bootstrap_keeps_data_and_applies_v13_only() {
             .fetch_all(s.pool())
             .await
             .unwrap();
-    assert_eq!(versions, (1..=13).collect::<Vec<_>>());
+    assert_eq!(versions, (1..=14).collect::<Vec<_>>());
 }
 
 async fn search_channel_names(s: &Store, q: &str) -> Vec<String> {
@@ -1404,4 +1407,185 @@ async fn concurrent_acquire_lease_yields_single_instance() {
     assert_eq!(instances.len(), 1);
     assert_eq!(created, 1);
     let _ = std::fs::remove_file(&path);
+}
+
+/// v0.1.18 H2：半迁移的 V13（MySQL 上中途被杀的形态：4 列只加了 1 列、
+/// 3 索引一个没建，版本 13 未记录）上 `migrate()` 必须成功——V13 幂等
+/// 重跑 + V14 修复补齐，记 13、14；第二遍 `migrate()` 是空操作。
+#[tokio::test]
+async fn v14_repairs_half_applied_v13() {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = std::env::temp_dir().join(format!(
+        "iptv-store-v14-half-v13-{}-{}.db",
+        std::process::id(),
+        n
+    ));
+    let url = format!("sqlite://{}?mode=rwc", path.display());
+    let store = Store::connect(&url).await.expect("connect sqlite");
+    // 最小形态的半迁移库：版本表已建、1–12 已记；V13 只加了 1 列。
+    sqlx::query(
+        "CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, applied_at BIGINT NOT NULL)",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    for v in 1..=12i64 {
+        sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+            .bind(v)
+            .bind(1i64)
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+    for ddl in [
+        "CREATE TABLE app_user (id INTEGER PRIMARY KEY, subscription_token TEXT)",
+        "CREATE TABLE playlist_source (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE epg_source (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE audit_log (id INTEGER PRIMARY KEY, created_at BIGINT NOT NULL)",
+        "CREATE TABLE channel (id INTEGER PRIMARY KEY, status TEXT, visibility TEXT, sort_weight BIGINT)",
+        "CREATE TABLE playback_session (id INTEGER PRIMARY KEY, status TEXT, started_at BIGINT)",
+    ] {
+        sqlx::query(ddl).execute(store.pool()).await.unwrap();
+    }
+    sqlx::query("ALTER TABLE playlist_source ADD COLUMN sync_claim_token VARCHAR(64)")
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    store
+        .migrate()
+        .await
+        .expect("migrate repairs half-applied V13");
+    // V13 的 4 列 + H1 列全部就位。
+    for (table, column) in [
+        ("playlist_source", "sync_claim_token"),
+        ("playlist_source", "sync_claimed_at"),
+        ("epg_source", "sync_claim_token"),
+        ("epg_source", "sync_claimed_at"),
+        ("app_user", "play_credential_version"),
+    ] {
+        assert!(
+            sqlite_column_exists(&store, table, column).await,
+            "V14 repair should have added {table}.{column}"
+        );
+    }
+    // V13 的 3 个索引全部就位。
+    for idx in [
+        "idx_audit_log_created_at",
+        "idx_channel_status_vis_weight",
+        "idx_playback_session_status_started",
+    ] {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
+        )
+        .bind(idx)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(n, 1, "index {idx} should exist after V14 repair");
+    }
+    // H1 列带 NOT NULL DEFAULT 1：新行不写该列即得 1。
+    sqlx::query("INSERT INTO app_user (id) VALUES (1)")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let v: i64 = sqlx::query_scalar("SELECT play_credential_version FROM app_user WHERE id = 1")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(v, 1);
+    // 13、14 已记；第二遍 migrate 是空操作。
+    let versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version ASC")
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+    assert!(versions.contains(&13));
+    assert!(versions.contains(&14));
+    store.migrate().await.expect("second migrate after V14");
+    let _ = std::fs::remove_file(&path);
+}
+
+async fn sqlite_column_exists(store: &Store, table: &str, column: &str) -> bool {
+    use sqlx::Row;
+    let rows = sqlx::query(&format!("PRAGMA table_info({table})"))
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+    rows.iter()
+        .any(|r| r.try_get::<String, _>("name").ok().as_deref() == Some(column))
+}
+
+/// v0.1.18 M1：`cleanup_expired_records` 按保留期清理 playback_event
+/// 与 sync_log（分批删）；sync_log 每个源保留最近 5 行供排障。
+#[tokio::test]
+async fn cleanup_expired_records_cleans_logs_with_keep_recent() {
+    let fx = setup().await;
+    let s = &fx.store;
+    let old = Utc::now() - Duration::days(100);
+    let now = Utc::now();
+    // playback_event：3 行 100 天前 → 全删。
+    for i in 0..3i64 {
+        sqlx::query(
+            "INSERT INTO playback_event (session_uid, user_id, channel_id, event_type, detail, created_at) VALUES (?, ?, ?, 'start', '{}', ?)",
+        )
+        .bind(format!("sess-{i}"))
+        .bind(1i64)
+        .bind(1i64)
+        .bind(old.timestamp())
+        .execute(s.pool())
+        .await
+        .unwrap();
+    }
+    // sync_log 源 1：7 行 100 天前 + 1 行现在 → 保留最近 5 行，
+    // 删最旧的 3 行；源 2：1 行 100 天前 → 是该源最新 1 行，保留。
+    for i in 0..7i64 {
+        sqlx::query(
+            "INSERT INTO sync_log (source_id, started_at, finished_at, status, added, updated, removed, error) VALUES (?, ?, ?, 'ok', 0, 0, 0, NULL)",
+        )
+        .bind(1i64)
+        .bind(old.timestamp() + i)
+        .bind(old.timestamp() + i)
+        .execute(s.pool())
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO sync_log (source_id, started_at, finished_at, status, added, updated, removed, error) VALUES (1, ?, ?, 'ok', 0, 0, 0, NULL)",
+    )
+    .bind(now.timestamp())
+    .bind(now.timestamp())
+    .execute(s.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO sync_log (source_id, started_at, finished_at, status, added, updated, removed, error) VALUES (2, ?, ?, 'ok', 0, 0, 0, NULL)",
+    )
+    .bind(old.timestamp())
+    .bind(old.timestamp())
+    .execute(s.pool())
+    .await
+    .unwrap();
+
+    let outcome = s
+        .cleanup_expired_records(now, now - Duration::days(90))
+        .await
+        .unwrap();
+    assert_eq!(outcome.playback_events, 3);
+    assert_eq!(outcome.sync_logs, 3);
+    let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playback_event")
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+    assert_eq!(events, 0);
+    let logs1: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_log WHERE source_id = 1")
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+    assert_eq!(logs1, 5);
+    let logs2: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_log WHERE source_id = 2")
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+    assert_eq!(logs2, 1);
 }

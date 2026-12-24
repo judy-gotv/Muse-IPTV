@@ -19,3 +19,6 @@ tracing-subscriber.workspace = true
 dotenvy.workspace = true
 tower.workspace = true
 tower-http.workspace = true
+# v0.1.18（G2）：`/p/*` 上游 body 流的空闲超时包装（unfold）与 chunk 类型。
+futures-util.workspace = true
+bytes = "1"
