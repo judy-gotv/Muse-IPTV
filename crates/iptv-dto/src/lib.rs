@@ -243,12 +243,20 @@ pub struct UpdateUserRequest {
     /// v0.1.17：管理员改积分只接受增量（可正可负；`adjust_points`
     /// 原子执行，余额不得小于 0）。绝对值设定已删除——绝对值回写会
     /// 覆盖并发扣费（旧 `points_balance` 字段的竞态）。
+    /// v0.1.19（M-G）：`|points_delta| ≤ MAX_POINTS_DELTA`，handler
+    /// 与 store 双层限幅，防 i64 溢出把 SQLite 余额静默转 REAL。
     #[serde(default)]
     pub points_delta: Option<i64>,
 }
 
+/// v0.1.19（M-G）：单次积分增量/分发上限。无上界时
+/// `points_balance + i64::MAX` 在 SQLite 不报错、静默转 REAL 写回
+/// 损坏余额（已实测），PG/MySQL 则溢出报错。handler 与 store
+/// 双层校验 `|delta| ≤ MAX_POINTS_DELTA`。
+pub const MAX_POINTS_DELTA: i64 = 10_000_000;
+
 /// v0.1.11：批量分发积分请求——给全部用户各加 `amount` 点（不是只
-/// 当前页）；`amount` 必须 > 0。
+/// 当前页）；`amount` 必须 > 0 且 ≤ `MAX_POINTS_DELTA`（M-G）。
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct DistributePointsRequest {
     pub amount: i64,
@@ -966,6 +974,11 @@ pub struct UpdateSettingsRequest {
     pub remember_device_ttl_days: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_retention_days: Option<i64>,
+    /// v0.1.18（M1）日志保留天数（默认 90）；v0.1.19（M-N）补进
+    /// DTO 并限幅 1–3650——此前只能经 extra 透传、写错无拦截，
+    /// 0/负数在 worker 侧静默变成保留 1 天删日志。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_retention_days: Option<i64>,
     /// v0.1.10（问题 7）：是否允许公开自助注册（默认开）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_public_registration: Option<bool>,

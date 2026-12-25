@@ -149,13 +149,16 @@ pub async fn proxy_manifest(
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok());
     let device_id = fingerprint[..16].to_string();
+    // M-A（v0.1.19）：建租约时事务内复核验签所用凭据版本，堵
+    // 验签→建租约之间 bump+结束租约落入、旧地址新建租约续命。
     let lease = state
         .store
-        .acquire_playback_lease(
+        .acquire_playback_lease_checked(
             q.u,
             channel_id,
             &fingerprint,
             q.v,
+            Some(account.user.play_credential_version),
             None,
             &device_id,
             ip.as_deref(),
@@ -163,7 +166,8 @@ pub async fn proxy_manifest(
             now,
         )
         .await
-        .map_err(ApiError::from)?;
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::new(ErrorCode::SessionExpired, "invalid or expired play url"))?;
     // 清单只查余额；已扣费的同一实例续播不因余额变 0 被断。
     let cost = state
         .store

@@ -194,35 +194,41 @@ impl Store {
         row.map(|r| row_to_epg_channel_map(&r)).transpose()
     }
 
-    /// m19：新建或改写一条映射（`UNIQUE (epg_source_id, tvg_id)`）。
-    /// 三方言无统一 upsert 语法，故先 UPDATE、未命中再 INSERT；
+    /// m19：新建或改写一条映射（`UNIQUE (epg_source_id, tvg_id)`）；
     /// 返回写完的映射行。
+    /// M-E（v0.1.19）：方言原生 upsert（同 `set_setting`）——旧
+    /// UPDATE-then-INSERT 靠 rows_affected 判命中，MySQL 同值更新
+    /// 返回 0（未开 CLIENT_FOUND_ROWS）会误走 INSERT 撞唯一键 500，
+    /// 并发同键亦竞态。
     pub async fn upsert_epg_channel_map(
         &self,
         epg_source_id: i64,
         tvg_id: &str,
         channel_id: i64,
     ) -> anyhow::Result<EpgChannelMap> {
-        let n = sqlx::query(&ph(
-            "UPDATE epg_channel_map SET channel_id = ? WHERE epg_source_id = ? AND tvg_id = ?",
-            self.dialect,
-        ))
-        .bind(channel_id)
-        .bind(epg_source_id)
-        .bind(tvg_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        if n == 0 {
-            sqlx::query(&ph(
-                "INSERT INTO epg_channel_map (epg_source_id, tvg_id, channel_id) VALUES (?, ?, ?)",
-                self.dialect,
-            ))
-            .bind(epg_source_id)
-            .bind(tvg_id)
-            .bind(channel_id)
-            .execute(&self.pool)
-            .await?;
+        match self.dialect {
+            Dialect::MySql => {
+                sqlx::query(&ph(
+                    "INSERT INTO epg_channel_map (epg_source_id, tvg_id, channel_id) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE channel_id = VALUES(channel_id)",
+                    self.dialect,
+                ))
+                .bind(epg_source_id)
+                .bind(tvg_id)
+                .bind(channel_id)
+                .execute(&self.pool)
+                .await?;
+            }
+            _ => {
+                sqlx::query(&ph(
+                    "INSERT INTO epg_channel_map (epg_source_id, tvg_id, channel_id) VALUES (?, ?, ?) ON CONFLICT(epg_source_id, tvg_id) DO UPDATE SET channel_id = excluded.channel_id",
+                    self.dialect,
+                ))
+                .bind(epg_source_id)
+                .bind(tvg_id)
+                .bind(channel_id)
+                .execute(&self.pool)
+                .await?;
+            }
         }
         self.get_epg_channel_map(epg_source_id, tvg_id)
             .await?
@@ -327,8 +333,7 @@ impl Store {
         let now = Utc::now();
         let mut n: u64 = 0;
         for chunk in items.chunks(500) {
-            let mut conn = self.pool.acquire().await?;
-            begin_write_tx(&mut conn, self.dialect).await?;
+            let mut conn = WriteTx::begin(&self.pool, self.dialect).await?;
             let result: anyhow::Result<()> = async {
                 for item in chunk {
                     sqlx::query(&ph(
@@ -359,13 +364,11 @@ impl Store {
             .await;
             match result {
                 Ok(()) => {
-                    use sqlx::Executor as _;
-                    (&mut *conn).execute("COMMIT").await?;
+                    conn.commit().await?;
                     n += chunk.len() as u64;
                 }
                 Err(e) => {
-                    use sqlx::Executor as _;
-                    let _ = (&mut *conn).execute("ROLLBACK").await;
+                    let _ = conn.rollback().await;
                     return Err(e);
                 }
             }

@@ -58,3 +58,5 @@ portal-faq-points = 포인트는 어떻게 차감되나요?
 portal-faq-points-a = 각 재생은 첫 세그먼트가 전달될 때 포인트가 차감됩니다. 같은 클라이언트에서 같은 채널을 계속 재생하면 1회로 계산됩니다. 채널 변경, 클라이언트 변경, 120초 이상 중단 후 재개는 새 재생입니다.
 portal-faq-subscription-token = 구독 토큰은 무엇에 사용되나요?
 portal-faq-subscription-token-a = 구독 주소를 가져오는 데만 사용됩니다. 내 정보에서 사용자 지정하거나 재설정할 수 있으며, 변경하면 기존 구독과 발급된 재생 주소가 즉시 무효화됩니다.
+portal-confirm-logout-all = 모든 기기에서 로그아웃하시겠습니까? 로그인된 모든 기기에서 다시 로그인해야 합니다.
+portal-confirm-kick-device = 기기 { $name }을(를) 로그아웃하시겠습니까?

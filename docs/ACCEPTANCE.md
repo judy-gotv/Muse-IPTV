@@ -1,4 +1,4 @@
-# 验收矩阵（v0.1.18 + 开发文档 §16/§0–§15 对照）
+# 验收矩阵（v0.1.19 + 开发文档 §16/§0–§15 对照）
 
 > 状态：✅ 已实现并有测试/实测；🟡 已实现但受限或待本轮验证（见备注）；
 > ⬜ 路线图（M7，按需）。本文件随实现更新；“已实现”以测试或实测证据
@@ -51,6 +51,27 @@
 | acquire 唯一冲突循环最多 5 次；set_setting 方言原生 upsert；旧积分原语已删除 | ✅ | `concurrent_acquire_lease_yields_single_instance` |
 | 构建（ci/docker concurrency、Dockerfile HEALTHCHECK、.dockerignore、manifest 30 分钟、CI smoke 15 秒轮询） | 🟡 | YAML 解析通过；待 CI 实测 |
 | SSRF IPv6 过渡前缀解包（6to4/Teredo/NAT64）后递归判段；MySQL JSON 列改 TEXT | 🟡 | `transition_prefix_unpacking`；MySQL TEXT 改动靠 CI 契约 |
+
+## v0.1.19 优化修复批验收
+
+| 验收项 | 状态 | 证据/待验证 |
+|---|---|---|
+| 迁移引导期残缺记录补记 H-B（已有版本表记录残缺且 app_user 存在走引导，不重跑 V1..） | ✅ | `v0119_backend.rs` 残缺/空记录补记测试；PG/MySQL 靠 CI 契约 |
+| 手工事务连接回池污染 H-A（WriteTx guard 失败/取消关连接；迁移 FK finally 恢复） | ✅ | TxGuard drop/commit 失败关连接测试（SQLite 故障注入） |
+| 积分限幅防溢出转 REAL M9（\|delta\|≤10,000,000，handler+store 双守卫） | ✅ | 限幅测试，typeof 仍 integer |
+| 凭据递增原子化 H1（bump 并入同 UPDATE/同事务；租约事务内复核版本；过期吊销；列表回填真实版本） | ✅ | 原子吊销/租约复核拒绝测试 |
+| 登录查状态与 expires_at、PortalAuth 查 expires_at、未知 status 按 Suspended M2 | ✅ | 登录 40302 不堆会话、PortalAuth 过期拒绝测试 |
+| EPG 映射/i18n 原生 upsert M-E（MySQL 同值更新不误判） | 🟡 | 同值 upsert 测试（SQLite）；MySQL 靠 CI 契约 |
+| log_retention_days 校验 1–3650、读侧超范围回退 90 天 M-N | ✅ | DTO/保留期回退测试 |
+| 上传/EPG 认领心跳与出错释放 H4（token 条件释放、建 log 失败不卡认领） | ✅ | 上传认领心跳、EPG 后台心跳续租测试（短间隔） |
+| Worker 拉取超时对齐 M7（连接 5s + 读空闲 30s，去总超时） | ✅ | pinned 慢滴流测试 |
+| RateLimiter 抽样清理+桶上限 M4；dummy 哈希不占 Argon2 许可 M5 | ✅ | 限流上限、dummy 不占许可测试；时序拉平未测量 |
+| 网关路径归一统一 N-G1/N-G2/G3（点段/反斜杠/编码斜杠；缓存白名单；带会话不补 public；关开放重定向） | ✅ | 网关探针单测 19 项 |
+| 后台 M3U 上传去 2MB 体限 N-G3（disable+错误显式+转发无总超时） | ✅ | >2MB 上传不截断、缺 file 报错测试 |
+| 门户频道/历史翻页、播放页按 id 单查 N-F1（新增 GET /api/v1/me/channels/{id}） | 🟡 | 单测/openapi 登记；真浏览器未验 |
+| 破坏性操作确认补全 N-F2；防重复提交 N-F3；Token 复制读现值 F5 | 🟡 | 358 key × 6 语 i18n-check；真浏览器未验；服务端幂等未做 |
+| install 健康/配置阶段失败回滚 N-B1（含 .env/unit 还原，DB 不在范围） | 🟡 | 函数级隔离 harness 两分支通过；未端到端演练 |
+| release.yml --locked N-B4；tag 与 Cargo 版本断言 N-B5 | 🟡 | YAML 解析+断言脚本本地验证；workflow 未实际触发 |
 
 ## v0.1.18 优化修复批验收
 

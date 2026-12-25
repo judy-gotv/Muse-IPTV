@@ -81,7 +81,13 @@ async fn main() {
         .route("/admin/channels/batch-delete", post(batch_delete_channels))
         .route("/admin/channels/import-groups", post(import_groups))
         .route("/admin/sources", post(create_source))
-        .route("/admin/sources/upload", post(upload_m3u))
+        // N-G3：本地 M3U 上传不限大小——axum Multipart 默认体限 2MB，
+        // 不关掉时 >2MB 文件被截断成空/残缺还报成功；与 API 直连
+        // 上传路由同款 disable。
+        .route(
+            "/admin/sources/upload",
+            post(upload_m3u).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
         // M16：上传进度查询代理（浏览器轮询用，见 upload_task_status）。
         .route("/admin/upload-tasks/{id}", get(upload_task_status))
         .route("/admin/sources/paste", post(paste_m3u))
@@ -163,6 +169,17 @@ fn client() -> reqwest::Client {
         .timeout(std::time::Duration::from_secs(30))
         // 与门户 http_client 同理：绝不能跟随重定向，否则 API 返回的 302
         // 会被跟到不存在的路径、Set-Cookie 也丢了。
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// N-G3：M3U 上传转发专用客户端——不设总超时（大文件慢上行时
+/// 30 秒总超时会把转发截断，与“本地 M3U 上传不限大小”相悖），
+/// 只设连接超时；重定向同样不跟随。
+fn upload_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
@@ -1447,30 +1464,73 @@ async fn paste_m3u(headers: HeaderMap, Form(f): Form<PasteForm>) -> Html<String>
 }
 
 /// POST /admin/sources/upload：multipart 转发给后端（§7.1 本地 M3U 上传）。
+/// N-G3：字段读取错误显式报错（此前全吞，>2MB 被体限截断后仍以
+/// 空/残缺文件转发建任务，用户看到“上传成功但 0 频道”）；缺 file
+/// 字段同样报错，不再转发空文件。
 async fn upload_m3u(headers: HeaderMap, mut multipart: Multipart) -> Html<String> {
     let sid = admin_sid(&headers);
     let mut name = "upload".to_string();
     let mut file_bytes: Vec<u8> = Vec::new();
     let mut filename = "upload.m3u".to_string();
-    while let Ok(Some(field)) = multipart.next_field().await {
+    let mut seen_file = false;
+    // 读取失败统一错误页（文案走 FTL，与上传任务 read-failed 同 key）。
+    let read_failed = |headers: &HeaderMap| {
+        let locale = locale_from_headers(headers);
+        let msg = t_or(
+            &locale,
+            "admin.upload-task-read-failed",
+            "Failed to read upload",
+        );
+        error_page(&locale, &msg, "/admin/sources", "common.back", "Back")
+    };
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(e) => {
+                tracing::warn!("admin upload: multipart read failed: {e}");
+                return read_failed(&headers);
+            }
+        };
         let fname = field.name().unwrap_or("").to_string();
         if fname == "name" {
-            if let Ok(t) = field.text().await {
-                name = t;
+            match field.text().await {
+                Ok(t) => name = t,
+                Err(e) => {
+                    tracing::warn!("admin upload: name field read failed: {e}");
+                    return read_failed(&headers);
+                }
             }
         } else if fname == "file" {
             filename = field.file_name().unwrap_or("upload.m3u").to_string();
-            if let Ok(b) = field.bytes().await {
-                file_bytes = b.to_vec();
+            match field.bytes().await {
+                Ok(b) => {
+                    file_bytes = b.to_vec();
+                    seen_file = true;
+                }
+                Err(e) => {
+                    tracing::warn!("admin upload: file field read failed: {e}");
+                    return read_failed(&headers);
+                }
+            }
+        } else {
+            // 未知字段也要读完并显式报错，不能吞掉截断信号。
+            if let Err(e) = field.bytes().await {
+                tracing::warn!("admin upload: field {fname} read failed: {e}");
+                return read_failed(&headers);
             }
         }
+    }
+    if !seen_file {
+        tracing::warn!("admin upload: missing file field");
+        return read_failed(&headers);
     }
     let part = reqwest::multipart::Part::bytes(file_bytes).file_name(filename);
     let form = reqwest::multipart::Form::new()
         .text("name", name)
         .part("file", part);
     let url = format!("{}/api/v1/admin/sources/upload", api_base());
-    let mut req = client().post(&url).multipart(form);
+    let mut req = upload_client().post(&url).multipart(form);
     // m14：multipart 转发也带双提交（与 backend_json 同款）。
     // m22：同 backend_json，另转发 `iptv_locale` Cookie 与 Accept-Language。
     let mut cookie = String::new();
@@ -2367,6 +2427,73 @@ mod tests {
             localize_backend_error("en", "totally unknown"),
             "totally unknown"
         );
+    }
+
+    /// N-G3：>2MB 的 M3U 上传在 disable 体限后完整读入并转发
+    ///（转发目标设为拒绝连接的端口，走到 backend unreachable
+    /// 错误页即证明没有被 2MB 体限截断成 read-failed）。
+    #[tokio::test]
+    async fn upload_m3u_over_2mb_not_truncated() {
+        use axum::extract::FromRequest;
+        let boundary = "----iptvtestboundary";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nbig\r\n")
+                .as_bytes(),
+        );
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"big.m3u\"\r\nContent-Type: text/plain\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(b"#EXTM3U\n");
+        body.resize(body.len() + 3 * 1024 * 1024, b'x');
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let mut req = Request::builder()
+            .method("POST")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        // 与路由上挂的 layer 同款：关掉默认 2MB 体限。
+        axum::extract::DefaultBodyLimit::disable().apply(&mut req);
+        let multipart = Multipart::from_request(req, &()).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, "iptv_locale=en".parse().unwrap());
+        std::env::set_var("IPTV_API_BASE", "http://127.0.0.1:1");
+        let Html(html) = upload_m3u(headers, multipart).await;
+        std::env::remove_var("IPTV_API_BASE");
+        assert!(
+            html.contains("Backend unreachable"),
+            "应完整读入后转发失败，而不是读取失败: {html}"
+        );
+    }
+
+    /// N-G3：缺 file 字段显式报错，不再转发空文件建任务。
+    #[tokio::test]
+    async fn upload_m3u_missing_file_errors() {
+        use axum::extract::FromRequest;
+        let boundary = "----iptvtestboundary";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nx\r\n--{boundary}--\r\n"
+        );
+        let mut req = Request::builder()
+            .method("POST")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        axum::extract::DefaultBodyLimit::disable().apply(&mut req);
+        let multipart = Multipart::from_request(req, &()).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, "iptv_locale=en".parse().unwrap());
+        let Html(html) = upload_m3u(headers, multipart).await;
+        assert!(html.contains("Failed to read upload"), "{html}");
     }
 
     /// m22：同一批串在简体中文下的映射（含 `$detail` 占位符）。

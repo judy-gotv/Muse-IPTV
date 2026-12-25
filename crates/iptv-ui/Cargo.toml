@@ -26,6 +26,10 @@ web-sys = {
     features = [
         "DomRect",
         "Element",
+        "Event",
+        "EventTarget",
+        "HtmlFormElement",
+        "SubmitEvent",
         "History",
         "HtmlElement",
         "KeyboardEvent",

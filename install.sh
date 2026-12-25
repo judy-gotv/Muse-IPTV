@@ -137,7 +137,7 @@ check_health() { # $PORT 已定：三路健康检查（网关 /healthz + 直连�
 restart_services() { # 重启全部五个服务并做健康检查（改端口 / 升级后调用）
   if [ "$OS_ID" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
     echo "正在重启服务…"
-    systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway || { echo "警告：服务重启失败，请查看 systemctl status"; return 1; }
+    systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || sudo systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway || { echo "警告：服务重启失败，请查看 systemctl status"; return 1; }
     sleep 2
     check_health
   else
@@ -185,6 +185,19 @@ prune_backups() { # v0.1.18（B5）：成功升级 + 健康检查通过后，只
     fi
   done
 }
+install_exit_trap() { # N-B1：配置/unit/健康阶段任一步 set -e 失败
+  #（或 INT/TERM）且已武装回滚时，自动 rollback_upgrade 还原旧版
+  # 并重启；未武装/成功退出只清理临时目录。回滚范围：5 个二进制
+  # + site/ + .env + systemd unit；数据库（DB）不在回滚范围内
+  #（新版启动已跑的迁移不还原，旧二进制面对新 schema 的兼容性
+  # 由迁移本身保证只增不改）。
+  _status="${1:-$?}"
+  if [ "${_status:-0}" != "0" ] && [ "${ROLLBACK_ARMED:-0}" = "1" ] && [ "${ROLLBACK_IN_PROGRESS:-0}" != "1" ]; then
+    rollback_upgrade "安装在配置/服务阶段失败（退出码 $_status），自动回滚到升级前版本"
+  fi
+  if [ -n "${TMP:-}" ]; then rm -rf "$TMP"; fi
+  exit "${_status:-0}"
+}
 rollback_upgrade() { # rollback_upgrade 原因：逐个文件还原备份、清理
   # 临时文件、重启服务、非零退出。
   # v0.1.18（B1/B4）：只还原 5 个二进制 + site/，绝不 `rm -rf $BIN_DIR`
@@ -192,6 +205,9 @@ rollback_upgrade() { # rollback_upgrade 原因：逐个文件还原备份、清�
   # 无任何二进制可恢复）；逐个 `mv` 回原位，某个失败只记警告并
   # 继续还原其余文件，最后仍非零退出、提示手动从备份恢复。
   echo "错误：$1"
+  ROLLBACK_IN_PROGRESS=1
+  ROLLBACK_ARMED=0
+  echo "回滚范围：5 个二进制 + site/ + .env + systemd unit；数据库（DB）不在回滚范围内（已跑的迁移不还原）。"
   if [ "${BACKUP_OK:-0}" = "1" ] && [ -n "${BACKUP_DIR:-}" ] && [ -d "$BACKUP_DIR" ]; then
     echo "正在还原备份：$BACKUP_DIR -> $BIN_DIR（逐个文件，不删除 $BIN_DIR）…"
     _restore_failed=0
@@ -213,6 +229,25 @@ rollback_upgrade() { # rollback_upgrade 原因：逐个文件还原备份、清�
         mv "$BACKUP_DIR/site" "$BIN_DIR/site" || { echo "警告：还原 site/ 失败，请手动从 $BACKUP_DIR 恢复"; _restore_failed=1; }
       fi
     fi
+    # N-B1：还原 .env 与 systemd unit（配置/unit 阶段可能已改写；
+    # 备份里没有的 unit 是本次新建的，删掉恢复升级前状态）。
+    if [ -f "$BACKUP_DIR/env.bak" ] && [ -n "${CONF_DIR:-}" ]; then
+      cp -a "$BACKUP_DIR/env.bak" "$CONF_DIR/.env" 2>/dev/null || sudo cp -a "$BACKUP_DIR/env.bak" "$CONF_DIR/.env" || { echo "警告：还原 .env 失败，请手动从 $BACKUP_DIR/env.bak 恢复"; _restore_failed=1; }
+      chmod 600 "$CONF_DIR/.env" 2>/dev/null || sudo chmod 600 "$CONF_DIR/.env" 2>/dev/null || true
+    fi
+    if [ -d "$BACKUP_DIR/units" ]; then
+      _unit_dir="${UNIT_DIR:-/etc/systemd/system}"
+      for _u in muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway; do
+        if [ -f "$BACKUP_DIR/units/$_u.service" ]; then
+          cp -a "$BACKUP_DIR/units/$_u.service" "$_unit_dir/$_u.service" 2>/dev/null || sudo cp -a "$BACKUP_DIR/units/$_u.service" "$_unit_dir/$_u.service" || { echo "警告：还原 unit $_u.service 失败"; _restore_failed=1; }
+        else
+          rm -f "$_unit_dir/$_u.service" 2>/dev/null || sudo rm -f "$_unit_dir/$_u.service" 2>/dev/null || true
+        fi
+      done
+      if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload 2>/dev/null || sudo systemctl daemon-reload 2>/dev/null || true
+      fi
+    fi
     # 清理安装中途留下的临时文件/目录（.new-*、.old-site）。
     if [ "${NEED_SUDO:-0}" = "1" ]; then
       sudo rm -rf "$BIN_DIR/.new-site" "$BIN_DIR/.old-site" "$BIN_DIR/.new-iptv-api" "$BIN_DIR/.new-iptv-worker" "$BIN_DIR/.new-iptv-portal" "$BIN_DIR/.new-iptv-admin" "$BIN_DIR/.new-iptv-gateway" 2>/dev/null || true
@@ -223,12 +258,17 @@ rollback_upgrade() { # rollback_upgrade 原因：逐个文件还原备份、清�
   elif [ -n "${BACKUP_DIR:-}" ] && [ -d "$BACKUP_DIR" ]; then
     rm -rf "$BACKUP_DIR" 2>/dev/null || sudo rm -rf "$BACKUP_DIR" 2>/dev/null || true
   fi
-  if [ "${SERVICES_STOPPED:-0}" = "1" ] && [ "$OS_ID" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
+  if { [ "${SERVICES_STOPPED:-0}" = "1" ] || [ "${SERVICES_STARTED:-0}" = "1" ]; } && [ "$OS_ID" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
     echo "正在重启服务（回滚后恢复旧版本）…"
     systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || sudo systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || echo "警告：回滚后服务重启失败，请手动执行 systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway"
   fi
   exit 1
 }
+ROLLBACK_ARMED=0
+ROLLBACK_IN_PROGRESS=0
+trap install_exit_trap EXIT
+trap 'install_exit_trap 130' INT
+trap 'install_exit_trap 143' TERM
 show_summary() { # 打印端口/账号与访问地址；密码仅首次安装打印，升级/改端口不回显
   _u="$(env_val "$CONF_DIR/.env" IPTV_ADMIN_USER)"
   echo ""
@@ -417,7 +457,8 @@ else
 fi
 
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT INT TERM
+# EXIT/INT/TERM trap 已在函数区统一安装（install_exit_trap：
+# 清理 $TMP + 武装时自动回滚），此处不再覆盖。
 FILE="muse-iptv-$VERSION-$OS_ID-$ARCH_ID.tar.gz"
 URL="https://github.com/$REPO/releases/download/$VERSION/$FILE"
 echo "下载 $URL"
@@ -442,6 +483,7 @@ for b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
 done
 BIN_DIR="$PREFIX/bin"
 SERVICES_STOPPED=0
+SERVICES_STARTED=0
 BACKUP_DIR=""
 BACKUP_OK=0
 NEED_SUDO=0
@@ -498,9 +540,23 @@ if [ "$INSTALLED" = "1" ] && [ -d "$BIN_DIR" ]; then
       cp -a "$BIN_DIR/site" "$BACKUP_DIR/" || rollback_upgrade "备份 site/ 到 $BACKUP_DIR 失败"
     fi
   fi
+  # N-B1：.env 与 systemd unit 一并备份（配置/unit 阶段失败或
+  # 健康检查失败回滚时还原）；DB 不备份、不回滚（见回滚声明）。
+  if [ -f "$CONF_DIR/.env" ]; then
+    cp -a "$CONF_DIR/.env" "$BACKUP_DIR/env.bak" 2>/dev/null || sudo cp -a "$CONF_DIR/.env" "$BACKUP_DIR/env.bak" || rollback_upgrade "备份 .env 到 $BACKUP_DIR 失败"
+  fi
+  mkdir -p "$BACKUP_DIR/units" 2>/dev/null || sudo mkdir -p "$BACKUP_DIR/units" || rollback_upgrade "创建 unit 备份目录失败"
+  for _u in muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway; do
+    if [ -f "/etc/systemd/system/$_u.service" ]; then
+      cp -a "/etc/systemd/system/$_u.service" "$BACKUP_DIR/units/" 2>/dev/null || sudo cp -a "/etc/systemd/system/$_u.service" "$BACKUP_DIR/units/" || rollback_upgrade "备份 unit $_u.service 失败"
+    fi
+  done
   BACKUP_OK=1
   echo "备份完成：$BACKUP_DIR"
 fi
+# N-B1：从覆盖二进制起武装自动回滚——此后配置/unit/健康任一
+# 阶段失败（set -e 退出）都经 install_exit_trap 还原旧版。
+ROLLBACK_ARMED=1
 if [ "$NEED_SUDO" = "1" ]; then
   echo "$BIN_DIR 不可写，改用 sudo 安装（或用 --prefix 指定可写目录）"
   sudo mkdir -p "$BIN_DIR"
@@ -591,6 +647,7 @@ fi
 # 服务
 if [ "$NO_SERVICE" = "1" ]; then
   echo "$VERSION" > "$CONF_DIR/version"
+  ROLLBACK_ARMED=0
   echo "跳过服务安装。手动启动："
   echo "  set -a; . $CONF_DIR/.env; set +a"
   echo "  $BIN_DIR/iptv-worker & $BIN_DIR/iptv-api &"
@@ -700,18 +757,22 @@ EOF
     sudo systemctl daemon-reload
     sudo systemctl enable --now muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway || echo "警告：部分服务启动失败，见下面的健康检查。"
   fi
+  SERVICES_STARTED=1
   # 升级时 running 的还是旧二进制，必须重启才生效；全新安装刚启动的也是新二进制，重启无害。
   sleep 2
   if ! restart_services; then
-    echo "错误：健康检查未通过，未写入版本号 $VERSION，请查看服务日志后重跑脚本。"
-    exit 1
+    # N-B1：健康检查失败是最需要回滚的场景（新版起不来/迁移挂）：
+    # 还原旧二进制 + site + .env + unit 并重启旧版，不写版本号。
+    rollback_upgrade "健康检查未通过，未写入版本号 $VERSION，已回滚到升级前版本，请查看服务日志后重跑脚本"
   fi
   echo "$VERSION" > "$CONF_DIR/version"
+  ROLLBACK_ARMED=0
   # v0.1.18（B5）：健康检查通过后清理旧备份，只保留最近 2 份。
   prune_backups
   echo "管理服务：systemctl status|restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway"
 else
   echo "$VERSION" > "$CONF_DIR/version"
+  ROLLBACK_ARMED=0
   echo "未检测到 systemd（或为 macOS），请手动启动："
   echo "  set -a; . $CONF_DIR/.env; set +a"
   echo "  $BIN_DIR/iptv-worker & $BIN_DIR/iptv-api &"

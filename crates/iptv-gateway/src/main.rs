@@ -92,6 +92,22 @@ fn has_admin_cookie(headers: &header::HeaderMap) -> bool {
         })
 }
 
+/// 请求是否带门户/后台会话 Cookie（任一非空）：带会话的响应永不补
+/// `public` 缓存头（N-G1 纵深防御——即使路径判定再出偏差，私有页
+/// 也不会被共享缓存收走）。多 Cookie 头逐个查，不只看第一个。
+fn has_session_cookie(headers: &header::HeaderMap) -> bool {
+    headers.get_all(header::COOKIE).iter().any(|v| {
+        v.to_str().is_ok_and(|cookies| {
+            cookies.split(';').any(|part| {
+                let mut kv = part.trim().splitn(2, '=');
+                kv.next()
+                    .is_some_and(|k| matches!(k.trim(), "iptv_portal_sid" | "iptv_admin_sid"))
+                    && kv.next().is_some_and(|v| !v.trim().is_empty())
+            })
+        })
+    })
+}
+
 /// 是否后台 hydrate 静态产物（F1，纯函数）：`/pkg/iptv-admin` 后须
 /// 紧跟 `.`（`.js`/`.wasm`/`.css`/`.d.ts`）、`_`（`_bg.wasm`）或
 /// 路径结束；`/pkg/iptv-administrator.js` 这类形似名不算后台产物。
@@ -147,35 +163,114 @@ fn route_for(path: &str, headers: &header::HeaderMap) -> Upstream {
     }
 }
 
-/// 连续斜杠折叠（v0.1.18，纯函数）：`/me//x` → `/me/x`。
-/// `normalize_path` 与 `skip_compression` 共用同一折叠逻辑，
-/// 避免压缩判定用的原始路径与路由用的归一化路径不一致（G1）。
-fn collapse_slashes(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    let mut prev_slash = false;
-    for c in path.chars() {
-        if c == '/' {
-            if prev_slash {
-                continue;
-            }
-            prev_slash = true;
+/// 百分号解码一段路径为字节（纯函数）：`%XX` 必须是合法十六进制，
+/// 否则返回 `None`（畸形编码直接 400，不转发给上游猜）。
+fn pct_decode_segment(seg: &str) -> Option<Vec<u8>> {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = seg.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
         } else {
-            prev_slash = false;
+            out.push(bytes[i]);
+            i += 1;
         }
-        out.push(c);
+    }
+    Some(out)
+}
+
+/// 段字节规范化重编码（纯函数）：解码后按 RFC 3986 pchar 集合重编码，
+/// `%61dmin` → `admin`、`%20` 保持 `%20`、双重编码 `%252F` 保持
+/// `%252F`。路由/缓存/压缩判定与转发用同一条规范化路径，网关判定
+/// 与上游实际命中不再分歧（G3）。
+fn pct_encode_segment(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+            );
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
     }
     out
 }
 
-/// 双斜杠归一（v0.1.17，纯函数）：把连续斜杠压成一个
-///（`/me//x` → `/me/x`）；裸 `//` 归一为根 `/`；其余以 `//` 开头
-/// 的路径是 protocol-relative（`///evil.com/`），返回 `None`，调用方
-/// 直接 400，不转发（禁止借双斜杠跳转到站外）。
+/// 路径归一（v0.1.19，N-G1/N-G2/G3，纯函数）：WHATWG 等价处理，
+/// 结果同时用于路由/缓存/压缩/转发，上游 reqwest 再解析也不会变。
+/// - 裸 `//` 归一为根 `/`；其余以 `//` 开头是 protocol-relative
+///   （`//evil.com/`），返回 `None` 直接 400；
+/// - 反斜杠（裸 `\` 或编码 `%5C`）一律拒绝：浏览器按 WHATWG 把
+///   `/\evil.com` 解析成站外地址（N-G2 开放重定向）；
+/// - 编码斜杠 `%2F` 拒绝：段内含 `/` 与分段判定必然分歧；
+/// - 点段（`.`/`..`，含 `%2e` 变体）按 WHATWG 消除：
+///   `/pkg/../me` → `/me`、`/pkg/%2e%2e/me` → `/me`，私有页不再
+///   借 `/pkg/` 前缀被打上 public 缓存头（N-G1）；
+/// - 其余段百分号解码后规范重编码（`%61dmin` → `admin`），
+///   连续斜杠折叠，尾斜杠保留（尾斜杠归一另行处理）。
 fn normalize_path(path: &str) -> Option<String> {
+    if path.contains('\\') {
+        return None;
+    }
     if path.starts_with("//") && path != "//" {
         return None;
     }
-    Some(collapse_slashes(path))
+    let mut stack: Vec<String> = Vec::new();
+    let mut trailing_slash = path.ends_with('/');
+    let segments: Vec<&str> = path.split('/').collect();
+    let last_nonempty = segments.iter().rposition(|seg| !seg.is_empty());
+    for (idx, raw) in segments.iter().enumerate() {
+        if raw.is_empty() {
+            continue;
+        }
+        let decoded = pct_decode_segment(raw)?;
+        if decoded == b"." {
+            trailing_slash = true;
+            continue;
+        }
+        if decoded == b".." {
+            stack.pop();
+            trailing_slash = true;
+            continue;
+        }
+        // 段内斜杠/反斜杠/控制字符：判定与转发必然分歧，直接拒绝。
+        if decoded
+            .iter()
+            .any(|&b| b == b'/' || b == b'\\' || b < 0x20 || b == 0x7f)
+        {
+            return None;
+        }
+        trailing_slash = Some(idx) == last_nonempty && path.ends_with('/');
+        stack.push(pct_encode_segment(&decoded));
+    }
+    let mut out = String::from("/");
+    out.push_str(&stack.join("/"));
+    if trailing_slash && !stack.is_empty() {
+        out.push('/');
+    }
+    Some(out)
 }
 
 /// 尾斜杠归一目标（纯函数）：仅页面 GET/HEAD；`/api/`、`/sub/`、`/p/`、
@@ -192,7 +287,14 @@ fn trailing_slash_redirect(method: &Method, path: &str, query: Option<&str>) -> 
         return None;
     }
     let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
+    // N-G2 纵深防御：Location 绝不以 `/\`、`\/`、`//` 开头
+    //（浏览器按 WHATWG 会把 `/\evil.com` 解析成站外地址）。
+    // normalize_path 已拒绝反斜杠，此处再断言一层。
+    if trimmed.is_empty()
+        || trimmed.starts_with("/\\")
+        || trimmed.starts_with("\\/")
+        || trimmed.starts_with("//")
+    {
         return None;
     }
     // /healthz/ 与页面路径同理归一；其余带点号的静态文件路径不归一。
@@ -210,49 +312,74 @@ fn trailing_slash_redirect(method: &Method, path: &str, query: Option<&str>) -> 
     })
 }
 
-/// 静态资源缓存头（纯函数）：pkg 与 css 给一小时公开缓存；
-/// 文件名不带内容哈希，故不标 immutable，升级后最迟一小时刷新，
-/// 并加 must-revalidate（v0.1.17：max-age 从 86400 缩到 3600）。
+/// 静态资源缓存头（v0.1.19，N-G1，纯函数）：精确白名单——只认
+/// 已知产物全名（portal/admin 的 js/wasm/css/d.ts）、`/design.css`
+/// 与 `/vendor/hls.min.js`；任意 `/pkg/*`、任意 `.css` 结尾都不再
+/// 补 public。文件名不带内容哈希，故不标 immutable，一小时 +
+/// must-revalidate（升级后最迟一小时刷新）。
 fn static_cache_control(path: &str) -> Option<&'static str> {
-    if path.starts_with("/pkg/") || path.ends_with(".css") {
+    const KNOWN: &[&str] = &[
+        "/design.css",
+        "/vendor/hls.min.js",
+        "/pkg/iptv-portal.js",
+        "/pkg/iptv-portal.wasm",
+        "/pkg/iptv-portal_bg.wasm",
+        "/pkg/iptv-portal.css",
+        "/pkg/iptv-portal.d.ts",
+        "/pkg/iptv-portal_bg.wasm.d.ts",
+        "/pkg/iptv-admin.js",
+        "/pkg/iptv-admin.wasm",
+        "/pkg/iptv-admin_bg.wasm",
+        "/pkg/iptv-admin.css",
+        "/pkg/iptv-admin.d.ts",
+        "/pkg/iptv-admin_bg.wasm.d.ts",
+    ];
+    if KNOWN.contains(&path) {
         Some("public, max-age=3600, must-revalidate")
     } else {
         None
     }
 }
 
-/// 缓存头补发判定（v0.1.17，纯函数）：只在上游 2xx 时才补静态缓存头；
-/// 非 2xx（404/5xx）补缓存头会让错误页被 CDN/浏览器缓存。
-fn cache_control_for(status: StatusCode, path: &str) -> Option<&'static str> {
-    if !status.is_success() {
+/// 缓存头补发判定（纯函数）：只在上游 2xx、白名单路径、且请求不带
+/// 会话 Cookie、响应不带 Set-Cookie 时才补 public；带会话的私有
+/// 响应永不补（N-G1），错误页也不补（会被 CDN/浏览器缓存）。
+fn cache_control_for(
+    status: StatusCode,
+    path: &str,
+    has_session_cookie: bool,
+    has_set_cookie: bool,
+) -> Option<&'static str> {
+    if !status.is_success() || has_session_cookie || has_set_cookie {
         return None;
     }
     static_cache_control(path)
 }
 
-/// 压缩跳过判定（v0.1.17，纯函数）：播放路径 `/p/*` 与订阅 `/sub/*`
-///（`*.m3u` / `*.m3u8`）不压——分片流式透传，压缩会缓冲并增加
-/// 首帧延迟；订阅清单每次动态生成，压了也省不下什么。
-/// v0.1.18（G1）：先按 `normalize_path` 同款折叠连续斜杠再判定，
-/// 否则 `//p/seg.ts` 在中间件里既不是 `/p` 也不以 `/p/` 开头，
-/// 会被 gzip，而 `proxy` 内归一后仍按 `/p/seg.ts` 转给 API。
-/// 注意：百分号编码（如 `/%70/seg.ts`，`%70`=`p`）不在归一化范围内，
-/// `normalize_path` 也不解码，故此处同样不跳过（见单测注释）。
+/// 压缩跳过判定（纯函数，入参必须是 `normalize_path` 的归一结果）：
+/// 播放路径 `/p/*` 与订阅 `/sub/*`（`*.m3u` / `*.m3u8`，大小写
+/// 不敏感）不压——分片流式透传，压缩会缓冲并增加首帧延迟；
+/// 订阅清单每次动态生成，压了也省不下什么。归一后 `/%70/seg.ts`
+/// 已是 `/p/seg.ts`，判定与路由/转发一致（G3）。
 fn skip_compression(path: &str) -> bool {
-    let normalized = collapse_slashes(path);
-    let path = normalized.as_str();
+    let lower = path.to_ascii_lowercase();
     path == "/p"
         || path.starts_with("/p/")
         || path == "/sub"
         || path.starts_with("/sub/")
-        || path.ends_with(".m3u")
-        || path.ends_with(".m3u8")
+        || lower.ends_with(".m3u")
+        || lower.ends_with(".m3u8")
 }
 
 /// 全站 gzip 压缩，但排除播放路径 `/p/*`：分片流式透传，压缩会缓冲
 /// 并增加首帧延迟。谓词用 tower-http 默认（小响应/图片/SSE 不压）。
 async fn compression_middleware(req: Request, next: Next) -> Response {
-    if skip_compression(req.uri().path()) {
+    // 与 proxy 同一条归一路径判定；归一失败（400 拒绝类）不压缩。
+    let skip = match normalize_path(req.uri().path()) {
+        Some(normalized) => skip_compression(&normalized),
+        None => true,
+    };
+    if skip {
         return next.run(req).await;
     }
     let service = CompressionLayer::new().gzip(true).layer(next);
@@ -423,7 +550,7 @@ where
 }
 
 /// 把一个上游响应原样流回客户端（只去掉逐跳头）。
-fn upstream_response(res: reqwest::Response, path: &str) -> Response {
+fn upstream_response(res: reqwest::Response, path: &str, session_cookie: bool) -> Response {
     let status = res.status();
     let headers = res.headers().clone();
     let stream = res.bytes_stream();
@@ -436,7 +563,12 @@ fn upstream_response(res: reqwest::Response, path: &str) -> Response {
         out = out.header(name, value);
     }
     if !headers.contains_key(header::CACHE_CONTROL) {
-        if let Some(cc) = cache_control_for(status, path) {
+        if let Some(cc) = cache_control_for(
+            status,
+            path,
+            session_cookie,
+            headers.contains_key(header::SET_COOKIE),
+        ) {
             out = out.header(header::CACHE_CONTROL, cc);
         }
     }
@@ -468,11 +600,7 @@ async fn proxy(
     // v0.1.17：双斜杠归一——`//` 开头的 protocol-relative 路径直接
     // 400，不转发；其余连续斜杠压成一个后再路由/归一/转发。
     let Some(normalized) = normalize_path(uri.path()) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            "gateway: protocol-relative path rejected",
-        )
-            .into_response();
+        return (StatusCode::BAD_REQUEST, "gateway: invalid path rejected").into_response();
     };
     let path = normalized.as_str();
     if path == "/favicon.ico" {
@@ -501,9 +629,12 @@ async fn proxy(
     // v0.1.17：`/p/*` 走专用客户端（无总超时，300 秒包裹在 send 外层，
     // 见下）；其余走 60 秒总超时客户端。
     let is_p = path == "/p" || path.starts_with("/p/");
+    // N-G3：后台 M3U 上传不限大小，慢上行不能被 60 秒总超时截断，
+    // 与 /p/* 同走无总超时客户端（连接超时仍 5 秒）。
+    let no_total_timeout = is_p || path == "/admin/sources/upload";
     let mut out = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
         Ok(m) => {
-            if is_p {
+            if no_total_timeout {
                 gate.p_client.request(m, &url)
             } else {
                 gate.client.request(m, &url)
@@ -611,8 +742,9 @@ async fn proxy(
     } else {
         out.send().await
     };
+    let session_cookie = has_session_cookie(&parts.headers);
     match res {
-        Ok(res) => upstream_response(res, path),
+        Ok(res) => upstream_response(res, path, session_cookie),
         Err(e) => {
             tracing::warn!("gateway: upstream {target:?} {method} {path} failed: {e}");
             (
@@ -902,6 +1034,11 @@ mod tests {
         ] {
             assert_eq!(trailing_slash_redirect(&Method::GET, p, None), None, "{p}");
         }
+        // N-G2：Location 绝不以 /\ 开头（开放重定向探针）。
+        assert_eq!(
+            trailing_slash_redirect(&Method::GET, "/\\evil.com/", None),
+            None
+        );
         assert_eq!(trailing_slash_redirect(&Method::POST, "/me/", None), None);
         assert_eq!(trailing_slash_redirect(&Method::GET, "/", None), None);
         assert_eq!(trailing_slash_redirect(&Method::GET, "/me", None), None);
@@ -909,16 +1046,33 @@ mod tests {
 
     #[test]
     fn static_cache_headers() {
-        assert_eq!(
-            static_cache_control("/pkg/iptv-portal.wasm"),
-            Some("public, max-age=3600, must-revalidate")
-        );
-        assert_eq!(
-            static_cache_control("/design.css"),
-            Some("public, max-age=3600, must-revalidate")
-        );
-        assert!(static_cache_control("/me").is_none());
-        assert!(static_cache_control("/p/seg").is_none());
+        // N-G1：精确白名单，已知产物才补 public。
+        for p in [
+            "/pkg/iptv-portal.js",
+            "/pkg/iptv-portal_bg.wasm",
+            "/pkg/iptv-admin.js",
+            "/pkg/iptv-admin_bg.wasm",
+            "/design.css",
+            "/vendor/hls.min.js",
+        ] {
+            assert_eq!(
+                static_cache_control(p),
+                Some("public, max-age=3600, must-revalidate"),
+                "{p}"
+            );
+        }
+        // 任意 /pkg/*、任意 .css、私有页都不补。
+        for p in [
+            "/me",
+            "/p/seg",
+            "/pkg/anything.js",
+            "/pkg/iptv-portal.js/extra",
+            "/admin/users.css",
+            "/x.css",
+            "/pkg/",
+        ] {
+            assert!(static_cache_control(p).is_none(), "{p}");
+        }
     }
 
     #[test]
@@ -936,6 +1090,75 @@ mod tests {
         assert_eq!(normalize_path("//evil.com/x"), None);
         assert_eq!(normalize_path("///evil.com/"), None);
         assert_eq!(normalize_path("//me/"), None);
+        assert_eq!(normalize_path("/me/").as_deref(), Some("/me/"));
+    }
+
+    #[test]
+    fn normalize_dot_segments_and_encoded_probes() {
+        // N-G1/N-G2/G3 探针：点段消除后路由/缓存判定与转发一致。
+        let h = no_headers();
+        for (raw, normalized, upstream) in [
+            ("/pkg/../me", "/me", Upstream::Portal),
+            ("/pkg/%2e%2e/me", "/me", Upstream::Portal),
+            ("/pkg/%2E./me", "/me", Upstream::Portal),
+            (
+                "/pkg/iptv-admin.js/../../admin/users",
+                "/admin/users",
+                Upstream::Admin,
+            ),
+            (
+                "/p/../api/v1/admin/users",
+                "/api/v1/admin/users",
+                Upstream::Api,
+            ),
+            ("/me/%2e%2e/admin/users", "/admin/users", Upstream::Admin),
+            ("/%61dmin/users", "/admin/users", Upstream::Admin),
+            ("/a/./b", "/a/b", Upstream::Portal),
+            ("/a/b/..", "/a/", Upstream::Portal),
+            ("/a/b/../", "/a/", Upstream::Portal),
+            ("/me/.", "/me/", Upstream::Portal),
+            ("/../me", "/me", Upstream::Portal),
+            (
+                "/pkg/iptv-portal%2ejs",
+                "/pkg/iptv-portal.js",
+                Upstream::Portal,
+            ),
+        ] {
+            let n = normalize_path(raw).unwrap_or_else(|| panic!("{raw} 应可归一"));
+            assert_eq!(n, normalized, "{raw}");
+            assert_eq!(route_for(&n, &h), upstream, "{raw}");
+            // 归一结果再归一不变（reqwest 二次解析也不会变）。
+            assert_eq!(normalize_path(&n).as_deref(), Some(normalized), "{raw}");
+        }
+        // 私有页借点段不再命中静态白名单。
+        let n = normalize_path("/pkg/../me").unwrap();
+        assert!(static_cache_control(&n).is_none());
+        // 反斜杠 / 编码斜杠 / 编码反斜杠 / 畸形编码一律拒绝。
+        for raw in [
+            "/\\evil.com/",
+            "/\\evil.com",
+            "/admin\\users",
+            "/%2Fevil.com/",
+            "/%2fevil.com/",
+            "/a%2Fb",
+            "/%5Cevil.com/",
+            "/a%5cb",
+            "/%zz",
+            "/a%",
+        ] {
+            assert_eq!(normalize_path(raw), None, "{raw}");
+        }
+        // 双重编码保持原样（只解一层，不误判为斜杠）。
+        assert_eq!(
+            normalize_path("/%252Fevil.com/").as_deref(),
+            Some("/%252Fevil.com/")
+        );
+        // 编码空格/中文保持规范编码，转发与判定一致。
+        assert_eq!(normalize_path("/a%20b").as_deref(), Some("/a%20b"));
+        assert_eq!(
+            normalize_path("/channels/%E4%BD%93%E8%82%B2").as_deref(),
+            Some("/channels/%E4%BD%93%E8%82%B2")
+        );
     }
 
     #[test]
@@ -963,56 +1186,79 @@ mod tests {
 
     #[test]
     fn cache_control_only_on_2xx() {
-        // v0.1.17：缓存头只在上游 2xx 才补；404/5xx 不补。
+        // 缓存头只在上游 2xx + 白名单 + 无会话 Cookie + 无 Set-Cookie
+        // 时补；带会话的私有响应永不补 public（N-G1）。
+        let cc = Some("public, max-age=3600, must-revalidate");
         assert_eq!(
-            cache_control_for(StatusCode::OK, "/pkg/x.wasm"),
-            Some("public, max-age=3600, must-revalidate")
+            cache_control_for(StatusCode::OK, "/pkg/iptv-portal_bg.wasm", false, false),
+            cc
         );
         assert_eq!(
-            cache_control_for(StatusCode::NOT_FOUND, "/pkg/x.wasm"),
+            cache_control_for(StatusCode::OK, "/pkg/iptv-portal_bg.wasm", true, false),
+            None,
+            "带会话 Cookie 永不补 public"
+        );
+        assert_eq!(
+            cache_control_for(StatusCode::OK, "/pkg/iptv-portal_bg.wasm", false, true),
+            None,
+            "响应带 Set-Cookie 不补 public"
+        );
+        assert_eq!(
+            cache_control_for(
+                StatusCode::NOT_FOUND,
+                "/pkg/iptv-portal_bg.wasm",
+                false,
+                false
+            ),
             None
         );
         assert_eq!(
-            cache_control_for(StatusCode::INTERNAL_SERVER_ERROR, "/pkg/x.wasm"),
+            cache_control_for(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "/pkg/iptv-portal_bg.wasm",
+                false,
+                false
+            ),
             None
         );
-        assert_eq!(cache_control_for(StatusCode::OK, "/me"), None);
+        assert_eq!(cache_control_for(StatusCode::OK, "/me", false, false), None);
+        // 会话 Cookie 识别：门户/后台任一非空即算，空值不算。
+        assert!(has_session_cookie(&headers_with_cookie(
+            "iptv_portal_sid=abc"
+        )));
+        assert!(has_session_cookie(&headers_with_cookie(
+            "iptv_locale=en; iptv_admin_sid=abc"
+        )));
+        assert!(!has_session_cookie(&headers_with_cookie(
+            "iptv_portal_sid=; iptv_locale=en"
+        )));
+        assert!(!has_session_cookie(&no_headers()));
     }
 
     #[test]
     fn compression_skip_paths() {
-        // v0.1.17：压缩排除扩到 /sub/ 与 *.m3u/*.m3u8。
+        // 入参是归一后路径：/p/*、/sub/*、*.m3u/*.m3u8（大小写不敏感）不压。
         assert!(skip_compression("/p/seg.ts"));
         assert!(skip_compression("/p"));
         assert!(skip_compression("/sub/abcdefgh.m3u"));
         assert!(skip_compression("/sub"));
         assert!(skip_compression("/live/master.m3u8"));
+        assert!(skip_compression("/live/MASTER.M3U8"));
         assert!(skip_compression("/x.m3u"));
         assert!(!skip_compression("/me"));
         assert!(!skip_compression("/design.css"));
         assert!(!skip_compression("/subx"));
-        // v0.1.18（G1）：判定前先按 normalize_path 同款折叠连续斜杠，
-        // 否则 `//p/seg.ts` 在中间件里会被 gzip（proxy 内归一后仍按
-        // /p/seg.ts 转给 API，与“/p/* 不压”的设计相悖）。
-        assert!(skip_compression("//p/seg.ts"));
-        assert!(skip_compression("//p"));
-        assert!(skip_compression("//sub/x"));
-        assert!(skip_compression("/p//seg.ts"));
-        assert!(skip_compression("//live/master.m3u8"));
-        assert!(!skip_compression("//me"));
-        // `/%70/seg.ts`（%70=`p`）：百分号解码不在归一化范围内
-        //（normalize_path 也不解码，见 G3），故此处不跳过；如需
-        // 覆盖须先做 live 实测再决定是否在网关做解码后归一。
-        assert!(!skip_compression("/%70/seg.ts"));
-        // 折叠结果与 normalize_path 一致（protocol-relative 除外，
-        // 那类路径在 proxy 里直接 400，压缩判定无意义）。
-        for p in ["/me//x", "/p//seg.ts", "/sub//a.m3u", "/live//master.m3u8"] {
-            assert_eq!(
-                skip_compression(p),
-                skip_compression(&normalize_path(p).unwrap()),
-                "{p}"
-            );
+        // G3：编码/点段先归一再判定，与路由/转发同一条路径。
+        for raw in ["//p/seg.ts", "/%70/seg.ts", "/x/../p/seg.ts", "/p//seg.ts"] {
+            // // 开头归一拒绝（400），中间件对拒绝类不压缩；
+            // 其余归一后都落 /p/seg.ts 跳过压缩。
+            match normalize_path(raw) {
+                Some(n) => assert!(skip_compression(&n), "{raw} -> {n}"),
+                None => assert!(raw.starts_with("//"), "{raw}"),
+            }
         }
+        let n = normalize_path("/me//x").unwrap();
+        assert!(!skip_compression(&n));
     }
 
     #[tokio::test]

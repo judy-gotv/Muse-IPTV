@@ -157,6 +157,12 @@ pub fn DeviceRow(device: DeviceView) -> impl IntoView {
         format!("Online since {since}"),
     );
     let kick_label = t_or("common.kick", "Kick");
+    // N-F2：设备下线先确认，文案带设备名。
+    let kick_confirm = t_args_or(
+        "portal.confirm-kick-device",
+        &[("name", device.device_id.clone())],
+        format!("Sign out device {}?", device.device_id),
+    );
     view! {
         <li>
             <div class="row device-row">
@@ -169,7 +175,7 @@ pub fn DeviceRow(device: DeviceView) -> impl IntoView {
                     view! { <StatusDot label=t_or("common.current-device", "This device") kind=StatusKind::Online/> }.into_any()
                 } else {
                     view! {
-                        <form method="post" action=kick_action>
+                        <form method="post" action=kick_action on:submit=confirm_submit(kick_confirm)>
                             <button class="btn btn-destructive" type="submit">{kick_label}</button>
                         </form>
                     }.into_any()
@@ -252,6 +258,149 @@ pub fn LanguageSwitcher(
             {redirect_to.map(|r| view! { <input type="hidden" name="redirect_to" value=r/> })}
             <button class="btn btn-tinted" type="submit">{t_or("common.save", "Save")}</button>
         </form>
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pager / 确认 / 防重复提交（v0.1.19，N-F1/N-F2/N-F3 共用机制）
+// ---------------------------------------------------------------------------
+
+/// 分页链接（上一页 / 下一页），门户频道/历史页用（N-F1）。
+/// `extra_query` 是追加到 `?page=N` 后的查询串（已含前导 `&`、
+/// 值已编码，如 `&group=体育&q=央视`），翻页保留筛选条件。
+#[component]
+pub fn Pager(
+    page: u32,
+    total: u64,
+    page_size: u32,
+    base: String,
+    #[prop(optional, into)] extra_query: Option<String>,
+) -> impl IntoView {
+    let total_pages = total.div_ceil(page_size as u64).max(1) as u32;
+    let extra = extra_query.unwrap_or_default();
+    view! {
+        <div class="pagination">
+            {if page > 1 {
+                view! { <a class="btn btn-tinted" href=format!("{base}?page={}{}", page - 1, extra.clone())>{t_or("common.prev", "‹ Prev")}</a> }.into_any()
+            } else {
+                view! { "" }.into_any()
+            }}
+            <span>{t_args_or("common.pager", &[("page", page.to_string()), ("pages", total_pages.to_string()), ("total", total.to_string())], format!("{page} / {total_pages} · total {total}"))}</span>
+            {if page < total_pages {
+                view! { <a class="btn btn-tinted" href=format!("{base}?page={}{}", page + 1, extra)>{t_or("common.next", "Next ›")}</a> }.into_any()
+            } else {
+                view! { "" }.into_any()
+            }}
+        </div>
+    }
+}
+
+/// 破坏性操作确认处理器（N-F2 共用）：挂到表单 `on:submit`，
+/// hydrate 后弹原生 confirm，取消即 prevent_default 不提交；
+/// 无 JS 时表单原样提交（服务端仍执行，与既有确认同口径）。
+/// 文案由调用方按对象名/数量拼好（走 FTL）。
+pub fn confirm_submit(message: String) -> impl Fn(web_sys::SubmitEvent) {
+    move |ev: web_sys::SubmitEvent| {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let confirmed = web_sys::window()
+                .and_then(|w| w.confirm_with_message(&message).ok())
+                .unwrap_or(false);
+            if !confirmed {
+                ev.prevent_default();
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (&ev, &message);
+        }
+    }
+}
+
+/// 防重复提交（N-F3 共用，hydrate 时装一次）：document 级 submit
+/// 监听（冒泡阶段，在表单自身的 on:submit 确认之后跑——confirm
+/// 取消时 defaultPrevented 已置位，这里直接放行不禁用）。
+/// POST 表单首次提交即禁用其全部提交按钮并打 data-submitting
+/// 标记，第二次 submit（双击/连按回车）直接 prevent_default；
+/// GET 搜索表单不受影响。pageshow（bfcache 返回）时恢复按钮，
+/// 避免后退回来按钮永久禁用。无 hydrate 时不生效（诚实边界：
+/// 服务端幂等未做，见 v0.1.19 回报）。
+pub fn install_submit_guard() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let Some(document) = window.document() else {
+            return;
+        };
+        let on_submit = wasm_bindgen::closure::Closure::wrap(Box::new(move |ev: web_sys::Event| {
+            if ev.default_prevented() {
+                return;
+            }
+            let Some(form) = ev
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::HtmlFormElement>().ok())
+            else {
+                return;
+            };
+            if !form.method().eq_ignore_ascii_case("post") {
+                return;
+            }
+            if form.get_attribute("data-submitting").is_some() {
+                ev.prevent_default();
+                return;
+            }
+            let _ = form.set_attribute("data-submitting", "1");
+            if let Ok(buttons) = form.query_selector_all(
+                "button[type=\"submit\"], input[type=\"submit\"], button:not([type])",
+            ) {
+                for i in 0..buttons.length() {
+                    if let Some(el) = buttons.item(i) {
+                        if let Ok(el) = el.dyn_into::<web_sys::Element>() {
+                            let _ = el.set_attribute("disabled", "");
+                            let _ = el.set_attribute("aria-disabled", "true");
+                        }
+                    }
+                }
+            }
+        })
+            as Box<dyn FnMut(web_sys::Event)>);
+        let _ =
+            document.add_event_listener_with_callback("submit", on_submit.as_ref().unchecked_ref());
+        on_submit.forget();
+        // bfcache 后退恢复：清标记并重新启用被禁用的提交按钮。
+        let on_pageshow =
+            wasm_bindgen::closure::Closure::wrap(Box::new(move |_ev: web_sys::Event| {
+                let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+                    return;
+                };
+                if let Ok(forms) = document.query_selector_all("form[data-submitting]") {
+                    for i in 0..forms.length() {
+                        if let Some(node) = forms.item(i) {
+                            if let Ok(form) = node.dyn_into::<web_sys::HtmlFormElement>() {
+                                let _ = form.remove_attribute("data-submitting");
+                                if let Ok(buttons) =
+                                    form.query_selector_all("button[disabled], input[disabled]")
+                                {
+                                    for j in 0..buttons.length() {
+                                        if let Some(el) = buttons.item(j) {
+                                            if let Ok(el) = el.dyn_into::<web_sys::Element>() {
+                                                let _ = el.remove_attribute("disabled");
+                                                let _ = el.remove_attribute("aria-disabled");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }) as Box<dyn FnMut(web_sys::Event)>);
+        let _ = window
+            .add_event_listener_with_callback("pageshow", on_pageshow.as_ref().unchecked_ref());
+        on_pageshow.forget();
     }
 }
 

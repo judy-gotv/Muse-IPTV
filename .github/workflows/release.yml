@@ -55,6 +55,18 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      # N-B5：tag 必须与 Cargo workspace 版本一致，否则包名是新版、
+      # 二进制自报旧版，安装脚本版本判断全错位。release 只由 tag 触发。
+      - name: assert tag matches Cargo version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          version="$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)"
+          if [ "${{ github.ref_name }}" != "v$version" ]; then
+            echo "::error::tag ${{ github.ref_name }} != v$version (Cargo workspace version)"
+            exit 1
+          fi
+          echo "tag ${{ github.ref_name }} matches Cargo version $version"
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100"
@@ -213,17 +225,17 @@ jobs:
           # 与两 macOS job 全死于 package），故宿主分支也补一次 --target 构建，
           # 把 portal/admin 放进 target/<triple>/release/。
           if [ -n "${{ matrix.cross_gcc }}" ]; then
-            env -u PKG_CONFIG -u PKG_CONFIG_ALLOW_CROSS cargo leptos build --release -p iptv-portal
-            env -u PKG_CONFIG -u PKG_CONFIG_ALLOW_CROSS cargo leptos build --release -p iptv-admin
-            LEPTOS_OUTPUT_NAME=iptv-portal cargo build --release --target ${{ matrix.target }} -p iptv-portal
-            LEPTOS_OUTPUT_NAME=iptv-admin cargo build --release --target ${{ matrix.target }} -p iptv-admin
+            env -u PKG_CONFIG -u PKG_CONFIG_ALLOW_CROSS cargo leptos build --release --cargo-locked -p iptv-portal
+            env -u PKG_CONFIG -u PKG_CONFIG_ALLOW_CROSS cargo leptos build --release --cargo-locked -p iptv-admin
+            LEPTOS_OUTPUT_NAME=iptv-portal cargo build --release --locked --target ${{ matrix.target }} -p iptv-portal
+            LEPTOS_OUTPUT_NAME=iptv-admin cargo build --release --locked --target ${{ matrix.target }} -p iptv-admin
           else
-            cargo leptos build --release -p iptv-portal
-            cargo leptos build --release -p iptv-admin
-            LEPTOS_OUTPUT_NAME=iptv-portal cargo build --release --target ${{ matrix.target }} -p iptv-portal
-            LEPTOS_OUTPUT_NAME=iptv-admin cargo build --release --target ${{ matrix.target }} -p iptv-admin
+            cargo leptos build --release --cargo-locked -p iptv-portal
+            cargo leptos build --release --cargo-locked -p iptv-admin
+            LEPTOS_OUTPUT_NAME=iptv-portal cargo build --release --locked --target ${{ matrix.target }} -p iptv-portal
+            LEPTOS_OUTPUT_NAME=iptv-admin cargo build --release --locked --target ${{ matrix.target }} -p iptv-admin
           fi
-          cargo build --release --target ${{ matrix.target }} -p iptv-api -p iptv-worker -p iptv-gateway
+          cargo build --release --locked --target ${{ matrix.target }} -p iptv-api -p iptv-worker -p iptv-gateway
       - name: package (unix)
         if: matrix.pkg_os != 'windows'
         shell: bash

@@ -24,9 +24,9 @@ use iptv_dto::{
     StatsOverview, SubscriptionTokenResponse, SyncDiff, SyncLog, SystemSetting, UpdateAdminRequest,
     UpdateChannelRequest, UpdateEpgSourceRequest, UpdateGroupRequest, UpdatePlanRequest,
     UpdateSettingsRequest, UpdateSourceRequest, UpdateUserRequest, UploadM3uRequest,
-    UploadTaskCreated, UploadTaskProgress, UploadTaskStatus,
+    UploadTaskCreated, UploadTaskProgress, UploadTaskStatus, MAX_POINTS_DELTA,
 };
-use iptv_store::NewAuditLog;
+use iptv_store::{NewAuditLog, Store};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -137,10 +137,10 @@ pub async fn login(
         .await
         .map_err(ApiError::from)?;
     let Some((admin, password_hash, totp_secret)) = found else {
-        // N12：用户不存在也对固定假哈希跑一次校验再返回，拉平与“用户
-        // 存在”路径的耗时，否则可用响应时间差枚举管理员用户名。
-        // v0.1.17：异步校验；超限也不影响 401 结论（只烧时间），直接返回。
-        let _ = verify_password_async(iptv_auth::DUMMY_PASSWORD_HASH, &req.password).await;
+        // N12：用户不存在也烧固定成本再返回，拉平与“用户存在”
+        // 路径的耗时，否则可用响应时间差枚举管理员用户名。
+        // M-K（v0.1.19）：不占 Argon2 许可。
+        iptv_auth::verify_dummy_password_async(&req.password).await;
         return Err(ApiError::new(
             ErrorCode::AdminAuthFailed,
             "invalid username or password",
@@ -452,6 +452,16 @@ pub async fn update_user(
             ));
         }
     }
+    // M-G（v0.1.19）：points_delta 先限幅再更新字段——超限直接
+    // 400 且字段不生效（此前 adjust 在 update 之后失败会留半更新）。
+    if let Some(delta) = req.points_delta {
+        if !(-MAX_POINTS_DELTA..=MAX_POINTS_DELTA).contains(&delta) {
+            return Err(ApiError::new(
+                ErrorCode::ValidationFailed,
+                format!("points_delta must be between -{MAX_POINTS_DELTA} and {MAX_POINTS_DELTA}"),
+            ));
+        }
+    }
     let before = state.store.get_user(id).await.map_err(ApiError::from)?;
     let mut user = state
         .store
@@ -544,10 +554,11 @@ pub async fn distribute_points(
     Json(req): Json<DistributePointsRequest>,
 ) -> ApiResult<serde_json::Value> {
     require(&admin, &[AdminRole::SuperAdmin], "distribute points")?;
-    if req.amount <= 0 {
+    // M-G（v0.1.19）：分发量限幅，防 i64 溢出转 REAL 污染全表。
+    if !(1..=MAX_POINTS_DELTA).contains(&req.amount) {
         return Err(ApiError::new(
             ErrorCode::ValidationFailed,
-            "amount must be > 0",
+            format!("amount must be between 1 and {MAX_POINTS_DELTA}"),
         ));
     }
     let n = state
@@ -607,22 +618,11 @@ pub async fn reset_user_password(
     let password_hash = hash_password_async(&req.password)
         .await
         .map_err(crate::argon2_error)?;
+    // M-A（v0.1.19）：重置 + bump + 吊销全部会话 + 结束租约
+    // 同一事务。
     state
         .store
-        .set_user_password_hash(id, &password_hash)
-        .await
-        .map_err(ApiError::from)?;
-    // 管理员重置吊销该用户全部门户会话。
-    state
-        .store
-        .revoke_all_portal_sessions(id, None)
-        .await
-        .map_err(ApiError::from)?;
-    // v0.1.17：重置同步结束该用户全部 active 播放租约（旧密码播出的
-    // 分片地址随租约失效，不再继续扣费/出流）。
-    state
-        .store
-        .end_active_playback_leases(id)
+        .set_user_password_hash_and_revoke(id, &password_hash, None)
         .await
         .map_err(ApiError::from)?;
     audit(
@@ -1455,7 +1455,134 @@ pub(crate) enum UploadTaskInput {
 /// 一次跳到终态数字——不把 upsert 拆批，避免每批重读全源频道导致二次方开销。
 /// N8：粘贴导入复用本任务（`UploadTaskInput::Text`）；`audit_action`
 /// 区分审计动作（上传 `source.upload`、粘贴 `source.paste`）。
-#[allow(clippy::too_many_arguments)]
+/// M-D（v0.1.19）：上传认领租约（与 Worker `SourceSyncClaim` 同款）：
+/// token 版认领 + 后台心跳（5 分钟续租）+ 带 token 条件释放。
+/// 此前上传用 bool 版认领、无心跳（upsert 超 15 分钟被 worker
+/// 接管双跑）、释放无条件覆盖接管者状态、出错分支不释放卡满
+/// 15 分钟。心跳续租返回 false（被接管）置 `token_lost`，主流程
+/// 检查点读到即中止且不再写回。
+struct UploadClaim {
+    store: Arc<Store>,
+    source_id: i64,
+    token: String,
+    sync_interval: Duration,
+    token_lost: Arc<std::sync::atomic::AtomicBool>,
+    heartbeat_task: Option<tokio::task::AbortHandle>,
+}
+
+impl UploadClaim {
+    fn new(store: Arc<Store>, source_id: i64, token: String, sync_interval: Duration) -> Self {
+        Self::with_heartbeat(
+            store,
+            source_id,
+            token,
+            sync_interval,
+            std::time::Duration::from_secs(300),
+        )
+    }
+
+    fn with_heartbeat(
+        store: Arc<Store>,
+        source_id: i64,
+        token: String,
+        sync_interval: Duration,
+        heartbeat: std::time::Duration,
+    ) -> Self {
+        let token_lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = {
+            let store = store.clone();
+            let token = token.clone();
+            let token_lost = token_lost.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(heartbeat).await;
+                    match store
+                        .update_source_sync_claimed(
+                            source_id,
+                            &token,
+                            Utc::now() + sync_interval,
+                            "syncing",
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::warn!(
+                                "upload claim heartbeat: token lost for source {source_id}"
+                            );
+                            token_lost.store(true, std::sync::atomic::Ordering::SeqCst);
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "upload claim heartbeat for source {source_id} failed: {e:#}"
+                            );
+                        }
+                    }
+                }
+            })
+            .abort_handle()
+        };
+        Self {
+            store,
+            source_id,
+            token,
+            sync_interval,
+            token_lost,
+            heartbeat_task: Some(task),
+        }
+    }
+
+    fn token_lost(&self) -> bool {
+        self.token_lost.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 条件释放（带退避重试）：先停心跳；token 已丢时条件写回
+    /// 自然不命中（不覆盖接管者），只记 warn。
+    async fn finish(&mut self, status: &str, error: Option<&str>) {
+        if let Some(handle) = self.heartbeat_task.take() {
+            handle.abort();
+        }
+        let store = self.store.clone();
+        let source_id = self.source_id;
+        let token = self.token.clone();
+        let next = Utc::now() + self.sync_interval;
+        let status = status.to_string();
+        let error = error.map(|e| e.to_string());
+        retry_terminal_write("upload claim finish", || {
+            let store = store.clone();
+            let token = token.clone();
+            let status = status.clone();
+            let error = error.clone();
+            async move {
+                match store
+                    .update_source_sync_claimed(source_id, &token, next, &status, error.as_deref())
+                    .await
+                {
+                    Ok(true) => Ok(()),
+                    Ok(false) => {
+                        tracing::warn!(
+                            "upload claim token lost for source {source_id}, status {status} not written back"
+                        );
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        })
+        .await;
+    }
+}
+
+impl Drop for UploadClaim {
+    fn drop(&mut self) {
+        if let Some(handle) = self.heartbeat_task.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// 终态写库带退避重试（3 次）：任务终态与源同步状态写失败时不得静默
 /// 丢弃，否则任务永久卡在 running（v0.1.6 收尾验证：磁盘满时终态更新
 /// 的 `let _ =` 吞掉错误，任务停在 running 无恢复）。最终失败记 error
@@ -1641,17 +1768,21 @@ pub(crate) async fn run_upload_task(
             return;
         }
     };
-    // M-D（v0.1.6）：上传与 Worker 同步共用同一认领（`claim_source_sync`，
-    // 与 Worker `sync_source` 同一个原子 UPDATE）。认领窗口只包住下面的
-    // `upsert_channels`：解析（可能数分钟）与台标转存不占锁；认领成功后
-    // 无论 upsert 成败都立即释放（`update_source_sync` 把 `last_status`
-    // 写回 ok/failed，`next_sync_at` 为现在 + 同步周期，与 Worker 一致）。
+    // M-D（v0.1.6）：上传与 Worker 同步共用同一认领（与 Worker
+    // `sync_source` 同一个原子 UPDATE）。认领窗口只包住下面的
+    // `upsert_channels`：解析（可能数分钟）与台标转存不占锁。
+    // M-D（v0.1.19）：token 版认领 + 后台心跳 + 条件释放
+    // （`UploadClaim`），所有出错分支都释放认领。
     // 未认领到说明 Worker 正在同步该源、或另一次上传在跑：任务直接失败，
     // 原因写进任务的 `error` 字段，不静默丢弃、不排队（排队会让任务长时
     // 间挂在 running，调用方无法区分卡住与进行中；重试由调用方发起）。
     let next_sync_at = Utc::now() + sync_interval;
-    let claimed = match state.store.claim_source_sync(source.id, next_sync_at).await {
-        Ok(c) => c,
+    let (claimed, claim_token) = match state
+        .store
+        .claim_source_sync_token(source.id, next_sync_at)
+        .await
+    {
+        Ok(v) => v,
         Err(e) => {
             let msg = format!("claim source failed: {e}");
             retry_terminal_write("upload task fail: claim source failed", || async {
@@ -1675,9 +1806,20 @@ pub(crate) async fn run_upload_task(
         .await;
         return;
     }
+    let Some(claim_token) = claim_token else {
+        retry_terminal_write("upload task fail: claim without token", || async {
+            tasks
+                .fail(&task_id, "claim source failed: no token".to_string())
+                .await
+                .map(|_| ())
+        })
+        .await;
+        return;
+    };
+    let mut claim = UploadClaim::new(state.store.clone(), source.id, claim_token, sync_interval);
     // v0.1.17：骤降守卫（与 Worker 同款规则，见 `upload_sync_rejection`）：
     // 认领成功后、upsert 前校验——0 台或原有 >=100 且新量不足一半时拒绝
-    // 本轮、保留旧数据；认领随即释放（`update_source_sync` 写回 failed）。
+    // 本轮、保留旧数据；认领随即条件释放（写回 failed）。
     // 管理员显式 `force=true` 时放行，并记一条警告日志 + 审计备注。
     let fetched = outcome.channels.len() as i64;
     match state.store.count_channels_for_source(source.id).await {
@@ -1689,18 +1831,7 @@ pub(crate) async fn run_upload_task(
                         source.id
                     );
                 } else {
-                    retry_terminal_write("update_source_sync rejected", || async {
-                        state
-                            .store
-                            .update_source_sync(
-                                source.id,
-                                Utc::now() + sync_interval,
-                                "failed",
-                                Some(&reason),
-                            )
-                            .await
-                    })
-                    .await;
+                    claim.finish("failed", Some(&reason)).await;
                     let msg = reason.clone();
                     retry_terminal_write("upload task fail: source sync rejected", || async {
                         tasks.fail(&task_id, msg.clone()).await.map(|_| ())
@@ -1711,7 +1842,10 @@ pub(crate) async fn run_upload_task(
             }
         }
         Err(e) => {
+            // M-D（v0.1.19）：出错分支补释放认领（此前直接 return
+            // 卡 syncing 满 15 分钟）。
             let msg = format!("count existing channels failed: {e}");
+            claim.finish("failed", Some(&msg)).await;
             retry_terminal_write("upload task fail: count channels failed", || async {
                 tasks.fail(&task_id, msg.clone()).await.map(|_| ())
             })
@@ -1719,34 +1853,30 @@ pub(crate) async fn run_upload_task(
             return;
         }
     }
+    if claim.token_lost() {
+        retry_terminal_write("upload task fail: claim token lost", || async {
+            tasks
+                .fail(
+                    &task_id,
+                    "source sync claim lost to another holder".to_string(),
+                )
+                .await
+                .map(|_| ())
+        })
+        .await;
+        return;
+    }
     let sync = match state
         .store
         .upsert_channels(source.id, outcome.channels.clone())
         .await
     {
         Ok(s) => {
-            retry_terminal_write("update_source_sync ok", || async {
-                state
-                    .store
-                    .update_source_sync(source.id, Utc::now() + sync_interval, "ok", None)
-                    .await
-            })
-            .await;
+            claim.finish("ok", None).await;
             s
         }
         Err(e) => {
-            retry_terminal_write("update_source_sync failed", || async {
-                state
-                    .store
-                    .update_source_sync(
-                        source.id,
-                        Utc::now() + sync_interval,
-                        "failed",
-                        Some(&e.to_string()),
-                    )
-                    .await
-            })
-            .await;
+            claim.finish("failed", Some(&e.to_string())).await;
             let msg = format!("import channels failed: {e}");
             retry_terminal_write("upload task fail: import channels failed", || async {
                 tasks.fail(&task_id, msg.clone()).await.map(|_| ())
@@ -2726,6 +2856,9 @@ pub async fn update_settings(
         if let Some(n) = v.as_i64() {
             let range = match k.as_str() {
                 "portal_session_ttl_days" | "remember_device_ttl_days" => Some((1, 3650)),
+                // M-N（v0.1.19）：日志保留期 1–3650 天，0/负数不再
+                // 静默变成保留 1 天删日志。
+                "log_retention_days" => Some((1, 3650)),
                 "play_url_ttl_sec" => Some((60, 86400)),
                 // v0.1.11：积分系统——新注册默认发分 0..=1_000_000 点，
                 // 每次播放消耗 0..=10_000 点（0 = 不扣费）。
@@ -2915,6 +3048,96 @@ mod tests {
         assert_eq!(csv_field("a,b"), "\"a,b\"");
         assert_eq!(csv_field("=a,b"), "\"'=a,b\"");
         assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+    }
+
+    /// M-D：上传认领后台心跳续租 + 条件释放不覆盖接管者。
+    #[tokio::test]
+    async fn upload_claim_heartbeat_and_conditional_finish() {
+        let path = std::env::temp_dir().join(format!(
+            "iptv-api-upload-claim-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let url = format!("sqlite://{}?mode=rwc", path.display());
+        let store = Arc::new(Store::connect(&url).await.unwrap());
+        store.migrate().await.unwrap();
+        let src = store
+            .create_source(&CreateSourceRequest {
+                name: "upload-claim".to_string(),
+                url: None,
+                sync_interval_sec: Some(3600),
+                http_headers: None,
+                epg_url: None,
+                on_missing: None,
+                auto_enable_new: None,
+                enabled: Some(true),
+            })
+            .await
+            .unwrap();
+        let (claimed, token) = store
+            .claim_source_sync_token(src.id, Utc::now() + Duration::seconds(3600))
+            .await
+            .unwrap();
+        assert!(claimed);
+        let mut claim = UploadClaim::with_heartbeat(
+            store.clone(),
+            src.id,
+            token.unwrap(),
+            Duration::seconds(3600),
+            std::time::Duration::from_millis(50),
+        );
+        // 拨旧认领时间，心跳应刷回。
+        let old = Utc::now().timestamp() - 1000;
+        sqlx::query("UPDATE playlist_source SET sync_claimed_at = ? WHERE id = ?")
+            .bind(old)
+            .bind(src.id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+        assert!(!claim.token_lost());
+        let claimed_at: Option<i64> =
+            sqlx::query_scalar("SELECT sync_claimed_at FROM playlist_source WHERE id = ?")
+                .bind(src.id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert!(claimed_at.unwrap() > old + 900);
+        // 条件释放成功写回 ok 并清 token，可再次认领。
+        claim.finish("ok", None).await;
+        let after = store.get_source(src.id).await.unwrap().unwrap();
+        assert_eq!(after.last_status.as_deref(), Some("ok"));
+        // 旧持有者 finish 不覆盖接管者：新认领后用旧 token 释放。
+        let (claimed2, token2) = store
+            .claim_source_sync_token(src.id, Utc::now() + Duration::seconds(3600))
+            .await
+            .unwrap();
+        assert!(claimed2);
+        let mut stale = UploadClaim::with_heartbeat(
+            store.clone(),
+            src.id,
+            "stale-token".to_string(),
+            Duration::seconds(3600),
+            std::time::Duration::from_secs(3600),
+        );
+        stale.finish("failed", Some("stale")).await;
+        let after2 = store.get_source(src.id).await.unwrap().unwrap();
+        assert_eq!(after2.last_status.as_deref(), Some("syncing"));
+        // 真持有者仍可释放。
+        assert!(store
+            .update_source_sync_claimed(
+                src.id,
+                &token2.unwrap(),
+                Utc::now() + Duration::seconds(3600),
+                "ok",
+                None,
+            )
+            .await
+            .unwrap());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -58,3 +58,5 @@ portal-faq-points = 積分如何扣除？
 portal-faq-points-a = 每次播放都在首個分片送達時扣點。同一用戶端持續播放同一頻道算一次；換頻道、換用戶端，或閒置超過 120 秒後再次播放算新一次。
 portal-faq-subscription-token = 訂閱 Token 有什麼用？
 portal-faq-subscription-token-a = 它只用於取得訂閱地址。你可在「我的」頁面自訂或重設；修改後舊訂閱和已簽發播放地址立即失效。
+portal-confirm-logout-all = 確定登出全部裝置嗎？所有已登入裝置都需要重新登入。
+portal-confirm-kick-device = 確定登出裝置 { $name } 嗎？

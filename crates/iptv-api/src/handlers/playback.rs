@@ -61,11 +61,12 @@ pub async fn start(
     // 先续接/创建实例，再查余额：已扣费的同一实例续播不因余额变 0 被断。
     let lease = state
         .store
-        .acquire_playback_lease(
+        .acquire_playback_lease_checked(
             auth.user_id,
             channel.id,
             &fingerprint,
             account.user.subscription_token_version,
+            Some(account.user.play_credential_version),
             Some(quality.as_str()),
             &device_id,
             ip.as_deref(),
@@ -73,7 +74,8 @@ pub async fn start(
             now,
         )
         .await
-        .map_err(ApiError::from)?;
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::new(ErrorCode::SessionExpired, "account changed, retry"))?;
     let cost = state
         .store
         .get_setting_i64("points_cost_per_playback")

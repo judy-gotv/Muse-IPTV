@@ -27,7 +27,9 @@ use iptv_dto::{
 #[cfg(feature = "ssr")]
 use iptv_dto::Envelope;
 use iptv_ui::dpad::TvRemoteHint;
-use iptv_ui::{fmt_dt, role_label, status_label, t_args_or, t_or, LanguageSwitcher, LocaleCtx};
+use iptv_ui::{
+    confirm_submit, fmt_dt, role_label, status_label, t_args_or, t_or, LanguageSwitcher, LocaleCtx,
+};
 use leptos::prelude::*;
 use leptos_meta::{provide_meta_context, MetaTags, Title};
 use leptos_router::components::{Route, Router, Routes};
@@ -1188,6 +1190,10 @@ fn UsersPage() -> impl IntoView {
                                                 // v0.1.11：积分余额（编辑表单里改绝对值，保存即落库）。
                                                 let points_balance = u.points_balance;
                                                 let plans_list = plans.get().and_then(|r| r.ok()).flatten().unwrap_or_default();
+                                                // N-F2：删用户/重置密码确认，文案带用户名。
+                                                let user_label = if username.is_empty() { display_name.clone() } else { username.clone() };
+                                                let delete_user_msg = t_args_or("admin.confirm-delete-user", &[("name", user_label.clone())], format!("Delete user {user_label}? This cannot be undone."));
+                                                let reset_pw_msg = t_args_or("admin.confirm-reset-user-password", &[("name", user_label.clone())], format!("Reset the password for user {user_label}? Their current password will stop working."));
                                                 view! {
                                                     <tr>
                                                         <td>{u.id}</td>
@@ -1222,7 +1228,7 @@ fn UsersPage() -> impl IntoView {
                                                                     </details>
                                                                     <details>
                                                                         <summary>{t_or("admin.reset-user-password", "Reset password")}</summary>
-                                                                        <form method="post" action=format!("/admin/users/{uid}/password/reset")>
+                                                                        <form method="post" action=format!("/admin/users/{uid}/password/reset") on:submit=confirm_submit(reset_pw_msg)>
                                                                             <div class="field"><label>{t_or("portal.new-password", "New password")}</label><input class="textfield" type="password" name="password" required=true autocomplete="new-password"/></div>
                                                                             <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
                                                                         </form>
@@ -1233,7 +1239,7 @@ fn UsersPage() -> impl IntoView {
                                                                     <form method="post" action=format!("/admin/users/{uid}/subscription-token/reset") style="display:inline" on:submit=on_token_reset_submit>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("portal.subscription-token-reset", "Reset subscription token randomly")}</button>
                                                                     </form>
-                                                                    <form method="post" action=format!("/admin/users/{uid}/delete") style="display:inline">
+                                                                    <form method="post" action=format!("/admin/users/{uid}/delete") style="display:inline" on:submit=confirm_submit(delete_user_msg)>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                     </form>
                                                                 </div>
@@ -1473,9 +1479,68 @@ fn ChannelsPage() -> impl IntoView {
                         if paged.items.is_empty() {
                             view! { <EmptyState title=t_or("admin.no-channels", "No channels") icon="▤">{view! { <></> }}</EmptyState> }.into_any()
                         } else {
+                            // N-F2：批量删除确认按 scope 显示将删台数——
+                            // filtered 删当前筛选全部台（total），ids 只删
+                            // 勾选台数；批量移动不确认。靠 submitter 的
+                            // formaction 区分两个提交按钮。
+                            let on_batch_submit = move |ev: web_sys::SubmitEvent| {
+                                #[cfg(not(feature = "ssr"))]
+                                {
+                                    use wasm_bindgen::JsCast;
+                                    let is_delete = ev
+                                        .submitter()
+                                        .and_then(|el| el.get_attribute("formaction"))
+                                        .is_some_and(|a| a.contains("batch-delete"));
+                                    if is_delete {
+                                        let doc = web_sys::window().and_then(|w| w.document());
+                                        let scope_filtered = doc
+                                            .as_ref()
+                                            .and_then(|d| {
+                                                d.query_selector("input[name=\"scope\"]:checked")
+                                                    .ok()
+                                                    .flatten()
+                                            })
+                                            .and_then(|el| {
+                                                el.dyn_into::<web_sys::HtmlInputElement>().ok()
+                                            })
+                                            .is_some_and(|input| input.value() == "filtered");
+                                        let msg = if scope_filtered {
+                                            t_args_or(
+                                                "admin.confirm-batch-delete-filtered",
+                                                &[("count", total.to_string())],
+                                                format!("Delete all {total} channels in the current filter? This cannot be undone."),
+                                            )
+                                        } else {
+                                            let count = doc
+                                                .as_ref()
+                                                .and_then(|d| {
+                                                    d.query_selector_all(
+                                                        "input.batch-channel-check:checked",
+                                                    )
+                                                    .ok()
+                                                })
+                                                .map(|list| list.length())
+                                                .unwrap_or(0);
+                                            t_args_or(
+                                                "admin.confirm-batch-delete-selected",
+                                                &[("count", count.to_string())],
+                                                format!("Delete the {count} selected channels? This cannot be undone."),
+                                            )
+                                        };
+                                        let confirmed = web_sys::window()
+                                            .and_then(|w| w.confirm_with_message(&msg).ok())
+                                            .unwrap_or(false);
+                                        if !confirmed {
+                                            ev.prevent_default();
+                                        }
+                                    }
+                                }
+                                #[cfg(feature = "ssr")]
+                                let _ = ev;
+                            };
                             view! {
                                 {can_write.then(|| view! {
-                                    <form id="batch-form" method="post" action="/admin/channels/batch-move" style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-bottom:12px">
+                                    <form id="batch-form" method="post" action="/admin/channels/batch-move" on:submit=on_batch_submit style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-bottom:12px">
                                         <Suspense fallback=LoadingSkeleton>
                                             {move || groups.get().map(|res| match res {
                                                 Ok(Some(list)) => view! { <GroupSelect groups=list id="batch-target-group".to_string() current="".to_string() field_name="target_group".to_string() label=t_or("admin.target-group", "Target group")/> }.into_any(),
@@ -1507,6 +1572,7 @@ fn ChannelsPage() -> impl IntoView {
                                                 let ch_status = c.status.clone();
                                                 let groups_list = groups_list.clone();
                                                 let opened = RwSignal::new(false);
+                                                let delete_channel_msg = t_args_or("admin.confirm-delete-channel", &[("name", ch_name.clone())], format!("Delete channel {}? This cannot be undone.", ch_name));
                                                 view! {
                                                     <tr>
                                                         <td><input type="checkbox" form="batch-form" name="channel_ids" value=cid.to_string() class="batch-channel-check"/></td>
@@ -1525,7 +1591,7 @@ fn ChannelsPage() -> impl IntoView {
                                                                             <ChannelEditForm cid=cid ch_name=ch_name.clone() ch_group=ch_group.clone() ch_status=ch_status.clone() groups_list=groups_list.clone()/>
                                                                         })}
                                                                     </details>
-                                                                    <form method="post" action=format!("/admin/channels/{cid}/delete") style="display:inline">
+                                                                    <form method="post" action=format!("/admin/channels/{cid}/delete") style="display:inline" on:submit=confirm_submit(delete_channel_msg)>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                     </form>
                                                                 </div>
@@ -1640,6 +1706,7 @@ fn SourcesPage() -> impl IntoView {
                                                 let src_epg_url = s.epg_url.clone().unwrap_or_default();
                                                 let src_on_missing = s.on_missing.clone();
                                                 let src_enabled = s.enabled;
+                                                let delete_source_msg = t_args_or("admin.confirm-delete-source", &[("name", src_name.clone())], format!("Delete source {}? This cannot be undone.", src_name));
                                                 view! {
                                                     <tr>
                                                         <td>{s.id}</td>
@@ -1672,7 +1739,7 @@ fn SourcesPage() -> impl IntoView {
                                                                             <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
                                                                         </form>
                                                                     </details>
-                                                                    <form method="post" action=format!("/admin/sources/{sid}/delete") style="display:inline">
+                                                                    <form method="post" action=format!("/admin/sources/{sid}/delete") style="display:inline" on:submit=confirm_submit(delete_source_msg)>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                     </form>
                                                                 </div>
@@ -1791,6 +1858,7 @@ fn GroupsPage() -> impl IntoView {
                                                 let grp_name = g.name.clone();
                                                 let grp_icon = g.icon.clone().unwrap_or_default();
                                                 let grp_default = g.is_default;
+                                                let delete_group_msg = t_args_or("admin.confirm-delete-group", &[("name", grp_name.clone())], format!("Delete group {}? This cannot be undone.", grp_name));
                                                 view! {
                                                     <tr>
                                                         <td>{g.id}</td>
@@ -1813,7 +1881,7 @@ fn GroupsPage() -> impl IntoView {
                                                                             <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
                                                                         </form>
                                                                     </details>
-                                                                    <form method="post" action=format!("/admin/groups/{gid}/delete") style="display:inline">
+                                                                    <form method="post" action=format!("/admin/groups/{gid}/delete") style="display:inline" on:submit=confirm_submit(delete_group_msg)>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                     </form>
                                                                 </div>
@@ -1897,6 +1965,8 @@ fn EpgPage() -> impl IntoView {
                                         <tbody>
                                             {list.into_iter().map(|m| {
                                                 let mid = m.id;
+                                                let map_label = m.tvg_id.clone().unwrap_or_else(|| format!("#{mid}"));
+                                                let delete_map_msg = t_args_or("admin.confirm-delete-epg-map", &[("name", map_label.clone())], format!("Delete EPG mapping {map_label}? This cannot be undone."));
                                                 view! {
                                                     <tr>
                                                         <td>{m.id}</td>
@@ -1905,7 +1975,7 @@ fn EpgPage() -> impl IntoView {
                                                         <td>{m.channel_id.map(|c| c.to_string()).unwrap_or_default()}</td>
                                                         <td>
                                                             {can_write.then(|| view! {
-                                                                <form method="post" action=format!("/admin/epg/maps/{mid}/delete") style="display:inline">
+                                                                <form method="post" action=format!("/admin/epg/maps/{mid}/delete") style="display:inline" on:submit=confirm_submit(delete_map_msg)>
                                                                     <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                 </form>
                                                             })}
@@ -1964,6 +2034,7 @@ fn EpgPage() -> impl IntoView {
                                                 let eid = s.id;
                                                 let epg_name = s.name.clone();
                                                 let epg_url = s.url.clone();
+                                                let delete_epg_source_msg = t_args_or("admin.confirm-delete-epg-source", &[("name", epg_name.clone())], format!("Delete EPG source {}? This cannot be undone.", epg_name));
                                                 view! {
                                                     <tr>
                                                         <td>{s.id}</td>
@@ -1984,7 +2055,7 @@ fn EpgPage() -> impl IntoView {
                                                                             <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
                                                                         </form>
                                                                     </details>
-                                                                    <form method="post" action=format!("/admin/epg/sources/{eid}/delete") style="display:inline">
+                                                                    <form method="post" action=format!("/admin/epg/sources/{eid}/delete") style="display:inline" on:submit=confirm_submit(delete_epg_source_msg)>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                     </form>
                                                                 </div>
@@ -2030,6 +2101,8 @@ fn SessionsPage() -> impl IntoView {
                                         <tbody>
                                             {paged.items.into_iter().map(|s| {
                                                 let sid = s.id;
+                                                let kick_label = format!("user {} / channel {}", s.user_id, s.channel_id);
+                                                let kick_msg = t_args_or("admin.confirm-kick-session", &[("name", kick_label.clone())], format!("Kick session ({kick_label})? Playback will stop."));
                                                 view! {
                                                     <tr>
                                                         <td>{s.id}</td>
@@ -2042,7 +2115,7 @@ fn SessionsPage() -> impl IntoView {
                                                         <td><StatusDot label=status_label(&s.status) kind=if s.status == "active" { StatusKind::Online } else { StatusKind::Offline }/></td>
                                                         <td>
                                                             {can_kick.then(|| view! {
-                                                                <form method="post" action=format!("/admin/sessions/{sid}/kick") style="display:inline">
+                                                                <form method="post" action=format!("/admin/sessions/{sid}/kick") style="display:inline" on:submit=confirm_submit(kick_msg)>
                                                                     <button class="btn btn-destructive" type="submit">{t_or("common.kick", "Kick")}</button>
                                                                 </form>
                                                             })}
@@ -2104,6 +2177,7 @@ fn PlansPage() -> impl IntoView {
                                                 let pid = p.id;
                                                 let plan_name = p.name.clone();
                                                 let plan_currency = p.currency.clone();
+                                                let delete_plan_msg = t_args_or("admin.confirm-delete-plan", &[("name", plan_name.clone())], format!("Delete plan {}? This cannot be undone.", plan_name));
                                                 view! {
                                                     <tr>
                                                         <td>{p.id}</td>
@@ -2125,7 +2199,7 @@ fn PlansPage() -> impl IntoView {
                                                                             <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
                                                                         </form>
                                                                     </details>
-                                                                    <form method="post" action=format!("/admin/plans/{pid}/delete") style="display:inline">
+                                                                    <form method="post" action=format!("/admin/plans/{pid}/delete") style="display:inline" on:submit=confirm_submit(delete_plan_msg)>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                     </form>
                                                                 </div>
@@ -2213,6 +2287,9 @@ fn AdminsPage() -> impl IntoView {
                                                 let is_readonly = a.role == AdminRole::Readonly;
                                                 let required = a.totp_required;
                                                 let id = a.id;
+                                                let admin_name = a.username.clone();
+                                                let reset_totp_msg = t_args_or("admin.confirm-reset-totp", &[("name", admin_name.clone())], format!("Reset TOTP for admin {admin_name}? Their current authenticator will stop working."));
+                                                let delete_admin_msg = t_args_or("admin.confirm-delete-admin", &[("name", admin_name.clone())], format!("Delete admin {admin_name}? This cannot be undone."));
                                                 view! {
                                                     <tr>
                                                         <td>{id}</td>
@@ -2233,10 +2310,10 @@ fn AdminsPage() -> impl IntoView {
                                                                         <label><input type="checkbox" name="totp_required" value="true" checked=required/>{t_or("admin.require-totp", "Require TOTP")}</label>
                                                                         <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
                                                                     </form>
-                                                                    <form method="post" action=format!("/admin/admins/{id}/reset-totp") style="display:inline">
+                                                                    <form method="post" action=format!("/admin/admins/{id}/reset-totp") style="display:inline" on:submit=confirm_submit(reset_totp_msg)>
                                                                         <button class="btn" type="submit">{t_or("admin.reset-totp", "Provision / reset TOTP")}</button>
                                                                     </form>
-                                                                    <form method="post" action=format!("/admin/admins/{id}/delete") style="display:inline">
+                                                                    <form method="post" action=format!("/admin/admins/{id}/delete") style="display:inline" on:submit=confirm_submit(delete_admin_msg)>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                     </form>
                                                                 </div>
@@ -2446,6 +2523,8 @@ fn SettingsPage() -> impl IntoView {
                                             <tbody>
                                                 {list.into_iter().map(|o| {
                                                     let delete_action = format!("/admin/i18n-overrides/delete?locale={}&key={}", o.locale, o.key);
+                                                    let override_label = format!("{} / {}", o.locale, o.key);
+                                                    let delete_override_msg = t_args_or("admin.confirm-delete-i18n-override", &[("name", override_label.clone())], format!("Delete i18n override {override_label}? This cannot be undone."));
                                                     view! {
                                                         <tr>
                                                             <td class="mono">{o.locale.clone()}</td>
@@ -2454,7 +2533,7 @@ fn SettingsPage() -> impl IntoView {
                                                             <td>{if o.updated_at.timestamp() == 0 { "—".to_string() } else { fmt_dt(o.updated_at) }}</td>
                                                             <td>
                                                                 {can_write.then(|| view! {
-                                                                    <form method="post" action=delete_action style="display:inline">
+                                                                    <form method="post" action=delete_action style="display:inline" on:submit=confirm_submit(delete_override_msg)>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                     </form>
                                                                 })}
@@ -2488,5 +2567,7 @@ fn SettingsPage() -> impl IntoView {
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn hydrate() {
     console_error_panic_hook::set_once();
+    // N-F3：防重复提交（积分分发/新建用户/上传/同步等 POST 表单）。
+    iptv_ui::install_submit_guard();
     leptos::mount::hydrate_body(App);
 }

@@ -67,8 +67,10 @@ impl Store {
         row.map(|r| row_to_override(&r)).transpose()
     }
 
-    /// 先 UPDATE，命中 0 行再 INSERT（与 `set_setting` 同款三方言写法，
-    /// §10.2 坑 #5；`value` 为空串时调用方应先调 `delete_i18n_override`）。
+    /// 方言原生 upsert（M-E，v0.1.19；与 `set_setting` 同款）。
+    /// 旧 UPDATE-then-INSERT 靠 rows_affected 判命中：MySQL 同值
+    /// 同秒更新返回 0 会误走 INSERT 撞唯一键 500。
+    /// `value` 为空串时调用方应先调 `delete_i18n_override`。
     pub async fn upsert_i18n_override(
         &self,
         locale: &str,
@@ -77,32 +79,35 @@ impl Store {
     ) -> anyhow::Result<()> {
         let kc = key_col(self.dialect);
         let now = epoch(Utc::now());
-        let n = sqlx::query(&ph(
-            &format!(
-                "UPDATE i18n_override SET value = ?, updated_at = ? WHERE locale = ? AND {kc} = ?"
-            ),
-            self.dialect,
-        ))
-        .bind(value)
-        .bind(now)
-        .bind(locale)
-        .bind(key)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        if n == 0 {
-            sqlx::query(&ph(
-                &format!(
-                    "INSERT INTO i18n_override (locale, {kc}, value, updated_at) VALUES (?, ?, ?, ?)"
-                ),
-                self.dialect,
-            ))
-            .bind(locale)
-            .bind(key)
-            .bind(value)
-            .bind(now)
-            .execute(&self.pool)
-            .await?;
+        match self.dialect {
+            Dialect::MySql => {
+                sqlx::query(&ph(
+                    &format!(
+                        "INSERT INTO i18n_override (locale, {kc}, value, updated_at) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE value = VALUES(value), updated_at = VALUES(updated_at)"
+                    ),
+                    self.dialect,
+                ))
+                .bind(locale)
+                .bind(key)
+                .bind(value)
+                .bind(now)
+                .execute(&self.pool)
+                .await?;
+            }
+            _ => {
+                sqlx::query(&ph(
+                    &format!(
+                        "INSERT INTO i18n_override (locale, {kc}, value, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(locale, {kc}) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
+                    ),
+                    self.dialect,
+                ))
+                .bind(locale)
+                .bind(key)
+                .bind(value)
+                .bind(now)
+                .execute(&self.pool)
+                .await?;
+            }
         }
         Ok(())
     }

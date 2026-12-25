@@ -160,3 +160,38 @@ impl Store {
         Ok(())
     }
 }
+
+impl Store {
+    /// `revoke_all_portal_sessions` 的事务内版（M-A，v0.1.19）：
+    /// 与凭据递增/改密同事务执行，任一步失败整批回滚。
+    pub(crate) async fn revoke_all_portal_sessions_tx(
+        &self,
+        conn: &mut AnyConn,
+        user_id: i64,
+        except_id: Option<i64>,
+    ) -> anyhow::Result<u64> {
+        let now = epoch(Utc::now());
+        let n = match except_id {
+            Some(except) => sqlx::query(&ph(
+                "UPDATE portal_session SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL AND id <> ?",
+                self.dialect,
+            ))
+            .bind(now)
+            .bind(user_id)
+            .bind(except)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected(),
+            None => sqlx::query(&ph(
+                "UPDATE portal_session SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+                self.dialect,
+            ))
+            .bind(now)
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected(),
+        };
+        Ok(n)
+    }
+}

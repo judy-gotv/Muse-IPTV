@@ -20,10 +20,12 @@ pub(crate) fn row_to_user(row: &AnyRow) -> anyhow::Result<AppUser> {
         email: r_opt_string(row, "email")?,
         phone: r_opt_string(row, "phone")?,
         plan_id: r_opt_i64(row, "plan_id")?,
+        // M-B（v0.1.19）：未知 status 按 Suspended 处理——脏状态值
+        // 不得默认 Active 绕过登录/门户/播放的状态检查。
         status: match r_string(row, "status")?.as_str() {
-            "suspended" => UserStatus::Suspended,
+            "active" => UserStatus::Active,
             "expired" => UserStatus::Expired,
-            _ => UserStatus::Active,
+            _ => UserStatus::Suspended,
         },
         locale: r_string(row, "locale")?,
         theme: r_opt_string(row, "theme")?.unwrap_or_else(|| "system".to_string()),
@@ -185,27 +187,84 @@ impl Store {
         }
     }
 
-    /// v0.1.18 H1：播放凭据版本 +1，使此前签发的播放地址全部失效。
-    /// 列不存在（V14 未落地）时返回 `Ok(false)`、不报错；用户存在
-    /// 且列存在时返回 `Ok(true)`。
-    pub async fn bump_play_credential_version(&self, user_id: i64) -> anyhow::Result<bool> {
-        match sqlx::query(&ph(
-            "UPDATE app_user SET play_credential_version = play_credential_version + 1, updated_at = ? WHERE id = ?",
+    /// 事务内递增播放凭据版本（M-A，v0.1.19）：列存在才递增，
+    /// 返回是否递增到行。先查列存在性再 UPDATE——PG 事务内
+    /// 缺列错误会毒化整事务，不能靠错误重试。
+    async fn bump_play_credential_version_tx(
+        &self,
+        tx: &mut WriteTx,
+        user_id: i64,
+    ) -> anyhow::Result<bool> {
+        if !self
+            .column_exists(tx.conn_mut(), "app_user", "play_credential_version")
+            .await?
+        {
+            return Ok(false);
+        }
+        let n = sqlx::query(&ph(
+            "UPDATE app_user SET play_credential_version = COALESCE(play_credential_version, 1) + 1, updated_at = ? WHERE id = ?",
             self.dialect,
         ))
         .bind(epoch(Utc::now()))
         .bind(user_id)
-        .execute(&self.pool)
-        .await
-        {
-            Ok(r) => Ok(r.rows_affected() > 0),
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        Ok(n > 0)
+    }
+
+    /// v0.1.18 H1：播放凭据版本 +1，使此前签发的播放地址全部失效。
+    /// 列不存在（V14 未落地）时返回 `Ok(false)`、不报错；用户存在
+    /// 且列存在时返回 `Ok(true)`。
+    /// M-A（v0.1.19）：递增与结束 active 播放租约同事务——单独
+    /// bump 不结束租约时旧租约分片仍可续命；缺列时也结束租约。
+    pub async fn bump_play_credential_version(&self, user_id: i64) -> anyhow::Result<bool> {
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            let bumped = self
+                .bump_play_credential_version_tx(&mut tx, user_id)
+                .await?;
+            self.end_active_playback_leases_tx(&mut tx, user_id).await?;
+            Ok::<bool, anyhow::Error>(bumped)
+        }
+        .await;
+        match result {
+            Ok(bumped) => {
+                tx.commit().await?;
+                Ok(bumped)
+            }
             Err(e) => {
-                let e = anyhow::Error::new(e);
-                if is_missing_play_credential_column(&e) {
-                    Ok(false)
-                } else {
-                    Err(e)
-                }
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// logout-all 原子版（M-A，v0.1.19）：吊销全部会话 + 结束
+    /// 播放租约 + 递增凭据版本同一事务，任一步失败整批回滚，
+    /// 不留半吊销。返回吊销的会话数。
+    pub async fn logout_all_user(&self, user_id: i64) -> anyhow::Result<u64> {
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            // 先 bump（锁 app_user 行，与 acquire 租约的锁序一致：
+            // 用户行 → 租约行），再吊销会话、结束租约。
+            self.bump_play_credential_version_tx(&mut tx, user_id)
+                .await?;
+            let revoked = self
+                .revoke_all_portal_sessions_tx(&mut tx, user_id, None)
+                .await?;
+            self.end_active_playback_leases_tx(&mut tx, user_id).await?;
+            Ok::<u64, anyhow::Error>(revoked)
+        }
+        .await;
+        match result {
+            Ok(revoked) => {
+                tx.commit().await?;
+                Ok(revoked)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
             }
         }
     }
@@ -368,6 +427,43 @@ impl Store {
         for r in &rows {
             items.push(row_to_user(r)?);
         }
+        // M-A（v0.1.19）：USER_COLS 不含 play_credential_version，
+        // 列表此前恒报 1（错值）。整页一次批量回填真实版本；
+        // 列不存在（V14 未落地）时保持 1。
+        if !items.is_empty() {
+            let mut sql =
+                String::from("SELECT id, play_credential_version FROM app_user WHERE id IN (");
+            push_in_list(&mut sql, "", items.len());
+            let sql = ph(&sql, self.dialect);
+            let mut q = sqlx::query(&sql);
+            for item in &items {
+                q = q.bind(item.id);
+            }
+            match q.fetch_all(&self.pool).await {
+                Ok(version_rows) => {
+                    let versions: std::collections::HashMap<i64, i64> = version_rows
+                        .iter()
+                        .filter_map(|r| {
+                            Some((
+                                r_i64(r, "id").ok()?,
+                                r_opt_i64(r, "play_credential_version").ok()?.unwrap_or(1),
+                            ))
+                        })
+                        .collect();
+                    for item in &mut items {
+                        if let Some(v) = versions.get(&item.id) {
+                            item.play_credential_version = *v;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let e = anyhow::Error::new(e);
+                    if !is_missing_play_credential_column(&e) {
+                        return Err(e);
+                    }
+                }
+            }
+        }
         Ok(Paged {
             items,
             total: total as u64,
@@ -481,62 +577,107 @@ impl Store {
             sets.push("expires_at = ?");
         }
         sets.push("updated_at = ?");
-        let sql = format!("UPDATE app_user SET {} WHERE id = ?", sets.join(", "));
-        let sql = ph(&sql, self.dialect);
-        let mut q = sqlx::query(&sql);
-        if let Some(v) = username {
-            q = q.bind(v);
+        // M-A（v0.1.19）：状态改非 Active、或 expires_at 改为已过期
+        // 时走吊销分支——字段更新（含同 UPDATE 递增凭据版本）、
+        // 吊销会话、结束租约同一事务，任一步失败整批回滚，不留
+        // 半吊销；expires_at 设过去后管理员再延长，旧播放地址也
+        // 已随版本递增失效、不会复活。
+        let revoke_needed = matches!(&req.status, Some(st) if *st != UserStatus::Active)
+            || req.expires_at.is_some_and(|exp| exp <= Utc::now());
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            if revoke_needed
+                && self
+                    .column_exists(tx.conn_mut(), "app_user", "play_credential_version")
+                    .await?
+            {
+                sets.push("play_credential_version = COALESCE(play_credential_version, 1) + 1");
+            }
+            let sql = format!("UPDATE app_user SET {} WHERE id = ?", sets.join(", "));
+            let sql = ph(&sql, self.dialect);
+            let mut q = sqlx::query(&sql);
+            if let Some(v) = username {
+                q = q.bind(v);
+            }
+            if let Some(v) = &req.display_name {
+                q = q.bind(v.clone());
+            }
+            if let Some(v) = email {
+                q = q.bind(v);
+                q = q.bind(email_normalized);
+            }
+            if let Some(v) = &req.phone {
+                q = q.bind(v.clone());
+            }
+            if let Some(v) = req.plan_id {
+                q = q.bind(v);
+            }
+            if let Some(v) = &req.status {
+                q = q.bind(status_str(v));
+            }
+            if let Some(v) = &req.locale {
+                q = q.bind(v.clone());
+            }
+            if let Some(v) = &req.theme {
+                q = q.bind(v.clone());
+            }
+            if let Some(v) = &req.remark {
+                q = q.bind(v.clone());
+            }
+            if let Some(v) = req.expires_at {
+                q = q.bind(epoch(v));
+            }
+            q.bind(epoch(Utc::now())).bind(id).execute(&mut *tx).await?;
+            if revoke_needed {
+                self.revoke_all_portal_sessions_tx(&mut tx, id, None)
+                    .await?;
+                self.end_active_playback_leases_tx(&mut tx, id).await?;
+            }
+            Ok::<(), anyhow::Error>(())
         }
-        if let Some(v) = &req.display_name {
-            q = q.bind(v.clone());
-        }
-        if let Some(v) = email {
-            q = q.bind(v);
-            q = q.bind(email_normalized);
-        }
-        if let Some(v) = &req.phone {
-            q = q.bind(v.clone());
-        }
-        if let Some(v) = req.plan_id {
-            q = q.bind(v);
-        }
-        if let Some(v) = &req.status {
-            q = q.bind(status_str(v));
-        }
-        if let Some(v) = &req.locale {
-            q = q.bind(v.clone());
-        }
-        if let Some(v) = &req.theme {
-            q = q.bind(v.clone());
-        }
-        if let Some(v) = &req.remark {
-            q = q.bind(v.clone());
-        }
-        if let Some(v) = req.expires_at {
-            q = q.bind(epoch(v));
-        }
-        q.bind(epoch(Utc::now()))
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        // v0.1.18 M2/H1：状态改为非 Active 时吊销该用户全部门户会话、
-        // 结束播放租约、递增播放凭据版本（已签发播放地址随之失效）。
-        if let Some(new_status) = &req.status {
-            if *new_status != UserStatus::Active {
-                self.revoke_all_portal_sessions(id, None).await?;
-                self.end_active_playback_leases(id).await?;
-                self.bump_play_credential_version(id).await?;
+        .await;
+        match result {
+            Ok(()) => tx.commit().await?,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e);
             }
         }
         self.get_user(id).await
     }
 
     /// 存量账号补设用户名与密码。用户名与现值相同或省略时保留现值。
+    /// M-A（v0.1.19）：补设与凭据版本递增同一条 UPDATE（列存在
+    /// 时），不再先改密码后单独 bump（bump 失败留旧地址有效）。
     pub async fn setup_account(
         &self,
         user_id: i64,
         username: Option<&str>,
         password_hash: &str,
+    ) -> anyhow::Result<Option<UserAccount>> {
+        self.setup_account_inner(user_id, username, password_hash, None)
+            .await
+    }
+
+    /// setup 原子版（M-A）：补设 + bump + 吊销其他会话（保留
+    /// `except_session`）+ 结束租约同一事务。
+    pub async fn setup_account_and_revoke(
+        &self,
+        user_id: i64,
+        username: Option<&str>,
+        password_hash: &str,
+        except_session: Option<i64>,
+    ) -> anyhow::Result<Option<UserAccount>> {
+        self.setup_account_inner(user_id, username, password_hash, Some(except_session))
+            .await
+    }
+
+    async fn setup_account_inner(
+        &self,
+        user_id: i64,
+        username: Option<&str>,
+        password_hash: &str,
+        revoke_except: Option<Option<i64>>,
     ) -> anyhow::Result<Option<UserAccount>> {
         let Some(cur) = self.get_user_account(user_id).await? else {
             return Ok(None);
@@ -545,50 +686,132 @@ impl Store {
             .map(iptv_core::normalize_username)
             .filter(|v| !v.is_empty())
             .or(cur.user.username);
-        // 守卫：仅 account_setup_required（username 或密码缺失）时可用，
-        // 条件写在 UPDATE 里防并发重复补设覆盖已设密码。
-        let n = sqlx::query(&ph(
-            "UPDATE app_user SET username = ?, password_hash = ?, updated_at = ? WHERE id = ? AND (username IS NULL OR password_hash IS NULL)",
-            self.dialect,
-        ))
-        .bind(username)
-        .bind(password_hash)
-        .bind(epoch(Utc::now()))
-        .bind(user_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        if n == 0 {
-            return Ok(None);
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            let bump_sql = if self
+                .column_exists(tx.conn_mut(), "app_user", "play_credential_version")
+                .await?
+            {
+                ", play_credential_version = COALESCE(play_credential_version, 1) + 1"
+            } else {
+                ""
+            };
+            // 守卫：仅 account_setup_required（username 或密码缺失）
+            // 时可用，条件写在 UPDATE 里防并发重复补设覆盖已设密码。
+            let n = sqlx::query(&ph(
+                &format!(
+                    "UPDATE app_user SET username = ?, password_hash = ?, updated_at = ?{bump_sql} WHERE id = ? AND (username IS NULL OR password_hash IS NULL)"
+                ),
+                self.dialect,
+            ))
+            .bind(username)
+            .bind(password_hash)
+            .bind(epoch(Utc::now()))
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if n == 0 {
+                return Ok(false);
+            }
+            if let Some(except) = revoke_except {
+                self.revoke_all_portal_sessions_tx(&mut tx, user_id, except)
+                    .await?;
+                self.end_active_playback_leases_tx(&mut tx, user_id).await?;
+            }
+            Ok::<bool, anyhow::Error>(true)
         }
-        // v0.1.18 H1/M3：补设密码即新凭据生效，递增播放凭据版本，
-        // 使补设前签发的播放地址失效；租约结束由 API 层补调
-        // `end_active_playback_leases`（见 handlers/me.rs）。
-        self.bump_play_credential_version(user_id).await?;
+        .await;
+        match result {
+            Ok(true) => tx.commit().await?,
+            Ok(false) => {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
+        }
         self.get_user_account(user_id).await
     }
 
+    /// 改密/管理员重置：密码与凭据版本递增同一条 UPDATE（M-A，
+    /// v0.1.19），bump 不再单独一步失败留旧地址有效。
     pub async fn set_user_password_hash(
         &self,
         user_id: i64,
         password_hash: &str,
     ) -> anyhow::Result<bool> {
-        let n = sqlx::query(&ph(
-            "UPDATE app_user SET password_hash = ?, updated_at = ? WHERE id = ?",
-            self.dialect,
-        ))
-        .bind(password_hash)
-        .bind(epoch(Utc::now()))
-        .bind(user_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        // v0.1.18 H1：改密/管理员重置即递增播放凭据版本，使旧播放
-        // 地址失效（调用方另行吊销会话、结束租约）。
-        if n > 0 {
-            self.bump_play_credential_version(user_id).await?;
+        self.set_user_password_hash_inner(user_id, password_hash, None)
+            .await
+    }
+
+    /// 改密原子版（M-A）：改密 + bump + 吊销会话（保留
+    /// `except_session`，管理员重置传 None）+ 结束租约同一事务。
+    pub async fn set_user_password_hash_and_revoke(
+        &self,
+        user_id: i64,
+        password_hash: &str,
+        except_session: Option<i64>,
+    ) -> anyhow::Result<bool> {
+        self.set_user_password_hash_inner(user_id, password_hash, Some(except_session))
+            .await
+    }
+
+    async fn set_user_password_hash_inner(
+        &self,
+        user_id: i64,
+        password_hash: &str,
+        revoke_except: Option<Option<i64>>,
+    ) -> anyhow::Result<bool> {
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            let bump_sql = if self
+                .column_exists(tx.conn_mut(), "app_user", "play_credential_version")
+                .await?
+            {
+                ", play_credential_version = COALESCE(play_credential_version, 1) + 1"
+            } else {
+                ""
+            };
+            let n = sqlx::query(&ph(
+                &format!(
+                    "UPDATE app_user SET password_hash = ?, updated_at = ?{bump_sql} WHERE id = ?"
+                ),
+                self.dialect,
+            ))
+            .bind(password_hash)
+            .bind(epoch(Utc::now()))
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if n == 0 {
+                return Ok(false);
+            }
+            if let Some(except) = revoke_except {
+                self.revoke_all_portal_sessions_tx(&mut tx, user_id, except)
+                    .await?;
+                self.end_active_playback_leases_tx(&mut tx, user_id).await?;
+            }
+            Ok::<bool, anyhow::Error>(true)
         }
-        Ok(n > 0)
+        .await;
+        match result {
+            Ok(done) => {
+                if done {
+                    tx.commit().await?;
+                } else {
+                    tx.rollback().await?;
+                }
+                Ok(done)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     /// 自定义订阅 Token：递增 version，使旧订阅与已签发播放地址失效。

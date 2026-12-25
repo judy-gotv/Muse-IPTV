@@ -107,6 +107,35 @@ pub async fn verify_password_async(hash: &str, password: &str) -> Argon2Outcome 
     }
 }
 
+/// M-K（v0.1.19）：dummy 时序拉平校验——不占 Argon2 信号量。
+/// 此前未知用户/无密码/未知管理员都走同一信号量跑满一次
+/// Argon2，轮换 identifier+IP 可占满 2 许可让合法登录持续 503，
+/// 且过载时 dummy 被忽略、时序拉平也失效。改固定成本填充：
+/// 迭代 HMAC-SHA256 烧少量 CPU + 睡到固定时长（约一次 Argon2id
+/// 默认参数校验的量级），不占许可、不占 blocking 池；合法登录
+/// 的许可与 CPU 不受 dummy 洪泛影响。结论恒为 false（调用方
+/// 本就只烧时间后返回 401）。
+pub async fn verify_dummy_password_async(password: &str) {
+    use hmac::Mac as _;
+    let started = Instant::now();
+    // 固定成本 CPU 填充（与密码长度无关的迭代次数）。
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(DUMMY_PASSWORD_HASH.as_bytes())
+        .expect("hmac key");
+    mac.update(password.as_bytes());
+    let mut acc = mac.finalize().into_bytes();
+    for _ in 0..4096 {
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&acc).expect("hmac key");
+        mac.update(DUMMY_PASSWORD_HASH.as_bytes());
+        acc = mac.finalize().into_bytes();
+    }
+    std::hint::black_box(acc);
+    // 睡到固定总时长，拉平与真实校验的响应时间量级。
+    const DUMMY_TARGET: Duration = Duration::from_millis(50);
+    if let Some(rest) = DUMMY_TARGET.checked_sub(started.elapsed()) {
+        tokio::time::sleep(rest).await;
+    }
+}
+
 /// SHA-256 hex（会话哈希与客户端指纹用）。
 pub fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -261,46 +290,116 @@ pub fn now_unix() -> u64 {
 pub struct RateLimiter {
     limit: u32,
     window: Duration,
-    buckets: Mutex<HashMap<String, (u32, Instant)>>,
+    buckets: Mutex<RateLimiterInner>,
+    max_buckets: usize,
 }
+
+struct RateLimiterInner {
+    buckets: HashMap<String, (u32, Instant)>,
+    /// 上次全表清理时刻（M-J：不再每次 check 全表 retain）。
+    last_prune: Instant,
+    /// check 计数（抽样清理节拍）。
+    checks: u64,
+}
+
+/// M-J（v0.1.19）：桶数上限——窗口内不同 key 无界堆积（分布式
+/// IP 轮换）时内存有界；满时抽样淘汰（见 `check`）。
+pub const RATE_LIMITER_MAX_BUCKETS: usize = 20_000;
 
 impl RateLimiter {
     pub fn new(limit: u32, window_secs: u64) -> Self {
+        Self::with_max_buckets(limit, window_secs, RATE_LIMITER_MAX_BUCKETS)
+    }
+
+    fn with_max_buckets(limit: u32, window_secs: u64, max_buckets: usize) -> Self {
         Self {
             limit,
             window: Duration::from_secs(window_secs),
-            buckets: Mutex::new(HashMap::new()),
+            buckets: Mutex::new(RateLimiterInner {
+                buckets: HashMap::new(),
+                last_prune: Instant::now(),
+                checks: 0,
+            }),
+            max_buckets,
         }
     }
 
     /// 命中一次；超限返回 false。
-    /// N13：顺带清理过期条目（`retain` 窗口内），桶不再随不同 key 无界增长。
+    /// M-J（v0.1.19）：清理改抽样/按需——此前每次 check 持全局
+    /// Mutex 全表 `retain`，segment 高频下锁内扫描串行化所有
+    /// 分片请求。现在：① 每窗口时长最多一次全表清理；② 每
+    /// 256 次 check 抽样清一小批过期桶；③ 新 key 且桶数达上限
+    /// 时抽样淘汰过期/最旧桶，桶数有界。已存在 key 的计数路径
+    /// 不做任何扫描。
     pub fn check(&self, key: &str) -> bool {
-        let mut buckets = self.buckets.lock().unwrap();
+        let mut inner = self.buckets.lock().unwrap();
         let now = Instant::now();
-        buckets.retain(|_, (_, t)| now.duration_since(*t) <= self.window);
-        let entry = buckets.entry(key.to_string()).or_insert((0, now));
-        if now.duration_since(entry.1) > self.window {
-            *entry = (1, now);
+        inner.checks = inner.checks.wrapping_add(1);
+        // ① 周期性全表清理（至多每窗口一次，摊薄到高频路径可忽略）。
+        if now.duration_since(inner.last_prune) >= self.window {
+            inner
+                .buckets
+                .retain(|_, (_, t)| now.duration_since(*t) <= self.window);
+            inner.last_prune = now;
+        } else if inner.checks % 256 == 0 {
+            // ② 抽样清理：只扫前 256 个桶里的过期项。
+            let expired: Vec<String> = inner
+                .buckets
+                .iter()
+                .take(256)
+                .filter(|(_, (_, t))| now.duration_since(*t) > self.window)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in expired {
+                inner.buckets.remove(&k);
+            }
+        }
+        if let Some(entry) = inner.buckets.get_mut(key) {
+            if now.duration_since(entry.1) > self.window {
+                *entry = (1, now);
+                return true;
+            }
+            if entry.0 >= self.limit {
+                return false;
+            }
+            entry.0 += 1;
             return true;
         }
-        if entry.0 >= self.limit {
-            return false;
+        // ③ 新 key 且达上限：抽样淘汰——先清样本内过期桶，仍满
+        // 则淘汰样本内最旧的一个（有界 O(样本)，不全表扫描）。
+        if inner.buckets.len() >= self.max_buckets {
+            let mut oldest: Option<(String, Instant)> = None;
+            let mut expired: Vec<String> = Vec::new();
+            for (k, (_, t)) in inner.buckets.iter().take(128) {
+                if now.duration_since(*t) > self.window {
+                    expired.push(k.clone());
+                } else if oldest.as_ref().is_none_or(|(_, ot)| *t < *ot) {
+                    oldest = Some((k.clone(), *t));
+                }
+            }
+            for k in expired {
+                inner.buckets.remove(&k);
+            }
+            if inner.buckets.len() >= self.max_buckets {
+                if let Some((k, _)) = oldest {
+                    inner.buckets.remove(&k);
+                }
+            }
         }
-        entry.0 += 1;
+        inner.buckets.insert(key.to_string(), (1, now));
         true
     }
 
     /// m25：清掉某 key 的计数（成功登录后调用，成功不占限流桶）。
     pub fn reset(&self, key: &str) {
-        let mut buckets = self.buckets.lock().unwrap();
-        buckets.remove(key);
+        let mut inner = self.buckets.lock().unwrap();
+        inner.buckets.remove(key);
     }
 
-    /// 仅测试用：当前桶数（N13 回归：过期桶须被 `check` 顺带清掉）。
+    /// 仅测试用：当前桶数。
     #[cfg(test)]
     pub(crate) fn bucket_count(&self) -> usize {
-        self.buckets.lock().unwrap().len()
+        self.buckets.lock().unwrap().buckets.len()
     }
 }
 
@@ -409,6 +508,41 @@ mod tests {
         rl.reset("admin-login:alice:1.2.3.4");
         assert!(rl.check("admin-login:alice:1.2.3.4"));
         assert!(rl.check("admin-login:alice:1.2.3.4"));
+    }
+
+    #[test]
+    fn rate_limiter_bucket_count_is_capped() {
+        // M-J：不同 key 无界堆积时桶数有界（抽样淘汰），已存在
+        // key 的计数不受淘汰影响。
+        let rl = RateLimiter::with_max_buckets(2, 60, 8);
+        assert!(rl.check("keep"));
+        assert!(rl.check("keep"));
+        for i in 0..100 {
+            assert!(rl.check(&format!("flood-{i}")));
+            assert!(rl.bucket_count() <= 8, "buckets must stay capped");
+        }
+    }
+
+    #[tokio::test]
+    async fn dummy_verify_does_not_occupy_argon2_permits() {
+        // M-K：占满全部 Argon2 许可时 dummy 仍按固定成本完成
+        // （不返回 Overloaded、不排队等许可）。
+        let _guard = argon2_test_lock().lock().await;
+        let permits = argon2_permits();
+        let mut holders = Vec::new();
+        for _ in 0..permits {
+            holders.push(tokio::spawn(hash_password_async("dummy-holder")));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let started = Instant::now();
+        verify_dummy_password_async("whatever").await;
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(40),
+            "dummy must burn fixed cost for timing flattening"
+        );
+        for h in holders {
+            let _ = h.await;
+        }
     }
 
     #[test]

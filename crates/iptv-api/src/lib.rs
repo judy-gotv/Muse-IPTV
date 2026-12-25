@@ -601,7 +601,11 @@ impl FromRequestParts<Arc<AppState>> for PortalAuth {
         // v0.1.18 M2：停用/过期用户的门户会话无效——管理员封号后已登
         // 录会话不再续期、不得再调任何 PortalAuth 接口（播放端另有
         // `ensure_user_can_play` 挡着；此处补门户侧）。
-        if user.status != iptv_dto::UserStatus::Active {
+        // M-B（v0.1.19）：expires_at 已过同样拒绝——此前 status=
+        // Active 但已到期的用户门户全功能可用、滑动续期。
+        if user.status != iptv_dto::UserStatus::Active
+            || user.expires_at.is_some_and(|exp| exp <= chrono::Utc::now())
+        {
             return Err(ApiError::new(
                 ErrorCode::SessionExpired,
                 "account disabled or expired",
@@ -826,6 +830,7 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
         ("/api/v1/me/devices", "get") => ("Envelope_Vec_DeviceView", PORTAL),
         ("/api/v1/me/devices/{session_id}", "delete") => ("Envelope_Value", PORTAL),
         ("/api/v1/me/channels", "get") => ("Envelope_Paged_Channel", PORTAL),
+        ("/api/v1/me/channels/{id}", "get") => ("Envelope_Channel", PORTAL),
         ("/api/v1/me/history", "get") => ("Envelope_Paged_PlaybackEvent", PORTAL),
         ("/api/v1/me/plan", "get") => ("Envelope_Option_MePlan", PORTAL),
         ("/api/v1/me/settings", "patch") => ("Envelope_Value", PORTAL),
@@ -930,6 +935,7 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
         handlers::me::list_devices,
         handlers::me::kick_device,
         handlers::me::list_my_channels,
+        handlers::me::get_my_channel,
         handlers::me::history,
         handlers::me::plan,
         handlers::me::patch_settings,
@@ -1204,6 +1210,7 @@ impl AppState {
                 delete(handlers::me::kick_device),
             )
             .route("/me/channels", get(handlers::me::list_my_channels))
+            .route("/me/channels/{id}", get(handlers::me::get_my_channel))
             .route("/me/history", get(handlers::me::history))
             .route("/me/plan", get(handlers::me::plan))
             .route("/me/settings", patch(handlers::me::patch_settings))

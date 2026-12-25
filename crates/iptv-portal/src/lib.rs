@@ -23,8 +23,8 @@ use iptv_dto::{
 use iptv_dto::Envelope;
 use iptv_ui::dpad::TvRemoteHint;
 use iptv_ui::{
-    fmt_dt, t_args_or, t_or, ChannelCard, DeviceRow, EpgSidebar, LanguageSwitcher, LocaleCtx,
-    Player,
+    confirm_submit, fmt_dt, t_args_or, t_or, ChannelCard, DeviceRow, EpgSidebar, LanguageSwitcher,
+    LocaleCtx, Pager, Player,
 };
 use leptos::prelude::*;
 use leptos_meta::{provide_meta_context, MetaTags, Title};
@@ -380,9 +380,11 @@ pub async fn api_devices() -> Result<Option<Vec<DeviceView>>, ServerFnError> {
 pub async fn api_channels_with_now(
     q: Option<String>,
     group: Option<String>,
+    page: u32,
 ) -> Result<Option<(Paged<Channel>, Vec<EpgProgram>)>, ServerFnError> {
     let sid = portal_sid();
-    let mut url = "/api/v1/me/channels?page=1&page_size=50".to_string();
+    // N-F1：页码由页面 ?page= 传入（此前写死第一页，50 台以后不可达）。
+    let mut url = format!("/api/v1/me/channels?page={}&page_size=50", page.max(1));
     if let Some(q) = &q {
         url.push_str(&format!("&q={}", urlencoding(q)));
     }
@@ -410,9 +412,9 @@ pub async fn api_channels_with_now(
 }
 
 #[server(prefix = "/api/p")]
-pub async fn api_history() -> Result<Option<Paged<PlaybackEvent>>, ServerFnError> {
+pub async fn api_history(page: u32) -> Result<Option<Paged<PlaybackEvent>>, ServerFnError> {
     api_get::<Paged<PlaybackEvent>>(
-        "/api/v1/me/history?page=1&page_size=50",
+        &format!("/api/v1/me/history?page={}&page_size=50", page.max(1)),
         portal_sid().as_deref(),
     )
     .await
@@ -427,13 +429,14 @@ pub async fn api_watch_data(
     quality: Option<String>,
 ) -> Result<Option<(Channel, PlaybackStartResponse, Vec<EpgProgram>)>, ServerFnError> {
     let sid = portal_sid();
-    let (page, _) =
-        api_get::<Paged<Channel>>("/api/v1/me/channels?page=1&page_size=200", sid.as_deref())
+    // N-F1：按 id 单查频道（此前拉前 200 台内存 find，第 201 台起
+    // 直链/收藏直接报 channel not found，与频道是否存在无关）。
+    let (channel, _) =
+        api_get::<Channel>(&format!("/api/v1/me/channels/{channel_id}"), sid.as_deref())
             .await
             .map_err(ServerFnError::new)?;
-    let Some(page) = page else { return Ok(None) };
-    let Some(channel) = page.items.into_iter().find(|c| c.id == channel_id) else {
-        return Err(ServerFnError::new("channel not found".to_string()));
+    let Some(channel) = channel else {
+        return Ok(None);
     };
     let device_id = device_fingerprint();
     let body = serde_json::json!({
@@ -465,6 +468,20 @@ pub async fn api_stop_playback(session_uid: String) -> Result<(), ServerFnError>
         .await
         .map_err(ServerFnError::new)?;
     Ok(())
+}
+
+/// 查询参数百分号编码（翻页链接保留筛选条件用，SSR/hydrate 共用）。
+fn pct_encode_query(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        let c = *b as char;
+        if c.is_ascii_alphanumeric() || "-_.~".contains(c) {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// URL 查询参数编码（按 UTF-8 字节百分号编码）。
@@ -846,15 +863,18 @@ fn MePage() -> impl IntoView {
     let query = use_query_map();
     let error = move || query.get().get("error").unwrap_or_default();
     let saved = move || query.get().get("saved").is_some();
-    // 订阅地址 / Token 复制（v0.1.18，F5）：优先 Clipboard API，
-    // 失败时降级 execCommand，仍失败显示本地化错误提示；成功文案
-    // 2 秒后复位。两个按钮各用一套 copied/seq 信号，错误提示共用。
+    // 订阅地址 / Token 复制（v0.1.18，F5；v0.1.19 残留修复）：
+    // 优先 Clipboard API，失败时降级 execCommand，仍失败显示本地化
+    // 错误提示；成功文案 2 秒后复位。两个按钮各用一套
+    // copied/seq/copy_failed 信号，失败提示各贴自己的按钮，
+    // 不再共用一处指代不明。
     let url_ref = NodeRef::<leptos::html::Input>::new();
     let copied_url = RwSignal::new(false);
     let seq_url = RwSignal::new(0u32);
     let copied_token = RwSignal::new(false);
     let seq_token = RwSignal::new(0u32);
-    let copy_failed = RwSignal::new(false);
+    let copy_failed_url = RwSignal::new(false);
+    let copy_failed_token = RwSignal::new(false);
     // 重置 Token 确认文案（v0.1.18，F6）：提交处理器在 Ok(Some(m))
     // 的 arm 内定义（每轮渲染 clone 一份文案后挂 on:submit，取消
     // 即 prevent_default，不提交；无 JS 时表单原样提交）。
@@ -895,20 +915,30 @@ fn MePage() -> impl IntoView {
                         // 复制按钮（v0.1.18，F5）：在 arm 内定义，逐次渲染
                         // 各取一份 clone；URL 兜底选中只读输入框，Token
                         // 兜底按 id 找输入框（TextField 的 id 即 name）。
+                        // F5 残留：复制读输入框现值，两条路径（Clipboard /
+                        // execCommand 兜底选中输入框）复制内容一致；
+                        // 此前 Clipboard 路径复制 SSR 快照、兜底复制
+                        // 输入框新值，改了未保存点复制结果不同。
                         let url_value = subscription_url.clone();
                         let on_copy_url = move |_| {
                             #[cfg(not(feature = "ssr"))]
                             {
+                                let input = url_ref.get();
+                                let text = input
+                                    .as_ref()
+                                    .map(|i| i.value())
+                                    .filter(|v| !v.is_empty())
+                                    .unwrap_or_else(|| url_value.clone());
                                 copy_text(
-                                    url_value.clone(),
+                                    text,
                                     copied_url,
                                     seq_url,
-                                    copy_failed,
-                                    url_ref.get(),
+                                    copy_failed_url,
+                                    input,
                                 );
                             }
                             #[cfg(feature = "ssr")]
-                            let _ = (url_value.clone(), copied_url, seq_url, copy_failed);
+                            let _ = (url_value.clone(), copied_url, seq_url, copy_failed_url);
                         };
                         let token_value = m.subscription_token.clone();
                         let on_copy_token = move |_| {
@@ -921,16 +951,21 @@ fn MePage() -> impl IntoView {
                                     .and_then(|el| {
                                         el.dyn_into::<web_sys::HtmlInputElement>().ok()
                                     });
+                                let text = input
+                                    .as_ref()
+                                    .map(|i| i.value())
+                                    .filter(|v| !v.is_empty())
+                                    .unwrap_or_else(|| token_value.clone());
                                 copy_text(
-                                    token_value.clone(),
+                                    text,
                                     copied_token,
                                     seq_token,
-                                    copy_failed,
+                                    copy_failed_token,
                                     input,
                                 );
                             }
                             #[cfg(feature = "ssr")]
-                            let _ = (token_value.clone(), copied_token, seq_token, copy_failed);
+                            let _ = (token_value.clone(), copied_token, seq_token, copy_failed_token);
                         };
                         // 重置确认（v0.1.18，F6）：每轮渲染 clone 一份文案。
                         let reset_msg = reset_msg.clone();
@@ -977,7 +1012,7 @@ fn MePage() -> impl IntoView {
                                     <input class="textfield mono" readonly value=subscription_url node_ref=url_ref style="flex:1;min-width:0"/>
                                     <button class="btn btn-tinted" type="button" on:click=on_copy_url>{move || if copied_url.get() { t_or("portal.copied", "Copied") } else { t_or("portal.copy", "Copy") }}</button>
                                 </div>
-                                {move || copy_failed.get().then(|| view! {
+                                {move || copy_failed_url.get().then(|| view! {
                                     <div class="notice notice-error" role="alert" style="margin-top:8px">{t_or("portal.copy-failed", "Copy failed. Please select the text and copy it manually.")}</div>
                                 })}
                                 <form method="post" action="/me/subscription-token" style="margin-top:16px">
@@ -985,6 +1020,9 @@ fn MePage() -> impl IntoView {
                                     <div style="display:flex;gap:8px;flex-wrap:wrap">
                                         <button class="btn btn-tinted" type="button" on:click=on_copy_token>{move || if copied_token.get() { t_or("portal.copied", "Copied") } else { t_or("portal.copy", "Copy") }}</button>
                                     </div>
+                                    {move || copy_failed_token.get().then(|| view! {
+                                        <div class="notice notice-error" role="alert" style="margin-top:8px">{t_or("portal.copy-failed", "Copy failed. Please select the text and copy it manually.")}</div>
+                                    })}
                                     <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("portal.subscription-token-hint", "8–64 letters, numbers, underscores or hyphens. Changing it immediately invalidates the old subscription URL and issued playback URLs.")}</p>
                                     <button class="btn btn-filled" type="submit">{t_or("portal.subscription-token-save", "Save subscription token")}</button>
                                 </form>
@@ -1054,9 +1092,18 @@ fn ChannelsPage() -> impl IntoView {
     let query = use_query_map();
     let q = move || query.get().get("q");
     let group = move || query.get().get("group");
+    // N-F1：?page= 翻页（此前写死第一页）。
+    let page_no = move || {
+        query
+            .get()
+            .get("page")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1)
+            .max(1)
+    };
     let data = Resource::new_blocking(
-        move || (q(), group()),
-        |(q, g)| async move { api_channels_with_now(q, g).await },
+        move || (q(), group(), page_no()),
+        |(q, g, pg)| async move { api_channels_with_now(q, g, pg).await },
     );
     let me = Resource::new_blocking(|| (), |_| async move { api_me().await });
     view! {
@@ -1079,11 +1126,19 @@ fn ChannelsPage() -> impl IntoView {
             <Suspense fallback=LoadingSkeleton>
                 {move || data.get().map(|res| match res {
                     Ok(Some((page, now))) => {
-                        if page.items.is_empty() {
+                        if page.items.is_empty() && page.total == 0 {
                             view! { <EmptyState title=t_or("portal.no-channels", "No channels available") icon="▤">{view! { <></> }}</EmptyState> }.into_any()
                         } else {
-                            let shown = page.items.len();
                             let total = page.total;
+                            let cur_page = page.page;
+                            // 翻页保留搜索/分组筛选。
+                            let mut extra = String::new();
+                            if let Some(qv) = query.get().get("q").filter(|v| !v.is_empty()) {
+                                extra.push_str(&format!("&q={}", pct_encode_query(&qv)));
+                            }
+                            if let Some(gv) = query.get().get("group").filter(|v| !v.is_empty()) {
+                                extra.push_str(&format!("&group={}", pct_encode_query(&gv)));
+                            }
                             view! {
                                 <div class="channel-grid">
                                     {page.items.into_iter().map(|c| {
@@ -1094,9 +1149,7 @@ fn ChannelsPage() -> impl IntoView {
                                         }
                                     }).collect_view()}
                                 </div>
-                                <p style="color:var(--c-label-secondary);font-size:var(--text-footnote)">
-                                    {format!("{shown} / {total}")}
-                                </p>
+                                <Pager page=cur_page total=total page_size=50 base="/channels".to_string() extra_query=extra/>
                             }.into_any()
                         }
                     }
@@ -1165,17 +1218,27 @@ fn WatchPage() -> impl IntoView {
 /// `/history` 播放记录（§4.4）。
 #[component]
 fn HistoryPage() -> impl IntoView {
-    let history = Resource::new_blocking(|| (), |_| async move { api_history().await });
+    let query = use_query_map();
+    // N-F1：?page= 翻页（此前写死第一页）。
+    let page_no = move || {
+        query
+            .get()
+            .get("page")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1)
+            .max(1)
+    };
+    let history = Resource::new_blocking(page_no, |pg| async move { api_history(pg).await });
     view! {
         <PortalLayout title=t_or("common.nav-history", "History") active="history">
             <Suspense fallback=LoadingSkeleton>
                 {move || history.get().map(|res| match res {
                     Ok(Some(page)) => {
-                        if page.items.is_empty() {
+                        if page.items.is_empty() && page.total == 0 {
                             view! { <EmptyState title=t_or("portal.no-history", "No playback history yet") icon="◷">{view! { <></> }}</EmptyState> }.into_any()
                         } else {
-                            let shown = page.items.len();
                             let total = page.total;
+                            let cur_page = page.page;
                             view! {
                                 <InsetGroupedList title=t_or("common.nav-history", "History")>
                                     {page.items.into_iter().map(|e| view! {
@@ -1186,9 +1249,7 @@ fn HistoryPage() -> impl IntoView {
                                         />
                                     }).collect_view()}
                                 </InsetGroupedList>
-                                <p style="color:var(--c-label-secondary);font-size:var(--text-footnote)">
-                                    {format!("{shown} / {total}")}
-                                </p>
+                                <Pager page=cur_page total=total page_size=50 base="/history".to_string()/>
                             }.into_any()
                         }
                     }
@@ -1244,7 +1305,7 @@ fn SettingsPage() -> impl IntoView {
                         <div class="card">
                             <h3 style="margin-top:0">{t_or("portal.devices", "Devices")}</h3>
                             <p><a href="/me/devices">{t_or("common.nav-devices", "Devices")}" ›"</a></p>
-                            <form method="post" action="/logout-all">
+                            <form method="post" action="/logout-all" on:submit=confirm_submit(t_or("portal.confirm-logout-all", "Sign out of all devices? Every signed-in device will need to sign in again."))>
                                 <button class="btn btn-destructive" type="submit">{t_or("portal.logout-all", "Sign out of all devices")}</button>
                             </form>
                         </div>
@@ -1289,5 +1350,7 @@ fn HelpPage() -> impl IntoView {
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn hydrate() {
     console_error_panic_hook::set_once();
+    // N-F3：防重复提交（注册/登录/Token 等 POST 表单双击只提交一次）。
+    iptv_ui::install_submit_guard();
     leptos::mount::hydrate_body(App);
 }

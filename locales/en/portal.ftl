@@ -58,3 +58,5 @@ portal-faq-points = How are points charged?
 portal-faq-points-a = Each playback charges points when the first segment is delivered. Continuous playback of the same channel on the same client counts once; switching channel, changing client, or returning after 120 seconds idle counts as a new playback.
 portal-faq-subscription-token = What is the subscription token for?
 portal-faq-subscription-token-a = It only fetches your subscription URL. You can customize or reset it on My Profile; changing it immediately invalidates the old subscription and issued playback URLs.
+portal-confirm-logout-all = Sign out of all devices? Every signed-in device will need to sign in again.
+portal-confirm-kick-device = Sign out device { $name }?

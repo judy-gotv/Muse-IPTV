@@ -209,26 +209,19 @@ pub async fn setup_account(
     let password_hash = hash_password_async(&req.password)
         .await
         .map_err(crate::argon2_error)?;
+    // M-A（v0.1.19）：补设 + bump + 吊销其他会话（当前保留）+
+    // 结束租约同一事务。
     let updated = state
         .store
-        .setup_account(auth.user_id, Some(&username), &password_hash)
+        .setup_account_and_revoke(
+            auth.user_id,
+            Some(&username),
+            &password_hash,
+            Some(auth.session_id),
+        )
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "user not found"))?;
-    // v0.1.17：setup_account 成功后吊销该用户其他门户会话（当前会话保留）。
-    state
-        .store
-        .revoke_all_portal_sessions(auth.user_id, Some(auth.session_id))
-        .await
-        .map_err(ApiError::from)?;
-    // v0.1.18 M3：补设账号同时结束该用户全部 active 播放租约（与
-    // 改密/管理员重置一致）；播放凭据版本已在 store 层 `setup_account`
-    // 内递增（H1），补设前签发的播放地址随之失效。
-    state
-        .store
-        .end_active_playback_leases(auth.user_id)
-        .await
-        .map_err(ApiError::from)?;
     audit_user(&state, auth.user_id, "user.account_setup", &headers).await;
     ok(serde_json::json!({
         "username": updated.user.username,
@@ -272,21 +265,11 @@ pub async fn change_password(
     let password_hash = hash_password_async(&req.new_password)
         .await
         .map_err(crate::argon2_error)?;
+    // M-A（v0.1.19）：改密 + bump + 吊销其他会话（当前保留）+
+    // 结束租约同一事务。
     state
         .store
-        .set_user_password_hash(auth.user_id, &password_hash)
-        .await
-        .map_err(ApiError::from)?;
-    // 改密吊销其他门户会话，当前会话保留。
-    state
-        .store
-        .revoke_all_portal_sessions(auth.user_id, Some(auth.session_id))
-        .await
-        .map_err(ApiError::from)?;
-    // v0.1.17：改密同步结束该用户全部 active 播放租约。
-    state
-        .store
-        .end_active_playback_leases(auth.user_id)
+        .set_user_password_hash_and_revoke(auth.user_id, &password_hash, Some(auth.session_id))
         .await
         .map_err(ApiError::from)?;
     audit_user(&state, auth.user_id, "user.password_change", &headers).await;
@@ -495,6 +478,26 @@ pub async fn list_my_channels(
         .await
         .map_err(ApiError::from)?;
     ok(channels)
+}
+
+/// GET /api/v1/me/channels/{id}：按 id 查单个公开频道（v0.1.19，
+/// N-F1 播放页用；此前播放页只在前 200 台里找，第 201 台起直链
+/// 直接报 channel not found）。可见性口径与列表一致：只回
+/// active + public，其余与不存在同为 404，不泄漏隐藏频道存在性。
+#[utoipa::path(get, path = "/api/v1/me/channels/{id}", tag = "me", responses((status = 200, description = "单个公开频道（Channel）")))]
+pub async fn get_my_channel(
+    State(state): State<Arc<AppState>>,
+    _auth: PortalAuth,
+    Path(id): Path<i64>,
+) -> ApiResult<Channel> {
+    let channel = state
+        .store
+        .get_channel(id)
+        .await
+        .map_err(ApiError::from)?
+        .filter(|c| c.status == iptv_dto::ChannelStatus::Active && c.visibility == "public")
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "channel not found"))?;
+    ok(channel)
 }
 
 /// GET /api/v1/me/history：播放记录。

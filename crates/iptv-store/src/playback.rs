@@ -84,6 +84,42 @@ impl Store {
         user_agent: Option<&str>,
         now: DateTime<Utc>,
     ) -> anyhow::Result<PlaybackLease> {
+        // 无期望版本时保持旧签名语义；验签路径走 checked 版。
+        self.acquire_playback_lease_checked(
+            user_id,
+            channel_id,
+            client_fingerprint,
+            subscription_token_version,
+            None,
+            quality,
+            device_id,
+            ip,
+            user_agent,
+            now,
+        )
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("acquire playback lease: user not playable"))
+    }
+
+    /// 带期望播放凭据版本的租约获取（M-A，v0.1.19）：事务内锁
+    /// app_user 行复核版本（及 status/expires_at）——验签与建租约
+    /// 之间若改密/封号/logout-all 已递增版本，旧地址在此被拒
+    /// （返回 `Ok(None)`），不再新建 active 租约续命。版本列缺失
+    /// （V14 未落地）时按版本 1 复核。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn acquire_playback_lease_checked(
+        &self,
+        user_id: i64,
+        channel_id: i64,
+        client_fingerprint: &str,
+        subscription_token_version: i64,
+        expected_play_credential_version: Option<i64>,
+        quality: Option<&str>,
+        device_id: &str,
+        ip: Option<&str>,
+        user_agent: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Option<PlaybackLease>> {
         let mut last_err = None;
         for _ in 0..5 {
             match self
@@ -92,6 +128,7 @@ impl Store {
                     channel_id,
                     client_fingerprint,
                     subscription_token_version,
+                    expected_play_credential_version,
                     quality,
                     device_id,
                     ip,
@@ -124,16 +161,49 @@ impl Store {
         channel_id: i64,
         client_fingerprint: &str,
         subscription_token_version: i64,
+        expected_play_credential_version: Option<i64>,
         quality: Option<&str>,
         device_id: &str,
         ip: Option<&str>,
         user_agent: Option<&str>,
         now: DateTime<Utc>,
-    ) -> anyhow::Result<PlaybackLease> {
+    ) -> anyhow::Result<Option<PlaybackLease>> {
         let key = lease_key(user_id, channel_id, client_fingerprint);
-        let mut conn = self.pool.acquire().await?;
-        begin_write_tx(&mut conn, self.dialect).await?;
+        let mut conn = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
+            // M-A：先锁 app_user 行复核（锁序：用户行 → 租约行，
+            // 与 bump+结束租约的事务一致）。期望版本不符、非
+            // Active、已过期、用户不存在都返回 None 不建租约。
+            if let Some(expected) = expected_play_credential_version {
+                let has_version_col = self
+                    .column_exists(conn.conn_mut(), "app_user", "play_credential_version")
+                    .await?;
+                let version_expr = if has_version_col {
+                    "COALESCE(play_credential_version, 1)"
+                } else {
+                    "1"
+                };
+                let row = sqlx::query(&ph(
+                    &format!(
+                        "SELECT status, expires_at, {version_expr} AS play_credential_version FROM app_user WHERE id = ?{}",
+                        for_update(self.dialect)
+                    ),
+                    self.dialect,
+                ))
+                .bind(user_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+                let Some(row) = row else {
+                    return Ok(None);
+                };
+                if r_string(&row, "status")? != "active"
+                    || r_opt_i64(&row, "expires_at")?
+                        .is_some_and(|exp| exp <= epoch(now))
+                    || r_i64(&row, "play_credential_version")? != expected
+                {
+                    return Ok(None);
+                }
+            }
             let existing = sqlx::query(&ph(
                 &format!(
                     "SELECT {LEASE_COLS} FROM playback_lease WHERE lease_key = ?{}",
@@ -152,7 +222,7 @@ impl Store {
                     // 清单续接节流：30 秒内重复续接直接返回现有租约，
                     // 不写库（播放器每几秒刷一次清单时不再每刷一写）。
                     if epoch(now) - epoch(lease.last_activity_at) < 30 {
-                        return Ok(lease);
+                        return Ok(Some(lease));
                     }
                     sqlx::query(&ph(
                         "UPDATE playback_lease SET last_activity_at = ?, subscription_token_version = ?, quality = ?, device_id = ?, ip_address = ?, user_agent = ?, updated_at = ? WHERE lease_key = ?",
@@ -187,7 +257,7 @@ impl Store {
                     .bind(&key)
                     .fetch_one(&mut *conn)
                     .await?;
-                    return row_to_lease(&row, false);
+                    return row_to_lease(&row, false).map(Some);
                 }
                 // 已结束或超过 120 秒无活动：旧实例收尾，换新 instance。
                 if lease.status == "active" {
@@ -237,7 +307,7 @@ impl Store {
                 .bind(&key)
                 .fetch_one(&mut *conn)
                 .await?;
-                return row_to_lease(&row, true);
+                return row_to_lease(&row, true).map(Some);
             }
 
             let instance_uid = uuid_like();
@@ -281,16 +351,17 @@ impl Store {
             .bind(&key)
             .fetch_one(&mut *conn)
             .await?;
-            row_to_lease(&row, true)
+            row_to_lease(&row, true).map(Some)
         }
         .await;
         match result {
             Ok(lease) => {
-                (&mut *conn).execute("COMMIT").await?;
+                conn.commit().await?;
                 Ok(lease)
             }
             Err(e) => {
-                let _ = (&mut *conn).execute("ROLLBACK").await;
+                // ROLLBACK 失败时 guard 关连接；原错误优先。
+                let _ = conn.rollback().await;
                 Err(e)
             }
         }
@@ -299,7 +370,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     async fn insert_playback_session_tx(
         &self,
-        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        conn: &mut AnyConn,
         instance_uid: &str,
         user_id: i64,
         channel_id: i64,
@@ -324,7 +395,7 @@ impl Store {
         .bind(quality)
         .bind(epoch(now))
         .bind(epoch(now))
-        .execute(&mut **conn)
+        .execute(&mut *conn)
         .await?;
         Ok(())
     }
@@ -451,8 +522,7 @@ impl Store {
         now: DateTime<Utc>,
         status: &str,
     ) -> anyhow::Result<bool> {
-        let mut conn = self.pool.acquire().await?;
-        begin_write_tx(&mut conn, self.dialect).await?;
+        let mut conn = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
             let n = sqlx::query(&ph(
                 "UPDATE playback_lease SET status = ?, ended_at = ?, updated_at = ? WHERE instance_uid = ? AND user_id = ? AND status = 'active'",
@@ -483,11 +553,11 @@ impl Store {
         .await;
         match result {
             Ok(v) => {
-                (&mut *conn).execute("COMMIT").await?;
+                conn.commit().await?;
                 Ok(v)
             }
             Err(e) => {
-                let _ = (&mut *conn).execute("ROLLBACK").await;
+                let _ = conn.rollback().await;
                 Err(e)
             }
         }
@@ -785,4 +855,36 @@ fn uuid_like() -> String {
         &value[16..20],
         &value[20..32]
     )
+}
+
+impl Store {
+    /// `end_active_playback_leases` 的事务内版（M-A，v0.1.19）：
+    /// 与凭据递增同事务——bump 与结束租约要么都生效要么都回滚，
+    /// 不留「版本已递增但旧租约还能出分片」的半吊销状态。
+    pub(crate) async fn end_active_playback_leases_tx(
+        &self,
+        conn: &mut AnyConn,
+        user_id: i64,
+    ) -> anyhow::Result<u64> {
+        let now = epoch(Utc::now());
+        let leases = sqlx::query(&ph(
+            "UPDATE playback_lease SET status = 'expired', ended_at = ?, updated_at = ? WHERE user_id = ? AND status = 'active'",
+            self.dialect,
+        ))
+        .bind(now)
+        .bind(now)
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+        sqlx::query(&ph(
+            "UPDATE playback_session SET status = 'expired', ended_at = ? WHERE user_id = ? AND status = 'active'",
+            self.dialect,
+        ))
+        .bind(now)
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
+        Ok(leases)
+    }
 }

@@ -143,25 +143,67 @@ struct SourceSyncClaim {
     heartbeat_task: Option<tokio::task::AbortHandle>,
 }
 
+/// H4/M-D：认领后台心跳的续租目标（订阅源带同步周期，EPG 无）。
+#[derive(Clone, Copy)]
+enum ClaimHeartbeatKind {
+    Source(Duration),
+    Epg,
+}
+
 /// H4：认领后台心跳任务：每 5 分钟调一次条件续租；DB 瞬断只记 warn
 /// 继续等下一轮（不杀同步）；续租返回 false 说明 token 已被他人
 /// 接管，置 `token_lost` 并退出，由主流程在检查点中止。
 /// `CLAIM_STALE_SECS=900` 的陈旧窗口不变：5 分钟一跳，15 分钟内
-/// 至少 3 次续租机会。
+/// 至少 3 次续租机会。M-D（v0.1.19）：泛化给 EPG——此前 EPG
+/// 只有检查点心跳，大 XMLTV 单步（拉取/解析/入库）超 15 分钟
+/// 会被接管双跑。
 fn spawn_claim_heartbeat(
     store: Arc<Store>,
     id: i64,
     token: String,
-    interval: Duration,
+    kind: ClaimHeartbeatKind,
     token_lost: Arc<AtomicBool>,
+) -> tokio::task::AbortHandle {
+    spawn_claim_heartbeat_every(
+        store,
+        id,
+        token,
+        kind,
+        token_lost,
+        StdDuration::from_secs(CLAIM_HEARTBEAT_SECS),
+    )
+}
+
+fn spawn_claim_heartbeat_every(
+    store: Arc<Store>,
+    id: i64,
+    token: String,
+    kind: ClaimHeartbeatKind,
+    token_lost: Arc<AtomicBool>,
+    heartbeat: StdDuration,
 ) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(StdDuration::from_secs(CLAIM_HEARTBEAT_SECS)).await;
-            match store
-                .update_source_sync_claimed(id, &token, Utc::now() + interval, "syncing", None)
-                .await
-            {
+            tokio::time::sleep(heartbeat).await;
+            let result = match kind {
+                ClaimHeartbeatKind::Source(interval) => {
+                    store
+                        .update_source_sync_claimed(
+                            id,
+                            &token,
+                            Utc::now() + interval,
+                            "syncing",
+                            None,
+                        )
+                        .await
+                }
+                ClaimHeartbeatKind::Epg => {
+                    store
+                        .update_epg_source_sync_claimed(id, &token, "syncing")
+                        .await
+                }
+            };
+            match result {
                 Ok(true) => {}
                 Ok(false) => {
                     tracing::warn!(
@@ -186,7 +228,7 @@ impl SourceSyncClaim {
             store.clone(),
             id,
             token.clone(),
-            interval,
+            ClaimHeartbeatKind::Source(interval),
             token_lost.clone(),
         ));
         Self {
@@ -294,29 +336,50 @@ impl Drop for SourceSyncClaim {
 
 /// v0.1.17 同步认领租约（EPG 源）：与 `SourceSyncClaim` 同款逻辑，
 /// 差别只在 store 接口（EPG 没有同步周期，`next` 不参与认领；
-/// 陈旧判定用 `last_sync_at`）。心跳保留 token，见上。
+/// 陈旧判定用 `sync_claimed_at`）。心跳保留 token，见上。
+/// M-D（v0.1.19）：同订阅源起后台心跳任务，长单步不再靠检查点。
 struct EpgSyncClaim {
     store: Arc<Store>,
     id: i64,
     token: String,
     last_heartbeat: std::time::Instant,
+    token_lost: Arc<AtomicBool>,
+    heartbeat_task: Option<tokio::task::AbortHandle>,
 }
 
 impl EpgSyncClaim {
     fn new(store: Arc<Store>, id: i64, token: String) -> Self {
+        let token_lost = Arc::new(AtomicBool::new(false));
+        let heartbeat_task = Some(spawn_claim_heartbeat(
+            store.clone(),
+            id,
+            token.clone(),
+            ClaimHeartbeatKind::Epg,
+            token_lost.clone(),
+        ));
         Self {
             store,
             id,
             token,
             last_heartbeat: std::time::Instant::now(),
+            token_lost,
+            heartbeat_task,
         }
     }
 
-    /// 条件心跳（同 `SourceSyncClaim::maybe_heartbeat`）：5 分钟未到
-    /// 直接返回；到期调 `update_epg_source_sync_claimed(..., "syncing")`
-    /// 续租。H4：DB 错误记 warn 继续（一次 DB 抖动不再杀死整轮导入），
-    /// 只有 token 失效（返回 false）才返回 Err、调用方中止本源导入。
+    fn stop_heartbeat(&mut self) {
+        if let Some(handle) = self.heartbeat_task.take() {
+            handle.abort();
+        }
+    }
+
+    /// 条件心跳（同 `SourceSyncClaim::maybe_heartbeat`）：后台任务
+    /// 已丢 token 即中止；5 分钟未到直接返回；到期补一次续租。
+    /// DB 错误记 warn 继续，只有 token 失效才返回 Err。
     async fn maybe_heartbeat(&mut self) -> anyhow::Result<()> {
+        if self.token_lost.load(Ordering::SeqCst) {
+            anyhow::bail!("epg sync claim token lost for source {}", self.id);
+        }
         if self.last_heartbeat.elapsed() < StdDuration::from_secs(CLAIM_HEARTBEAT_SECS) {
             return Ok(());
         }
@@ -330,6 +393,7 @@ impl EpgSyncClaim {
                 Ok(())
             }
             Ok(false) => {
+                self.token_lost.store(true, Ordering::SeqCst);
                 anyhow::bail!("epg sync claim token lost for source {}", self.id);
             }
             Err(e) => {
@@ -342,8 +406,17 @@ impl EpgSyncClaim {
         }
     }
 
-    /// 完成回写（同 `SourceSyncClaim::finish`：只记日志，不返回 Err）。
-    async fn finish(&self, status: &str) {
+    /// 完成回写（同 `SourceSyncClaim::finish`：只记日志，不返回
+    /// Err；先停后台心跳，token 已丢时不写回覆盖接管者）。
+    async fn finish(&mut self, status: &str) {
+        self.stop_heartbeat();
+        if self.token_lost.load(Ordering::SeqCst) {
+            tracing::warn!(
+                "epg sync claim token lost for source {}, status {status} not written back (stale holder)",
+                self.id
+            );
+            return;
+        }
         match self
             .store
             .update_epg_source_sync_claimed(self.id, &self.token, status)
@@ -359,6 +432,12 @@ impl EpgSyncClaim {
                 self.id
             ),
         }
+    }
+}
+
+impl Drop for EpgSyncClaim {
+    fn drop(&mut self) {
+        self.stop_heartbeat();
     }
 }
 
@@ -545,8 +624,27 @@ impl Worker {
 /// 解析；字面 IP 主机无需固定，见 `pin_target`）。重定向目标 host
 /// 不同故每跳新建，见 `Worker::fetch_checked`。
 fn pinned_client(url: &reqwest::Url, ip: std::net::IpAddr) -> reqwest::Client {
+    pinned_client_with_timeouts(
+        url,
+        ip,
+        StdDuration::from_secs(5),
+        StdDuration::from_secs(30),
+    )
+}
+
+/// M-H（v0.1.19）：连接超时 + 读空闲超时，去掉 30 秒总超时——
+/// 20MB 订阅/EPG/logo 在慢速但持续出流的上游总时长可远超 30 秒，
+/// 总超时必失败、6 次后停同步 30 天；读空闲超时只杀真正卡死的
+/// 连接，`read_capped` 的字节上限仍兜底总量。
+fn pinned_client_with_timeouts(
+    url: &reqwest::Url,
+    ip: std::net::IpAddr,
+    connect_timeout: StdDuration,
+    read_timeout: StdDuration,
+) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
-        .timeout(StdDuration::from_secs(30))
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
         .user_agent(format!("Muse-IPTV-Worker/{}", iptv_core::VERSION))
         // M-E：强制直连，禁用环境代理（reqwest 默认读 http_proxy 等；
         // 走 CONNECT 隧道时 DNS 由代理做，`resolve` 的固定值不生效，
@@ -791,23 +889,52 @@ impl Worker {
             tracing::warn!("source {} claimed without token", source.id);
             return Ok(());
         };
-        let log_id = self.store.create_sync_log(source.id).await?;
+        // M-D（v0.1.19）：先构造 claim（起后台心跳）再建 log——
+        // 建 log 失败时走 claim.finish 释放认领，不再卡 syncing
+        // 满 15 分钟（此前 `?` 直接返回、claim 对象尚未构造）。
         let mut claim = SourceSyncClaim::new(self.store.clone(), source.id, token, interval);
+        let log_id = match self.store.create_sync_log(source.id).await {
+            Ok(id) => id,
+            Err(e) => {
+                claim
+                    .finish(
+                        "failed",
+                        Some(&format!("create sync log failed: {e}")),
+                        Utc::now() + interval,
+                    )
+                    .await;
+                return Err(e);
+            }
+        };
         let result = self.sync_source_inner(source, &url, &mut claim).await;
         match result {
             Ok((added, updated, removed)) => {
                 self.record_success(source.id);
-                self.store
+                // M-D：finish log 失败也先 claim.finish 释放认领，
+                // 再报 log 错误（此前 `?` 跳过 finish、心跳被 Drop
+                // abort、状态不回写卡 15 分钟）。
+                let log_result = self
+                    .store
                     .finish_sync_log(log_id, "ok", added, updated, removed, None)
-                    .await?;
+                    .await;
                 claim.finish("ok", None, Utc::now() + interval).await;
+                log_result?;
             }
             Err(e) => {
                 let msg = e.to_string();
                 let failures = self.record_failure(source.id).await;
-                self.store
+                // M-D：同上，finish log 失败只记 warn、仍走下面的
+                // claim.finish 释放认领，原同步错误优先返回。
+                if let Err(log_err) = self
+                    .store
                     .finish_sync_log(log_id, "failed", 0, 0, 0, Some(&msg))
-                    .await?;
+                    .await
+                {
+                    tracing::warn!(
+                        "finish sync log for source {} failed: {log_err:#}",
+                        source.id
+                    );
+                }
                 if failures >= 6 {
                     // M9：连续失败满 6 次即停同步（§7.3 上限 6 次），源标记失败、
                     // 下次同步推迟 30 天（人工“立即同步”可恢复）；写审计留痕。
@@ -1119,16 +1246,7 @@ impl Worker {
         }
         let cutoff = Utc::now() - Duration::days(30);
         let log_days = self.store.get_setting_i64("log_retention_days").await;
-        // N10：同 `cleanup_audit`，超大旧值回退到默认值 90 天并告警，不 panic。
-        let log_days_d = match Duration::try_days(log_days.max(1)) {
-            Some(d) => d,
-            None => {
-                tracing::warn!(
-                    "log_retention_days out of range ({log_days}), using default 90 days"
-                );
-                Duration::days(90)
-            }
-        };
+        let log_days_d = log_retention_duration(log_days);
         let log_cutoff = Utc::now() - log_days_d;
         let outcome = self
             .store
@@ -1152,6 +1270,18 @@ impl Worker {
             );
         }
         Ok(())
+    }
+}
+
+/// M-N（v0.1.19）：`log_retention_days` 读侧校验——不在
+/// 1..=3650（0/负数/超大旧值）回退默认 90 天并告警，不再
+/// `max(1)` 静默变成保留 1 天删日志。写侧限幅见 admin handler。
+fn log_retention_duration(log_days: i64) -> Duration {
+    if (1..=3650).contains(&log_days) {
+        Duration::days(log_days)
+    } else {
+        tracing::warn!("log_retention_days out of range ({log_days}), using default 90 days");
+        Duration::days(90)
     }
 }
 
@@ -1805,6 +1935,103 @@ mod tests {
         );
         store.migrate().await.expect("migrate");
         (Worker::new(store), path)
+    }
+
+    /// M-N：log_retention_days 读侧 1..=3650 外回退 90 天。
+    #[test]
+    fn log_retention_days_falls_back_to_default() {
+        assert_eq!(log_retention_duration(90), Duration::days(90));
+        assert_eq!(log_retention_duration(1), Duration::days(1));
+        assert_eq!(log_retention_duration(3650), Duration::days(3650));
+        assert_eq!(log_retention_duration(0), Duration::days(90));
+        assert_eq!(log_retention_duration(-1), Duration::days(90));
+        assert_eq!(log_retention_duration(3651), Duration::days(90));
+        assert_eq!(log_retention_duration(i64::MAX), Duration::days(90));
+    }
+
+    /// M-D：EPG 后台心跳续租——认领后把 sync_claimed_at 拨旧到
+    /// 陈旧窗口外，短间隔心跳应把它刷回现在（长单步不被接管）。
+    #[tokio::test]
+    async fn epg_claim_background_heartbeat_renews() {
+        let (worker, path) = empty_worker().await;
+        let store = worker.store.clone();
+        let src = store
+            .create_epg_source("epg-hb", "https://example.com/epg.xml")
+            .await
+            .unwrap();
+        let (claimed, token) = store.claim_epg_source_sync(src.id).await.unwrap();
+        assert!(claimed);
+        let token = token.unwrap();
+        // 拨旧认领时间（模拟长单步已跑很久）。
+        let old = Utc::now().timestamp() - 1000;
+        sqlx::query("UPDATE epg_source SET sync_claimed_at = ? WHERE id = ?")
+            .bind(old)
+            .bind(src.id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let token_lost = Arc::new(AtomicBool::new(false));
+        let handle = spawn_claim_heartbeat_every(
+            store.clone(),
+            src.id,
+            token,
+            ClaimHeartbeatKind::Epg,
+            token_lost.clone(),
+            StdDuration::from_millis(50),
+        );
+        tokio::time::sleep(StdDuration::from_millis(220)).await;
+        handle.abort();
+        assert!(!token_lost.load(Ordering::SeqCst));
+        let claimed_at: Option<i64> =
+            sqlx::query_scalar("SELECT sync_claimed_at FROM epg_source WHERE id = ?")
+                .bind(src.id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert!(
+            claimed_at.unwrap() > old + 900,
+            "heartbeat must renew sync_claimed_at, got {claimed_at:?}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// M-H：pinned client 读空闲超时而非总超时——慢速滴流（每
+    /// 300ms 一块、总时长超过读超时）仍能读完。
+    #[tokio::test]
+    async fn pinned_client_read_timeout_is_idle_not_total() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nab",
+                    )
+                    .await;
+                for chunk in [&b"cd"[..], &b"ef"[..]] {
+                    tokio::time::sleep(StdDuration::from_millis(300)).await;
+                    let _ = sock.write_all(chunk).await;
+                }
+            }
+        });
+        let url = reqwest::Url::parse(&format!("http://127.0.0.1:{}/x.m3u", addr.port())).unwrap();
+        let client = pinned_client_with_timeouts(
+            &url,
+            std::net::IpAddr::from([127, 0, 0, 1]),
+            StdDuration::from_secs(5),
+            StdDuration::from_millis(450),
+        );
+        let started = std::time::Instant::now();
+        let body = client.get(url).send().await.unwrap().text().await.unwrap();
+        assert_eq!(body, "abcdef");
+        assert!(
+            started.elapsed() > StdDuration::from_millis(450),
+            "total time exceeds read timeout yet succeeds (idle semantics)"
+        );
     }
 
     /// N6 故障注入：`run_once_inner` 强制 panic 后，`run_once` 返回 Err

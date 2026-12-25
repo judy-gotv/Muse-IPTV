@@ -11,7 +11,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{Duration, Utc};
 use iptv_auth::{
-    hash_password_async, sha256_hex, verify_password_async, Argon2Outcome, DUMMY_PASSWORD_HASH,
+    hash_password_async, sha256_hex, verify_dummy_password_async, verify_password_async,
+    Argon2Outcome,
 };
 use iptv_core::generate_session_value;
 use iptv_dto::{
@@ -123,9 +124,9 @@ pub async fn login(
             .map_err(ApiError::from)?
     };
     let Some(account) = account else {
-        // 时序拉平：账号不存在也跑一次 Argon2id 校验。
-        // v0.1.17：异步校验；超限也不影响 401 结论，直接返回。
-        let _ = verify_password_async(DUMMY_PASSWORD_HASH, &req.password).await;
+        // 时序拉平：账号不存在也烧固定成本（M-K：不占 Argon2
+        // 许可，防 dummy 洪泛占满许可让合法登录 503）。
+        verify_dummy_password_async(&req.password).await;
         return Err(ApiError::with_key(
             ErrorCode::Unauthorized,
             "errors.invalid-credentials",
@@ -134,7 +135,7 @@ pub async fn login(
         ));
     };
     let Some(password_hash) = account.password_hash.as_deref() else {
-        let _ = verify_password_async(DUMMY_PASSWORD_HASH, &req.password).await;
+        verify_dummy_password_async(&req.password).await;
         return Err(ApiError::with_key(
             ErrorCode::Unauthorized,
             "errors.invalid-credentials",
@@ -154,6 +155,18 @@ pub async fn login(
         }
         // 信号量满：返回 503（不伪装成密码错误）。
         Argon2Outcome::Overloaded => return Err(crate::argon2_overloaded()),
+    }
+    // M-B（v0.1.19）：验密通过后再查状态/到期——封号/过期用户
+    // 不再拿到 200+Cookie 却所有接口 401、反复登录堆无用会话行。
+    // 放验密之后：只有密码正确者才得知账号状态，时序与错密路径
+    // 同为一次 Argon2，不新增枚举面。
+    if account.user.status != iptv_dto::UserStatus::Active
+        || account.user.expires_at.is_some_and(|exp| exp <= Utc::now())
+    {
+        return Err(ApiError::new(
+            ErrorCode::AccountDisabledOrExpired,
+            "account disabled or expired",
+        ));
     }
     let ua = headers
         .get(header::USER_AGENT)
@@ -409,22 +422,11 @@ pub async fn logout_all(
     auth: PortalAuth,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    // M-A（v0.1.19）：吊销会话 + 结束租约 + 递增凭据版本同一
+    // 事务（此前三步分开，中途失败留半吊销、旧地址可建新租约）。
     let n = state
         .store
-        .revoke_all_portal_sessions(auth.user_id, None)
-        .await
-        .map_err(ApiError::from)?;
-    // v0.1.17：logout-all 同步结束该用户全部 active 播放租约。
-    state
-        .store
-        .end_active_playback_leases(auth.user_id)
-        .await
-        .map_err(ApiError::from)?;
-    // v0.1.18 H1：logout-all 递增播放凭据版本，使 logout 前签发的
-    // 播放地址失效（只杀租约不够，清单地址可建新租约）。
-    state
-        .store
-        .bump_play_credential_version(auth.user_id)
+        .logout_all_user(auth.user_id)
         .await
         .map_err(ApiError::from)?;
     let _ = state

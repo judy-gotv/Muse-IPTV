@@ -32,6 +32,18 @@ jobs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
+      # N-B5：tag 事件时断言 tag 与 Cargo workspace 版本一致
+      #（main 推送不查）；不一致直接失败，不产错标镜像。
+      - name: assert tag matches Cargo version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          version="$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)"
+          if [ "${{ github.ref_name }}" != "v$version" ]; then
+            echo "::error::tag ${{ github.ref_name }} != v$version (Cargo workspace version)"
+            exit 1
+          fi
+          echo "tag ${{ github.ref_name }} matches Cargo version $version"
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -64,6 +76,18 @@ jobs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
+      # N-B5：tag 事件时断言 tag 与 Cargo workspace 版本一致
+      #（main 推送不查）；不一致直接失败，不产错标镜像。
+      - name: assert tag matches Cargo version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          version="$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)"
+          if [ "${{ github.ref_name }}" != "v$version" ]; then
+            echo "::error::tag ${{ github.ref_name }} != v$version (Cargo workspace version)"
+            exit 1
+          fi
+          echo "tag ${{ github.ref_name }} matches Cargo version $version"
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:

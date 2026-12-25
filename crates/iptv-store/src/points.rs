@@ -15,6 +15,12 @@ impl Store {
     /// 调用方须先确认用户存在再区分“余额不足”与“用户不存在”）。
     /// 成功返回 `Some(新余额)`。单条 UPDATE，禁止绝对值回写覆盖并发扣费。
     pub async fn adjust_points(&self, user_id: i64, delta: i64) -> anyhow::Result<Option<i64>> {
+        // M-G（v0.1.19）：store 层守卫（handler 已限幅，这里防其他
+        // 调用方）——`|delta|` 超限直接 Err，绝不让
+        // `points_balance + i64::MAX` 在 SQLite 静默转 REAL 损坏余额。
+        if !(-MAX_POINTS_DELTA..=MAX_POINTS_DELTA).contains(&delta) {
+            anyhow::bail!("points delta out of range: {delta}");
+        }
         if delta == 0 {
             let balance: Option<i64> = sqlx::query_scalar(&ph(
                 "SELECT points_balance FROM app_user WHERE id = ?",
@@ -25,14 +31,18 @@ impl Store {
             .await?;
             return Ok(balance);
         }
+        // 余额本身已接近 i64::MAX（历史损坏/极端值）时正增量同样会
+        // 溢出转 REAL：WHERE 里加余额上限守卫，超限不写、返回 None。
+        let balance_cap = i64::MAX - delta.max(0);
         let n = sqlx::query(&ph(
-            "UPDATE app_user SET points_balance = points_balance + ?, updated_at = ? WHERE id = ? AND points_balance + ? >= 0",
+            "UPDATE app_user SET points_balance = points_balance + ?, updated_at = ? WHERE id = ? AND points_balance + ? >= 0 AND points_balance <= ?",
             self.dialect,
         ))
         .bind(delta)
         .bind(epoch(Utc::now()))
         .bind(user_id)
         .bind(delta)
+        .bind(balance_cap)
         .execute(&self.pool)
         .await?
         .rows_affected();
@@ -82,8 +92,7 @@ impl Store {
         // v0.1.18 M10：唯一冲突重试循环（最多 2 次尝试）——见下方
         // Err 分支的 sleep 后重试。
         for attempt in 0..2 {
-            let mut conn = self.pool.acquire().await?;
-            begin_write_tx(&mut conn, self.dialect).await?;
+            let mut conn = WriteTx::begin(&self.pool, self.dialect).await?;
             let result = async {
             let row = sqlx::query(&ph(
                 &format!(
@@ -170,26 +179,26 @@ impl Store {
         .await;
             match result {
                 Ok(ChargeOutcome::InsufficientPoints) => {
-                    (&mut *conn).execute("ROLLBACK").await?;
+                    conn.rollback().await?;
                     return Ok(ChargeOutcome::InsufficientPoints);
                 }
                 Ok(outcome) => {
-                    (&mut *conn).execute("COMMIT").await?;
+                    conn.commit().await?;
                     // v0.1.18 H3：事务内走 AlreadyCharged 的路径（竞态兜底 /
                     // 旧凭据同步标记）同样刷新活动时间，30 秒节流在 touch 内。
-                    // 注意：touch 内部要从池里再取连接，先 drop(conn) 归还，
-                    // 否则 16 路并发首分片会在池满（5 连接）时互相等死。
-                    drop(conn);
+                    // 注意：touch 内部要从池里再取连接，commit 已消费
+                    // guard 归还连接，否则 16 路并发首分片会在池满
+                    // （5 连接）时互相等死。
                     if outcome == ChargeOutcome::AlreadyCharged {
                         let _ = self.touch_playback_lease(instance_uid, now).await;
                     }
                     return Ok(outcome);
                 }
                 Err(e) => {
-                    let _ = (&mut *conn).execute("ROLLBACK").await;
-                    // 回读与 sleep 都要先归还连接：回读另取池连接，sleep
-                    // 期间也不占连接，否则并发冲突时池被占满等死。
-                    drop(conn);
+                    // rollback 消费 guard 并归还/关闭连接：回读另取池
+                    // 连接，sleep 期间也不占连接，否则并发冲突时池被
+                    // 占满等死。ROLLBACK 失败时 guard 关连接。
+                    let _ = conn.rollback().await;
                     if is_unique_violation_error(&e) {
                         // 租约行锁之外的唯一冲突（同 scope 凭据已被并发写入）。
                         // v0.1.18 M10：A 的 INSERT 已执行但事务未提交时，B
@@ -253,7 +262,7 @@ impl Store {
     }
 
     async fn mark_charged_tx(
-        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        conn: &mut AnyConn,
         dialect: Dialect,
         instance_uid: &str,
         amount: i64,
@@ -268,7 +277,7 @@ impl Store {
         .bind(epoch(now))
         .bind(epoch(now))
         .bind(instance_uid)
-        .execute(&mut **conn)
+        .execute(&mut *conn)
         .await?;
         sqlx::query(&ph(
             "UPDATE playback_session SET charged_at = ?, charged_amount = ?, last_heartbeat_at = ? WHERE session_uid = ?",
@@ -278,19 +287,37 @@ impl Store {
         .bind(amount)
         .bind(epoch(now))
         .bind(instance_uid)
-        .execute(&mut **conn)
+        .execute(&mut *conn)
         .await?;
         Ok(())
     }
 
     /// 批量分发：给全部用户各加 `amount` 点，返回受影响用户数。
-    /// 调用方保证 `amount > 0`（见 admin handler 的校验）。
+    /// M-G（v0.1.19）：`amount` 须在 `1..=MAX_POINTS_DELTA`（store
+    /// 层守卫，不只靠 handler）；任一用户余额接近 i64::MAX 时整批
+    /// 拒绝（不写），防溢出转 REAL 污染全表。UPDATE 的 WHERE 再带
+    /// 余额上限兜并发竞态（竞态下个别用户被跳过、计数如实反映）。
     pub async fn distribute_points(&self, amount: i64) -> anyhow::Result<u64> {
+        if !(1..=MAX_POINTS_DELTA).contains(&amount) {
+            anyhow::bail!("distribute amount out of range: {amount}");
+        }
+        let balance_cap = i64::MAX - amount;
+        let over: i64 = sqlx::query_scalar(&ph(
+            "SELECT COUNT(*) FROM app_user WHERE points_balance > ?",
+            self.dialect,
+        ))
+        .bind(balance_cap)
+        .fetch_one(&self.pool)
+        .await?;
+        if over > 0 {
+            anyhow::bail!("distribute refused: {over} user(s) balance near i64 max");
+        }
         let n = sqlx::query(&ph(
-            "UPDATE app_user SET points_balance = points_balance + ?",
+            "UPDATE app_user SET points_balance = points_balance + ? WHERE points_balance <= ?",
             self.dialect,
         ))
         .bind(amount)
+        .bind(balance_cap)
         .execute(&self.pool)
         .await?
         .rows_affected();

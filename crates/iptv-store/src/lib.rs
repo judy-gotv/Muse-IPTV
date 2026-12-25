@@ -349,21 +349,27 @@ impl Store {
                 ),
             ],
         };
-        let mut conn = self.pool.acquire().await?;
+        // H-A（v0.1.19）：迁移连接全程由 guard 持有——任何失败/取消/
+        // panic 时 guard Drop 都 close_on_drop，绝不把带未结束事务、
+        // FK OFF 或未释放 GET_LOCK 的连接还回池污染后续借用者。只有
+        // COMMIT/ROLLBACK（或 RELEASE_LOCK）与 FK 恢复全部成功后才
+        // disarm、正常回池。
+        let mut guard = ConnGuard::new(self.pool.acquire().await?);
+        let conn = &mut *guard;
         // 跨进程锁（同一连接持有到迁移结束；见 migrate() 文档）。
         // MySQL 的 DDL 会隐式提交，故不走事务，只靠连接级 GET_LOCK；
         // PG/SQLite 走单事务，锁随 COMMIT/ROLLBACK 释放。
         match self.dialect {
             Dialect::Postgres => {
-                (&mut *conn).execute("BEGIN").await?;
-                (&mut *conn)
+                (&mut **conn).execute("BEGIN").await?;
+                (&mut **conn)
                     .execute("SELECT pg_advisory_xact_lock(20261210)")
                     .await?;
             }
             Dialect::MySql => {
                 let locked: Option<i64> =
                     sqlx::query_scalar("SELECT GET_LOCK('muse_iptv_migrate', 10)")
-                        .fetch_one(&mut *conn)
+                        .fetch_one(&mut **conn)
                         .await?;
                 if locked != Some(1) {
                     anyhow::bail!("迁移锁获取失败（GET_LOCK 10 秒超时或被占用）");
@@ -373,32 +379,48 @@ impl Store {
                 // PRAGMA foreign_keys 在事务内是 no-op，故先关再 BEGIN；
                 // finish_v12 的 SQLite 表重建需 FK 关闭，结束后恢复 ON。
                 sqlx::query("PRAGMA foreign_keys = OFF")
-                    .execute(&mut *conn)
+                    .execute(&mut **conn)
                     .await?;
-                (&mut *conn).execute("BEGIN IMMEDIATE").await?;
+                (&mut **conn).execute("BEGIN IMMEDIATE").await?;
             }
         }
-        let result = self.migrate_locked(&mut conn, files).await;
+        let result = self.migrate_locked(conn, files).await;
+        // finally 等价：无论迁移成败都先收尾事务/锁、再恢复 FK；
+        // 收尾任一步失败都保持 guard armed（Drop 时关连接），错误
+        // 优先报迁移本身的错误，其次报收尾错误。
+        let mut finish_err: Option<anyhow::Error> = None;
         match self.dialect {
             Dialect::Postgres | Dialect::Sqlite => {
-                if result.is_ok() {
-                    (&mut *conn).execute("COMMIT").await?;
-                } else {
-                    let _ = (&mut *conn).execute("ROLLBACK").await;
+                let stmt = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+                if let Err(e) = (&mut **conn).execute(stmt).await {
+                    finish_err = Some(e.into());
                 }
             }
             Dialect::MySql => {
-                let _ = sqlx::query("SELECT RELEASE_LOCK('muse_iptv_migrate')")
-                    .execute(&mut *conn)
-                    .await;
+                if let Err(e) = sqlx::query("SELECT RELEASE_LOCK('muse_iptv_migrate')")
+                    .execute(&mut **conn)
+                    .await
+                {
+                    finish_err = Some(e.into());
+                }
             }
         }
         if self.dialect == Dialect::Sqlite {
-            let _ = sqlx::query("PRAGMA foreign_keys = ON")
-                .execute(&mut *conn)
-                .await;
+            if let Err(e) = sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&mut **conn)
+                .await
+            {
+                finish_err.get_or_insert_with(|| e.into());
+            }
         }
-        result
+        if finish_err.is_none() {
+            guard.disarm();
+        }
+        match (result, finish_err) {
+            (Err(e), _) => Err(e),
+            (Ok(()), Some(e)) => Err(e),
+            (Ok(()), None) => Ok(()),
+        }
     }
 
     /// 持锁后在同一连接上执行版本化迁移（见 `migrate()`）。
@@ -413,36 +435,7 @@ impl Store {
                 .await?;
             if self.table_exists(conn, "app_user").await? {
                 // 老库引导：1–12 已由旧版全量迁移跑过，只记版本不重跑。
-                // 例外：V12 是否已应用以 `app_user.subscription_token`
-                // 列为准——旧版每次启动都全量重跑，生产库自 v0.1.14 起
-                // 都有 V12；只有 V11 半迁移库（回归测试构造）缺该列，
-                // 此时补跑 V12 脚本 + 收尾再记版本，否则数据会丢列。
-                if !self
-                    .column_exists(conn, "app_user", "subscription_token")
-                    .await?
-                {
-                    let (_, v12) = files
-                        .iter()
-                        .find(|(v, _)| *v == 12)
-                        .ok_or_else(|| anyhow::anyhow!("V12 迁移脚本缺失"))?;
-                    self.exec_script_strict(conn, v12).await?;
-                    self.finish_v12_migration(conn).await?;
-                }
-                for version in 1..=12 {
-                    self.record_version(conn, version).await?;
-                }
-                let (_, v13) = files
-                    .iter()
-                    .find(|(v, _)| *v == 13)
-                    .ok_or_else(|| anyhow::anyhow!("V13 迁移脚本缺失"))?;
-                self.apply_v13(conn, v13).await?;
-                self.record_version(conn, 13).await?;
-                let (_, v14) = files
-                    .iter()
-                    .find(|(v, _)| *v == 14)
-                    .ok_or_else(|| anyhow::anyhow!("V14 迁移脚本缺失"))?;
-                self.apply_v14(conn, v14).await?;
-                self.record_version(conn, 14).await?;
+                self.bootstrap_legacy_versions(conn, files, &[]).await?;
                 return Ok(());
             }
             // 全新库：顺序执行 V1–V14，V12 后跑收尾。
@@ -461,6 +454,15 @@ impl Store {
             sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version ASC")
                 .fetch_all(&mut **conn)
                 .await?;
+        // H-B（v0.1.19）：引导期被杀的残缺记录——MySQL 每步隐式提交，
+        // 进程在「建 schema_migrations 后、记完 1–12 前」被杀会留下
+        // 空/残缺记录；此时 app_user 已存在说明是老库（1–12 已由旧版
+        // 全量迁移跑过），必须走引导补记缺失的 ≤12 版本，绝不能对
+        // 老库严格重跑 V1…（裸 CREATE INDEX/建表 duplicate 即永久
+        // 卡死）。13/14 未记录时在引导内一并幂等应用。
+        if (1..=12).any(|v| !recorded.contains(&v)) && self.table_exists(conn, "app_user").await? {
+            return self.bootstrap_legacy_versions(conn, files, &recorded).await;
+        }
         for (version, sql) in files {
             if recorded.contains(version) {
                 continue;
@@ -470,6 +472,49 @@ impl Store {
                 self.finish_v12_migration(conn).await?;
             }
             self.record_version(conn, *version).await?;
+        }
+        Ok(())
+    }
+
+    /// 老库引导（H-B）：`app_user` 已存在 ⇒ 1–12 已由旧版全量迁移
+    /// 跑过，只补记 `recorded` 里缺失的 ≤12 版本、不重跑脚本；
+    /// 13/14 未记录时幂等应用并记版本。`recorded` 为空即首次引导。
+    /// 例外：V12 是否已应用以 `app_user.subscription_token` 列为准
+    /// ——只有 V11 半迁移库缺该列，此时补跑 V12 脚本 + 收尾再记
+    /// 版本，否则数据会丢列（12 已记录但列缺失的极端残缺同样补跑，
+    /// 只是不再重复记 12）。
+    async fn bootstrap_legacy_versions(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        files: &[(i64, &str)],
+        recorded: &[i64],
+    ) -> anyhow::Result<()> {
+        if !self
+            .column_exists(conn, "app_user", "subscription_token")
+            .await?
+        {
+            let (_, v12) = files
+                .iter()
+                .find(|(v, _)| *v == 12)
+                .ok_or_else(|| anyhow::anyhow!("V12 迁移脚本缺失"))?;
+            self.exec_script_strict(conn, v12).await?;
+            self.finish_v12_migration(conn).await?;
+        }
+        for version in 1..=12 {
+            if !recorded.contains(&version) {
+                self.record_version(conn, version).await?;
+            }
+        }
+        for version in [13, 14] {
+            if recorded.contains(&version) {
+                continue;
+            }
+            let (_, sql) = files
+                .iter()
+                .find(|(v, _)| *v == version)
+                .ok_or_else(|| anyhow::anyhow!("V{version} 迁移脚本缺失"))?;
+            self.apply_version(conn, version, sql).await?;
+            self.record_version(conn, version).await?;
         }
         Ok(())
     }
@@ -1032,23 +1077,117 @@ impl Store {
     }
 }
 
-/// 手工事务开始：SQLite 用 `BEGIN IMMEDIATE` 串行化写者，PG/MySQL
-/// 用普通 `BEGIN` 并在关键行上 `FOR UPDATE`。调用方负责 COMMIT/ROLLBACK。
-pub(crate) async fn begin_write_tx(
-    conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
-    dialect: Dialect,
-) -> anyhow::Result<()> {
-    let sql = if dialect == Dialect::Sqlite {
-        "BEGIN IMMEDIATE"
-    } else {
-        "BEGIN"
-    };
-    // 事务控制语句必须用 Executor::execute(&str) 走文本协议：
-    // MySQL 预处理协议不支持 BEGIN/COMMIT/ROLLBACK（1295 HY000），
-    // 而 sqlx::query(...) 即使无绑定参数也走预处理。所有 COMMIT/
-    // ROLLBACK 站点同理，不得改回 sqlx::query。
-    (&mut **conn).execute(sql).await?;
-    Ok(())
+/// 连接守卫（H-A，v0.1.19）：持有池连接，Drop 时若未 `disarm`
+/// 就 `close_on_drop()` 关闭连接而不是还回池。sqlx 池连接归还只做
+/// ping、不回滚手工事务、不重置 session 状态——带未结束事务/FK OFF/
+/// 未释放锁的连接回池会污染后续借用者（BEGIN 报 already-in-
+/// transaction、普通写进旧事务迟迟不提交、行锁/SQLite 写锁被占）。
+/// 迁移与手工事务共用本守卫：只有收尾全部成功才 disarm。
+pub(crate) struct ConnGuard {
+    conn: sqlx::pool::PoolConnection<sqlx::Any>,
+    armed: bool,
+}
+
+impl ConnGuard {
+    pub(crate) fn new(conn: sqlx::pool::PoolConnection<sqlx::Any>) -> Self {
+        Self { conn, armed: true }
+    }
+
+    /// 收尾成功、连接状态干净：允许正常回池。
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl std::ops::Deref for ConnGuard {
+    type Target = sqlx::pool::PoolConnection<sqlx::Any>;
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+impl std::ops::DerefMut for ConnGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.conn
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.conn.close_on_drop();
+        }
+    }
+}
+
+/// 手工事务 RAII guard（H-A，v0.1.19）：SQLite 用 `BEGIN IMMEDIATE`
+/// 串行化写者，PG/MySQL 用普通 `BEGIN` 并在关键行上 `FOR UPDATE`
+/// （绕过 sqlx `Transaction` 是为 SQLite 的 IMMEDIATE 语义）。
+///
+/// - `commit()` / `rollback()` 成功才 disarm 回池；失败时连接
+///   close_on_drop 关闭（事务状态未知，绝不回池）。
+/// - 未调用 commit/rollback 就 Drop（handler future 被取消、panic、
+///   提前 `?` 返回）同样 close_on_drop——服务端随连接关闭回滚，
+///   不留半开事务污染池。
+///
+/// 事务控制语句必须用 `Executor::execute(&str)` 走文本协议：
+/// MySQL 预处理协议不支持 BEGIN/COMMIT/ROLLBACK（1295 HY000），
+/// 而 sqlx::query(...) 即使无绑定参数也走预处理。不得改回
+/// sqlx::query。
+pub(crate) struct WriteTx {
+    guard: ConnGuard,
+}
+
+impl WriteTx {
+    pub(crate) async fn begin(pool: &AnyPool, dialect: Dialect) -> anyhow::Result<Self> {
+        let mut guard = ConnGuard::new(pool.acquire().await?);
+        let sql = if dialect == Dialect::Sqlite {
+            "BEGIN IMMEDIATE"
+        } else {
+            "BEGIN"
+        };
+        // BEGIN 失败时 guard 仍 armed，Drop 关连接（状态未知不回池）。
+        (&mut **guard).execute(sql).await?;
+        Ok(Self { guard })
+    }
+
+    pub(crate) async fn commit(mut self) -> anyhow::Result<()> {
+        (&mut **self.guard).execute("COMMIT").await?;
+        self.guard.disarm();
+        Ok(())
+    }
+
+    pub(crate) async fn rollback(mut self) -> anyhow::Result<()> {
+        (&mut **self.guard).execute("ROLLBACK").await?;
+        self.guard.disarm();
+        Ok(())
+    }
+}
+
+/// sqlx 0.8 不公开 `AnyConnection` 名字，用关联类型别名（与
+/// channels.rs 的同名别名是同一类型）。
+pub(crate) type AnyConn = <sqlx::Any as sqlx::Database>::Connection;
+
+impl WriteTx {
+    /// 需要 `&mut PoolConnection` 的场合（如 `column_exists`）用。
+    pub(crate) fn conn_mut(&mut self) -> &mut sqlx::pool::PoolConnection<sqlx::Any> {
+        &mut self.guard
+    }
+}
+
+// Deref 到底层 AnyConnection：调用点 `&mut *tx` 与原池连接写法
+// 一致（Executor），`&mut tx` 可 coercion 到 `&mut AnyConn`。
+impl std::ops::Deref for WriteTx {
+    type Target = AnyConn;
+    fn deref(&self) -> &Self::Target {
+        &self.guard.conn
+    }
+}
+
+impl std::ops::DerefMut for WriteTx {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard.conn
+    }
 }
 
 pub(crate) fn for_update(dialect: Dialect) -> &'static str {
@@ -1424,5 +1563,83 @@ mod ph_tests {
         );
         // 无占位符时原样返回。
         assert_eq!(ph("SELECT 1", Dialect::Postgres).as_ref(), "SELECT 1");
+    }
+}
+
+#[cfg(test)]
+mod tx_guard_tests {
+    use super::*;
+
+    async fn temp_store(tag: &str) -> (Store, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "iptv-store-txguard-{tag}-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let url = format!("sqlite://{}?mode=rwc", path.display());
+        let store = Store::connect(&url).await.expect("connect");
+        store.migrate().await.expect("migrate");
+        (store, path)
+    }
+
+    /// H-A：未 commit 就 Drop（取消/panic 等价）时连接被关闭而非
+    /// 带事务回池——未提交行不可见，且池后续可正常 BEGIN 写。
+    #[tokio::test]
+    async fn write_tx_drop_without_commit_closes_connection() {
+        let (store, path) = temp_store("drop").await;
+        {
+            let mut tx = WriteTx::begin(&store.pool, store.dialect).await.unwrap();
+            sqlx::query(
+                "INSERT INTO system_setting (setting_key, setting_value, updated_at) VALUES ('tx_guard_probe', '1', 0)",
+            )
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            // 不 commit 直接 drop（模拟 future 取消）。
+        }
+        // 给 close_on_drop 的后台关闭一点时间，再验证池可用且行未提交。
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM system_setting WHERE setting_key = 'tx_guard_probe'",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 0, "uncommitted row must not survive guard drop");
+        let mut tx = WriteTx::begin(&store.pool, store.dialect).await.unwrap();
+        sqlx::query(
+            "INSERT INTO system_setting (setting_key, setting_value, updated_at) VALUES ('tx_guard_probe', '1', 0)",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM system_setting WHERE setting_key = 'tx_guard_probe'",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// H-A：COMMIT 失败（事务已被手工结束）时 guard 关连接、
+    /// 错误上报，池后续仍可用。
+    #[tokio::test]
+    async fn write_tx_commit_failure_closes_connection() {
+        let (store, path) = temp_store("commitfail").await;
+        let mut tx = WriteTx::begin(&store.pool, store.dialect).await.unwrap();
+        // 手工先 COMMIT，guard 再 commit 必失败（无活动事务）。
+        (&mut *tx).execute("COMMIT").await.unwrap();
+        assert!(tx.commit().await.is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut tx = WriteTx::begin(&store.pool, store.dialect).await.unwrap();
+        sqlx::query("SELECT 1").execute(&mut *tx).await.unwrap();
+        tx.rollback().await.unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }

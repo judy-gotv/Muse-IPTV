@@ -58,3 +58,5 @@ portal-faq-points = ポイントはどう消費されますか？
 portal-faq-points-a = 各再生は最初のセグメント配信時にポイントを消費します。同じクライアントで同じチャンネルを継続再生する場合は1回分です。チャンネル変更、クライアント変更、120秒以上の停止後の再開は新しい再生になります。
 portal-faq-subscription-token = 購読トークンは何のためですか？
 portal-faq-subscription-token-a = 購読 URL の取得専用です。マイページでカスタマイズまたはリセットでき、変更すると旧購読と発行済み再生 URL は直ちに無効になります。
+portal-confirm-logout-all = すべてのデバイスからサインアウトしますか？サインイン中の全デバイスで再サインインが必要になります。
+portal-confirm-kick-device = デバイス { $name } をサインアウトしますか？
