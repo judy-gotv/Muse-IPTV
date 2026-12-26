@@ -256,7 +256,7 @@ jobs:
           mkdir -p "$PKG/site/pkg"
           cp target/site-portal/pkg/* target/site-admin/pkg/* "$PKG/site/pkg/"
           # N-B7/B22：断言两 js + 两 wasm 齐全，残缺 site 不进包。
-          for f in iptv-portal.js iptv-portal_bg.wasm iptv-admin.js iptv-admin_bg.wasm; do
+          for f in iptv-portal.js iptv-portal.wasm iptv-admin.js iptv-admin.wasm; do
             test -f "$PKG/site/pkg/$f" || { echo "::error::missing $PKG/site/pkg/$f"; exit 1; }
           done
           tar -czf "$PKG.tar.gz" "$PKG"
@@ -282,7 +282,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$Pkg/site/pkg" | Out-Null
           Copy-Item target/site-portal/pkg/*,target/site-admin/pkg/* "$Pkg/site/pkg"
           # N-B7/B22：断言两 js + 两 wasm 齐全，残缺 site 不进包。
-          foreach ($f in @("iptv-portal.js","iptv-portal_bg.wasm","iptv-admin.js","iptv-admin_bg.wasm")) {
+          foreach ($f in @("iptv-portal.js","iptv-portal.wasm","iptv-admin.js","iptv-admin.wasm")) {
             if (-not (Test-Path "$Pkg/site/pkg/$f")) { throw "missing $Pkg/site/pkg/$f" }
           }
           Compress-Archive -Path $Pkg -DestinationPath "$Pkg.zip"
