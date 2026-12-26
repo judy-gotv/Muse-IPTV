@@ -39,7 +39,7 @@ jobs:
             apt: gcc-arm-linux-gnueabihf
             deb_arch: armhf
             triple: arm-linux-gnueabihf
-          - os: macos-15
+          - os: macos-14
             target: x86_64-apple-darwin
             pkg_os: macos
             pkg_arch: x86_64
