@@ -6,7 +6,7 @@
 //! `YYYYMMDDhhmmss ±HHMM`。
 // 作者: Passwd Word
 
-use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone, Utc};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
@@ -107,16 +107,29 @@ pub fn parse_xmltv(input: &[u8]) -> Result<XmltvData, EpgError> {
                     }
                     b"programme" => {
                         if let Some((channel, start, stop)) = cur_prog.take() {
-                            let start = parse_xmltv_time(&start)?;
-                            let stop = parse_xmltv_time(&stop)?;
-                            data.programmes.push(XmltvProgramme {
-                                channel,
-                                start,
-                                stop,
-                                title: cur_title.take().unwrap_or_default(),
-                                desc: cur_desc.take(),
-                                category: cur_cat.take(),
-                            });
+                            // v0.1.20：单个 programme 时间畸形/区间
+                            // 非法（stop<=start）只跳过该条，不中断
+                            // 整批、更不 panic——远程 EPG 不可信，
+                            // 一条坏数据不能让整个源同步失败。
+                            let parsed = parse_xmltv_time(&start)
+                                .and_then(|start| parse_xmltv_time(&stop).map(|stop| (start, stop)))
+                                .ok()
+                                .filter(|(start, stop)| stop > start);
+                            if let Some((start, stop)) = parsed {
+                                if !channel.trim().is_empty() {
+                                    data.programmes.push(XmltvProgramme {
+                                        channel,
+                                        start,
+                                        stop,
+                                        title: cur_title.take().unwrap_or_default(),
+                                        desc: cur_desc.take(),
+                                        category: cur_cat.take(),
+                                    });
+                                }
+                            }
+                            cur_title = None;
+                            cur_desc = None;
+                            cur_cat = None;
                         }
                     }
                     _ => {}
@@ -136,7 +149,13 @@ fn attr(e: &quick_xml::events::BytesStart, key: &[u8]) -> Option<String> {
     e.attributes().find_map(|a| {
         a.ok().and_then(|a| {
             if a.key.as_ref() == key {
-                Some(String::from_utf8_lossy(&a.value).to_string())
+                // v0.1.20：属性值解 XML 实体（&amp; 等），与文本
+                // 内容同口径；解码失败回退原文有损转换。
+                Some(
+                    a.unescape_value()
+                        .map(|v| v.into_owned())
+                        .unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned()),
+                )
             } else {
                 None
             }
@@ -145,29 +164,70 @@ fn attr(e: &quick_xml::events::BytesStart, key: &[u8]) -> Option<String> {
 }
 
 /// `20261124080000 +0800` → UTC；无时区时按 UTC 计。
+///
+/// v0.1.20 全函数化：任何畸形输入（偏移过短/非数字/超范围、
+/// 日期时间分量越界、年份远古远未来）都返回 `BadTime`，绝不
+/// panic（旧实现 `off.split_at(2)` 在畸形偏移上直接 panic，
+/// 远程 EPG 一条坏数据即可打死 worker 同步轮）。支持
+/// `YYYYMMDDhhmmss` 与省略秒的 `YYYYMMDDhhmm`，偏移
+/// `±HHMM`/`±HH:MM`，偏移绝对值不得超过 14 小时。
 pub fn parse_xmltv_time(s: &str) -> Result<DateTime<Utc>, EpgError> {
-    let s = s.trim();
-    let (digits, offset) = match s.split_once(' ') {
-        Some((d, o)) => (d, Some(o)),
-        None => (s, None),
-    };
-    let naive = NaiveDateTime::parse_from_str(digits, "%Y%m%d%H%M%S")
-        .map_err(|_| EpgError::BadTime(s.to_string()))?;
-    if let Some(off) = offset {
-        let sign = if off.starts_with('-') { -1 } else { 1 };
-        let off = off.trim_start_matches(['+', '-']);
-        let (hh, mm) = off.split_at(2);
-        let secs: i32 =
-            sign * (hh.parse::<i32>().unwrap_or(0) * 3600 + mm.parse::<i32>().unwrap_or(0) * 60);
-        let tz = FixedOffset::east_opt(secs).ok_or_else(|| EpgError::BadTime(s.to_string()))?;
-        Ok(tz
-            .from_local_datetime(&naive)
-            .single()
-            .ok_or_else(|| EpgError::BadTime(s.to_string()))?
-            .with_timezone(&Utc))
-    } else {
-        Ok(naive.and_utc())
+    let bad = || EpgError::BadTime(s.to_string());
+    let mut parts = s.split_whitespace();
+    let digits = parts.next().ok_or_else(bad)?;
+    let offset = parts.next();
+    if parts.next().is_some() {
+        return Err(bad());
     }
+    if !digits.bytes().all(|b| b.is_ascii_digit()) || !matches!(digits.len(), 12 | 14) {
+        return Err(bad());
+    }
+    let num = |range: std::ops::Range<usize>| -> Result<i64, EpgError> {
+        digits
+            .get(range)
+            .and_then(|v| v.parse::<i64>().ok())
+            .ok_or_else(bad)
+    };
+    let year = num(0..4)? as i32;
+    let month = num(4..6)? as u32;
+    let day = num(6..8)? as u32;
+    let hour = num(8..10)? as u32;
+    let minute = num(10..12)? as u32;
+    let second = if digits.len() == 14 {
+        num(12..14)? as u32
+    } else {
+        0
+    };
+    // 远古/远未来与分量越界一律拒绝（EPG 节目时间应在合理纪元内）。
+    if !(1970..=2100).contains(&year) || hour > 23 || minute > 59 || second > 59 {
+        return Err(bad());
+    }
+    let naive = NaiveDate::from_ymd_opt(year, month, day)
+        .and_then(|d| d.and_hms_opt(hour, minute, second))
+        .ok_or_else(bad)?;
+    let Some(off) = offset else {
+        return Ok(naive.and_utc());
+    };
+    let (sign, rest) = match off.as_bytes().first() {
+        Some(b'+') => (1i32, &off[1..]),
+        Some(b'-') => (-1i32, &off[1..]),
+        _ => return Err(bad()),
+    };
+    let rest = rest.replace(':', "");
+    if rest.len() != 4 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let off_h: i32 = rest[..2].parse().map_err(|_| bad())?;
+    let off_m: i32 = rest[2..].parse().map_err(|_| bad())?;
+    if off_h > 14 || off_m > 59 || (off_h == 14 && off_m > 0) {
+        return Err(bad());
+    }
+    let secs = sign * (off_h * 3600 + off_m * 60);
+    let tz = FixedOffset::east_opt(secs).ok_or_else(bad)?;
+    tz.from_local_datetime(&naive)
+        .single()
+        .map(|dt| dt.with_timezone(&Utc))
+        .ok_or_else(bad)
 }
 
 #[cfg(test)]
@@ -190,5 +250,64 @@ mod tests {
             d.programmes[0].start.to_rfc3339(),
             "2026-11-24T00:00:00+00:00"
         );
+    }
+
+    /// v0.1.20：畸形时间全函数返回 Err 不 panic（旧 split_at(2)
+    /// 在短偏移上 panic；非数字偏移旧实现静默按 0 处理）。
+    #[test]
+    fn malformed_times_error_instead_of_panicking() {
+        for bad in [
+            "",
+            "garbage",
+            "20261124080000 +08",
+            "20261124080000 +8",
+            "20261124080000 +abcd",
+            "20261124080000 0800",
+            "20261124080000 +2460",
+            "20261124080000 +1460",
+            "20261124080000 +1500",
+            "20261324080000 +0800",
+            "20260230080000 +0800",
+            "20261124250000 +0800",
+            "20261124086000 +0800",
+            "20261124080060 +0800",
+            "19691231235959 +0000",
+            "21010101000000 +0000",
+            "2026112408000 +0800",
+            "20261124080000 +0800 extra",
+            "２０２６１１２４０８００００ +0800",
+        ] {
+            assert!(parse_xmltv_time(bad).is_err(), "must reject {bad:?}");
+        }
+        // 合法变体：无偏移、省略秒、冒号偏移、负偏移、+1400。
+        assert!(parse_xmltv_time("20261124080000").is_ok());
+        assert!(parse_xmltv_time("202611240800 +0800").is_ok());
+        assert!(parse_xmltv_time("20261124080000 +08:00").is_ok());
+        assert!(parse_xmltv_time("20261124080000 -0530").is_ok());
+        assert!(parse_xmltv_time("20261124080000 +1400").is_ok());
+        assert_eq!(
+            parse_xmltv_time("20261124080000 -0500")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-11-24T13:00:00+00:00"
+        );
+    }
+
+    /// v0.1.20：坏 programme（畸形时间/stop<=start）只跳过该条，
+    /// 好节目照常入库；属性实体解码。
+    #[test]
+    fn bad_programmes_are_skipped_not_fatal() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tv><channel id="a&amp;b"><display-name>A&amp;B</display-name></channel>
+<programme start="20261124080000 +08" stop="20261124090000 +0800" channel="a&amp;b"><title>坏偏移</title></programme>
+<programme start="20261124100000 +0800" stop="20261124090000 +0800" channel="a&amp;b"><title>区间倒置</title></programme>
+<programme start="20261124100000 +0800" stop="20261124100000 +0800" channel="a&amp;b"><title>零时长</title></programme>
+<programme start="20261124080000 +0800" stop="20261124090000 +0800" channel="a&amp;b"><title>好节目</title></programme></tv>"#;
+        let d = parse_xmltv(xml.as_bytes()).unwrap();
+        assert_eq!(d.channels.len(), 1);
+        assert_eq!(d.channels[0].id, "a&b");
+        assert_eq!(d.programmes.len(), 1);
+        assert_eq!(d.programmes[0].title, "好节目");
+        assert_eq!(d.programmes[0].channel, "a&b");
     }
 }

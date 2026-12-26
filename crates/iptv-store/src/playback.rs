@@ -138,6 +138,13 @@ impl Store {
                 .await
             {
                 Ok(lease) => return Ok(lease),
+                // H-5：死锁/锁等待超时与唯一冲突同款有界重试
+                // （锁序已统一，此为极端交错兜底）。
+                Err(e) if is_deadlock_error(&e) => {
+                    last_err = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
                 Err(e) if is_unique_violation_error(&e) => {
                     // PG/MySQL 并发首建同一 lease_key 时唯一冲突：重试，
                     // 下一轮回读现有租约并续接，避免并发清单建出两个实例。

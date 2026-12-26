@@ -1,6 +1,8 @@
 //! 积分（v0.1.14：播放直接按绑定用户扣费）。
 //!
-//! 首个成功分片的扣费在单个事务内完成：锁播放租约行 → 查已扣状态 →
+//! 首个成功分片的扣费在单个事务内完成：先锁 app_user 行、再锁
+//! 播放租约行（H-5 统一锁序「用户 → 租约」，与 acquire/bump/
+//! 吊销事务一致，PG/MySQL 不再反序死锁）→ 查已扣状态 →
 //! 写 `point_charge` 凭据（scope=`playback:<instance_uid>`）→ 原子扣减
 //! 余额 → 标记租约/会话已扣。余额不足整事务回滚，不留占位、不送分片；
 //! 并发首分片被租约行锁串行化，不重复扣、不因唯一键冲突 500。
@@ -89,11 +91,24 @@ impl Store {
             return Ok(ChargeOutcome::AlreadyCharged);
         }
         let scope_key = format!("playback:{instance_uid}");
-        // v0.1.18 M10：唯一冲突重试循环（最多 2 次尝试）——见下方
-        // Err 分支的 sleep 后重试。
-        for attempt in 0..2 {
+        // v0.1.18 M10：唯一冲突重试；v0.1.20 H-5：死锁/锁等待
+        // 超时同样有界重试（最多 4 次尝试，退避递增）。
+        for attempt in 0..4 {
             let mut conn = WriteTx::begin(&self.pool, self.dialect).await?;
             let result = async {
+            // H-5：先锁 app_user 行（锁序：用户 → 租约）。用户行
+            // 不存在时不报错、继续走租约判定（NotFound 语义不变）；
+            // 余额扣减 UPDATE 在同一事务内复用这把行锁。
+            let _user_lock = sqlx::query(&ph(
+                &format!(
+                    "SELECT id FROM app_user WHERE id = ?{}",
+                    for_update(self.dialect)
+                ),
+                self.dialect,
+            ))
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?;
             let row = sqlx::query(&ph(
                 &format!(
                     "SELECT user_id, channel_id, subscription_token_version, status, last_activity_at, charged_at, charged_amount FROM playback_lease WHERE instance_uid = ?{}",
@@ -199,6 +214,15 @@ impl Store {
                     // 连接，sleep 期间也不占连接，否则并发冲突时池被
                     // 占满等死。ROLLBACK 失败时 guard 关连接。
                     let _ = conn.rollback().await;
+                    if is_deadlock_error(&e) && attempt < 3 {
+                        // H-5：死锁一方已被 DB 回滚，退避后整事务重试
+                        // （扣费凭据/标记随回滚消失，重试不重复扣）。
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            50 * (attempt as u64 + 1),
+                        ))
+                        .await;
+                        continue;
+                    }
                     if is_unique_violation_error(&e) {
                         // 租约行锁之外的唯一冲突（同 scope 凭据已被并发写入）。
                         // v0.1.18 M10：A 的 INSERT 已执行但事务未提交时，B

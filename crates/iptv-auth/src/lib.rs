@@ -390,6 +390,26 @@ impl RateLimiter {
         true
     }
 
+    /// v0.1.20（H-3/H-4 预认证失败限流）：只查不计数——该 key 在
+    /// 当前窗口内是否已达上限。失败桶用法：请求进 DB/验密之前先
+    /// `is_limited` 拦截，失败后 `record_failure` 记一笔，成功不
+    /// 占桶（合法流量不被失败预算误伤，猜测流量在查库前被挡）。
+    pub fn is_limited(&self, key: &str) -> bool {
+        let inner = self.buckets.lock().unwrap();
+        match inner.buckets.get(key) {
+            Some((count, started)) => {
+                Instant::now().duration_since(*started) <= self.window && *count >= self.limit
+            }
+            None => false,
+        }
+    }
+
+    /// v0.1.20：记一笔失败（与 `check` 同计数语义，忽略返回值——
+    /// 已达上限时计数停在上限，`is_limited` 持续为真直至窗口过期）。
+    pub fn record_failure(&self, key: &str) {
+        let _ = self.check(key);
+    }
+
     /// m25：清掉某 key 的计数（成功登录后调用，成功不占限流桶）。
     pub fn reset(&self, key: &str) {
         let mut inner = self.buckets.lock().unwrap();
@@ -543,6 +563,24 @@ mod tests {
         for h in holders {
             let _ = h.await;
         }
+    }
+
+    #[test]
+    fn rate_limiter_failure_bucket_peek_and_record() {
+        // H-3/H-4：is_limited 只查不计数（多次 peek 不占桶），
+        // record_failure 记满后才拦截，其他 key 不受影响。
+        let rl = RateLimiter::new(3, 60);
+        for _ in 0..10 {
+            assert!(!rl.is_limited("sub-fail:1.2.3.4"));
+        }
+        rl.record_failure("sub-fail:1.2.3.4");
+        rl.record_failure("sub-fail:1.2.3.4");
+        assert!(!rl.is_limited("sub-fail:1.2.3.4"));
+        rl.record_failure("sub-fail:1.2.3.4");
+        assert!(rl.is_limited("sub-fail:1.2.3.4"));
+        assert!(!rl.is_limited("sub-fail:5.6.7.8"));
+        rl.reset("sub-fail:1.2.3.4");
+        assert!(!rl.is_limited("sub-fail:1.2.3.4"));
     }
 
     #[test]

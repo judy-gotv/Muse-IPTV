@@ -60,13 +60,17 @@ jobs:
       - name: assert tag matches Cargo version
         if: github.ref_type == 'tag'
         shell: bash
+        # N2-B4：ref_name 经 env 传入——直接插进 bash 双引号时，
+        # 含 `";…;#` 的合法 tag 名可注入脚本（token 带 contents write）。
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
           version="$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)"
-          if [ "${{ github.ref_name }}" != "v$version" ]; then
-            echo "::error::tag ${{ github.ref_name }} != v$version (Cargo workspace version)"
+          if [ "$REF_NAME" != "v$version" ]; then
+            echo "::error::tag $REF_NAME != v$version (Cargo workspace version)"
             exit 1
           fi
-          echo "tag ${{ github.ref_name }} matches Cargo version $version"
+          echo "tag $REF_NAME matches Cargo version $version"
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100"
@@ -251,14 +255,22 @@ jobs:
           # 两项目各用各的 site-root（构建时互不清空），这里合并成一个 site/。
           mkdir -p "$PKG/site/pkg"
           cp target/site-portal/pkg/* target/site-admin/pkg/* "$PKG/site/pkg/"
+          # N-B7/B22：断言两 js + 两 wasm 齐全，残缺 site 不进包。
+          for f in iptv-portal.js iptv-portal_bg.wasm iptv-admin.js iptv-admin_bg.wasm; do
+            test -f "$PKG/site/pkg/$f" || { echo "::error::missing $PKG/site/pkg/$f"; exit 1; }
+          done
           tar -czf "$PKG.tar.gz" "$PKG"
           sha256sum "$PKG.tar.gz" >> SHA256SUMS
           echo "PKG=$PKG.tar.gz" >> "$GITHUB_ENV"
       - name: package (windows)
         if: matrix.pkg_os == 'windows'
         shell: pwsh
+        # N2-B4：ref_name 经 env 传入，不插进 pwsh 双引号
+        #（$() 子表达式注入）。
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          $Version = "${{ github.ref_name }}"
+          $Version = $env:REF_NAME
           $Pkg = "muse-iptv-$Version-windows-x86_64"
           New-Item -ItemType Directory -Force -Path $Pkg | Out-Null
           $Bin = "target/${{ matrix.target }}/release"
@@ -269,12 +281,18 @@ jobs:
           # 两项目各用各的 site-root（构建时互不清空），这里合并成一个 site/。
           New-Item -ItemType Directory -Force -Path "$Pkg/site/pkg" | Out-Null
           Copy-Item target/site-portal/pkg/*,target/site-admin/pkg/* "$Pkg/site/pkg"
+          # N-B7/B22：断言两 js + 两 wasm 齐全，残缺 site 不进包。
+          foreach ($f in @("iptv-portal.js","iptv-portal_bg.wasm","iptv-admin.js","iptv-admin_bg.wasm")) {
+            if (-not (Test-Path "$Pkg/site/pkg/$f")) { throw "missing $Pkg/site/pkg/$f" }
+          }
           Compress-Archive -Path $Pkg -DestinationPath "$Pkg.zip"
           (Get-FileHash -Algorithm SHA256 "$Pkg.zip").Hash.ToLower() + "  $Pkg.zip" | Out-File -Append -Encoding ascii SHA256SUMS
           echo "PKG=$Pkg.zip" >> $env:GITHUB_ENV
       - uses: actions/upload-artifact@v4
         with:
           name: pkg-${{ matrix.pkg_os }}-${{ matrix.pkg_arch }}
+          # N2-B5：无文件匹配直接失败，不静默 warn 发布残缺包集。
+          if-no-files-found: error
           path: |
             muse-iptv-*.tar.gz
             muse-iptv-*.zip
@@ -291,14 +309,36 @@ jobs:
           pattern: pkg-*
           merge-multiple: true
       - name: merge SHA256SUMS
+        # N2-B4：ref_name 经 env 传入，不插进 bash。
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
           # 各 build job 的 SHA256SUMS 同名，下载时会互相覆盖，故在此按包文件重新计算汇总。
           ls -la muse-iptv-*
-          sha256sum muse-iptv-*.tar.gz muse-iptv-*.zip > SHA256SUMS
+          # N2-B5：断言恰 6 个预期包齐全（5 tar.gz + 1 zip），
+          # 缺任一架构直接失败，不发布残缺包集（SHA 自洽也拦不住）。
+          expected="muse-iptv-$REF_NAME-linux-x86_64.tar.gz muse-iptv-$REF_NAME-linux-aarch64.tar.gz muse-iptv-$REF_NAME-linux-armv7.tar.gz muse-iptv-$REF_NAME-macos-x86_64.tar.gz muse-iptv-$REF_NAME-macos-aarch64.tar.gz muse-iptv-$REF_NAME-windows-x86_64.zip"
+          for f in $expected; do
+            test -f "$f" || { echo "::error::missing release package $f"; exit 1; }
+          done
+          count="$(ls muse-iptv-*.tar.gz muse-iptv-*.zip | wc -l)"
+          if [ "$count" -ne 6 ]; then
+            echo "::error::expected exactly 6 release packages, found $count"
+            exit 1
+          fi
+          sha256sum $expected > SHA256SUMS
+          lines="$(wc -l < SHA256SUMS)"
+          if [ "$lines" -ne 6 ]; then
+            echo "::error::SHA256SUMS must have exactly 6 lines, found $lines"
+            exit 1
+          fi
+          sha256sum -c SHA256SUMS
           cat SHA256SUMS
       - name: create release
         uses: softprops/action-gh-release@v2
         with:
+          # N2-B5：files 任一 glob 无匹配直接失败。
+          fail_on_unmatched_files: true
           tag_name: ${{ github.ref_name }}
           name: Muse-IPTV ${{ github.ref_name }}
           body: |

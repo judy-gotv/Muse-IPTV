@@ -1,4 +1,4 @@
-# 验收矩阵（v0.1.19 + 开发文档 §16/§0–§15 对照）
+# 验收矩阵（v0.1.20 + 开发文档 §16/§0–§15 对照）
 
 > 状态：✅ 已实现并有测试/实测；🟡 已实现但受限或待本轮验证（见备注）；
 > ⬜ 路线图（M7，按需）。本文件随实现更新；“已实现”以测试或实测证据
@@ -51,6 +51,25 @@
 | acquire 唯一冲突循环最多 5 次；set_setting 方言原生 upsert；旧积分原语已删除 | ✅ | `concurrent_acquire_lease_yields_single_instance` |
 | 构建（ci/docker concurrency、Dockerfile HEALTHCHECK、.dockerignore、manifest 30 分钟、CI smoke 15 秒轮询） | 🟡 | YAML 解析通过；待 CI 实测 |
 | SSRF IPv6 过渡前缀解包（6to4/Teredo/NAT64）后递归判段；MySQL JSON 列改 TEXT | 🟡 | `transition_prefix_unpacking`；MySQL TEXT 改动靠 CI 契约 |
+
+## v0.1.20 优化修复批验收
+
+| 验收项 | 状态 | 证据/待验证 |
+|---|---|---|
+| 分片上游地址加密 H-1（t= 不透明 token，encrypt-then-MAC，上下文绑定） | ✅ | play_url 单测 5 项；播放器兼容未真机验 |
+| 低权限角色权限矩阵 H-2（Support/Readonly 脱敏 PII 与上游 URL） | ✅ | 四角色×端点矩阵测试 |
+| 清单验签先于查账号 H-3（cv 参数纯计算验签+失败桶）；订阅 Token 失败限流 H-4 | ✅ | 统一错误/限流测试；共享 NAT 影响见 impl 记录 |
+| 锁序统一用户→租约+死锁有界重试 H-5 | 🟡 | SQLite 测试；PG/MySQL 死锁未真实复现 |
+| 全新 MySQL 半装 schema 标记判别 H-6（逐版补跑、V12 逐列补齐） | 🟡 | SQLite 半装模拟测试；真实 MySQL 靠 CI 契约 |
+| Worker 拉取总预算 H-7（订阅/EPG 30 分钟、logo 5 分钟、探测 60 秒） | ✅ | 慢滴流预算截断测试 |
+| audit_retention_days 校验+设置全量校验；sync_diff 原生 upsert；EPG 时间解析全函数；改密限流；批量 ID 上限 10,000 分块 | ✅ | v0120_backend 测试；MySQL upsert 靠 CI |
+| 上传先鉴权后缓冲+双向空闲超时 N2-G1 | ✅ | mock API 未鉴权 0 字节、已鉴权 >2MB 转发测试 |
+| 后台翻页响应式 N2-F1；审计/源日志翻页 N2-F4 | 🟡 | 编译+单测；真浏览器未验 |
+| 播放器定时器清理+播放 URL 过期刷新 N-F4 | 🟡 | 编译验证；长播续签未实测 |
+| 静态缓存恢复+条件头透传 304/206 N2-G2 | ✅ | 静态 fallback 304/206/404 单测 |
+| 防重复残留 N2-F2/F3；错误本地化去英文前缀 F11 | 🟡 | error_text 单测、359 key×6 语；真浏览器未验 |
+| install 小修批 B12/N2-B1/N2-B2/N-B7 | 🟡 | harness 三分支通过；未真 systemd 实跑 |
+| tag 名注入防护 N2-B4；release 残缺包集断言 N2-B5 | 🟡 | YAML 解析+断言脚本模拟；workflow 未实际触发 |
 
 ## v0.1.19 优化修复批验收
 

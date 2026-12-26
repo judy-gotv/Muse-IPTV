@@ -25,3 +25,4 @@ errors-password-too-short = パスワードは8文字以上にしてください
 errors-current-password-invalid = 現在のパスワードが正しくありません
 errors-subscription-token-invalid = 購読トークンは8〜64文字の英数字・アンダースコア・ハイフンにしてください
 errors-subscription-token-taken = この購読トークンは既に使われています
+errors-request-failed = リクエストに失敗しました。もう一度お試しください

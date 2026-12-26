@@ -23,7 +23,8 @@ pub use logo_store::{
 };
 pub use normalize::{content_hash, normalize_play_url, strip_tracking_params};
 pub use play_url::{
-    sign_segment_url, sign_user_play_url, verify_segment_url, verify_user_play_url,
+    decrypt_segment_token, sign_segment_url, sign_user_play_url, verify_segment_url,
+    verify_user_play_url,
 };
 pub use policy::{ensure_channel_public, ensure_user_can_play};
 pub use ssrf::{

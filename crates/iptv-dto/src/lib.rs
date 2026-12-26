@@ -255,6 +255,12 @@ pub struct UpdateUserRequest {
 /// 双层校验 `|delta| ≤ MAX_POINTS_DELTA`。
 pub const MAX_POINTS_DELTA: i64 = 10_000_000;
 
+/// v0.1.20（批量 ID 上限）：批量频道操作单次 `channel_ids` 上限。
+/// 超限 handler 直接 422（改用分组/源/关键词选择器做更大批量，
+/// 服务端执行不拼 ID 列表）；上限内 store 按 500 一块分块执行，
+/// 单条 SQL 绑定数有界、不超各方言变量上限。
+pub const MAX_BATCH_CHANNEL_IDS: usize = 10_000;
+
 /// v0.1.11：批量分发积分请求——给全部用户各加 `amount` 点（不是只
 /// 当前页）；`amount` 必须 > 0 且 ≤ `MAX_POINTS_DELTA`（M-G）。
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -877,6 +883,18 @@ impl AdminRole {
             self,
             AdminRole::SuperAdmin | AdminRole::Operator | AdminRole::Support
         )
+    }
+    /// H-2（v0.1.20）：用户 PII（邮箱/电话/备注/积分）明文读权限。
+    /// Support/Readonly 只能看到脱敏后的用户行（handler 侧清字段），
+    /// 不得借用户列表/详情批量导出 PII。
+    pub fn can_read_user_pii(&self) -> bool {
+        matches!(self, AdminRole::SuperAdmin | AdminRole::Operator)
+    }
+    /// H-2（v0.1.20）：上游地址明文读权限（频道端点 URL、订阅源/
+    /// EPG 源 URL 与 http_headers，常含上游 token）。Support/
+    /// Readonly 不可读：端点列表直接 403，源列表脱敏 URL/headers。
+    pub fn can_read_upstream_urls(&self) -> bool {
+        matches!(self, AdminRole::SuperAdmin | AdminRole::Operator)
     }
 }
 

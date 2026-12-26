@@ -28,7 +28,8 @@ use iptv_dto::{
 use iptv_dto::Envelope;
 use iptv_ui::dpad::TvRemoteHint;
 use iptv_ui::{
-    confirm_submit, fmt_dt, role_label, status_label, t_args_or, t_or, LanguageSwitcher, LocaleCtx,
+    confirm_submit, error_text, fmt_dt, role_label, status_label, t_args_or, t_or,
+    LanguageSwitcher, LocaleCtx,
 };
 use leptos::prelude::*;
 use leptos_meta::{provide_meta_context, MetaTags, Title};
@@ -134,11 +135,17 @@ async fn admin_get<T: DeserializeOwned>(path: &str) -> Result<Option<T>, String>
             req = req.header("Accept-Language", al);
         }
     }
-    let res = req.send().await.map_err(|e| e.to_string())?;
+    let res = req
+        .send()
+        .await
+        .map_err(|_| "backend unreachable".to_string())?;
     if res.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Ok(None);
     }
-    let env: Envelope<T> = res.json().await.map_err(|e| e.to_string())?;
+    let env: Envelope<T> = res
+        .json()
+        .await
+        .map_err(|_| "backend unreachable".to_string())?;
     if env.code != 0 {
         return Err(env.message);
     }
@@ -280,9 +287,13 @@ pub async fn admin_source_diff(source_id: i64) -> Result<Option<SyncDiff>, Serve
 }
 
 #[server(prefix = "/api/a")]
-pub async fn admin_source_logs(source_id: i64) -> Result<Option<Paged<SyncLog>>, ServerFnError> {
+pub async fn admin_source_logs(
+    source_id: i64,
+    page: u32,
+) -> Result<Option<Paged<SyncLog>>, ServerFnError> {
     admin_get::<Paged<SyncLog>>(&format!(
-        "/api/v1/admin/sources/{source_id}/logs?page=1&page_size=20"
+        "/api/v1/admin/sources/{source_id}/logs?page={}&page_size=20",
+        page.max(1)
     ))
     .await
     .map_err(ServerFnError::new)
@@ -348,8 +359,9 @@ pub async fn admin_admins() -> Result<Option<Vec<AdminUser>>, ServerFnError> {
 pub async fn admin_audit(
     actor: Option<String>,
     action: Option<String>,
+    page: u32,
 ) -> Result<Option<Paged<AuditLog>>, ServerFnError> {
-    let mut url = "/api/v1/admin/audit?page=1&page_size=50".to_string();
+    let mut url = format!("/api/v1/admin/audit?page={}&page_size=50", page.max(1));
     if let Some(a) = actor {
         if !a.is_empty() {
             url.push_str(&format!("&actor={}", pct_encode(&a)));
@@ -665,21 +677,27 @@ fn OpNotice() -> impl IntoView {
     }
 }
 
-fn page_of() -> u32 {
-    use_query_map()
-        .get()
-        .get("page")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1)
+/// 响应式读 query 参数（N2-F1）：Pager 链接被 Leptos Router 拦截
+/// 走客户端导航，同路径仅 query 变化时不重挂组件——Resource 源
+/// 必须读 query 信号（照门户 Pager 写法），一次性快照会让
+/// hydrate 后点「下一页」URL 变、内容不变。闭包捕获 Memo
+/// （Copy），可在 Resource 源与视图里复用。
+fn page_of(query: Memo<leptos_router::params::ParamsMap>) -> impl Fn() -> u32 + Copy {
+    move || {
+        query
+            .get()
+            .get("page")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1)
+            .max(1)
+    }
 }
 
-fn q_of() -> Option<String> {
-    use_query_map().get().get("q")
-}
-
-/// v0.1.10（问题 5）：频道页按分组筛选（查询参数 `group`）。
-fn group_of() -> Option<String> {
-    use_query_map().get().get("group")
+fn param_of(
+    query: Memo<leptos_router::params::ParamsMap>,
+    name: &'static str,
+) -> impl Fn() -> Option<String> + Copy {
+    move || query.get().get(name)
 }
 
 /// 分页链接（上一页 / 下一页）。`extra_query` 是追加到 `?page=N` 后的
@@ -779,7 +797,7 @@ fn DashboardPage() -> impl IntoView {
                         }.into_any()
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                 })}
             </Suspense>
         </AdminLayout>
@@ -870,22 +888,36 @@ fn local_to_utc_rfc3339(local: &str) -> Option<String> {
 }
 
 /// 到期时间表单提交换算（问题 3，挂在含 `ExpiresAtField` 的表单上）：
-/// 先跑原生校验（`form.submit()` 会绕过 `required` 等约束），再把
-/// `datetime-local` 的本地时间换算成 UTC 的 RFC3339，放进新建的 hidden
-/// 字段提交，同时摘掉可见输入的 `name`（避免重复字段）；空值提交空串
-///（= 永不过期）。换算失败时原样提交，服务端会报 422（走现有错误页）。
+/// 先跑原生校验，再把 `datetime-local` 的本地时间换算成 UTC 的
+/// RFC3339，放进新建的 hidden 字段提交，同时摘掉可见输入的
+/// `name`（避免重复字段）；空值提交空串（= 永不过期）。换算失败
+/// 时原样提交，服务端会报 422（走现有错误页）。
+/// N2-F2：换算后用 `request_submit(submitter)` 重新走 submit
+/// 事件链（`form.submit()` 不触发 submit 事件，防重复 guard 被
+/// 完全绕过、双击可重复提交）；`data-expires-ready` 标记防
+/// request_submit 触发的第二次 submit 无限递归——第二次直接
+/// 放行，document 级 guard 在冒泡阶段打 data-submitting 并
+/// 禁用按钮。request_submit 失败时回退 `form.submit()` 并手动
+/// 打标记禁用按钮，不留双击窗口。
 fn expires_submit_handler(ev: web_sys::SubmitEvent) {
     #[cfg(not(feature = "ssr"))]
     {
         use wasm_bindgen::JsCast;
         use web_sys::{HtmlFormElement, HtmlInputElement};
-        ev.prevent_default();
         let Some(form) = ev
             .target()
             .and_then(|t| t.dyn_into::<HtmlFormElement>().ok())
         else {
             return;
         };
+        if form.get_attribute("data-expires-ready").is_some() {
+            // request_submit 触发的第二次 submit：放行给 guard，
+            // 并清标记——导航取消/恢复后用户改了到期时间再提交，
+            // 必须重新换算，不能提交旧 hidden 值。
+            let _ = form.remove_attribute("data-expires-ready");
+            return;
+        }
+        ev.prevent_default();
         if !form.report_validity() {
             return;
         }
@@ -898,7 +930,16 @@ fn expires_submit_handler(ev: web_sys::SubmitEvent) {
                     local_to_utc_rfc3339(&value)
                 };
                 if let Some(utc) = utc {
-                    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                    // 已有 hidden expires_at（上次提交换算留下的）
+                    // 直接更新值，不重复追加同名字段。
+                    let existing = form
+                        .query_selector("input[type=\"hidden\"][name=\"expires_at\"]")
+                        .ok()
+                        .flatten()
+                        .and_then(|el| el.dyn_into::<HtmlInputElement>().ok());
+                    if let Some(hidden) = existing {
+                        hidden.set_value(&utc);
+                    } else if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
                         if let Ok(hidden_el) = doc.create_element("input") {
                             if let Ok(hidden) = hidden_el.dyn_into::<HtmlInputElement>() {
                                 hidden.set_type("hidden");
@@ -913,7 +954,32 @@ fn expires_submit_handler(ev: web_sys::SubmitEvent) {
                 }
             }
         }
-        let _ = form.submit();
+        let _ = form.set_attribute("data-expires-ready", "1");
+        let requested = match ev.submitter() {
+            Some(submitter) => form.request_submit_with_submitter(Some(&submitter)),
+            None => form.request_submit(),
+        };
+        if requested.is_err() {
+            // 回退路径手动标记 + 禁用，与 guard 同款标记，
+            // guard 的 pageshow/超时恢复同样适用。
+            let _ = form.set_attribute("data-submitting", "1");
+            if let Ok(buttons) = form.query_selector_all(
+                "button[type=\"submit\"], input[type=\"submit\"], button:not([type])",
+            ) {
+                for i in 0..buttons.length() {
+                    if let Some(el) = buttons.item(i) {
+                        if let Ok(el) = el.dyn_into::<web_sys::Element>() {
+                            if !el.has_attribute("disabled") {
+                                let _ = el.set_attribute("disabled", "");
+                                let _ = el.set_attribute("aria-disabled", "true");
+                                let _ = el.set_attribute("data-guard-disabled", "1");
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = form.submit();
+        }
     }
     #[cfg(feature = "ssr")]
     let _ = ev;
@@ -1008,7 +1074,7 @@ fn ChannelEditForm(
                     }.into_any()
                 }
                 Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
             })}
         </Suspense>
     }
@@ -1046,11 +1112,11 @@ fn PlanSelect(
 /// `/admin/users` 用户列表与详情、启停、套餐调整、语言（§5.1）。
 #[component]
 fn UsersPage() -> impl IntoView {
-    let page = page_of();
-    let q = q_of();
-    let q_res = q.clone();
+    let query = use_query_map();
+    let page_no = page_of(query);
+    let q = param_of(query, "q");
     let users = Resource::new_blocking(
-        move || (page, q_res.clone()),
+        move || (page_no(), q()),
         |(p, q)| async move { admin_users(p, q).await },
     );
     // 问题 6：新建/编辑表单的套餐下拉共用同一套餐列表。
@@ -1108,7 +1174,7 @@ fn UsersPage() -> impl IntoView {
         <AdminLayout title=t_or("admin.users", "Users") active="users">
             <OpNotice/>
             <form method="get" action="/admin/users" style="display:flex;gap:8px;margin-bottom:12px">
-                <SearchField value=q.clone().unwrap_or_default() placeholder=t_or("common.search", "Search")/>
+                <SearchField value=q().unwrap_or_default() placeholder=t_or("common.search", "Search")/>
                 <button class="btn btn-tinted" type="submit">{t_or("common.search", "Search")}</button>
             </form>
             {can_write.then(|| view! {
@@ -1125,7 +1191,7 @@ fn UsersPage() -> impl IntoView {
                                 {move || plans.get().map(|res| match res {
                                     Ok(Some(list)) => view! { <PlanSelect plans=list current=None/> }.into_any(),
                                     Ok(None) => view! { "" }.into_any(),
-                                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                                 })}
                             </Suspense>
                             <div class="field">
@@ -1161,7 +1227,9 @@ fn UsersPage() -> impl IntoView {
                 {move || users.get().map(|res| match res {
                     Ok(Some(paged)) => {
                         let total = paged.total;
-                        if paged.items.is_empty() {
+                        let cur_page = paged.page;
+                        let page_size = paged.page_size;
+                        if paged.items.is_empty() && total == 0 {
                             view! { <EmptyState title=t_or("admin.no-users", "No users") icon="☺">{view! { <></> }}</EmptyState> }.into_any()
                         } else {
                             view! {
@@ -1251,12 +1319,12 @@ fn UsersPage() -> impl IntoView {
                                         </tbody>
                                     </table>
                                 </div>
-                                <Pager page=page total=total page_size=20 base="/admin/users".to_string()/>
+                                <Pager page=cur_page total=total page_size=page_size base="/admin/users".to_string() extra_query=q().filter(|v| !v.is_empty()).map(|v| format!("&q={}", pct_encode(&v))).unwrap_or_default()/>
                             }.into_any()
                         }
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                 })}
             </Suspense>
         </AdminLayout>
@@ -1268,13 +1336,12 @@ fn UsersPage() -> impl IntoView {
 /// 备用链接/状态，端点懒加载）、从订阅导入分组。
 #[component]
 fn ChannelsPage() -> impl IntoView {
-    let page = page_of();
-    let q = q_of();
-    let group = group_of();
-    let q_res = q.clone();
-    let group_res = group.clone();
+    let query = use_query_map();
+    let page_no = page_of(query);
+    let q = param_of(query, "q");
+    let group = param_of(query, "group");
     let channels = Resource::new_blocking(
-        move || (page, q_res.clone(), group_res.clone()),
+        move || (page_no(), q(), group()),
         |(p, q, g)| async move { admin_channels(p, q, g).await },
     );
     // 问题 5：创建/编辑/批量/导入表单的分组下拉共用同一分组列表。
@@ -1283,7 +1350,6 @@ fn ChannelsPage() -> impl IntoView {
     let sources = Resource::new_blocking(|| (), |_| async move { admin_sources().await });
     // 导入卡片选中的源（查询参数 `import_source`；`Memo` 是 Copy，
     // 该闭包可在 Resource 源与视图里复用）。
-    let query = use_query_map();
     let import_source = move || {
         query
             .get()
@@ -1299,25 +1365,25 @@ fn ChannelsPage() -> impl IntoView {
     let can_write = admin_role()
         .map(|r| r.can_write_channels())
         .unwrap_or(false);
-    // 翻页保留筛选参数（值已编码；`Pager` 的 `extra_query` 追加在 `?page=N` 后）。
-    let extra_query = {
+    // 翻页保留筛选参数（值已编码；`Pager` 的 `extra_query` 追加在
+    // `?page=N` 后）。响应式读 query（N2-F1）：客户端导航翻页/
+    // 改筛选后 extra 与各隐藏字段都跟当前 URL 一致，不用快照。
+    let extra_query = move || {
         let mut parts = Vec::new();
-        if let Some(g) = group.clone().filter(|g| !g.is_empty()) {
+        if let Some(g) = group().filter(|g| !g.is_empty()) {
             parts.push(format!("&group={}", pct_encode(&g)));
         }
-        if let Some(q) = q.clone().filter(|q| !q.is_empty()) {
+        if let Some(q) = q().filter(|q| !q.is_empty()) {
             parts.push(format!("&q={}", pct_encode(&q)));
         }
         parts.concat()
     };
-    // 各闭包各用一份筛选条件 clone：`group`/`q` 是 `Option<String>`（非
-    // Copy），搜索表单、导入卡片、批量栏的 `move` 闭包各 move 一份，
-    // 互不抢原值。
-    let group_filter = group.clone();
-    let group_import = group.clone();
-    let q_import = q.clone();
-    let group_batch = group.clone();
-    let q_batch = q.clone();
+    // `group`/`q` 是捕获 Memo 的 Copy 闭包，各视图闭包直接复用。
+    let group_filter = group;
+    let group_import = group;
+    let q_import = q;
+    let group_batch = group;
+    let q_batch = q;
     // 全选框（hydrate 增强）：切换本页全部行复选框；无 hydrate 时不工作，
     // 但 scope=filtered 的“当前筛选的全部台”仍覆盖“指定某个分组”。
     let toggle_all = move |ev: web_sys::Event| {
@@ -1343,11 +1409,11 @@ fn ChannelsPage() -> impl IntoView {
         <AdminLayout title=t_or("admin.channels", "Channels") active="channels">
             <OpNotice/>
             <form method="get" action="/admin/channels" style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
-                <SearchField value=q.clone().unwrap_or_default() placeholder=t_or("common.search", "Search")/>
+                <SearchField value=q().unwrap_or_default() placeholder=t_or("common.search", "Search")/>
                 <Suspense fallback=LoadingSkeleton>
                     {move || groups.get().map(|res| match res {
                         Ok(Some(list)) => {
-                            let current_group = group_filter.clone().unwrap_or_default();
+                            let current_group = group_filter().unwrap_or_default();
                             view! {
                                 <select name="group" class="textfield" style="width:auto">
                                     <option value="" selected=current_group.is_empty()>{t_or("admin.all-groups", "All groups")}</option>
@@ -1359,7 +1425,7 @@ fn ChannelsPage() -> impl IntoView {
                             }.into_any()
                         }
                         Ok(None) => view! { "" }.into_any(),
-                        Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                        Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                     })}
                 </Suspense>
                 <button class="btn btn-tinted" type="submit">{t_or("common.search", "Search")}</button>
@@ -1375,7 +1441,7 @@ fn ChannelsPage() -> impl IntoView {
                                 {move || groups.get().map(|res| match res {
                                     Ok(Some(list)) => view! { <GroupSelect groups=list id="group-select".to_string() current="".to_string()/> }.into_any(),
                                     Ok(None) => view! { "" }.into_any(),
-                                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                                 })}
                             </Suspense>
                             <TextField label=t_or("common.logo-url", "Logo URL") name="logo_url"/>
@@ -1411,8 +1477,8 @@ fn ChannelsPage() -> impl IntoView {
                                                 view! { <option value=s.id.to_string() selected=sel>{s.name}</option> }
                                             }).collect_view()}
                                         </select>
-                                        <input type="hidden" name="group" value=group_import.clone().unwrap_or_default()/>
-                                        <input type="hidden" name="q" value=q_import.clone().unwrap_or_default()/>
+                                        <input type="hidden" name="group" value=group_import().unwrap_or_default()/>
+                                        <input type="hidden" name="q" value=q_import().unwrap_or_default()/>
                                         <button class="btn btn-tinted" type="submit">{t_or("admin.view-groups", "View groups")}</button>
                                     </form>
                                     {match src_synced {
@@ -1455,7 +1521,7 @@ fn ChannelsPage() -> impl IntoView {
                                                             }
                                                         }
                                                         Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                                                        Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                                                        Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                                                     })}
                                                 </Suspense>
                                             }.into_any()
@@ -1464,7 +1530,7 @@ fn ChannelsPage() -> impl IntoView {
                                 }.into_any()
                             }
                             Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                            Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                            Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                         })}
                     </Suspense>
                 </div>
@@ -1473,10 +1539,12 @@ fn ChannelsPage() -> impl IntoView {
                 {move || channels.get().map(|res| match res {
                     Ok(Some(paged)) => {
                         let total = paged.total;
+                        let cur_page = paged.page;
+                        let page_size = paged.page_size;
                         // 问题 5：编辑表单的分组下拉用同一列表；未就绪时先按空列表
                         // 渲染（现值仍保留为可选项，见 GroupSelect）。
                         let groups_list = groups.get().and_then(|r| r.ok()).flatten().unwrap_or_default();
-                        if paged.items.is_empty() {
+                        if paged.items.is_empty() && total == 0 {
                             view! { <EmptyState title=t_or("admin.no-channels", "No channels") icon="▤">{view! { <></> }}</EmptyState> }.into_any()
                         } else {
                             // N-F2：批量删除确认按 scope 显示将删台数——
@@ -1545,7 +1613,7 @@ fn ChannelsPage() -> impl IntoView {
                                             {move || groups.get().map(|res| match res {
                                                 Ok(Some(list)) => view! { <GroupSelect groups=list id="batch-target-group".to_string() current="".to_string() field_name="target_group".to_string() label=t_or("admin.target-group", "Target group")/> }.into_any(),
                                                 Ok(None) => view! { "" }.into_any(),
-                                                Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                                                Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                                             })}
                                         </Suspense>
                                         <div class="field">
@@ -1555,8 +1623,8 @@ fn ChannelsPage() -> impl IntoView {
                                                 <label style="display:flex;gap:6px;align-items:center"><input type="radio" name="scope" value="filtered"/> {t_or("admin.batch-scope-filtered", "All channels in current filter")}</label>
                                             </div>
                                         </div>
-                                        <input type="hidden" name="group" value=group_batch.clone().unwrap_or_default()/>
-                                        <input type="hidden" name="q" value=q_batch.clone().unwrap_or_default()/>
+                                        <input type="hidden" name="group" value=group_batch().unwrap_or_default()/>
+                                        <input type="hidden" name="q" value=q_batch().unwrap_or_default()/>
                                         <button class="btn btn-filled" type="submit">{t_or("admin.batch-move", "Move to group")}</button>
                                         <button class="btn btn-destructive" type="submit" formaction="/admin/channels/batch-delete">{t_or("admin.batch-delete", "Delete selected")}</button>
                                     </form>
@@ -1603,12 +1671,12 @@ fn ChannelsPage() -> impl IntoView {
                                         </tbody>
                                     </table>
                                 </div>
-                                <Pager page=page total=total page_size=20 base="/admin/channels".to_string() extra_query=extra_query.clone()/>
+                                <Pager page=cur_page total=total page_size=page_size base="/admin/channels".to_string() extra_query=extra_query()/>
                             }.into_any()
                         }
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                 })}
             </Suspense>
         </AdminLayout>
@@ -1632,16 +1700,13 @@ fn SourcesPage() -> impl IntoView {
             None => Ok(None),
         }
     });
+    // N2-F4：源同步日志翻页（?source=<id>&page=N，此前写死 20 条）。
+    let log_page = page_of(query);
     let logs = Resource::new_blocking(
-        move || {
-            query
-                .get()
-                .get("source")
-                .and_then(|s| s.parse::<i64>().ok())
-        },
-        |id| async move {
+        move || (source_id(), log_page()),
+        |(id, page)| async move {
             match id {
-                Some(id) => admin_source_logs(id).await,
+                Some(id) => admin_source_logs(id, page).await,
                 None => Ok(None),
             }
         },
@@ -1755,7 +1820,7 @@ fn SourcesPage() -> impl IntoView {
                         }
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                 })}
             </Suspense>
             <Suspense fallback=LoadingSkeleton>
@@ -1784,12 +1849,17 @@ fn SourcesPage() -> impl IntoView {
                         }.into_any()
                     }
                     Ok(None) => view! { "" }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                 })}
             </Suspense>
             <Suspense fallback=LoadingSkeleton>
                 {move || logs.get().map(|res| match res {
-                    Ok(Some(paged)) => view! {
+                    Ok(Some(paged)) => {
+                        let total = paged.total;
+                        let cur_page = paged.page;
+                        let page_size = paged.page_size;
+                        let extra = source_id().map(|id| format!("&source={id}")).unwrap_or_default();
+                        view! {
                         <div class="card">
                             <h3 style="margin-top:0">{t_or("admin.sync-logs", "Sync logs")}</h3>
                             <div class="table-wrap">
@@ -1809,10 +1879,12 @@ fn SourcesPage() -> impl IntoView {
                                     </tbody>
                                 </table>
                             </div>
+                            <Pager page=cur_page total=total page_size=page_size base="/admin/sources".to_string() extra_query=extra/>
                         </div>
-                    }.into_any(),
+                        }.into_any()
+                    }
                     Ok(None) => view! { "" }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                 })}
             </Suspense>
         </AdminLayout>
@@ -1897,7 +1969,7 @@ fn GroupsPage() -> impl IntoView {
                         }
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                 })}
             </Suspense>
         </AdminLayout>
@@ -1990,7 +2062,7 @@ fn EpgPage() -> impl IntoView {
                         }
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                 })}
             </Suspense>
             <div class="card">
@@ -2016,7 +2088,7 @@ fn EpgPage() -> impl IntoView {
                         }
                     }
                     Ok(None) => view! { "" }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                 })}
             </Suspense>
             <Suspense fallback=LoadingSkeleton>
@@ -2071,7 +2143,7 @@ fn EpgPage() -> impl IntoView {
                         }
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                 })}
             </Suspense>
         </AdminLayout>
@@ -2081,8 +2153,9 @@ fn EpgPage() -> impl IntoView {
 /// `/admin/sessions` 实时播放实例、强制结束、按用户排查。
 #[component]
 fn SessionsPage() -> impl IntoView {
-    let page = page_of();
-    let sessions = Resource::new_blocking(move || page, |p| async move { admin_sessions(p).await });
+    let query = use_query_map();
+    let page_no = page_of(query);
+    let sessions = Resource::new_blocking(page_no, |p| async move { admin_sessions(p).await });
     let can_kick = admin_role().map(|r| r.can_kick_session()).unwrap_or(false);
     view! {
         <AdminLayout title=t_or("admin.sessions", "Sessions") active="sessions">
@@ -2091,7 +2164,9 @@ fn SessionsPage() -> impl IntoView {
                 {move || sessions.get().map(|res| match res {
                     Ok(Some(paged)) => {
                         let total = paged.total;
-                        if paged.items.is_empty() {
+                        let cur_page = paged.page;
+                        let page_size = paged.page_size;
+                        if paged.items.is_empty() && total == 0 {
                             view! { <EmptyState title=t_or("admin.no-sessions", "No active sessions") icon="◉">{view! { <></> }}</EmptyState> }.into_any()
                         } else {
                             view! {
@@ -2126,12 +2201,12 @@ fn SessionsPage() -> impl IntoView {
                                         </tbody>
                                     </table>
                                 </div>
-                                <Pager page=page total=total page_size=20 base="/admin/sessions".to_string()/>
+                                <Pager page=cur_page total=total page_size=page_size base="/admin/sessions".to_string()/>
                             }.into_any()
                         }
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                 })}
             </Suspense>
         </AdminLayout>
@@ -2215,7 +2290,7 @@ fn PlansPage() -> impl IntoView {
                         }
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                 })}
             </Suspense>
         </AdminLayout>
@@ -2330,7 +2405,7 @@ fn AdminsPage() -> impl IntoView {
                         }
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                 })}
             </Suspense>
         </AdminLayout>
@@ -2341,13 +2416,13 @@ fn AdminsPage() -> impl IntoView {
 #[component]
 fn AuditPage() -> impl IntoView {
     let query = use_query_map();
-    let actor = move || query.get().get("actor");
-    let action = move || query.get().get("action");
-    let actor_v = actor();
-    let action_v = action();
+    let actor = param_of(query, "actor");
+    let action = param_of(query, "action");
+    // N2-F4：审计翻页（?page=N，此前写死第一页 50 条，第 51 条起不可达）。
+    let page_no = page_of(query);
     let audit = Resource::new_blocking(
-        move || (actor_v.clone(), action_v.clone()),
-        |(actor, action)| async move { admin_audit(actor, action).await },
+        move || (actor(), action(), page_no()),
+        |(actor, action, page)| async move { admin_audit(actor, action, page).await },
     );
     let can_read = admin_role().map(|r| r.can_read_audit()).unwrap_or(false);
     view! {
@@ -2369,7 +2444,17 @@ fn AuditPage() -> impl IntoView {
                     <Suspense fallback=LoadingSkeleton>
                         {move || audit.get().map(|res| match res {
                             Ok(Some(paged)) => {
-                                if paged.items.is_empty() {
+                                let total = paged.total;
+                                let cur_page = paged.page;
+                                let page_size = paged.page_size;
+                                let mut extra = String::new();
+                                if let Some(v) = actor().filter(|v| !v.is_empty()) {
+                                    extra.push_str(&format!("&actor={}", pct_encode(&v)));
+                                }
+                                if let Some(v) = action().filter(|v| !v.is_empty()) {
+                                    extra.push_str(&format!("&action={}", pct_encode(&v)));
+                                }
+                                if paged.items.is_empty() && total == 0 {
                                     view! { <EmptyState title=t_or("admin.no-audit", "No audit records") icon="≣">{view! { <></> }}</EmptyState> }.into_any()
                                 } else {
                                     view! {
@@ -2390,11 +2475,12 @@ fn AuditPage() -> impl IntoView {
                                                 </tbody>
                                             </table>
                                         </div>
+                                        <Pager page=cur_page total=total page_size=page_size base="/admin/audit".to_string() extra_query=extra/>
                                     }.into_any()
                                 }
                             }
                             Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                            Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                            Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                         })}
                     </Suspense>
                 }.into_any()
@@ -2461,7 +2547,7 @@ fn SettingsPage() -> impl IntoView {
                                 }.into_any()
                             }
                             Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                            Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                            Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                         })}
                     </Suspense>
                 </div>
@@ -2492,7 +2578,7 @@ fn SettingsPage() -> impl IntoView {
                         }
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                 })}
             </Suspense>
             <div class="card">
@@ -2548,7 +2634,7 @@ fn SettingsPage() -> impl IntoView {
                             }
                         }
                         Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                        Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                        Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                     })}
                 </Suspense>
             </div>

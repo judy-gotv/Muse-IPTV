@@ -25,3 +25,4 @@ errors-password-too-short = Password must be at least 8 characters
 errors-current-password-invalid = Current password is incorrect
 errors-subscription-token-invalid = Subscription token must be 8–64 letters, numbers, underscores or hyphens
 errors-subscription-token-taken = This subscription token is already taken
+errors-request-failed = Request failed, please try again

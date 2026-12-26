@@ -4,7 +4,7 @@
 //! （操作者、对象、变更前后快照，§3.2）。
 // 作者: Passwd Word
 
-use crate::{ok, AdminAuth, ApiError, ApiResult, AppState};
+use crate::{masked, ok, AdminAuth, ApiError, ApiResult, AppState};
 use axum::extract::{ConnectInfo, Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -24,7 +24,8 @@ use iptv_dto::{
     StatsOverview, SubscriptionTokenResponse, SyncDiff, SyncLog, SystemSetting, UpdateAdminRequest,
     UpdateChannelRequest, UpdateEpgSourceRequest, UpdateGroupRequest, UpdatePlanRequest,
     UpdateSettingsRequest, UpdateSourceRequest, UpdateUserRequest, UploadM3uRequest,
-    UploadTaskCreated, UploadTaskProgress, UploadTaskStatus, MAX_POINTS_DELTA,
+    UploadTaskCreated, UploadTaskProgress, UploadTaskStatus, MAX_BATCH_CHANNEL_IDS,
+    MAX_POINTS_DELTA,
 };
 use iptv_store::{NewAuditLog, Store};
 use std::future::Future;
@@ -38,6 +39,45 @@ fn require(admin: &AdminAuth, ok_roles: &[AdminRole], what: &str) -> Result<(), 
             ErrorCode::Forbidden,
             format!("role {:?} cannot {what}", admin.role),
         ))
+    }
+}
+
+/// H-2（v0.1.20）权限矩阵读侧脱敏：Support/Readonly 不可读用户
+/// PII 与上游地址明文。用户列表/详情对低权限角色保留运营字段
+/// （id/用户名/状态/到期），清掉邮箱/电话/备注/积分与订阅
+/// Token 脱敏串；Operator 起才看明文。
+fn redact_user_pii(role: &AdminRole, user: &mut AppUser) {
+    if role.can_read_user_pii() {
+        return;
+    }
+    user.email = None;
+    user.phone = None;
+    user.remark = None;
+    user.points_balance = 0;
+    user.subscription_token_masked = "****".to_string();
+}
+
+/// H-2：订阅源对无上游地址读权限的角色（Readonly；Support 本就
+/// 无源读权限）脱敏 URL/EPG URL/http_headers 与可能含 URL 的
+/// last_error，只留名称/状态/同步时间等运营字段。
+fn redact_source_urls(role: &AdminRole, source: &mut PlaylistSource) {
+    if role.can_read_upstream_urls() {
+        return;
+    }
+    if source.url.is_some() {
+        source.url = Some("***".to_string());
+    }
+    if source.epg_url.is_some() {
+        source.epg_url = Some("***".to_string());
+    }
+    source.http_headers = serde_json::json!({});
+    source.last_error = None;
+}
+
+/// H-2：EPG 源 URL 同款脱敏。
+fn redact_epg_source_url(role: &AdminRole, source: &mut EpgSource) {
+    if !role.can_read_upstream_urls() {
+        source.url = "***".to_string();
     }
 }
 
@@ -254,12 +294,14 @@ pub async fn list_users(
     admin: AdminAuth,
     Query(page): Query<PageQuery>,
 ) -> ApiResult<Paged<AppUser>> {
-    let _ = admin;
-    let users = state
+    let mut users = state
         .store
         .list_users(&page, None)
         .await
         .map_err(ApiError::from)?;
+    for user in &mut users.items {
+        redact_user_pii(&admin.role, user);
+    }
     ok(users)
 }
 
@@ -383,15 +425,16 @@ pub async fn create_user(
 #[utoipa::path(get, path = "/api/v1/admin/users/{id}", tag = "admin", responses((status = 200, description = "用户详情（AppUser）")))]
 pub async fn get_user(
     State(state): State<Arc<AppState>>,
-    _admin: AdminAuth,
+    admin: AdminAuth,
     Path(id): Path<i64>,
 ) -> ApiResult<AppUser> {
-    let user = state
+    let mut user = state
         .store
         .get_user(id)
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "user not found"))?;
+    redact_user_pii(&admin.role, &mut user);
     ok(user)
 }
 
@@ -952,9 +995,16 @@ pub async fn delete_channel(
 #[utoipa::path(get, path = "/api/v1/admin/channels/{id}/endpoints", tag = "admin", responses((status = 200, description = "播放端点（ChannelEndpoint[]）")))]
 pub async fn list_channel_endpoints(
     State(state): State<Arc<AppState>>,
-    _admin: AdminAuth,
+    admin: AdminAuth,
     Path(id): Path<i64>,
 ) -> ApiResult<Vec<ChannelEndpoint>> {
+    // H-2：端点 URL 是上游直链（常含 token），仅 Operator 起可读；
+    // Support/Readonly 直接 403（此前无角色校验，绕过源读限制）。
+    require(
+        &admin,
+        &[AdminRole::SuperAdmin, AdminRole::Operator],
+        "read channel endpoints",
+    )?;
     state
         .store
         .get_channel(id)
@@ -1089,6 +1139,16 @@ fn validate_batch_selector(
             "batch selector required",
         ));
     }
+    // v0.1.20（批量 ID 上限）：ID 列表超限直接拒绝，引导改用
+    // 分组/源/关键词选择器（服务端执行）；上限内 store 分块执行。
+    if channel_ids.len() > MAX_BATCH_CHANNEL_IDS {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "channel_ids exceeds limit {MAX_BATCH_CHANNEL_IDS}; use group/source/keyword selector"
+            ),
+        ));
+    }
     Ok(())
 }
 
@@ -1201,7 +1261,10 @@ pub async fn list_sources(
     if !admin.role.can_read_sources() {
         return Err(ApiError::new(ErrorCode::Forbidden, "cannot read sources"));
     }
-    let sources = state.store.list_sources().await.map_err(ApiError::from)?;
+    let mut sources = state.store.list_sources().await.map_err(ApiError::from)?;
+    for source in &mut sources {
+        redact_source_urls(&admin.role, source);
+    }
     ok(sources)
 }
 
@@ -1987,11 +2050,17 @@ pub async fn source_logs(
     if !admin.role.can_read_sources() {
         return Err(ApiError::new(ErrorCode::Forbidden, "cannot read sources"));
     }
-    let logs = state
+    let mut logs = state
         .store
         .list_sync_logs(id, &page)
         .await
         .map_err(ApiError::from)?;
+    // H-2：同步日志 error 可能嵌上游 URL，低权限角色清掉。
+    if !admin.role.can_read_upstream_urls() {
+        for log in &mut logs.items {
+            log.error = None;
+        }
+    }
     ok(logs)
 }
 
@@ -2134,11 +2203,14 @@ pub async fn list_epg_sources(
     if !admin.role.can_read_sources() {
         return Err(ApiError::new(ErrorCode::Forbidden, "cannot read sources"));
     }
-    let sources = state
+    let mut sources = state
         .store
         .list_epg_sources()
         .await
         .map_err(ApiError::from)?;
+    for source in &mut sources {
+        redact_epg_source_url(&admin.role, source);
+    }
     ok(sources)
 }
 
@@ -2260,11 +2332,17 @@ pub async fn list_sessions(
     if !admin.role.can_kick_session() {
         return Err(ApiError::new(ErrorCode::Forbidden, "cannot list sessions"));
     }
-    let sessions = state
+    let mut sessions = state
         .store
         .list_active_playback_sessions(&page)
         .await
         .map_err(ApiError::from)?;
+    // H-2：会话 IP 是用户 PII，Support（可踢会话）只看脱敏 IP。
+    if !admin.role.can_read_user_pii() {
+        for session in &mut sessions.items {
+            session.ip_address = Some(masked(session.ip_address.as_deref()));
+        }
+    }
     ok(sessions)
 }
 
@@ -2838,35 +2916,26 @@ pub async fn update_settings(
     let obj = body
         .as_object()
         .ok_or_else(|| ApiError::new(ErrorCode::ValidationFailed, "object required"))?;
+    // 先全量校验再逐键写入：任一键非法时整批不生效，不留半更新。
+    let allowed: Vec<String> = iptv_core::default_settings()
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
     for (k, v) in obj {
         // 只允许文档 §3.2 列出的键（防乱写）。
-        let allowed = iptv_core::default_settings()
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect::<Vec<_>>();
         if !allowed.iter().any(|a| a == k) {
             return Err(ApiError::new(
                 ErrorCode::ValidationFailed,
                 format!("unknown setting: {k}"),
             ));
         }
-        // N10：数值设置限幅——超限值直接 400，杜绝超大值写入后在各处
-        // `Duration::days/seconds` 换算时 panic（chrono 毫秒溢出即 panic）。
-        // 非整数值不参与限幅（读侧 `get_setting_i64` 会回退到默认值）。
+        // N10 + v0.1.20：全部数值键限幅（此前漏 audit_retention_days
+        // 与 heartbeat/session/alert 三键，0/负数写得进、读侧静默
+        // 变保留 1 天删审计）。超限值直接 400，杜绝超大值写入后在
+        // 各处 `Duration::days/seconds` 换算时 panic。非整数值不
+        // 参与限幅（读侧 `get_setting_i64` 会回退到默认值）。
         if let Some(n) = v.as_i64() {
-            let range = match k.as_str() {
-                "portal_session_ttl_days" | "remember_device_ttl_days" => Some((1, 3650)),
-                // M-N（v0.1.19）：日志保留期 1–3650 天，0/负数不再
-                // 静默变成保留 1 天删日志。
-                "log_retention_days" => Some((1, 3650)),
-                "play_url_ttl_sec" => Some((60, 86400)),
-                // v0.1.11：积分系统——新注册默认发分 0..=1_000_000 点，
-                // 每次播放消耗 0..=10_000 点（0 = 不扣费）。
-                "default_registration_points" => Some((0, 1_000_000)),
-                "points_cost_per_playback" => Some((0, 10_000)),
-                _ => None,
-            };
-            if let Some((lo, hi)) = range {
+            if let Some((lo, hi)) = setting_numeric_range(k) {
                 if n < lo || n > hi {
                     return Err(ApiError::new(
                         ErrorCode::ValidationFailed,
@@ -2875,6 +2944,8 @@ pub async fn update_settings(
                 }
             }
         }
+    }
+    for (k, v) in obj {
         state
             .store
             .set_setting(k, v)
@@ -2894,6 +2965,27 @@ pub async fn update_settings(
     .await;
     let settings = state.store.list_settings().await.map_err(ApiError::from)?;
     ok(settings)
+}
+
+/// 数值型系统设置的写侧限幅表（v0.1.20 补齐全部数值键，与
+/// `iptv_core::default_settings` 的数值键一一对应；非数值键返回
+/// `None`）。读侧同款校验见 worker 的保留期回退。
+fn setting_numeric_range(key: &str) -> Option<(i64, i64)> {
+    match key {
+        "heartbeat_interval_sec" => Some((5, 3600)),
+        "session_timeout_sec" => Some((30, 86400)),
+        "play_url_ttl_sec" => Some((60, 86400)),
+        "alert_threshold_failed_syncs" => Some((1, 100)),
+        "portal_session_ttl_days" | "remember_device_ttl_days" => Some((1, 3650)),
+        // M-N（v0.1.19）：日志保留期 1–3650 天，0/负数不再静默
+        // 变成保留 1 天删日志；v0.1.20 audit 保留期同款。
+        "audit_retention_days" | "log_retention_days" => Some((1, 3650)),
+        // v0.1.11：积分系统——新注册默认发分 0..=1_000_000 点，
+        // 每次播放消耗 0..=10_000 点（0 = 不扣费）。
+        "default_registration_points" => Some((0, 1_000_000)),
+        "points_cost_per_playback" => Some((0, 10_000)),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------

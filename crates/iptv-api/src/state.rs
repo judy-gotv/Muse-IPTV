@@ -115,6 +115,14 @@ pub struct AppState {
     pub sub_limiter: Arc<iptv_auth::RateLimiter>,
     pub manifest_limiter: Arc<iptv_auth::RateLimiter>,
     pub segment_limiter: Arc<iptv_auth::RateLimiter>,
+    /// v0.1.20（H-3/H-4）：预认证失败桶（按 IP，30 次/分钟）——
+    /// 清单验签失败、订阅 Token 无效在查 DB 前先查此桶、失败后
+    /// 记一笔；成功不占桶。防未授权枚举/Token 猜测打 DB。
+    pub preauth_fail_limiter: Arc<iptv_auth::RateLimiter>,
+    /// v0.1.20（改密验密限流）：已认证改密验当前密码的失败桶
+    /// （按 user 与按 IP 双 key，10 次/分钟）；窃会话者不能不限速
+    /// 猜当前密码。成功改密后重置 user key。
+    pub password_verify_limiter: Arc<iptv_auth::RateLimiter>,
     /// m-uptask + N5 (v0.1.6)：异步上传任务注册表已落库（`upload_task` 表，
     /// V8 迁移）；`UploadTaskRegistry` 只持 `Arc<Store>`，自身无内存任务表，
     /// 重启后进度仍可查，过期任务由 API 进程后台任务定期清理。
@@ -143,6 +151,8 @@ impl AppState {
             sub_limiter: Arc::new(iptv_auth::RateLimiter::new(60, 60)),
             manifest_limiter: Arc::new(iptv_auth::RateLimiter::new(600, 60)),
             segment_limiter: Arc::new(iptv_auth::RateLimiter::new(1800, 60)),
+            preauth_fail_limiter: Arc::new(iptv_auth::RateLimiter::new(30, 60)),
+            password_verify_limiter: Arc::new(iptv_auth::RateLimiter::new(10, 60)),
             upload_tasks: crate::upload_tasks::UploadTaskRegistry::new(store.clone()),
         })
     }

@@ -71,7 +71,8 @@ async fn main() {
         // B4：leptos_routes 只注册 leptos 路由与 server fn，不带静态文件
         // 服务；/pkg/*.js 与 /pkg/*.wasm 必须由这个 fallback 经 ServeDir
         // 从 LEPTOS_SITE_ROOT 指出，否则 hydrate 产物永远 404（空体）。
-        .fallback(leptos_axum::file_and_error_handler(shell))
+        // N2-G2：自写 static_fallback 透传条件头让 304 生效（见下）。
+        .fallback(static_fallback)
         // m14：所有 POST 先过 CSRF 中间件（浏览器→SSR 的第一道防线，
         // 见 `csrf_middleware`）；再由各 handler 把 token 转发给 API。
         .layer(axum::middleware::from_fn(csrf_middleware))
@@ -81,6 +82,57 @@ async fn main() {
     axum::serve(listener, app.into_make_service())
         .await
         .unwrap();
+}
+
+/// 静态文件 fallback（N2-G2）：leptos_axum 的 `file_and_error_handler`
+/// 只转发 `Accept-Encoding`、丢弃 `If-Modified-Since`/`If-None-Match`/
+/// `Range`，wasm（14–20MB）过期后永远换不来 304、每次全量重下。
+/// 自写 fallback：GET/HEAD 先经 ServeDir 透传全部请求头（条件头/
+/// Range 原样），命中（含 304/206/416）直接回；未命中（404）或
+/// 非 GET/HEAD 再走 ErrorHandler 渲染 shell 404 页，行为与原
+/// `file_and_error_handler` 一致。
+async fn static_fallback(
+    axum::extract::State(options): axum::extract::State<leptos::config::LeptosOptions>,
+    req: Request,
+) -> Response {
+    if matches!(*req.method(), Method::GET | Method::HEAD) {
+        if let Some(res) =
+            try_serve_static(&options.site_root, req.method(), req.uri(), req.headers()).await
+        {
+            return res;
+        }
+    }
+    let handler = leptos_axum::ErrorHandler::new(shell, options);
+    match tower::ServiceExt::oneshot(handler, req).await {
+        Ok(res) => res.into_response(),
+        Err(err) => match err {},
+    }
+}
+
+/// ServeDir 透传全部请求头尝试静态文件（N2-G2）：命中（含
+/// 304/206/416）回 Some，未命中 404 回 None 交 shell 渲染。
+async fn try_serve_static(
+    site_root: &str,
+    method: &Method,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    let mut builder = axum::http::Request::builder()
+        .method(method.clone())
+        .uri(uri.clone());
+    for (name, value) in headers.iter() {
+        builder = builder.header(name, value);
+    }
+    let static_req = builder.body(axum::body::Body::empty()).ok()?;
+    let svc = tower_http::services::ServeDir::new(site_root)
+        .precompressed_gzip()
+        .precompressed_br();
+    let res = tower::ServiceExt::oneshot(svc, static_req).await.ok()?;
+    if res.status() == StatusCode::NOT_FOUND {
+        None
+    } else {
+        Some(res.into_response())
+    }
 }
 
 /// m22：启动时把 `i18n_override` 表装入进程内覆盖表（与 API main.rs
@@ -855,5 +907,61 @@ mod tests {
         );
         iptv_i18n::I18n::set_overrides(HashMap::new());
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// N2-G2：静态 fallback 透传条件头——If-Modified-Since 命中
+    /// 回 304、Range 回 206、缺失文件回 None 交 shell 渲染
+    ///（leptos_axum 原 handler 丢条件头，wasm 每次全量重下）。
+    #[tokio::test]
+    async fn static_fallback_conditional_headers() {
+        let dir =
+            std::env::temp_dir().join(format!("iptv-portal-static-test-{}", std::process::id()));
+        let pkg = dir.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("iptv-portal_bg.wasm"), b"0123456789").unwrap();
+        let root = dir.to_string_lossy().into_owned();
+        let req = |headers: &[(&str, &str)]| {
+            let mut builder = Request::builder()
+                .method("GET")
+                .uri("/pkg/iptv-portal_bg.wasm");
+            for (name, value) in headers {
+                builder = builder.header(*name, *value);
+            }
+            let req = builder.body(axum::body::Body::empty()).unwrap();
+            (
+                req.method().clone(),
+                req.uri().clone(),
+                req.headers().clone(),
+            )
+        };
+        let serve = |headers: &[(&str, &str)]| {
+            let (method, uri, headers) = req(headers);
+            let root = root.clone();
+            async move { try_serve_static(&root, &method, &uri, &headers).await }
+        };
+        // 无条件头：200 且带 Last-Modified（浏览器据此发条件请求）。
+        let res = serve(&[]).await.expect("hit");
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res.headers().contains_key(header::LAST_MODIFIED));
+        // If-Modified-Since 在未来：304，不回 body 全量。
+        let res = serve(&[("if-modified-since", "Wed, 01 Jan 2098 00:00:00 GMT")])
+            .await
+            .expect("hit");
+        assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
+        // Range：206 部分内容。
+        let res = serve(&[("range", "bytes=2-5")]).await.expect("hit");
+        assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+        // 缺失文件：None（交 ErrorHandler 渲染 shell 404）。
+        let missing = Request::builder()
+            .method("GET")
+            .uri("/pkg/nope.js")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(
+            try_serve_static(&root, missing.method(), missing.uri(), missing.headers())
+                .await
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

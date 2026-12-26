@@ -25,3 +25,4 @@ errors-password-too-short = 비밀번호는 8자 이상이어야 합니다
 errors-current-password-invalid = 현재 비밀번호가 올바르지 않습니다
 errors-subscription-token-invalid = 구독 토큰은 8~64자의 영숫자, 밑줄, 하이픈이어야 합니다
 errors-subscription-token-taken = 이미 사용 중인 구독 토큰입니다
+errors-request-failed = 요청에 실패했습니다. 다시 시도해 주세요

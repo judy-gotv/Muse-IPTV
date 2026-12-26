@@ -124,6 +124,7 @@ fn play_query(url: &url::Url) -> (i64, proxy::PlayQuery) {
         proxy::PlayQuery {
             u: query["u"].parse().unwrap(),
             v: query["v"].parse().unwrap(),
+            cv: query.get("cv").and_then(|v| v.parse().ok()),
             exp: query["exp"].parse().unwrap(),
             sig: query["sig"].clone(),
         },
@@ -142,7 +143,7 @@ fn seg_query(line: &str) -> proxy::SegQuery {
         ch: query["ch"].parse().unwrap(),
         v: query["v"].parse().unwrap(),
         exp: query["exp"].parse().unwrap(),
-        url: query["url"].clone(),
+        t: query["t"].clone(),
         sig: query["sig"].clone(),
     }
 }
@@ -234,6 +235,7 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
         Query(proxy::PlayQuery {
             u: query.u,
             v: query.v,
+            cv: query.cv,
             exp: query.exp,
             sig: query.sig.clone(),
         }),

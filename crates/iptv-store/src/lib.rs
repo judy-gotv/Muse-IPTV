@@ -429,17 +429,25 @@ impl Store {
         conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
         files: &[(i64, &str)],
     ) -> anyhow::Result<()> {
-        if !self.table_exists(conn, "schema_migrations").await? {
+        let has_migrations_table = self.table_exists(conn, "schema_migrations").await?;
+        if !has_migrations_table {
             sqlx::query(&self.schema_migrations_ddl())
                 .execute(&mut **conn)
                 .await?;
-            if self.table_exists(conn, "app_user").await? {
-                // 老库引导：1–12 已由旧版全量迁移跑过，只记版本不重跑。
-                self.bootstrap_legacy_versions(conn, files, &[]).await?;
-                return Ok(());
-            }
-            // 全新库：顺序执行 V1–V14，V12 后跑收尾。
+        }
+        let recorded: Vec<i64> = if has_migrations_table {
+            sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version ASC")
+                .fetch_all(&mut **conn)
+                .await?
+        } else {
+            Vec::new()
+        };
+        if !self.table_exists(conn, "app_user").await? {
+            // 全新库：顺序执行未记录版本（正常即 V1–V14），V12 后跑收尾。
             for (version, sql) in files {
+                if recorded.contains(version) {
+                    continue;
+                }
                 self.apply_version(conn, *version, sql).await?;
                 if *version == 12 {
                     self.finish_v12_migration(conn).await?;
@@ -448,32 +456,169 @@ impl Store {
             }
             return Ok(());
         }
-        // 已有版本表：只跑未记录版本（V12 已记时不再跑收尾——旧版每次
-        // 启动都跑过收尾，幂等已保证）。
-        let recorded: Vec<i64> =
-            sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version ASC")
-                .fetch_all(&mut **conn)
-                .await?;
-        // H-B（v0.1.19）：引导期被杀的残缺记录——MySQL 每步隐式提交，
-        // 进程在「建 schema_migrations 后、记完 1–12 前」被杀会留下
-        // 空/残缺记录；此时 app_user 已存在说明是老库（1–12 已由旧版
-        // 全量迁移跑过），必须走引导补记缺失的 ≤12 版本，绝不能对
-        // 老库严格重跑 V1…（裸 CREATE INDEX/建表 duplicate 即永久
-        // 卡死）。13/14 未记录时在引导内一并幂等应用。
-        if (1..=12).any(|v| !recorded.contains(&v)) && self.table_exists(conn, "app_user").await? {
-            return self.bootstrap_legacy_versions(conn, files, &recorded).await;
-        }
-        for (version, sql) in files {
-            if recorded.contains(version) {
-                continue;
+        // H-6（v0.1.20）：app_user 存在不再直接认定老库。MySQL
+        // 全新安装每步隐式提交，V1 后被杀会留下 {1}+app_user，
+        // 旧逻辑误判老库补记 2–12 不执行，V3/V6/V8/V9/V10 的表列
+        // 永久缺失。改按 schema 标记判别：标记齐全（已跑到 V10/V11
+        // 的老库）才走引导补记；标记不全（半装/极老库）逐版容忍
+        // 重复补跑全部版本、补记缺失记录，缺什么补什么。
+        // 记录 1–12 齐全时信任记录走正常升级（只跑 13/14），
+        // 不因标记缺失重跑全部版本；标记判别只用于记录残缺时
+        // 区分老库引导与半装补跑。
+        if (1..=12).all(|v| recorded.contains(&v)) || self.legacy_schema_complete(conn).await? {
+            // H-B（v0.1.19）：老库引导——记录残缺时补记缺失 ≤12
+            // 版本不重跑脚本；记录齐全时只跑未记录的 13/14。
+            if (1..=12).any(|v| !recorded.contains(&v)) {
+                return self.bootstrap_legacy_versions(conn, files, &recorded).await;
             }
-            self.apply_version(conn, *version, sql).await?;
+            for (version, sql) in files {
+                if recorded.contains(version) {
+                    continue;
+                }
+                self.apply_version(conn, *version, sql).await?;
+                if *version == 12 {
+                    self.finish_v12_migration(conn).await?;
+                }
+                self.record_version(conn, *version).await?;
+            }
+            return Ok(());
+        }
+        // 标记不全：容忍重复逐版补跑（已记录版本也补跑——记录可能
+        // 领先于实际 schema，如半装时先记后杀；脚本均幂等/容忍
+        // 重复，种子 INSERT IGNORE 不覆盖现有数据）。
+        for (version, sql) in files {
+            self.apply_version_tolerant(conn, *version, sql).await?;
             if *version == 12 {
                 self.finish_v12_migration(conn).await?;
             }
-            self.record_version(conn, *version).await?;
+            if !recorded.contains(version) {
+                self.record_version(conn, *version).await?;
+            }
         }
         Ok(())
+    }
+
+    /// H-6：老库 schema 标记——V3/V6/V7/V8/V9/V10 的代表性表列
+    /// 齐全才认定「1–12 已由旧版跑过」（V11 只有设置种子、无
+    /// schema 标记；V12 列缺失的 V11 老库由引导内逐列补齐）。
+    async fn legacy_schema_complete(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+    ) -> anyhow::Result<bool> {
+        for table in [
+            "channel_i18n",
+            "epg_program_i18n",
+            "login_ticket",
+            "upload_task",
+            "sync_diff",
+            "point_charge",
+        ] {
+            if !self.table_exists(conn, table).await? {
+                return Ok(false);
+            }
+        }
+        for column in ["theme", "points_balance"] {
+            if !self.column_exists(conn, "app_user", column).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// H-6：容忍重复的逐版补跑（半装库）。V6/V10 的 ADD COLUMN
+    /// 先查列存在性、已存在则滤掉该语句（PG 事务内重复列错误会
+    /// abort 整事务，不能靠事后容忍）；V12 走逐列补齐；V13/V14
+    /// 本就幂等修复；其余版本容忍重复列/键/已存在。
+    async fn apply_version_tolerant(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        version: i64,
+        sql: &str,
+    ) -> anyhow::Result<()> {
+        match version {
+            6 if self.column_exists(conn, "app_user", "theme").await? => {
+                self.exec_script_tolerant_filtered(conn, sql, true).await
+            }
+            10 if self
+                .column_exists(conn, "app_user", "points_balance")
+                .await? =>
+            {
+                self.exec_script_tolerant_filtered(conn, sql, true).await
+            }
+            12 => self.apply_v12(conn, sql).await,
+            13 => self.apply_v13(conn, sql).await,
+            14 => self.apply_v14(conn, sql).await,
+            _ => self.exec_script_tolerant_filtered(conn, sql, false).await,
+        }
+    }
+
+    /// H-6：V12 逐列补齐——11 条 ADD COLUMN 逐列查存在性、只补
+    /// 缺失列（半迁移 username 已加/token 未加时不再第一条
+    /// duplicate column 卡死），其余语句（playback_lease 建表、
+    /// 索引、回填 UPDATE、token_id 可空化）容忍重复执行。
+    /// 三方言 V12 的 ADD COLUMN 定义一致（脚本核对），类型表
+    /// 与脚本保持同步。
+    async fn apply_v12(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        sql: &str,
+    ) -> anyhow::Result<()> {
+        const COLUMNS: &[(&str, &str, &str)] = &[
+            ("app_user", "username", "VARCHAR(32)"),
+            ("app_user", "password_hash", "TEXT"),
+            ("app_user", "subscription_token", "VARCHAR(64)"),
+            (
+                "app_user",
+                "subscription_token_version",
+                "BIGINT NOT NULL DEFAULT 1",
+            ),
+            ("app_user", "email_normalized", "VARCHAR(320)"),
+            ("portal_session", "user_id", "BIGINT"),
+            ("playback_session", "user_id", "BIGINT"),
+            ("playback_session", "client_fingerprint", "VARCHAR(64)"),
+            ("playback_session", "charged_at", "BIGINT"),
+            (
+                "playback_session",
+                "charged_amount",
+                "BIGINT NOT NULL DEFAULT 0",
+            ),
+            ("playback_event", "user_id", "BIGINT"),
+        ];
+        for (table, column, col_type) in COLUMNS {
+            if !self.column_exists(conn, table, column).await? {
+                sqlx::query(&format!(
+                    "ALTER TABLE {table} ADD COLUMN {column} {col_type}"
+                ))
+                .execute(&mut **conn)
+                .await?;
+            }
+        }
+        self.exec_script_tolerant_filtered(conn, sql, true).await
+    }
+
+    /// V12 的列是否齐全（引导判别用）。
+    async fn v12_columns_complete(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+    ) -> anyhow::Result<bool> {
+        for (table, column) in [
+            ("app_user", "username"),
+            ("app_user", "password_hash"),
+            ("app_user", "subscription_token"),
+            ("app_user", "subscription_token_version"),
+            ("app_user", "email_normalized"),
+            ("portal_session", "user_id"),
+            ("playback_session", "user_id"),
+            ("playback_session", "client_fingerprint"),
+            ("playback_session", "charged_at"),
+            ("playback_session", "charged_amount"),
+            ("playback_event", "user_id"),
+        ] {
+            if !self.column_exists(conn, table, column).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// 老库引导（H-B）：`app_user` 已存在 ⇒ 1–12 已由旧版全量迁移
@@ -489,15 +634,13 @@ impl Store {
         files: &[(i64, &str)],
         recorded: &[i64],
     ) -> anyhow::Result<()> {
-        if !self
-            .column_exists(conn, "app_user", "subscription_token")
-            .await?
-        {
+        if !self.v12_columns_complete(conn).await? {
             let (_, v12) = files
                 .iter()
                 .find(|(v, _)| *v == 12)
                 .ok_or_else(|| anyhow::anyhow!("V12 迁移脚本缺失"))?;
-            self.exec_script_strict(conn, v12).await?;
+            // H-6：逐列补齐，不再 strict 重跑整脚本卡 duplicate。
+            self.apply_v12(conn, v12).await?;
             self.finish_v12_migration(conn).await?;
         }
         for version in 1..=12 {
@@ -527,6 +670,7 @@ impl Store {
         sql: &str,
     ) -> anyhow::Result<()> {
         match version {
+            12 => self.apply_v12(conn, sql).await,
             13 => self.apply_v13(conn, sql).await,
             14 => self.apply_v14(conn, sql).await,
             _ => self.exec_script_strict(conn, sql).await,
@@ -1026,6 +1170,17 @@ impl Store {
         conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
         sql: &str,
     ) -> anyhow::Result<()> {
+        self.exec_script_tolerant_filtered(conn, sql, false).await
+    }
+
+    /// 同上，另可滤掉全部 `ADD COLUMN` 语句（H-6：调用方已逐列
+    /// 补齐/确认列存在时用，避免 PG 事务内重复列 abort）。
+    async fn exec_script_tolerant_filtered(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        sql: &str,
+        skip_add_column: bool,
+    ) -> anyhow::Result<()> {
         for chunk in sql.split(';') {
             let cleaned: String = chunk
                 .lines()
@@ -1034,6 +1189,9 @@ impl Store {
                 .join("\n");
             let stmt = cleaned.trim();
             if stmt.is_empty() {
+                continue;
+            }
+            if skip_add_column && stmt.to_ascii_uppercase().contains("ADD COLUMN") {
                 continue;
             }
             if let Err(e) = sqlx::query(stmt).execute(&mut **conn).await {
@@ -1301,6 +1459,31 @@ pub fn is_unique_violation_error(e: &anyhow::Error) -> bool {
                     || code == "1062"
                     || db.message().contains("UNIQUE constraint failed")
                     || db.message().contains("Duplicate entry")
+            }
+            _ => false,
+        }
+    })
+}
+
+/// H-5（v0.1.20）：识别死锁/锁等待超时——PG `40P01`
+/// （deadlock_detected）、MySQL `1213`（ER_LOCK_DEADLOCK）与
+/// `1205`（ER_LOCK_WAIT_TIMEOUT）。锁序已统一为「用户行 → 租约
+/// 行」，死锁只剩极端交错（如多租约批量结束与单租约扣费），
+/// 调用方有界重试即可，不向用户报 500。SQLite BEGIN IMMEDIATE
+/// 串行化写者，无此错误。
+pub fn is_deadlock_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        let Some(db_err) = cause.downcast_ref::<sqlx::Error>() else {
+            return false;
+        };
+        match db_err {
+            sqlx::Error::Database(db) => {
+                let code = db.code().map(|c| c.into_owned()).unwrap_or_default();
+                code == "40P01"
+                    || code == "1213"
+                    || code == "1205"
+                    || db.message().contains("Deadlock found")
+                    || db.message().contains("deadlock detected")
             }
             _ => false,
         }

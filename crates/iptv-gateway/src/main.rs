@@ -92,22 +92,6 @@ fn has_admin_cookie(headers: &header::HeaderMap) -> bool {
         })
 }
 
-/// 请求是否带门户/后台会话 Cookie（任一非空）：带会话的响应永不补
-/// `public` 缓存头（N-G1 纵深防御——即使路径判定再出偏差，私有页
-/// 也不会被共享缓存收走）。多 Cookie 头逐个查，不只看第一个。
-fn has_session_cookie(headers: &header::HeaderMap) -> bool {
-    headers.get_all(header::COOKIE).iter().any(|v| {
-        v.to_str().is_ok_and(|cookies| {
-            cookies.split(';').any(|part| {
-                let mut kv = part.trim().splitn(2, '=');
-                kv.next()
-                    .is_some_and(|k| matches!(k.trim(), "iptv_portal_sid" | "iptv_admin_sid"))
-                    && kv.next().is_some_and(|v| !v.trim().is_empty())
-            })
-        })
-    })
-}
-
 /// 是否后台 hydrate 静态产物（F1，纯函数）：`/pkg/iptv-admin` 后须
 /// 紧跟 `.`（`.js`/`.wasm`/`.css`/`.d.ts`）、`_`（`_bg.wasm`）或
 /// 路径结束；`/pkg/iptv-administrator.js` 这类形似名不算后台产物。
@@ -341,19 +325,28 @@ fn static_cache_control(path: &str) -> Option<&'static str> {
     }
 }
 
-/// 缓存头补发判定（纯函数）：只在上游 2xx、白名单路径、且请求不带
-/// 会话 Cookie、响应不带 Set-Cookie 时才补 public；带会话的私有
-/// 响应永不补（N-G1），错误页也不补（会被 CDN/浏览器缓存）。
-fn cache_control_for(
-    status: StatusCode,
-    path: &str,
-    has_session_cookie: bool,
-    has_set_cookie: bool,
-) -> Option<&'static str> {
-    if !status.is_success() || has_session_cookie || has_set_cookie {
+/// 缓存头补发判定（纯函数）：只在上游 2xx/304、白名单路径、且
+/// 响应不带 Set-Cookie 时才补 public；错误页不补（会被 CDN/
+/// 浏览器缓存），206 部分内容不补（避免把分片当整文件缓存）。
+/// N2-G2：白名单精确化后静态产物与会话无关，带会话 Cookie 也
+/// 照常补 public——旧规则让已登录用户（wasm 主要使用者）每次
+/// 全量重下重压；Set-Cookie 守卫保留（带 Set-Cookie 的响应
+/// 仍不进共享缓存）。路径先经 normalize_path 归一，私有页借
+/// 点段/编码探针命不中白名单（N-G1）。
+fn cache_control_for(status: StatusCode, path: &str, has_set_cookie: bool) -> Option<&'static str> {
+    let cacheable_status = (status.is_success() && status != StatusCode::PARTIAL_CONTENT)
+        || status == StatusCode::NOT_MODIFIED;
+    if !cacheable_status || has_set_cookie {
         return None;
     }
     static_cache_control(path)
+}
+
+/// 上传超时豁免判定（纯函数，N2-G1）：只限 POST
+/// `/admin/sources/upload`——旧实现不分方法，GET/PUT 等同路径
+/// 请求也绕过 60 秒总超时无限挂起。
+fn is_upload_request(method: &Method, path: &str) -> bool {
+    *method == Method::POST && path == "/admin/sources/upload"
 }
 
 /// 压缩跳过判定（纯函数，入参必须是 `normalize_path` 的归一结果）：
@@ -519,15 +512,21 @@ fn is_hop_by_hop(name: &str) -> bool {
 /// 仍走原样透传（本机上游，风险低），保持不变。
 const UPSTREAM_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// 上传双向空闲超时（N2-G1）：请求体（客户端上行）与响应体
+/// （上游回包）任一方向 60 秒无数据即断，不设总超时（大文件
+/// 慢上行不受影响，慢速滴漏占连接/内存被界定）。
+const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// 上游 body 流包一层空闲超时（纯组合子，见文末单测）：超时后流以
 /// 一次 `Err`（`TimedOut`）终止后结束，axum 随即中断响应，客户端
 /// 看到截断的 body 而非挂起；上游自身的错误原样转为 `io::Error`。
-fn idle_timeout_stream<S>(
+fn idle_timeout_stream<S, E>(
     stream: S,
     timeout: Duration,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>>
 where
-    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + Unpin + 'static,
+    S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+    E: std::error::Error + Send + Sync + 'static,
 {
     use futures_util::stream::unfold;
     unfold((stream, false), move |(mut s, done)| async move {
@@ -550,7 +549,8 @@ where
 }
 
 /// 把一个上游响应原样流回客户端（只去掉逐跳头）。
-fn upstream_response(res: reqwest::Response, path: &str, session_cookie: bool) -> Response {
+/// `upload` 为真时响应体包上传空闲超时（N2-G1 双向之一）。
+fn upstream_response(res: reqwest::Response, path: &str, upload: bool) -> Response {
     let status = res.status();
     let headers = res.headers().clone();
     let stream = res.bytes_stream();
@@ -563,20 +563,18 @@ fn upstream_response(res: reqwest::Response, path: &str, session_cookie: bool) -
         out = out.header(name, value);
     }
     if !headers.contains_key(header::CACHE_CONTROL) {
-        if let Some(cc) = cache_control_for(
-            status,
-            path,
-            session_cookie,
-            headers.contains_key(header::SET_COOKIE),
-        ) {
+        if let Some(cc) = cache_control_for(status, path, headers.contains_key(header::SET_COOKIE))
+        {
             out = out.header(header::CACHE_CONTROL, cc);
         }
     }
     // v0.1.18（G2）：`/p/*` 的 body 流包 30 秒空闲超时再回传；
-    // 其余路径原样透传。
+    // N2-G1：上传响应体包 60 秒空闲超时；其余路径原样透传。
     let is_p = path == "/p" || path.starts_with("/p/");
     let body = if is_p {
         Body::from_stream(idle_timeout_stream(stream, UPSTREAM_BODY_IDLE_TIMEOUT))
+    } else if upload {
+        Body::from_stream(idle_timeout_stream(stream, UPLOAD_IDLE_TIMEOUT))
     } else {
         Body::from_stream(stream)
     };
@@ -631,7 +629,10 @@ async fn proxy(
     let is_p = path == "/p" || path.starts_with("/p/");
     // N-G3：后台 M3U 上传不限大小，慢上行不能被 60 秒总超时截断，
     // 与 /p/* 同走无总超时客户端（连接超时仍 5 秒）。
-    let no_total_timeout = is_p || path == "/admin/sources/upload";
+    // N2-G1：豁免只限 POST 上传（见 is_upload_request），且改
+    // 双向空闲超时（请求体/响应体/send 等待，见下），不再无限挂。
+    let is_upload = is_upload_request(&method, path);
+    let no_total_timeout = is_p || is_upload;
     let mut out = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
         Ok(m) => {
             if no_total_timeout {
@@ -723,8 +724,26 @@ async fn proxy(
     let has_body = !matches!(method, Method::GET | Method::HEAD | Method::DELETE)
         || parts.headers.contains_key(header::CONTENT_LENGTH)
         || parts.headers.contains_key(header::TRANSFER_ENCODING);
+    // N2-G1：上传请求体包空闲超时（客户端慢速滴漏 60 秒无数据
+    // 即断流，send 随之失败）；progress 记录最近一次上行进展，
+    // 供 send 看门狗判断上游是否在 body 发完后无限等响应头。
+    let upload_progress = std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
     if has_body {
-        out = out.body(reqwest::Body::wrap_stream(body.into_data_stream()));
+        if is_upload {
+            let progress = upload_progress.clone();
+            let stream = body.into_data_stream().map(move |chunk| {
+                if let Ok(mut last) = progress.lock() {
+                    *last = std::time::Instant::now();
+                }
+                chunk
+            });
+            out = out.body(reqwest::Body::wrap_stream(idle_timeout_stream(
+                stream,
+                UPLOAD_IDLE_TIMEOUT,
+            )));
+        } else {
+            out = out.body(reqwest::Body::wrap_stream(body.into_data_stream()));
+        }
     }
 
     // v0.1.17：`/p/*` 的 send 包 300 秒超时（只到响应头，分片慢速
@@ -739,12 +758,32 @@ async fn proxy(
                     .into_response();
             }
         }
+    } else if is_upload {
+        // N2-G1 send 看门狗：上行有进展就不设总限（大文件慢上行
+        // 不误杀）；连续 UPLOAD_IDLE_TIMEOUT 无上行进展且上游
+        // 还没回响应头（body 已发完上游挂死，或客户端停发被
+        // 请求体空闲超时先断）即 504，不无限占用连接。
+        let mut send_fut = Box::pin(out.send());
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), &mut send_fut).await {
+                Ok(r) => break r,
+                Err(_) => {
+                    let idle = upload_progress
+                        .lock()
+                        .map(|last| last.elapsed())
+                        .unwrap_or_default();
+                    if idle > UPLOAD_IDLE_TIMEOUT {
+                        return (StatusCode::GATEWAY_TIMEOUT, "gateway: upload idle timeout")
+                            .into_response();
+                    }
+                }
+            }
+        }
     } else {
         out.send().await
     };
-    let session_cookie = has_session_cookie(&parts.headers);
     match res {
-        Ok(res) => upstream_response(res, path, session_cookie),
+        Ok(res) => upstream_response(res, path, is_upload),
         Err(e) => {
             tracing::warn!("gateway: upstream {target:?} {method} {path} failed: {e}");
             (
@@ -1186,53 +1225,60 @@ mod tests {
 
     #[test]
     fn cache_control_only_on_2xx() {
-        // 缓存头只在上游 2xx + 白名单 + 无会话 Cookie + 无 Set-Cookie
-        // 时补；带会话的私有响应永不补 public（N-G1）。
+        // 缓存头只在上游 2xx/304 + 白名单 + 无 Set-Cookie 时补；
+        // N2-G2：带会话 Cookie 也补（白名单产物与会话无关，
+        // 判定函数不再看会话），Set-Cookie 守卫保留。
         let cc = Some("public, max-age=3600, must-revalidate");
         assert_eq!(
-            cache_control_for(StatusCode::OK, "/pkg/iptv-portal_bg.wasm", false, false),
+            cache_control_for(StatusCode::OK, "/pkg/iptv-portal_bg.wasm", false),
             cc
         );
         assert_eq!(
-            cache_control_for(StatusCode::OK, "/pkg/iptv-portal_bg.wasm", true, false),
-            None,
-            "带会话 Cookie 永不补 public"
+            cache_control_for(StatusCode::NOT_MODIFIED, "/pkg/iptv-portal_bg.wasm", false),
+            cc,
+            "304 也补 public，条件请求链不断"
         );
         assert_eq!(
-            cache_control_for(StatusCode::OK, "/pkg/iptv-portal_bg.wasm", false, true),
+            cache_control_for(StatusCode::OK, "/pkg/iptv-portal_bg.wasm", true),
             None,
             "响应带 Set-Cookie 不补 public"
         );
         assert_eq!(
             cache_control_for(
-                StatusCode::NOT_FOUND,
+                StatusCode::PARTIAL_CONTENT,
                 "/pkg/iptv-portal_bg.wasm",
-                false,
                 false
             ),
+            None,
+            "206 部分内容不补"
+        );
+        assert_eq!(
+            cache_control_for(StatusCode::NOT_FOUND, "/pkg/iptv-portal_bg.wasm", false),
             None
         );
         assert_eq!(
             cache_control_for(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "/pkg/iptv-portal_bg.wasm",
-                false,
                 false
             ),
             None
         );
-        assert_eq!(cache_control_for(StatusCode::OK, "/me", false, false), None);
-        // 会话 Cookie 识别：门户/后台任一非空即算，空值不算。
-        assert!(has_session_cookie(&headers_with_cookie(
-            "iptv_portal_sid=abc"
-        )));
-        assert!(has_session_cookie(&headers_with_cookie(
-            "iptv_locale=en; iptv_admin_sid=abc"
-        )));
-        assert!(!has_session_cookie(&headers_with_cookie(
-            "iptv_portal_sid=; iptv_locale=en"
-        )));
-        assert!(!has_session_cookie(&no_headers()));
+        assert_eq!(cache_control_for(StatusCode::OK, "/me", false), None);
+    }
+
+    #[test]
+    fn upload_exemption_post_only() {
+        // N2-G1：超时豁免只限 POST 上传路径。
+        assert!(is_upload_request(&Method::POST, "/admin/sources/upload"));
+        for m in [Method::GET, Method::PUT, Method::DELETE, Method::HEAD] {
+            assert!(!is_upload_request(&m, "/admin/sources/upload"), "{m}");
+        }
+        assert!(!is_upload_request(&Method::POST, "/admin/sources/paste"));
+        assert!(!is_upload_request(
+            &Method::POST,
+            "/admin/sources/upload/extra"
+        ));
     }
 
     #[test]
@@ -1265,7 +1311,7 @@ mod tests {
     async fn idle_timeout_stream_passes_through() {
         // 正常出流的 chunk 原样通过，不触发超时。
         let stream = futures_util::stream::iter(vec![
-            Ok(Bytes::from_static(b"a")),
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"a")),
             Ok(Bytes::from_static(b"b")),
         ]);
         let items: Vec<_> = idle_timeout_stream(stream, Duration::from_millis(100))
@@ -1279,8 +1325,9 @@ mod tests {
     async fn idle_timeout_stream_cuts_stalled_stream() {
         // 首 chunk 正常，随后永远不出数据：30 秒（测试用 50ms）空闲
         // 后流以一次 TimedOut Err 终止后结束，不再挂起。
-        let stream = futures_util::stream::iter(vec![Ok(Bytes::from_static(b"a"))])
-            .chain(futures_util::stream::pending::<Result<Bytes, reqwest::Error>>());
+        let stream =
+            futures_util::stream::iter(vec![Ok::<Bytes, std::io::Error>(Bytes::from_static(b"a"))])
+                .chain(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
         let items: Vec<_> = idle_timeout_stream(stream, Duration::from_millis(50))
             .collect()
             .await;

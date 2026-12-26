@@ -63,6 +63,26 @@ pub fn t_args_or(key: &str, args: &[(&str, String)], fallback: String) -> String
     }
 }
 
+/// Server fn 错误展示文案（F11）：剥掉 ServerFnError 的英文前缀
+/// （`error running server function: …`），只展示内层文案——内层是
+/// API 已本地化的 `env.message`；传输层失败（server fn 客户端请求
+/// 失败、SSR 侧 reqwest 连不上后端用哨兵 `backend unreachable`、
+/// 未登录哨兵 `not logged in`）一律换成本地化通用文案，不把英文
+/// 传输错误串直出给用户。
+pub fn error_text(e: &ServerFnError) -> String {
+    match e {
+        ServerFnError::ServerError(msg) => match msg.trim() {
+            "backend unreachable" => {
+                t_or("errors.request-failed", "Request failed, please try again")
+            }
+            "not logged in" => t_or("errors.e40101", "Session expired, please sign in again"),
+            "" => t_or("errors.request-failed", "Request failed, please try again"),
+            other => other.to_string(),
+        },
+        _ => t_or("errors.request-failed", "Request failed, please try again"),
+    }
+}
+
 /// 状态列本地化：入参是 Rust Debug 文本（如 `Suspended`）或小写状态串
 /// （如会话的 `active`）；未知值原样返回，不吞信息。
 pub fn status_label(debug: &str) -> String {
@@ -322,13 +342,35 @@ pub fn confirm_submit(message: String) -> impl Fn(web_sys::SubmitEvent) {
 /// 取消时 defaultPrevented 已置位，这里直接放行不禁用）。
 /// POST 表单首次提交即禁用其全部提交按钮并打 data-submitting
 /// 标记，第二次 submit（双击/连按回车）直接 prevent_default；
-/// GET 搜索表单不受影响。pageshow（bfcache 返回）时恢复按钮，
-/// 避免后退回来按钮永久禁用。无 hydrate 时不生效（诚实边界：
-/// 服务端幂等未做，见 v0.1.19 回报）。
+/// GET 搜索表单不受影响。恢复路径三条（N2-F3）：pageshow
+/// （bfcache 返回）、60 秒超时自动恢复（提交后按 Esc/停止加载、
+/// 慢上行中断时导航未发生、pageshow 不触发，按钮不能永久禁用；
+/// 大文件上传超过 60 秒时按钮会恢复，属可接受取舍——服务端仍
+/// 按正常请求处理）。恢复时只重新启用 guard 自己禁用的按钮
+/// （带 data-guard-disabled 标记），原本就禁用的不动。
+/// 无 hydrate 时不生效（诚实边界：服务端幂等未做）。
 pub fn install_submit_guard() {
     #[cfg(target_arch = "wasm32")]
     {
         use wasm_bindgen::JsCast;
+
+        fn restore_form(form: &web_sys::HtmlFormElement) {
+            let _ = form.remove_attribute("data-submitting");
+            // 用户编辑表单的换算标记一并清（见 admin expires handler）。
+            let _ = form.remove_attribute("data-expires-ready");
+            if let Ok(buttons) = form.query_selector_all("[data-guard-disabled]") {
+                for i in 0..buttons.length() {
+                    if let Some(el) = buttons.item(i) {
+                        if let Ok(el) = el.dyn_into::<web_sys::Element>() {
+                            let _ = el.remove_attribute("disabled");
+                            let _ = el.remove_attribute("aria-disabled");
+                            let _ = el.remove_attribute("data-guard-disabled");
+                        }
+                    }
+                }
+            }
+        }
+
         let Some(window) = web_sys::window() else {
             return;
         };
@@ -359,18 +401,33 @@ pub fn install_submit_guard() {
                 for i in 0..buttons.length() {
                     if let Some(el) = buttons.item(i) {
                         if let Ok(el) = el.dyn_into::<web_sys::Element>() {
+                            // 原本就禁用的按钮不打标记，恢复时不动它。
+                            if el.has_attribute("disabled") {
+                                continue;
+                            }
                             let _ = el.set_attribute("disabled", "");
                             let _ = el.set_attribute("aria-disabled", "true");
+                            let _ = el.set_attribute("data-guard-disabled", "1");
                         }
                     }
                 }
             }
+            // N2-F3：超时自动恢复——导航被取消/中断时不永久禁用。
+            let form_clone = form.clone();
+            set_timeout(
+                move || {
+                    if form_clone.get_attribute("data-submitting").is_some() {
+                        restore_form(&form_clone);
+                    }
+                },
+                Duration::from_secs(60),
+            );
         })
             as Box<dyn FnMut(web_sys::Event)>);
         let _ =
             document.add_event_listener_with_callback("submit", on_submit.as_ref().unchecked_ref());
         on_submit.forget();
-        // bfcache 后退恢复：清标记并重新启用被禁用的提交按钮。
+        // bfcache 后退恢复：清标记并重新启用 guard 禁用的按钮。
         let on_pageshow =
             wasm_bindgen::closure::Closure::wrap(Box::new(move |_ev: web_sys::Event| {
                 let Some(document) = web_sys::window().and_then(|w| w.document()) else {
@@ -380,19 +437,7 @@ pub fn install_submit_guard() {
                     for i in 0..forms.length() {
                         if let Some(node) = forms.item(i) {
                             if let Ok(form) = node.dyn_into::<web_sys::HtmlFormElement>() {
-                                let _ = form.remove_attribute("data-submitting");
-                                if let Ok(buttons) =
-                                    form.query_selector_all("button[disabled], input[disabled]")
-                                {
-                                    for j in 0..buttons.length() {
-                                        if let Some(el) = buttons.item(j) {
-                                            if let Ok(el) = el.dyn_into::<web_sys::Element>() {
-                                                let _ = el.remove_attribute("disabled");
-                                                let _ = el.remove_attribute("aria-disabled");
-                                            }
-                                        }
-                                    }
-                                }
+                                restore_form(&form);
                             }
                         }
                     }
@@ -425,6 +470,68 @@ use std::cell::RefCell;
 thread_local! {
     static HLS_INSTANCE: RefCell<Option<wasm_bindgen::JsValue>> = const { RefCell::new(None) };
 }
+
+/// 播放器代次（N-F4）：每次 Player 挂载递增并捕获自己的代次；
+/// 退避/轮询/刷新定时器回调先校验代次，组件卸载（或新播放器
+/// 挂载）后旧定时器即使没被 clear 也不会作用到新实例/已摘除的
+/// video 上（旧实现退避期间换台，旧定时器会对新实例 loadSource
+/// 旧 URL）。与 HLS_INSTANCE 同为单播放器假设。
+static PLAYER_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// 本代次播放器登记的全部定时器句柄，卸载时逐个 clear。
+    static PLAYER_TIMERS: RefCell<Vec<TimeoutHandle>> = const { RefCell::new(Vec::new()) };
+}
+
+fn player_generation_current(gen: u64) -> bool {
+    PLAYER_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == gen
+}
+
+/// 登记一个带代次校验的播放器定时器（句柄存入 PLAYER_TIMERS，
+/// 卸载时 clear；回调执行前再校验代次双保险）。
+fn player_timer(gen: u64, delay: Duration, cb: impl FnOnce() + 'static) {
+    if !cfg!(target_arch = "wasm32") {
+        return;
+    }
+    if let Ok(handle) = set_timeout_with_handle(
+        move || {
+            if player_generation_current(gen) {
+                cb();
+            }
+        },
+        delay,
+    ) {
+        PLAYER_TIMERS.with(|timers| timers.borrow_mut().push(handle));
+    }
+}
+
+fn clear_player_timers() {
+    if !cfg!(target_arch = "wasm32") {
+        return;
+    }
+    PLAYER_TIMERS.with(|timers| {
+        for handle in timers.borrow_mut().drain(..) {
+            handle.clear();
+        }
+    });
+}
+
+/// 播放 URL 提前刷新延迟（纯函数）：TTL 剩余 30 秒时刷新换新签；
+/// TTL 本身很短时取一半，避免刚拿到就过期。未知/已过期（<=0）
+/// 5 秒后刷新。
+fn refresh_delay_sec(ttl_sec: i64) -> u64 {
+    if ttl_sec <= 0 {
+        5
+    } else {
+        (ttl_sec - 30).max(ttl_sec / 2).max(5) as u64
+    }
+}
+
+/// 父级注入的播放 URL 刷新动作（N-F4）：入参为当前清晰度，
+/// 重新 start_playback 换新签的 play_url（签名默认 300 秒过期，
+/// 不刷新长播约 5 分钟后代理 403、重试只重拉过期 URL 必死）。
+pub type PlaybackRefreshAction =
+    Action<Option<String>, Result<Option<PlaybackStartResponse>, ServerFnError>>;
 
 /// `window.Hls` 构造函数；脚本未加载（或加载失败）时 `None`。
 fn hls_constructor() -> Option<js_sys::Function> {
@@ -502,8 +609,10 @@ where
     closure.forget();
 }
 
-/// 读 `hls.levels`：每档 `(height, bitrate)`；未就绪时空 vec。
-fn hls_levels() -> Vec<(u32, u64)> {
+/// 读 `hls.levels`：每档 `(原始下标, height, bitrate)`；未就绪时空
+/// vec。过滤 height==0 的档位时保留原始下标，按钮选档与
+/// `hls.nextLevel` 的真实下标不错位（N-F4）。
+fn hls_levels() -> Vec<(usize, u32, u64)> {
     if !cfg!(target_arch = "wasm32") {
         return Vec::new();
     }
@@ -532,7 +641,7 @@ fn hls_levels() -> Vec<(u32, u64)> {
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0) as u64;
             if height > 0 {
-                out.push((height, bitrate));
+                out.push((i as usize, height, bitrate));
             }
         }
     });
@@ -586,10 +695,11 @@ fn hls_destroy() {
 /// 由调用方同时清退避计数/横幅）；致命 `ERROR` 走同一指数退避
 /// （`on_fatal_error`）。
 fn hls_attach(
+    gen: u64,
     video: web_sys::HtmlVideoElement,
     video_src: impl Fn() -> String + Copy + 'static,
-    on_levels: impl Fn(Vec<(u32, u64)>) + Copy + 'static,
-    on_fatal_error: impl Fn() + Copy + 'static,
+    on_levels: impl Fn(Vec<(usize, u32, u64)>) + Copy + 'static,
+    on_fatal_error: impl Fn(Option<u16>) + Copy + 'static,
     set_active: impl Fn(bool) + Copy + 'static,
 ) {
     if !cfg!(target_arch = "wasm32") {
@@ -602,19 +712,28 @@ fn hls_attach(
     if native {
         return;
     }
-    hls_try_attach(video, video_src, on_levels, on_fatal_error, set_active, 50);
+    hls_try_attach(
+        gen,
+        video,
+        video_src,
+        on_levels,
+        on_fatal_error,
+        set_active,
+        50,
+    );
 }
 
 /// 等 `window.Hls` 就绪后建实例（`tries_left` 轮 100ms 轮询）。
 fn hls_try_attach(
+    gen: u64,
     video: web_sys::HtmlVideoElement,
     video_src: impl Fn() -> String + Copy + 'static,
-    on_levels: impl Fn(Vec<(u32, u64)>) + Copy + 'static,
-    on_fatal_error: impl Fn() + Copy + 'static,
+    on_levels: impl Fn(Vec<(usize, u32, u64)>) + Copy + 'static,
+    on_fatal_error: impl Fn(Option<u16>) + Copy + 'static,
     set_active: impl Fn(bool) + Copy + 'static,
     tries_left: u32,
 ) {
-    if !cfg!(target_arch = "wasm32") {
+    if !cfg!(target_arch = "wasm32") || !player_generation_current(gen) {
         return;
     }
     if let Some(ctor) = hls_constructor() {
@@ -635,19 +754,19 @@ fn hls_try_attach(
         // 脚本 5s 未就绪 → 回落原生直挂（on:error 退避兜底）。
         return;
     }
-    set_timeout(
-        move || {
-            hls_try_attach(
-                video,
-                video_src,
-                on_levels,
-                on_fatal_error,
-                set_active,
-                tries_left - 1,
-            );
-        },
-        Duration::from_millis(100),
-    );
+    // N-F4：轮询定时器登记句柄 + 代次校验，卸载后不再建实例、
+    // 不再 attachMedia 已摘除的 video。
+    player_timer(gen, Duration::from_millis(100), move || {
+        hls_try_attach(
+            gen,
+            video,
+            video_src,
+            on_levels,
+            on_fatal_error,
+            set_active,
+            tries_left - 1,
+        );
+    });
 }
 
 /// `new Hls()` + 事件接线 + `loadSource` + `attachMedia`。
@@ -655,8 +774,8 @@ fn hls_attach_now(
     video: web_sys::HtmlVideoElement,
     ctor: js_sys::Function,
     video_src: impl Fn() -> String + Copy + 'static,
-    on_levels: impl Fn(Vec<(u32, u64)>) + Copy + 'static,
-    on_fatal_error: impl Fn() + Copy + 'static,
+    on_levels: impl Fn(Vec<(usize, u32, u64)>) + Copy + 'static,
+    on_fatal_error: impl Fn(Option<u16>) + Copy + 'static,
     set_active: impl Fn(bool) + Copy + 'static,
 ) {
     let Ok(instance) = js_sys::Reflect::construct(&ctor, &js_sys::Array::new()) else {
@@ -671,13 +790,22 @@ fn hls_attach_now(
         on_levels(hls_levels());
     });
     // ERROR：只有 fatal 才走退避；非致命由 hls.js 内部恢复。
+    // 带上 HTTP 状态码（签名过期时代理回 403），退避重试前据此
+    // 重新 start_playback 换新签，而不是重拉过期 URL（N-F4）。
     hls_on("hlsError", move |_, data| {
         let fatal = js_sys::Reflect::get(&data, &wasm_bindgen::JsValue::from_str("fatal"))
             .ok()
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if fatal {
-            on_fatal_error();
+            let code = js_sys::Reflect::get(&data, &wasm_bindgen::JsValue::from_str("response"))
+                .ok()
+                .and_then(|resp| {
+                    js_sys::Reflect::get(&resp, &wasm_bindgen::JsValue::from_str("code")).ok()
+                })
+                .and_then(|v| v.as_f64())
+                .map(|c| c as u16);
+            on_fatal_error(code);
         }
     });
     hls_call(
@@ -712,7 +840,16 @@ pub fn Player(
     /// 5 次重连失败后回调（父级接 `stop_playback` server fn，真实释放播放会话）。
     #[prop(optional)]
     on_failed: Option<Callback<String>>,
+    /// 播放 URL 刷新动作（N-F4，父级接重新 `start_playback` 的
+    /// server fn）：签名到期前主动刷新、403/致命错误退避重试前
+    /// 刷新换新签；未注入时退回重拉旧 URL 的旧行为。
+    #[prop(optional)]
+    refresh_action: Option<PlaybackRefreshAction>,
 ) -> impl IntoView {
+    // N-F4：本挂载的代次。全部定时器（退避/轮询/刷新）登记句柄
+    // 并校验代次；卸载时 clear 句柄 + 代次失效 + 销毁 hls 实例，
+    // 旧定时器不再作用到新播放器或已摘除的 video。
+    let gen = PLAYER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let qualities = qualities.unwrap_or_else(|| {
         vec![
             "auto".to_string(),
@@ -723,6 +860,7 @@ pub fn Player(
     });
     let play_url = RwSignal::new(initial.play_url.clone());
     let session_uid = RwSignal::new(initial.session_uid.clone());
+    let expires_in = RwSignal::new(initial.expires_in_sec);
     let quality = RwSignal::new(
         qualities
             .first()
@@ -735,15 +873,22 @@ pub fn Player(
     let failed = RwSignal::new(false);
     // m16：MSE 模式（hls.js 已接管）/ 清单档位 / 当前档（-1 = 自动 ABR）。
     let hls_active = RwSignal::new(false);
-    let hls_levels = RwSignal::new(Vec::<(u32, u64)>::new());
+    let hls_levels = RwSignal::new(Vec::<(usize, u32, u64)>::new());
     let hls_level = RwSignal::new(-1i32);
+    // N-F4 刷新状态：awaiting_refresh = 等待的 action version
+    // （0 = 无在飞刷新）；refresh_for_retry 区分主动续签与错误
+    // 重试（后者刷新结果回来必须重载，前者同样重载换新 URL）；
+    // refresh_failures = 主动续签连续失败次数。
+    let awaiting_refresh = RwSignal::new(0usize);
+    let refresh_for_retry = RwSignal::new(false);
+    let refresh_failures = RwSignal::new(0u32);
     let video_ref = NodeRef::<leptos::html::Video>::new();
     let channel_id = channel.id;
     let channel_name = channel
         .display_name
         .clone()
         .unwrap_or_else(|| channel.name.clone());
-    // src 只在 reload_nonce 变化时变；退避延迟到时才由 set_timeout  bump 它。
+    // src 只在 reload_nonce 变化时变；退避延迟到时才由定时器 bump 它。
     let video_src = move || {
         let base = play_url.get();
         let n = reload_nonce.get();
@@ -753,21 +898,70 @@ pub fn Player(
             format!("{base}&retry={n}")
         }
     };
+    // 重载当前 URL（原生刷 src / MSE loadSource）。
+    let reload_current = move || {
+        reload_nonce.update(|v| *v += 1);
+        if hls_active.get_untracked() {
+            hls_reload(&video_src());
+        }
+    };
+    // 发起一次刷新（for_retry=true 为错误重试/手动重试触发）。
+    // 已有在飞刷新时不重复 dispatch，只把本次意图并入结果处理；
+    // 15 秒无结果按失败兜底（重试则重载旧 URL，主动续签则稍后
+    // 再试），不让播放器卡在等待刷新上。
+    let dispatch_refresh = move |for_retry: bool| {
+        let Some(action) = refresh_action else {
+            if for_retry {
+                reload_current();
+            }
+            return;
+        };
+        if awaiting_refresh.get_untracked() != 0 {
+            if for_retry {
+                refresh_for_retry.set(true);
+            }
+            return;
+        }
+        let awaiting = action.version().get_untracked() + 1;
+        awaiting_refresh.set(awaiting);
+        refresh_for_retry.set(for_retry);
+        action.dispatch(Some(quality.get_untracked()));
+        player_timer(gen, Duration::from_secs(15), move || {
+            if awaiting_refresh.get_untracked() == awaiting {
+                awaiting_refresh.set(0);
+                if refresh_for_retry.get_untracked() {
+                    reload_current();
+                }
+            }
+        });
+    };
+    // 主动续签定时器：到期前 30 秒刷新（见 refresh_delay_sec）。
+    let arm_refresh_timer = move |ttl_sec: i64| {
+        if refresh_action.is_none() {
+            return;
+        }
+        player_timer(
+            gen,
+            Duration::from_secs(refresh_delay_sec(ttl_sec)),
+            move || dispatch_refresh(false),
+        );
+    };
 
-    // 指数退避重连：错误后按 2^attempts 秒延迟刷新。
-    // 原生模式刷新 `src`（加 `retry` 参数避缓存）；MSE 模式调 hls.js
-    // `loadSource` 重拉同一 URL（`src` 属性此时已摘掉，刷新它无效）。
+    // 指数退避重连：错误后按 2^attempts 秒延迟，延迟到时先刷新
+    // 签名 URL 再重载（N-F4：403 多为签名过期，重拉旧 URL 必死；
+    // 刷新失败则重载旧 URL 兜底，见下方 action 结果 Effect）。
     // 由 `on:error` 与 hls.js 致命 ERROR 共用。
     let schedule_retry = move || {
-        let n = attempts.get() + 1;
+        let n = attempts.get_untracked() + 1;
         attempts.set(n);
         if n > 5 {
             failed.set(true);
             status.set(t_or("errors.e50301", "Channel source unavailable"));
+            clear_player_timers();
             // 真实结束播放实例：父级（WatchPage）把 `stop_playback` server fn
             // 接到 on_failed；无回调时实例由服务端空闲窗口兜底过期。
             if let Some(cb) = on_failed {
-                cb.run(session_uid.get());
+                cb.run(session_uid.get_untracked());
             }
             return;
         }
@@ -777,23 +971,55 @@ pub fn Player(
             &[("n", n.to_string()), ("secs", delay.to_string())],
             format!("Reconnecting… attempt {n}, retry in {delay}s"),
         ));
-        set_timeout(
-            move || {
-                // 退避延迟到时才刷新（避缓存重载），实现真正的指数退避。
-                reload_nonce.update(|v| *v += 1);
-                if hls_active.get() {
-                    hls_reload(&video_src());
-                }
-            },
-            Duration::from_secs(delay),
-        );
+        player_timer(gen, Duration::from_secs(delay), move || {
+            dispatch_refresh(true);
+        });
     };
+    // 刷新结果处理：成功换新 play_url/session 并重载、重新武装
+    // 主动续签；失败时重试场景重载旧 URL，主动续签场景 10 秒后
+    // 再试（连续 3 次失败转入退避重连计数）。
+    if let Some(action) = refresh_action {
+        Effect::new(move |_| {
+            let version = action.version().get();
+            let awaiting = awaiting_refresh.get();
+            if awaiting == 0 || version < awaiting {
+                return;
+            }
+            awaiting_refresh.set(0);
+            match action.value().get() {
+                Some(Ok(Some(resp))) => {
+                    play_url.set(resp.play_url.clone());
+                    session_uid.set(resp.session_uid.clone());
+                    expires_in.set(resp.expires_in_sec);
+                    refresh_failures.set(0);
+                    arm_refresh_timer(resp.expires_in_sec);
+                    reload_current();
+                }
+                _ => {
+                    if refresh_for_retry.get_untracked() {
+                        reload_current();
+                    } else {
+                        let failures = refresh_failures.get_untracked() + 1;
+                        refresh_failures.set(failures);
+                        if failures < 3 {
+                            player_timer(gen, Duration::from_secs(10), move || {
+                                dispatch_refresh(false);
+                            });
+                        } else {
+                            schedule_retry();
+                        }
+                    }
+                }
+            }
+        });
+        arm_refresh_timer(expires_in.get_untracked());
+    }
     // 原生 <video> 的 error：MSE 模式下由 hls.js ERROR 事件接管，这里直接
     // 忽略，避免 MSE 附着后原生 error 事件误触退避。hls.js 尚在接管前
-    // （轮询 window.Hls 期间）原生 error 仍走退避，其 set_timeout 回调
+    // （轮询 window.Hls 期间）原生 error 仍走退避，其定时器回调
     // 会在 MSE 已激活时改走 hls_reload，不会误刷 src。
     let on_error = move |_| {
-        if hls_active.get() {
+        if hls_active.get_untracked() {
             return;
         }
         schedule_retry();
@@ -802,25 +1028,30 @@ pub fn Player(
         attempts.set(0);
         failed.set(false);
         status.set(String::new());
-        reload_nonce.update(|v| *v += 1);
-        if hls_active.get() {
-            hls_reload(&video_src());
-        }
+        dispatch_refresh(true);
     };
 
     // m16：浏览器端接 hls.js（`<video>` 挂载后触发；SSR 时不执行）。
-    // 组件卸载时销毁 hls.js 实例。
-    on_cleanup(hls_destroy);
+    // 组件卸载时：代次失效（旧定时器回调全部 no-op）+ clear 全部
+    // 定时器句柄 + 销毁 hls.js 实例。新播放器已先挂载时（代次已
+    // 不是本代次）不动它的定时器与实例。
+    on_cleanup(move || {
+        if player_generation_current(gen) {
+            PLAYER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            clear_player_timers();
+            hls_destroy();
+        }
+    });
     {
         let set_active = move |active: bool| hls_active.set(active);
-        let on_levels = move |levels: Vec<(u32, u64)>| {
+        let on_levels = move |levels: Vec<(usize, u32, u64)>| {
             hls_levels.set(levels);
             attempts.set(0);
             status.set(String::new());
         };
-        let on_fatal = move || schedule_retry();
+        let on_fatal = move |_code: Option<u16>| schedule_retry();
         video_ref.on_load(move |video| {
-            hls_attach(video, video_src, on_levels, on_fatal, set_active);
+            hls_attach(gen, video, video_src, on_levels, on_fatal, set_active);
         });
     }
 
@@ -840,6 +1071,13 @@ pub fn Player(
                     src=move || if hls_active.get() { None } else { Some(video_src()) }
                     aria-label=channel_name.clone()
                     on:error=on_error
+                    on:playing=move |_| {
+                        // N-F4：原生模式实际出画即清退避计数
+                        //（此前只有 hls MANIFEST_PARSED 清零，
+                        // Safari 累计 6 次瞬时错误即 failed）。
+                        attempts.set(0);
+                        status.set(String::new());
+                    }
                 ></video>
             </div>
             <div class="player-status" role="status">
@@ -879,7 +1117,7 @@ pub fn Player(
                             class=move || if hls_level.get() == -1 { "btn btn-filled" } else { "btn btn-tinted" }
                             on:click=move |_| { hls_set_level(-1); hls_level.set(-1); }
                         >{t_or("portal.player-hls-auto", "Auto")}</button>
-                        {levels.into_iter().enumerate().map(|(i, (height, _bitrate))| {
+                        {levels.into_iter().map(|(i, height, _bitrate)| {
                             let label = format!("{height}p");
                             view! {
                                 <button
@@ -896,5 +1134,48 @@ pub fn Player(
                 {format!("session: {}", session_uid.get())}
             </p>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_delay_before_expiry() {
+        // N-F4：300 秒 TTL 在 270 秒刷新；短 TTL 取一半；过期/未知 5 秒。
+        assert_eq!(refresh_delay_sec(300), 270);
+        assert_eq!(refresh_delay_sec(60), 30);
+        assert_eq!(refresh_delay_sec(40), 20);
+        assert_eq!(refresh_delay_sec(10), 5);
+        assert_eq!(refresh_delay_sec(0), 5);
+        assert_eq!(refresh_delay_sec(-5), 5);
+    }
+
+    #[test]
+    fn error_text_strips_server_fn_prefix() {
+        // F11：内层已本地化文案原样展示，不带英文前缀。
+        let e = ServerFnError::ServerError("频道不存在".to_string());
+        assert_eq!(error_text(&e), "频道不存在");
+        assert!(!error_text(&e).contains("error running server function"));
+    }
+
+    #[test]
+    fn error_text_localizes_transport_errors() {
+        // F11：传输哨兵与客户端请求失败换本地化通用文案，
+        // 不直出英文传输串。
+        for e in [
+            ServerFnError::ServerError("backend unreachable".to_string()),
+            ServerFnError::ServerError("not logged in".to_string()),
+            ServerFnError::Request("error sending request".to_string()),
+            ServerFnError::Deserialization("expected value".to_string()),
+        ] {
+            let text = error_text(&e);
+            assert!(!text.contains("backend unreachable"), "{text}");
+            assert!(!text.contains("not logged in"), "{text}");
+            assert!(!text.contains("error sending request"), "{text}");
+            assert!(!text.contains("error running"), "{text}");
+            assert!(!text.is_empty());
+        }
     }
 }

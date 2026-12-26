@@ -23,8 +23,8 @@ use iptv_dto::{
 use iptv_dto::Envelope;
 use iptv_ui::dpad::TvRemoteHint;
 use iptv_ui::{
-    confirm_submit, fmt_dt, t_args_or, t_or, ChannelCard, DeviceRow, EpgSidebar, LanguageSwitcher,
-    LocaleCtx, Pager, Player,
+    confirm_submit, error_text, fmt_dt, t_args_or, t_or, ChannelCard, DeviceRow, EpgSidebar,
+    LanguageSwitcher, LocaleCtx, Pager, Player,
 };
 use leptos::prelude::*;
 use leptos_meta::{provide_meta_context, MetaTags, Title};
@@ -233,7 +233,10 @@ async fn api_get<T: DeserializeOwned>(
     if let Some(xfp) = parts_forwarded_proto() {
         req = req.header("X-Forwarded-Proto", xfp);
     }
-    let res = req.send().await.map_err(|e| e.to_string())?;
+    let res = req
+        .send()
+        .await
+        .map_err(|_| "backend unreachable".to_string())?;
     let set_cookie = res
         .headers()
         .get(reqwest::header::SET_COOKIE)
@@ -242,7 +245,10 @@ async fn api_get<T: DeserializeOwned>(
     if res.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Ok((None, set_cookie));
     }
-    let env: Envelope<T> = res.json().await.map_err(|e| e.to_string())?;
+    let env: Envelope<T> = res
+        .json()
+        .await
+        .map_err(|_| "backend unreachable".to_string())?;
     if env.code != 0 {
         return Err(env.message);
     }
@@ -300,7 +306,10 @@ async fn api_post<B: Serialize, T: DeserializeOwned>(
     if let Some(xfp) = parts_forwarded_proto() {
         req = req.header("X-Forwarded-Proto", xfp);
     }
-    let res = req.send().await.map_err(|e| e.to_string())?;
+    let res = req
+        .send()
+        .await
+        .map_err(|_| "backend unreachable".to_string())?;
     let set_cookie = res
         .headers()
         .get(reqwest::header::SET_COOKIE)
@@ -309,7 +318,10 @@ async fn api_post<B: Serialize, T: DeserializeOwned>(
     if res.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Ok((None, set_cookie));
     }
-    let env: Envelope<T> = res.json().await.map_err(|e| e.to_string())?;
+    let env: Envelope<T> = res
+        .json()
+        .await
+        .map_err(|_| "backend unreachable".to_string())?;
     if env.code != 0 {
         return Err(env.message);
     }
@@ -468,6 +480,27 @@ pub async fn api_stop_playback(session_uid: String) -> Result<(), ServerFnError>
         .await
         .map_err(ServerFnError::new)?;
     Ok(())
+}
+
+/// 刷新播放签名（N-F4）：重新 `POST /api/v1/playback/start` 取
+/// 新签的 `play_url`。Player 在签名到期前主动调、403/致命错误
+/// 退避重试前调；未登录返回 `Ok(None)`。
+#[server(prefix = "/api/p")]
+pub async fn api_refresh_playback(
+    channel_id: i64,
+    quality: Option<String>,
+) -> Result<Option<PlaybackStartResponse>, ServerFnError> {
+    let sid = portal_sid();
+    let device_id = device_fingerprint();
+    let body = serde_json::json!({
+        "channel_id": channel_id,
+        "quality": quality,
+        "device_id": device_id,
+    });
+    api_post::<_, PlaybackStartResponse>("/api/v1/playback/start", &body, sid.as_deref())
+        .await
+        .map(|(d, _)| d)
+        .map_err(ServerFnError::new)
 }
 
 /// 查询参数百分号编码（翻页链接保留筛选条件用，SSR/hydrate 共用）。
@@ -755,7 +788,7 @@ fn RegisterPage() -> impl IntoView {
                             <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("portal.register-hint", "Registering creates your account and subscription token — you'll be signed straight in.")}</p>
                         }.into_any(),
                         Ok(false) => view! { <div class="notice" role="alert">{t_or("portal.register-closed", "Registration is closed")}</div> }.into_any(),
-                        Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                        Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                     })}
                 </Suspense>
                 <p><a href="/">{t_or("common.back", "Back")}</a></p>
@@ -1052,7 +1085,7 @@ fn MePage() -> impl IntoView {
                         }.into_any()
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                 })}
             </Suspense>
         </PortalLayout>
@@ -1079,7 +1112,7 @@ fn DevicesPage() -> impl IntoView {
                         }
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                 })}
             </Suspense>
         </PortalLayout>
@@ -1154,7 +1187,7 @@ fn ChannelsPage() -> impl IntoView {
                         }
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                 })}
             </Suspense>
         </PortalLayout>
@@ -1186,6 +1219,16 @@ fn WatchPage() -> impl IntoView {
     let on_failed = Callback::new(move |uid: String| {
         stop_action.dispatch(uid);
     });
+    // N-F4：播放 URL 刷新动作（到期前主动续签 / 403 重试前换新签）。
+    let refresh_action = Action::new(move |quality: &Option<String>| {
+        let id = params
+            .get_untracked()
+            .get("channel_id")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let quality = quality.clone();
+        async move { api_refresh_playback(id, quality).await }
+    });
     view! {
         <PortalLayout title=t_or("portal.watch", "Watch") back_href="/channels" active="channels">
             <Suspense fallback=LoadingSkeleton>
@@ -1195,14 +1238,14 @@ fn WatchPage() -> impl IntoView {
                         view! {
                             <h2 style="font-size:var(--text-title1);margin-top:0">{name}</h2>
                             <div style="display:grid;grid-template-columns:1fr;gap:16px">
-                                <Player channel=channel initial=start on_failed=on_failed/>
+                                <Player channel=channel initial=start on_failed=on_failed refresh_action=refresh_action/>
                                 <EpgSidebar programs=programs/>
                             </div>
                         }.into_any()
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
                     Err(e) => {
-                        let msg = e.to_string();
+                        let msg = error_text(&e);
                         view! {
                             <div class="notice notice-error" role="alert">{msg.clone()}</div>
                             <p><a class="btn btn-filled" href="/me">{t_or("common.nav-me", "My Profile")}</a></p>
@@ -1254,7 +1297,7 @@ fn HistoryPage() -> impl IntoView {
                         }
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                 })}
             </Suspense>
         </PortalLayout>
@@ -1311,7 +1354,7 @@ fn SettingsPage() -> impl IntoView {
                         </div>
                     }.into_any(),
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{e.to_string()}</div> }.into_any(),
+                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
                 })}
             </Suspense>
         </PortalLayout>

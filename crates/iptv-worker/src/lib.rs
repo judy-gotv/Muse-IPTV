@@ -1009,13 +1009,19 @@ impl Worker {
     ) -> anyhow::Result<(i64, i64, i64)> {
         // SSRF 校验（§13）+ 逐跳重校验在 `fetch_checked` 内做（M17①）：
         // 仅 http/https，解析后目标 IP 不在私网段，重定向目标同款重验。
-        let resp =
-            Self::fetch_checked(reqwest::Method::GET, url, source.http_headers.as_object()).await?;
-        if !resp.status().is_success() {
-            anyhow::bail!("subscription fetch failed: {}", resp.status());
+        // M4 边读边累计上限（20 MB）+ H-7 单源总预算：慢滴流
+        // 超时返回 Err，走既有失败退避，不再无限挂住整轮。
+        let fetched = fetch_capped(
+            reqwest::Method::GET,
+            url,
+            source.http_headers.as_object(),
+            FETCH_MAX_BYTES,
+        )
+        .await?;
+        if !fetched.status.is_success() {
+            anyhow::bail!("subscription fetch failed: {}", fetched.status);
         }
-        // M4：边读边累计上限（20 MB），超限立即断流，不先整包进内存再判。
-        let bytes = read_capped(resp, FETCH_MAX_BYTES).await?;
+        let bytes = fetched.bytes;
         // v0.1.17：拉取完成即条件心跳——token 已失效（被他人接管）
         // 时在此中止，不再继续解析/入库。
         claim.maybe_heartbeat().await?;
@@ -1092,30 +1098,34 @@ impl Worker {
     /// 固定到校验过的 IP，逐跳重验），上传走 core 的 `upload_logo`；
     /// 任一步失败返回 `None`（保留直链，不影响同步）。
     async fn mirror_one_logo(&self, cfg: &iptv_core::S3Config, logo_url: &str) -> Option<String> {
-        let resp = match Self::fetch_checked(reqwest::Method::GET, logo_url, None).await {
-            Ok(r) => r,
+        // H-7：单张台标同样套总预算，慢滴流 logo 不挂住同步轮。
+        let fetched = match fetch_capped_with_budget(
+            reqwest::Method::GET,
+            logo_url,
+            None,
+            iptv_core::LOGO_MAX_BYTES,
+            LOGO_FETCH_BUDGET,
+        )
+        .await
+        {
+            Ok(f) => f,
             Err(e) => {
                 tracing::warn!("logo fetch {logo_url} failed: {e:#}");
                 return None;
             }
         };
-        if !resp.status().is_success() {
-            tracing::warn!("logo fetch {logo_url} failed: {}", resp.status());
+        if !fetched.status.is_success() {
+            tracing::warn!("logo fetch {logo_url} failed: {}", fetched.status);
             return None;
         }
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let bytes = match read_capped(resp, iptv_core::LOGO_MAX_BYTES).await {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!("logo read {logo_url} failed: {e:#}");
-                return None;
-            }
-        };
-        match iptv_core::upload_logo(cfg, &bytes, content_type.as_deref(), logo_url).await {
+        match iptv_core::upload_logo(
+            cfg,
+            &fetched.bytes,
+            fetched.content_type.as_deref(),
+            logo_url,
+        )
+        .await
+        {
             Ok(url) => Some(url),
             Err(e) => {
                 tracing::warn!("logo upload {logo_url} failed: {e:#}");
@@ -1217,16 +1227,10 @@ impl Worker {
             return Ok(());
         }
         let days = self.store.get_setting_i64("audit_retention_days").await;
-        // N10：同上，超大旧值回退到默认值 180 天并告警，不 panic。
-        let days_d = match Duration::try_days(days.max(1)) {
-            Some(d) => d,
-            None => {
-                tracing::warn!(
-                    "audit_retention_days out of range ({days}), using default 180 days"
-                );
-                Duration::days(180)
-            }
-        };
+        // v0.1.20：与 log_retention_days 同款读侧校验——不在
+        // 1..=3650（0/负数/超大旧值）回退默认 180 天，不再
+        // `max(1)` 静默变成保留 1 天删绝大部分审计。
+        let days_d = audit_retention_duration(days);
         let before = Utc::now() - days_d;
         let n = self.store.delete_old_audit(before).await?;
         if n > 0 {
@@ -1276,6 +1280,17 @@ impl Worker {
 /// M-N（v0.1.19）：`log_retention_days` 读侧校验——不在
 /// 1..=3650（0/负数/超大旧值）回退默认 90 天并告警，不再
 /// `max(1)` 静默变成保留 1 天删日志。写侧限幅见 admin handler。
+/// v0.1.20：`audit_retention_days` 读侧校验——不在 1..=3650
+/// 回退默认 180 天并告警（写侧限幅见 admin handler 限幅表）。
+fn audit_retention_duration(days: i64) -> Duration {
+    if (1..=3650).contains(&days) {
+        Duration::days(days)
+    } else {
+        tracing::warn!("audit_retention_days out of range ({days}), using default 180 days");
+        Duration::days(180)
+    }
+}
+
 fn log_retention_duration(log_days: i64) -> Duration {
     if (1..=3650).contains(&log_days) {
         Duration::days(log_days)
@@ -1332,6 +1347,13 @@ async fn probe_sample<R: ChannelRepository>(repo: &R, channels: &[iptv_dto::Chan
 /// 其他地址只要返回非空体即算可达。同样走 `fetch_checked`，
 /// 重定向目标逐跳重校验（M17①）。
 async fn fetch_manifest_head_ok(url: &str) -> bool {
+    // H-7：探测同样套总预算，慢滴流上游不挂住抽样探测。
+    tokio::time::timeout(PROBE_FETCH_BUDGET, fetch_manifest_head_inner(url))
+        .await
+        .unwrap_or_default()
+}
+
+async fn fetch_manifest_head_inner(url: &str) -> bool {
     let Ok(resp) = Worker::fetch_checked(reqwest::Method::GET, url, None).await else {
         return false;
     };
@@ -1376,24 +1398,20 @@ async fn import_epg_source<E: EpgRepository>(
 ) -> anyhow::Result<bool> {
     // M3/M17①：EPG 拉取与订阅同款逐跳 SSRF 校验（此前完全无校验，
     // 之后只验首跳；现每跳重验，失败即跳过该源）。
-    let resp = match Worker::fetch_checked(reqwest::Method::GET, &source.url, None).await {
-        Ok(r) => r,
+    // M4 边读边累计上限（20 MB）+ H-7 单源总预算：慢滴流超时
+    // 记本源 failed（Ok(false)），不挂住整轮 EPG 同步。
+    let fetched = match fetch_capped(reqwest::Method::GET, &source.url, None, FETCH_MAX_BYTES).await
+    {
+        Ok(f) => f,
         Err(e) => {
-            tracing::warn!("epg fetch {} blocked/failed: {e}", source.url);
+            tracing::warn!("epg fetch {} blocked/failed: {e:#}", source.url);
             return Ok(false);
         }
     };
-    if !resp.status().is_success() {
+    if !fetched.status.is_success() {
         return Ok(false);
     }
-    // M4：边读边累计上限（20 MB），超限立即断流。
-    let bytes = match read_capped(resp, FETCH_MAX_BYTES).await {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::warn!("epg fetch {} too large: {e:#}", source.url);
-            return Ok(false);
-        }
-    };
+    let bytes = fetched.bytes;
     let data = match parse_xmltv(&bytes) {
         Ok(d) => d,
         Err(e) => {
@@ -1516,6 +1534,69 @@ pub const BACKOFF_STEPS_SEC: [i64; 4] = [60, 300, 1800, 7200];
 /// 远程拉取的单响应上限（§7.1：订阅与 EPG 均为 20 MB；本地上传不限大小，
 /// 不走这条路）。边读边累计，超限立即断流（M4）。
 pub const FETCH_MAX_BYTES: usize = 20 * 1024 * 1024;
+
+/// H-7（v0.1.20）：单源拉取总预算——连接 5s + 读空闲 30s 之外
+/// 再加宽松总时限。慢滴流（每 29 秒滴 1 字节）此前可无限挂住
+/// 整轮 worker、永不失败永不退避；现在超时即 Err，订阅源走
+/// 既有失败退避、EPG 标 failed、logo 保留直链。20MB 上限在
+/// 30 分钟内只需约 11KB/s，正常慢源不受影响。
+pub const FETCH_TOTAL_BUDGET: StdDuration = StdDuration::from_secs(30 * 60);
+/// 单张台标拉取总预算（logo 上限小，5 分钟足够宽松）。
+pub const LOGO_FETCH_BUDGET: StdDuration = StdDuration::from_secs(5 * 60);
+/// 健康探测（取前 1KB）总预算。
+pub const PROBE_FETCH_BUDGET: StdDuration = StdDuration::from_secs(60);
+
+/// 一次带总预算拉取的结果（非 2xx 时不读 body，`bytes` 为空）。
+#[derive(Debug)]
+struct Fetched {
+    status: reqwest::StatusCode,
+    content_type: Option<String>,
+    bytes: Vec<u8>,
+}
+
+/// H-7：`fetch_checked`（逐跳 SSRF 校验+固定 IP）+ `read_capped`
+/// 全程套总预算超时；超时丢弃 future 关闭连接并返回 Err。
+async fn fetch_capped_with_budget(
+    method: reqwest::Method,
+    url: &str,
+    headers: Option<&serde_json::Map<String, serde_json::Value>>,
+    limit: usize,
+    budget: StdDuration,
+) -> anyhow::Result<Fetched> {
+    let fetch = async {
+        let resp = Worker::fetch_checked(method, url, headers).await?;
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.to_string());
+        let bytes = if status.is_success() {
+            read_capped(resp, limit).await?
+        } else {
+            Vec::new()
+        };
+        Ok::<Fetched, anyhow::Error>(Fetched {
+            status,
+            content_type,
+            bytes,
+        })
+    };
+    match tokio::time::timeout(budget, fetch).await {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!("fetch total budget exceeded ({}s): {url}", budget.as_secs()),
+    }
+}
+
+/// 订阅/EPG 拉取：默认总预算 `FETCH_TOTAL_BUDGET`。
+async fn fetch_capped(
+    method: reqwest::Method,
+    url: &str,
+    headers: Option<&serde_json::Map<String, serde_json::Value>>,
+    limit: usize,
+) -> anyhow::Result<Fetched> {
+    fetch_capped_with_budget(method, url, headers, limit, FETCH_TOTAL_BUDGET).await
+}
 
 /// 流式读响应体，累计超 `limit` 立即报错中断，不继续消费上游。
 async fn read_capped(resp: reqwest::Response, limit: usize) -> anyhow::Result<Vec<u8>> {
@@ -1947,6 +2028,84 @@ mod tests {
         assert_eq!(log_retention_duration(-1), Duration::days(90));
         assert_eq!(log_retention_duration(3651), Duration::days(90));
         assert_eq!(log_retention_duration(i64::MAX), Duration::days(90));
+    }
+
+    /// v0.1.20：audit_retention_days 读侧 1..=3650 外回退 180 天
+    /// （与 log_retention_days 同款，不再 max(1) 删绝大部分审计）。
+    #[test]
+    fn audit_retention_days_falls_back_to_default() {
+        assert_eq!(audit_retention_duration(180), Duration::days(180));
+        assert_eq!(audit_retention_duration(1), Duration::days(1));
+        assert_eq!(audit_retention_duration(3650), Duration::days(3650));
+        assert_eq!(audit_retention_duration(0), Duration::days(180));
+        assert_eq!(audit_retention_duration(-30), Duration::days(180));
+        assert_eq!(audit_retention_duration(3651), Duration::days(180));
+        assert_eq!(audit_retention_duration(i64::MAX), Duration::days(180));
+    }
+
+    /// H-7：慢滴流（每 200ms 滴 2 字节、总时长远超预算）被总
+    /// 预算截断返回 Err，而不是靠 30s 读空闲超时无限挂住；
+    /// 预算内正常响应不受影响。
+    #[tokio::test]
+    async fn fetch_capped_total_budget_cuts_slow_drip() {
+        let _env = ENV_TEST_LOCK.lock().await;
+        let _switch = TestSwitchGuard::set();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nab",
+                        )
+                        .await;
+                    for _ in 0..49 {
+                        tokio::time::sleep(StdDuration::from_millis(200)).await;
+                        if sock.write_all(b"cd").await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let url = format!("http://127.0.0.1:{}/x.m3u", addr.port());
+        let started = std::time::Instant::now();
+        let err = fetch_capped_with_budget(
+            reqwest::Method::GET,
+            &url,
+            None,
+            FETCH_MAX_BYTES,
+            StdDuration::from_millis(600),
+        )
+        .await
+        .expect_err("slow drip must exceed total budget");
+        assert!(
+            err.to_string().contains("total budget"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            started.elapsed() < StdDuration::from_secs(3),
+            "budget must cut the drip promptly, took {:?}",
+            started.elapsed()
+        );
+        // 预算足够时同一滴流的短响应正常返回（stub 固定响应）。
+        let stub = spawn_stub(std::net::IpAddr::from([127, 0, 0, 1]), http_ok("fetch-ok")).await;
+        let fetched = fetch_capped_with_budget(
+            reqwest::Method::GET,
+            &format!("http://127.0.0.1:{}/x.m3u", stub.port()),
+            None,
+            FETCH_MAX_BYTES,
+            StdDuration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fetched.status, 200);
+        assert_eq!(fetched.bytes, b"fetch-ok");
     }
 
     /// M-D：EPG 后台心跳续租——认领后把 sync_claimed_at 拨旧到

@@ -239,10 +239,26 @@ pub async fn change_password(
 ) -> ApiResult<serde_json::Value> {
     let account = load_account(&state, auth.user_id).await?;
     if let Some(current_hash) = account.password_hash.as_deref() {
+        // v0.1.20（改密验密限流）：验当前密码前先查失败桶（按
+        // user 与按 IP 双 key，任一达上限即 429，不进 Argon2）；
+        // 验密失败记一笔，成功重置 user key。窃会话者换 IP 也
+        // 受 user 桶约束，不能不限速猜当前密码。
+        let ip = crate::client_ip(&headers, None).unwrap_or_else(|| "unknown".to_string());
+        let user_key = format!("change-pw-user:{}", auth.user_id);
+        let ip_key = format!("change-pw-ip:{ip}");
+        if state.password_verify_limiter.is_limited(&user_key)
+            || state.password_verify_limiter.is_limited(&ip_key)
+        {
+            return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+        }
         let current = req.current_password.as_deref().unwrap_or("");
         match verify_password_async(current_hash, current).await {
-            Argon2Outcome::Ok(true) => {}
+            Argon2Outcome::Ok(true) => {
+                state.password_verify_limiter.reset(&user_key);
+            }
             Argon2Outcome::Ok(false) => {
+                state.password_verify_limiter.record_failure(&user_key);
+                state.password_verify_limiter.record_failure(&ip_key);
                 return Err(ApiError::with_key(
                     ErrorCode::Unauthorized,
                     "errors.current-password-invalid",
@@ -250,7 +266,7 @@ pub async fn change_password(
                     vec![],
                 ));
             }
-            // 信号量满：返回 503（不伪装成密码错误）。
+            // 信号量满：返回 503（不伪装成密码错误，也不记失败桶）。
             Argon2Outcome::Overloaded => return Err(crate::argon2_overloaded()),
         }
     }
@@ -351,22 +367,38 @@ pub async fn subscription_m3u(
     Path(rest): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    // H-4（v0.1.20）：DB 查询前 IP 预认证失败限流——无效 Token
+    // 此前不消耗任何限流预算，可无限在线猜测并打 DB。现在失败
+    // （格式非法/查无此 Token/账号不可播）记 IP 失败桶，达上限
+    // 后在查库前直接 429；成功不占失败桶，合法刷新不受影响。
+    let ip = crate::client_ip(&headers, None).unwrap_or_else(|| "unknown".to_string());
+    let fail_key = format!("sub-fail:{ip}");
+    if state.preauth_fail_limiter.is_limited(&fail_key) {
+        return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+    }
+    let not_found = |state: &Arc<AppState>| {
+        state.preauth_fail_limiter.record_failure(&fail_key);
+        ApiError::new(ErrorCode::NotFound, "subscription not found")
+    };
     let Some(token) = rest.strip_suffix(".m3u") else {
-        return Err(ApiError::new(ErrorCode::NotFound, "subscription not found"));
+        return Err(not_found(&state));
     };
     if token.contains('/') || !iptv_core::validate_subscription_token(token) {
-        return Err(ApiError::new(ErrorCode::NotFound, "subscription not found"));
+        return Err(not_found(&state));
     }
-    let account = state
-        .store
-        .find_user_by_subscription_token(token)
-        .await
-        .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "subscription not found"))?;
-    iptv_core::ensure_user_can_play(&account.user, Utc::now()).map_err(ApiError::from_core)?;
+    let account = match state.store.find_user_by_subscription_token(token).await {
+        Ok(Some(account)) => account,
+        Ok(None) => return Err(not_found(&state)),
+        Err(e) => return Err(ApiError::from(e)),
+    };
+    if let Err(e) = iptv_core::ensure_user_can_play(&account.user, Utc::now()) {
+        // Token 命中但账号停用/过期：与查无此 Token 同属失败尝试，
+        // 记失败桶防借此枚举有效 Token；错误本身保持原语义。
+        state.preauth_fail_limiter.record_failure(&fail_key);
+        return Err(ApiError::from_core(e));
+    }
     // v0.1.17：订阅限流（IP+Token，60/分钟）——鉴权之后、拉频道之前；
     // 超限返回 42903。
-    let ip = crate::client_ip(&headers, None).unwrap_or_else(|| "unknown".to_string());
     crate::check_playback_limit(&state.sub_limiter, &format!("sub:{ip}:{token}"))?;
     let channels = state
         .store

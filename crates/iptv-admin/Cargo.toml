@@ -38,6 +38,9 @@ reqwest = { workspace = true, features = ["multipart"], optional = true }
 # m14：`new_csrf_token` 用 rand 填 32 字节（仅 ssr 用，WASM 不参与）。
 rand = { workspace = true, optional = true }
 leptos_axum = { workspace = true, optional = true }
+# N2-G2：自写静态 fallback 用 ServeDir 透传条件头（304/206）。
+tower = { workspace = true, optional = true }
+tower-http = { workspace = true, features = ["fs"], optional = true }
 axum = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
@@ -69,6 +72,8 @@ ssr = [
     "dep:reqwest",
     "dep:serde_urlencoded",
     "dep:tokio",
+    "dep:tower",
+    "dep:tower-http",
     "dep:tracing",
     "dep:tracing-subscriber",
     "leptos/ssr",

@@ -25,3 +25,4 @@ errors-password-too-short = Ƥàşşŵøřď ɱŭşŧ ƀḗ àŧ ŀḗàşŧ 8 �
 errors-current-password-invalid = Ƈŭřřḗñŧ ƥàşşŵøřď îş îñƈøřřḗƈŧ [~~~]
 errors-subscription-token-invalid = Şŭƀşƈřîƥŧîøñ ŧøķḗñ ɱŭşŧ ƀḗ 8–64 ŀḗŧŧḗřş, ñŭɱƀḗřş, ŭñďḗřşƈøřḗş øř ĥŷƥĥḗñş [~~~]
 errors-subscription-token-taken = Ŧĥîş şŭƀşƈřîƥŧîøñ ŧøķḗñ îş àŀřḗàďŷ ŧàķḗñ [~~~]
+errors-request-failed = Řḗợŭḗşŧ ƒàīŀḗḓ, ƥŀḗàşḗ ŧřẏ àɠàīñ [~~~]

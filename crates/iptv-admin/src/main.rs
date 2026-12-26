@@ -124,7 +124,8 @@ async fn main() {
         // B4：leptos_routes 只注册 leptos 路由与 server fn，不带静态文件
         // 服务；/pkg/*.js 与 /pkg/*.wasm 必须由这个 fallback 经 ServeDir
         // 从 LEPTOS_SITE_ROOT 指出，否则 hydrate 产物永远 404（空体）。
-        .fallback(leptos_axum::file_and_error_handler(shell))
+        // N2-G2：自写 static_fallback 透传条件头让 304 生效（见下）。
+        .fallback(static_fallback)
         // m14：所有 POST 先过 CSRF 中间件（浏览器→SSR 的第一道防线，
         // 见 `csrf_middleware`）；再由各 handler 把 token 转发给 API。
         .layer(axum::middleware::from_fn(csrf_middleware))
@@ -134,6 +135,57 @@ async fn main() {
     axum::serve(listener, app.into_make_service())
         .await
         .unwrap();
+}
+
+/// 静态文件 fallback（N2-G2）：leptos_axum 的 `file_and_error_handler`
+/// 只转发 `Accept-Encoding`、丢弃 `If-Modified-Since`/`If-None-Match`/
+/// `Range`，wasm（14–20MB）过期后永远换不来 304、每次全量重下。
+/// 自写 fallback：GET/HEAD 先经 ServeDir 透传全部请求头（条件头/
+/// Range 原样），命中（含 304/206/416）直接回；未命中（404）或
+/// 非 GET/HEAD 再走 ErrorHandler 渲染 shell 404 页，行为与原
+/// `file_and_error_handler` 一致。
+async fn static_fallback(
+    axum::extract::State(options): axum::extract::State<leptos::config::LeptosOptions>,
+    req: Request,
+) -> Response {
+    if matches!(*req.method(), Method::GET | Method::HEAD) {
+        if let Some(res) =
+            try_serve_static(&options.site_root, req.method(), req.uri(), req.headers()).await
+        {
+            return res;
+        }
+    }
+    let handler = leptos_axum::ErrorHandler::new(shell, options);
+    match tower::ServiceExt::oneshot(handler, req).await {
+        Ok(res) => res.into_response(),
+        Err(err) => match err {},
+    }
+}
+
+/// ServeDir 透传全部请求头尝试静态文件（N2-G2）：命中（含
+/// 304/206/416）回 Some，未命中 404 回 None 交 shell 渲染。
+async fn try_serve_static(
+    site_root: &str,
+    method: &Method,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    let mut builder = axum::http::Request::builder()
+        .method(method.clone())
+        .uri(uri.clone());
+    for (name, value) in headers.iter() {
+        builder = builder.header(name, value);
+    }
+    let static_req = builder.body(axum::body::Body::empty()).ok()?;
+    let svc = tower_http::services::ServeDir::new(site_root)
+        .precompressed_gzip()
+        .precompressed_br();
+    let res = tower::ServiceExt::oneshot(svc, static_req).await.ok()?;
+    if res.status() == StatusCode::NOT_FOUND {
+        None
+    } else {
+        Some(res.into_response())
+    }
 }
 
 /// m22：启动时把 `i18n_override` 表装入进程内覆盖表（与 API main.rs
@@ -180,10 +232,17 @@ fn client() -> reqwest::Client {
 fn upload_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
+        // N2-G1：读空闲超时（每次读之间 60 秒无数据即断），
+        // 不设总超时，大文件转发不受影响、上游挂死不无限等。
+        .read_timeout(UPLOAD_IDLE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }
+
+/// 上传空闲超时（N2-G1）：读 multipart 时每个 chunk 之间、
+/// 转发读响应时，60 秒无数据即断；不设总超时（不限大小）。
+const UPLOAD_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn cookie_header(headers: &HeaderMap) -> Option<String> {
     headers
@@ -1463,11 +1522,89 @@ async fn paste_m3u(headers: HeaderMap, Form(f): Form<PasteForm>) -> Html<String>
     m3u_report_page(&headers, &env)
 }
 
+/// 上传前验管理员会话（N2-G1）：读 multipart body 之前先调
+/// API 的超管端点 `GET /api/v1/admin/admins`（与上传同为
+/// SuperAdmin 权限）确认 `iptv_admin_sid` 有效。未登录/会话
+/// 过期/非超管直接错误页，body 一字节不读不缓冲——旧实现先把
+/// 任意大 body 全量缓冲进内存、转发时才由 API 鉴权，未登录
+/// 攻击者无 Origin 即可打爆内存。API 不可达同样先失败。
+async fn verify_admin_session(headers: &HeaderMap) -> Result<(), Html<String>> {
+    let locale = locale_from_headers(headers);
+    let session_error = |locale: &str| {
+        let msg = t_or(
+            locale,
+            "errors.e40101",
+            "Session expired, please sign in again",
+        );
+        error_page(locale, &msg, "/admin/login", "common.back", "Back")
+    };
+    let Some(sid) = admin_sid(headers).filter(|v| !v.trim().is_empty()) else {
+        return Err(session_error(&locale));
+    };
+    let url = format!("{}/api/v1/admin/admins", api_base());
+    let res = client()
+        .get(&url)
+        .header("Cookie", format!("iptv_admin_sid={sid}"))
+        .send()
+        .await;
+    match res {
+        Ok(res) if res.status().is_success() => Ok(()),
+        Ok(res)
+            if matches!(
+                res.status(),
+                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+            ) =>
+        {
+            Err(session_error(&locale))
+        }
+        _ => {
+            let msg = t_or(
+                &locale,
+                "admin.onetime-error-backend-unreachable",
+                "Backend unreachable",
+            );
+            Err(error_page(
+                &locale,
+                &msg,
+                "/admin/sources",
+                "common.back",
+                "Back",
+            ))
+        }
+    }
+}
+
+/// 逐 chunk 读一个 multipart 字段（N2-G1 空闲超时）：每个
+/// chunk 之间 60 秒无数据即失败；`buf` 为 None 时丢弃不缓冲
+/// （未知字段只排空，不进内存）。
+async fn read_upload_field(
+    field: &mut axum::extract::multipart::Field<'_>,
+    mut buf: Option<&mut Vec<u8>>,
+) -> Result<(), String> {
+    loop {
+        match tokio::time::timeout(UPLOAD_IDLE_TIMEOUT, field.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                if let Some(buf) = buf.as_deref_mut() {
+                    buf.extend_from_slice(&chunk);
+                }
+            }
+            Ok(Ok(None)) => return Ok(()),
+            Ok(Err(e)) => return Err(e.to_string()),
+            Err(_) => return Err("upload idle timeout".to_string()),
+        }
+    }
+}
+
 /// POST /admin/sources/upload：multipart 转发给后端（§7.1 本地 M3U 上传）。
 /// N-G3：字段读取错误显式报错（此前全吞，>2MB 被体限截断后仍以
 /// 空/残缺文件转发建任务，用户看到“上传成功但 0 频道”）；缺 file
 /// 字段同样报错，不再转发空文件。
+/// N2-G1：先验 admin 会话再读 body（见 verify_admin_session），
+/// 逐 chunk 读带 60 秒空闲超时，未知字段丢弃不缓冲。
 async fn upload_m3u(headers: HeaderMap, mut multipart: Multipart) -> Html<String> {
+    if let Err(page) = verify_admin_session(&headers).await {
+        return page;
+    }
     let sid = admin_sid(&headers);
     let mut name = "upload".to_string();
     let mut file_bytes: Vec<u8> = Vec::new();
@@ -1484,18 +1621,24 @@ async fn upload_m3u(headers: HeaderMap, mut multipart: Multipart) -> Html<String
         error_page(&locale, &msg, "/admin/sources", "common.back", "Back")
     };
     loop {
-        let field = match multipart.next_field().await {
-            Ok(Some(field)) => field,
-            Ok(None) => break,
-            Err(e) => {
+        let field = match tokio::time::timeout(UPLOAD_IDLE_TIMEOUT, multipart.next_field()).await {
+            Ok(Ok(Some(field))) => field,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
                 tracing::warn!("admin upload: multipart read failed: {e}");
                 return read_failed(&headers);
             }
+            Err(_) => {
+                tracing::warn!("admin upload: multipart idle timeout");
+                return read_failed(&headers);
+            }
         };
+        let mut field = field;
         let fname = field.name().unwrap_or("").to_string();
         if fname == "name" {
-            match field.text().await {
-                Ok(t) => name = t,
+            let mut buf = Vec::new();
+            match read_upload_field(&mut field, Some(&mut buf)).await {
+                Ok(()) => name = String::from_utf8_lossy(&buf).into_owned(),
                 Err(e) => {
                     tracing::warn!("admin upload: name field read failed: {e}");
                     return read_failed(&headers);
@@ -1503,19 +1646,16 @@ async fn upload_m3u(headers: HeaderMap, mut multipart: Multipart) -> Html<String
             }
         } else if fname == "file" {
             filename = field.file_name().unwrap_or("upload.m3u").to_string();
-            match field.bytes().await {
-                Ok(b) => {
-                    file_bytes = b.to_vec();
-                    seen_file = true;
-                }
+            match read_upload_field(&mut field, Some(&mut file_bytes)).await {
+                Ok(()) => seen_file = true,
                 Err(e) => {
                     tracing::warn!("admin upload: file field read failed: {e}");
                     return read_failed(&headers);
                 }
             }
         } else {
-            // 未知字段也要读完并显式报错，不能吞掉截断信号。
-            if let Err(e) = field.bytes().await {
+            // 未知字段排空丢弃（不缓冲）并显式报错截断信号。
+            if let Err(e) = read_upload_field(&mut field, None).await {
                 tracing::warn!("admin upload: field {fname} read failed: {e}");
                 return read_failed(&headers);
             }
@@ -2429,12 +2569,113 @@ mod tests {
         );
     }
 
-    /// N-G3：>2MB 的 M3U 上传在 disable 体限后完整读入并转发
-    ///（转发目标设为拒绝连接的端口，走到 backend unreachable
-    /// 错误页即证明没有被 2MB 体限截断成 read-failed）。
+    /// N2-G1 测试 mock API：`GET /api/v1/admin/admins` 只认
+    /// `iptv_admin_sid=good`；上传端点记录收到的 body 字节数并
+    /// 回 task_id。返回 (base_url, 收到的上传字节数)。
+    async fn mock_api() -> (String, std::sync::Arc<std::sync::Mutex<usize>>) {
+        use axum::routing::{get, post};
+        let received = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let received_clone = received.clone();
+        let app = Router::new()
+            .route(
+                "/api/v1/admin/admins",
+                get(|headers: HeaderMap| async move {
+                    let ok = headers
+                        .get(header::COOKIE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|c| c.contains("iptv_admin_sid=good"));
+                    if ok {
+                        (StatusCode::OK, Json(serde_json::json!({"code":0,"message":"ok","data":[]})))
+                    } else {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(serde_json::json!({"code":40101,"message":"unauthorized","data":null})),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/admin/sources/upload",
+                post(move |body: axum::body::Bytes| {
+                    let received = received_clone.clone();
+                    async move {
+                        *received.lock().unwrap() = body.len();
+                        Json(serde_json::json!({"code":0,"message":"ok","data":{"task_id":"t1"}}))
+                    }
+                })
+                .layer(axum::extract::DefaultBodyLimit::disable()),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), received)
+    }
+
+    /// IPTV_API_BASE 是进程级 env，上传测试串行跑防互相覆盖。
+    fn api_base_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    async fn multipart_from(body: Vec<u8>, boundary: &str) -> Multipart {
+        use axum::extract::FromRequest;
+        let mut req = Request::builder()
+            .method("POST")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        // 与路由上挂的 layer 同款：关掉默认 2MB 体限。
+        axum::extract::DefaultBodyLimit::disable().apply(&mut req);
+        Multipart::from_request(req, &()).await.unwrap()
+    }
+
+    fn upload_headers(sid: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        let cookie = match sid {
+            Some(sid) => format!("iptv_locale=en; iptv_admin_sid={sid}"),
+            None => "iptv_locale=en".to_string(),
+        };
+        headers.insert(header::COOKIE, cookie.parse().unwrap());
+        headers
+    }
+
+    /// N2-G1：未登录/会话无效时读 body 前就拒绝——错误页是会话
+    /// 过期文案而不是读取失败，mock 上传端点收不到任何字节。
+    #[tokio::test]
+    async fn upload_m3u_rejects_unauthenticated_before_reading_body() {
+        let _guard = api_base_lock().lock().await;
+        let (base, received) = mock_api().await;
+        std::env::set_var("IPTV_API_BASE", &base);
+        let boundary = "----iptvtestboundary";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x.m3u\"\r\n\r\n#EXTM3U\r\n--{boundary}--\r\n"
+        )
+        .into_bytes();
+        for sid in [None, Some("bad")] {
+            let multipart = multipart_from(body.clone(), boundary).await;
+            let Html(html) = upload_m3u(upload_headers(sid), multipart).await;
+            assert!(
+                html.contains("Session expired") || html.contains("sign in"),
+                "sid={sid:?} 应先鉴权拒绝: {html}"
+            );
+            assert!(!html.contains("Failed to read upload"), "{html}");
+        }
+        assert_eq!(*received.lock().unwrap(), 0, "未鉴权不得转发任何 body");
+        std::env::remove_var("IPTV_API_BASE");
+    }
+
+    /// N-G3 + N2-G1：已鉴权时 >2MB 的 M3U 上传在 disable 体限
+    /// 后完整读入并转发（mock 收到 >3MB 即证明没被截断）。
     #[tokio::test]
     async fn upload_m3u_over_2mb_not_truncated() {
-        use axum::extract::FromRequest;
+        let _guard = api_base_lock().lock().await;
+        let (base, received) = mock_api().await;
+        std::env::set_var("IPTV_API_BASE", &base);
         let boundary = "----iptvtestboundary";
         let mut body = Vec::new();
         body.extend_from_slice(
@@ -2450,49 +2691,31 @@ mod tests {
         body.extend_from_slice(b"#EXTM3U\n");
         body.resize(body.len() + 3 * 1024 * 1024, b'x');
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        let mut req = Request::builder()
-            .method("POST")
-            .header(
-                header::CONTENT_TYPE,
-                format!("multipart/form-data; boundary={boundary}"),
-            )
-            .body(axum::body::Body::from(body))
-            .unwrap();
-        // 与路由上挂的 layer 同款：关掉默认 2MB 体限。
-        axum::extract::DefaultBodyLimit::disable().apply(&mut req);
-        let multipart = Multipart::from_request(req, &()).await.unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(header::COOKIE, "iptv_locale=en".parse().unwrap());
-        std::env::set_var("IPTV_API_BASE", "http://127.0.0.1:1");
-        let Html(html) = upload_m3u(headers, multipart).await;
+        let multipart = multipart_from(body, boundary).await;
+        let Html(html) = upload_m3u(upload_headers(Some("good")), multipart).await;
         std::env::remove_var("IPTV_API_BASE");
         assert!(
-            html.contains("Backend unreachable"),
-            "应完整读入后转发失败，而不是读取失败: {html}"
+            *received.lock().unwrap() > 3 * 1024 * 1024,
+            "mock 应收到完整 >3MB body，实际 {}",
+            received.lock().unwrap()
         );
+        assert!(html.contains("upload-status"), "应进进度页: {html}");
     }
 
-    /// N-G3：缺 file 字段显式报错，不再转发空文件建任务。
+    /// N-G3：已鉴权但缺 file 字段显式报错，不再转发空文件建任务。
     #[tokio::test]
     async fn upload_m3u_missing_file_errors() {
-        use axum::extract::FromRequest;
+        let _guard = api_base_lock().lock().await;
+        let (base, _received) = mock_api().await;
+        std::env::set_var("IPTV_API_BASE", &base);
         let boundary = "----iptvtestboundary";
         let body = format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nx\r\n--{boundary}--\r\n"
-        );
-        let mut req = Request::builder()
-            .method("POST")
-            .header(
-                header::CONTENT_TYPE,
-                format!("multipart/form-data; boundary={boundary}"),
-            )
-            .body(axum::body::Body::from(body))
-            .unwrap();
-        axum::extract::DefaultBodyLimit::disable().apply(&mut req);
-        let multipart = Multipart::from_request(req, &()).await.unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(header::COOKIE, "iptv_locale=en".parse().unwrap());
-        let Html(html) = upload_m3u(headers, multipart).await;
+        )
+        .into_bytes();
+        let multipart = multipart_from(body, boundary).await;
+        let Html(html) = upload_m3u(upload_headers(Some("good")), multipart).await;
+        std::env::remove_var("IPTV_API_BASE");
         assert!(html.contains("Failed to read upload"), "{html}");
     }
 

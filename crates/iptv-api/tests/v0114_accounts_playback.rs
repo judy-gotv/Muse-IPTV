@@ -170,7 +170,7 @@ fn clone_seg(q: &proxy::SegQuery) -> proxy::SegQuery {
         ch: q.ch,
         v: q.v,
         exp: q.exp,
-        url: q.url.clone(),
+        t: q.t.clone(),
         sig: q.sig.clone(),
     }
 }
@@ -215,6 +215,7 @@ async fn manifest_segment(
         Query(proxy::PlayQuery {
             u: query["u"].parse().unwrap(),
             v: query["v"].parse().unwrap(),
+            cv: query.get("cv").and_then(|v| v.parse().ok()),
             exp: query["exp"].parse().unwrap(),
             sig: query["sig"].clone(),
         }),
@@ -245,7 +246,7 @@ async fn manifest_segment(
         ch: q["ch"].parse().unwrap(),
         v: q["v"].parse().unwrap(),
         exp: q["exp"].parse().unwrap(),
-        url: q["url"].clone(),
+        t: q["t"].clone(),
         sig: q["sig"].clone(),
     }
 }

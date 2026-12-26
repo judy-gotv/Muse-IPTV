@@ -185,9 +185,11 @@ async fn insert_endpoint_tx(
 
 /// M-D：把一次同步的差异写进 V9 `sync_diff` 表（整行 JSON）。
 /// 调用方须在短事务内调本函数（`save_sync_diff` 开事务）：差异与频道行
-/// 不同提交——差异写失败不回滚已入库频道（见 `upsert_channels` ④）；
-/// 先 UPDATE、影响 0 行再 INSERT，三方言通用，避开 PG 的 `ON CONFLICT`
-/// 与 MySQL 的 `ON DUPLICATE KEY UPDATE` 两种方言写法。
+/// 不同提交——差异写失败不回滚已入库频道（见 `upsert_channels` ④）。
+/// v0.1.20：改原生 upsert（同 M-E 的 settings/epg_channel_map
+/// 写法）——旧「UPDATE 后按 rows_affected==0 决定 INSERT」在
+/// MySQL 同值更新时 rows_affected=0，会误走 INSERT 撞主键被吞、
+/// diff 陈旧；原生 upsert 同值/改值/首写一条语句全对。
 async fn save_sync_diff_tx(
     conn: &mut AnyConn,
     dialect: Dialect,
@@ -196,29 +198,23 @@ async fn save_sync_diff_tx(
     now: DateTime<Utc>,
 ) -> anyhow::Result<()> {
     let json = serde_json::to_string(diff)?;
-    let n = sqlx::query(&ph(
-        "UPDATE sync_diff SET diff_json = ?, updated_at = ? WHERE source_id = ?",
-        dialect,
-    ))
-    .bind(&json)
-    .bind(epoch(now))
-    .bind(source_id)
-    .execute(&mut *conn)
-    .await?
-    .rows_affected();
-    if n == 0 {
-        sqlx::query(&ph(
-            "INSERT INTO sync_diff (source_id, diff_json, updated_at) VALUES (?, ?, ?)",
-            dialect,
-        ))
+    let sql = match dialect {
+        Dialect::MySql => "INSERT INTO sync_diff (source_id, diff_json, updated_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE diff_json = VALUES(diff_json), updated_at = VALUES(updated_at)",
+        _ => "INSERT INTO sync_diff (source_id, diff_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(source_id) DO UPDATE SET diff_json = excluded.diff_json, updated_at = excluded.updated_at",
+    };
+    sqlx::query(&ph(sql, dialect))
         .bind(source_id)
         .bind(&json)
         .bind(epoch(now))
         .execute(&mut *conn)
         .await?;
-    }
     Ok(())
 }
+
+/// v0.1.20（批量 ID 上限）：`channel_ids` 分块大小——单条 SQL
+/// 的 IN 绑定数有界（500），不超 SQLite/PG/MySQL 变量上限，
+/// 单长写事务拆成多块短写。
+const BATCH_ID_CHUNK: usize = 500;
 
 /// v0.1.10（问题 5）：批量选择器的绑定值（`i64` 供 id/source_id 用，
 /// `String` 供 group_title/LIKE 模式用；顺序与 SQL 里的 `?` 一致）。
@@ -279,6 +275,16 @@ fn batch_filter_sql(
         binds.push(BatchBind::S(pat));
     }
     (sql, binds)
+}
+
+/// v0.1.20：批量 ID 分块——空列表返回一块空切片（走过滤器
+/// 选择器单语句），非空按 `BATCH_ID_CHUNK` 切分逐块执行。
+fn batch_id_chunks(ids: &[i64]) -> Vec<&[i64]> {
+    if ids.is_empty() {
+        vec![ids]
+    } else {
+        ids.chunks(BATCH_ID_CHUNK).collect()
+    }
 }
 
 impl Store {
@@ -558,20 +564,27 @@ impl Store {
         {
             anyhow::bail!("batch selector required");
         }
-        let (where_sql, binds) = batch_filter_sql(
-            self.dialect,
-            &req.channel_ids,
-            &req.group_title,
-            &req.source_id,
-            &req.q,
-        );
-        let raw = format!("UPDATE channel SET group_title = ?, updated_at = ? WHERE {where_sql}");
-        let sql = ph(&raw, self.dialect);
-        let mut q = sqlx::query(&sql)
-            .bind(req.target_group.clone())
-            .bind(epoch(Utc::now()));
-        q = bind_batch_filter(q, binds);
-        Ok(q.execute(&self.pool).await?.rows_affected() as u64)
+        // v0.1.20：ID 列表上限（handler 已 422，这里 store 层兜底）
+        // + 分块执行；过滤器选择器服务端单语句执行、不拼 ID。
+        if req.channel_ids.len() > MAX_BATCH_CHANNEL_IDS {
+            anyhow::bail!(
+                "channel_ids exceeds limit {MAX_BATCH_CHANNEL_IDS}; use group/source/keyword selector"
+            );
+        }
+        let mut affected: u64 = 0;
+        for ids in batch_id_chunks(&req.channel_ids) {
+            let (where_sql, binds) =
+                batch_filter_sql(self.dialect, ids, &req.group_title, &req.source_id, &req.q);
+            let raw =
+                format!("UPDATE channel SET group_title = ?, updated_at = ? WHERE {where_sql}");
+            let sql = ph(&raw, self.dialect);
+            let mut q = sqlx::query(&sql)
+                .bind(req.target_group.clone())
+                .bind(epoch(Utc::now()));
+            q = bind_batch_filter(q, binds);
+            affected += q.execute(&self.pool).await?.rows_affected();
+        }
+        Ok(affected)
     }
 
     /// v0.1.10（问题 5）：批量删除频道（与批量划分组同款选择器）。
@@ -587,25 +600,29 @@ impl Store {
         {
             anyhow::bail!("batch selector required");
         }
-        let (where_sql, binds) = batch_filter_sql(
-            self.dialect,
-            &req.channel_ids,
-            &req.group_title,
-            &req.source_id,
-            &req.q,
-        );
-        let raw = format!(
-            "DELETE FROM channel_endpoint WHERE channel_id IN (SELECT id FROM channel WHERE {where_sql})"
-        );
-        let ep_sql = ph(&raw, self.dialect);
-        let mut q = sqlx::query(&ep_sql);
-        q = bind_batch_filter(q, binds.clone());
-        q.execute(&self.pool).await?;
-        let raw = format!("DELETE FROM channel WHERE {where_sql}");
-        let sql = ph(&raw, self.dialect);
-        let mut q = sqlx::query(&sql);
-        q = bind_batch_filter(q, binds);
-        Ok(q.execute(&self.pool).await?.rows_affected() as u64)
+        if req.channel_ids.len() > MAX_BATCH_CHANNEL_IDS {
+            anyhow::bail!(
+                "channel_ids exceeds limit {MAX_BATCH_CHANNEL_IDS}; use group/source/keyword selector"
+            );
+        }
+        let mut affected: u64 = 0;
+        for ids in batch_id_chunks(&req.channel_ids) {
+            let (where_sql, binds) =
+                batch_filter_sql(self.dialect, ids, &req.group_title, &req.source_id, &req.q);
+            let raw = format!(
+                "DELETE FROM channel_endpoint WHERE channel_id IN (SELECT id FROM channel WHERE {where_sql})"
+            );
+            let ep_sql = ph(&raw, self.dialect);
+            let mut q = sqlx::query(&ep_sql);
+            q = bind_batch_filter(q, binds.clone());
+            q.execute(&self.pool).await?;
+            let raw = format!("DELETE FROM channel WHERE {where_sql}");
+            let sql = ph(&raw, self.dialect);
+            let mut q = sqlx::query(&sql);
+            q = bind_batch_filter(q, binds);
+            affected += q.execute(&self.pool).await?.rows_affected();
+        }
+        Ok(affected)
     }
 
     /// v0.1.10（问题 5）：整组替换某频道的播放端点（行内编辑改主/备地址用）。

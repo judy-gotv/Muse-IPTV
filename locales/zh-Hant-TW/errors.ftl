@@ -25,3 +25,4 @@ errors-password-too-short = 密碼至少 8 位
 errors-current-password-invalid = 目前密碼不正確
 errors-subscription-token-invalid = 訂閱 Token 須為 8–64 位字母、數字、底線或連字號
 errors-subscription-token-taken = 該訂閱 Token 已被使用
+errors-request-failed = 請求失敗，請稍後再試

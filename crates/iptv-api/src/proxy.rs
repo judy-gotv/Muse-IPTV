@@ -3,7 +3,8 @@
 //! `GET /p/{channel_id}.m3u8?u&v&exp&sig`：验用户绑定签名 → 按
 //! user + channel + 客户端指纹创建/续接播放实例 → 拉上游清单 →
 //! 分片地址改写为绑定实例的 `/p/seg` 签名地址。
-//! `GET /p/seg?instance&u&ch&v&exp&url&sig`：验签 + SSRF 校验 →
+//! `GET /p/seg?instance&u&ch&v&exp&t&sig`：验签 + 解密不透明
+//! token（H-1，上游地址加密下发、客户端解不出）+ SSRF 校验 →
 //! 上游 2xx 后按实例原子扣积分（只扣一次）→ 流式转发。
 //! 上游真实地址不下发给客户端；订阅 Token 不出现在播放地址中。
 // 作者: Passwd Word
@@ -16,8 +17,8 @@ use bytes::Bytes;
 use chrono::Utc;
 use futures_util::{Stream, StreamExt};
 use iptv_core::{
-    pin_target, redirect_allowed, resolve_checked_ip, resolve_segment_ip, sign_segment_url,
-    verify_segment_url, verify_user_play_url,
+    decrypt_segment_token, pin_target, redirect_allowed, resolve_checked_ip, resolve_segment_ip,
+    sign_segment_url, verify_segment_url, verify_user_play_url,
 };
 use iptv_dto::ErrorCode;
 use iptv_store::{ChargeOutcome, NewAuditLog, PlaybackLease, UserAccount};
@@ -29,6 +30,10 @@ use std::time::Duration;
 pub struct PlayQuery {
     pub u: i64,
     pub v: i64,
+    /// v0.1.20（H-3）：play_credential_version 进 URL，验签纯计算
+    /// 先于查账号；旧地址无此参数走兼容路径（预认证限流 + 统一错误）。
+    #[serde(default)]
+    pub cv: Option<i64>,
     pub exp: i64,
     pub sig: String,
 }
@@ -40,7 +45,8 @@ pub struct SegQuery {
     pub ch: i64,
     pub v: i64,
     pub exp: i64,
-    pub url: String,
+    /// H-1：上游地址的加密不透明 token（不再明文 `url=`）。
+    pub t: String,
     pub sig: String,
 }
 
@@ -116,25 +122,68 @@ pub async fn proxy_manifest(
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| ApiError::new(iptv_dto::ErrorCode::NotFound, "bad manifest path"))?;
     let now = Utc::now();
-    // v0.1.18 H1：先取账号再验签——签名消息含播放凭据版本，该版本
-    // 只存在库里（URL 不新增参数），版本递增后旧地址验签即失败。
-    // `load_playable_account` 已校验订阅 Token 版本与账号可播状态。
-    let account = load_playable_account(&state, q.u, q.v).await?;
-    if !verify_user_play_url(
-        state.config.play_secret.as_bytes(),
-        q.u,
-        channel_id,
-        q.v,
-        account.user.play_credential_version,
-        q.exp,
-        &q.sig,
-        now.timestamp(),
-    ) {
-        return Err(ApiError::new(
-            ErrorCode::SessionExpired,
-            "invalid or expired play url",
-        ));
-    }
+    // H-3（v0.1.20）：验签前不查账号。带 `cv` 的新地址先纯计算
+    // 验签（伪造签名不打 DB、错误统一防枚举，失败记预认证失败桶；
+    // 验签通过的合法流量不受失败桶影响），再查账号并比对库中
+    // 当前凭据版本。无 `cv` 的旧地址（7 天内自然过期）走兼容
+    // 路径：先过 IP 预认证失败桶才查库，且查库/验签的全部失败
+    // 统一为同一错误，不区分用户不存在/版本不符/停用过期。
+    let ip_for_preauth = crate::client_ip(&headers, None).unwrap_or_else(|| "unknown".to_string());
+    let fail_key = format!("manifest-fail:{ip_for_preauth}");
+    let invalid_play_url = |state: &Arc<AppState>| {
+        state.preauth_fail_limiter.record_failure(&fail_key);
+        if state.preauth_fail_limiter.is_limited(&fail_key) {
+            ApiError::new(ErrorCode::RateLimited, "too many requests")
+        } else {
+            ApiError::new(ErrorCode::SessionExpired, "invalid or expired play url")
+        }
+    };
+    let account = match q.cv {
+        Some(cv) => {
+            if !verify_user_play_url(
+                state.config.play_secret.as_bytes(),
+                q.u,
+                channel_id,
+                q.v,
+                cv,
+                q.exp,
+                &q.sig,
+                now.timestamp(),
+            ) {
+                return Err(invalid_play_url(&state));
+            }
+            let account = load_playable_account(&state, q.u, q.v).await?;
+            if account.user.play_credential_version != cv {
+                // 凭据版本已递增（改密/封号/logout-all）：旧地址失效，
+                // 与验签失败同错误。
+                return Err(invalid_play_url(&state));
+            }
+            account
+        }
+        None => {
+            if state.preauth_fail_limiter.is_limited(&fail_key) {
+                return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+            }
+            let account = match load_playable_account(&state, q.u, q.v).await {
+                Ok(account) => account,
+                Err(e) if e.code == ErrorCode::Internal => return Err(e),
+                Err(_) => return Err(invalid_play_url(&state)),
+            };
+            if !verify_user_play_url(
+                state.config.play_secret.as_bytes(),
+                q.u,
+                channel_id,
+                q.v,
+                account.user.play_credential_version,
+                q.exp,
+                &q.sig,
+                now.timestamp(),
+            ) {
+                return Err(invalid_play_url(&state));
+            }
+            account
+        }
+    };
     ensure_public_channel(&state, channel_id).await?;
     // v0.1.17：清单限流（用户+IP，600/分钟）——签名/鉴权之后、建租约
     // （扣费前）之前；超限返回 42903。
@@ -526,7 +575,7 @@ async fn charge_first_segment(
     }
 }
 
-/// GET /p/seg?instance&u&ch&v&exp&url&sig
+/// GET /p/seg?instance&u&ch&v&exp&t&sig
 #[utoipa::path(get, path = "/p/seg", tag = "playback", params(SegQuery), responses((status = 200, description = "绑定播放实例的分片代理（Range 透传，SSRF 校验）")))]
 pub async fn proxy_segment(
     State(state): State<Arc<AppState>>,
@@ -541,7 +590,7 @@ pub async fn proxy_segment(
         q.ch,
         q.v,
         q.exp,
-        &q.url,
+        &q.t,
         &q.sig,
         now.timestamp(),
     ) {
@@ -550,6 +599,18 @@ pub async fn proxy_segment(
             "invalid or expired segment url",
         ));
     }
+    // H-1：验签通过后才解密 token 还原上游地址；解密失败（篡改/
+    // 跨上下文）与验签失败同错误，不区分。
+    let segment_upstream = decrypt_segment_token(
+        state.config.play_secret.as_bytes(),
+        &q.instance,
+        q.u,
+        q.ch,
+        q.v,
+        q.exp,
+        &q.t,
+    )
+    .ok_or_else(|| ApiError::new(ErrorCode::SessionExpired, "invalid or expired segment url"))?;
     let account = load_playable_account(&state, q.u, q.v).await?;
     ensure_public_channel(&state, q.ch).await?;
     let lease = state
@@ -591,7 +652,7 @@ pub async fn proxy_segment(
     let upstream = primary_url(&state, q.ch).await?;
     let upstream_url = reqwest::Url::parse(&upstream)
         .map_err(|_| ApiError::new(iptv_dto::ErrorCode::SourceUnavailable, "bad upstream url"))?;
-    let target = reqwest::Url::parse(&q.url)
+    let target = reqwest::Url::parse(&segment_upstream)
         .map_err(|_| ApiError::new(iptv_dto::ErrorCode::BadRequest, "bad segment url"))?;
     check_segment_target(&upstream_url, &target).await?;
     let range = headers.get(header::RANGE).cloned();
