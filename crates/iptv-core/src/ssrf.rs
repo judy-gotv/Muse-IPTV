@@ -277,6 +277,52 @@ pub async fn resolve_segment_ip(upstream: &url::Url, target: &url::Url) -> anyho
     Ok(target_ips[0])
 }
 
+/// 中29：跨源重定向可保留的自定义头安全名单——名单外一律
+/// 剥离（旧版只剥 7 个敏感头，X-Custom-Token 等自定义凭证
+/// 头跨源原样转发泄漏）。名单只含无凭证语义的通用头；
+/// User-Agent/Referer 是订阅源最常见的必需头。
+pub fn is_cross_origin_safe_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "user-agent"
+            | "referer"
+            | "accept"
+            | "accept-language"
+            | "accept-encoding"
+            | "cache-control"
+            | "pragma"
+            | "range"
+            | "if-modified-since"
+            | "if-none-match"
+    )
+}
+
+/// 低30：上游 URL 日志脱敏——只保留 scheme://host[:port]/path
+/// 前段，剥掉 userinfo 与 query（token 常藏在 query 里）。
+/// 解析失败返回占位串，绝不回显原文。
+pub fn redact_url_for_log(raw: &str) -> String {
+    let Ok(u) = url::Url::parse(raw) else {
+        return "<invalid-url>".to_string();
+    };
+    let host = u.host_str().unwrap_or("");
+    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let path = u.path();
+    let path = if path.len() > 80 {
+        format!(
+            "{}…",
+            &path[..path
+                .char_indices()
+                .take_while(|(i, _)| *i < 80)
+                .last()
+                .map(|(i, c)| i + c.len_utf8())
+                .unwrap_or(0)]
+        )
+    } else {
+        path.to_string()
+    };
+    format!("{}://{host}{port}{path}", u.scheme())
+}
+
 /// 敏感请求头：跨源重定向时必须剥离，避免把上游凭证泄给第三方。
 pub fn is_sensitive_header(name: &str) -> bool {
     matches!(

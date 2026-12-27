@@ -60,3 +60,7 @@ portal-faq-subscription-token = Ŵĥàŧ îş ŧĥḗ şŭƀşƈřîƥŧîøñ �
 portal-faq-subscription-token-a = Îŧ øñŀŷ ƒḗŧƈĥḗş ŷøŭř şŭƀşƈřîƥŧîøñ ŬŘĿ. Ŷøŭ ƈàñ ƈŭşŧøɱîžḗ øř řḗşḗŧ îŧ øñ Ṁŷ Ƥřøƒîŀḗ; ƈĥàñɠîñɠ îŧ îɱɱḗďîàŧḗŀŷ îñṽàŀîďàŧḗş ŧĥḗ øŀď şŭƀşƈřîƥŧîøñ àñď îşşŭḗď ƥŀàŷƀàƈķ ŬŘĿş. [~~~]
 portal-confirm-logout-all = Sîgn øŭt øf àll dḗvîcḗs? Ḗvḗry sîgnḗd-în dḗvîcḗ wîll nḗḗd tø sîgn în àgàîn. [~~~]
 portal-confirm-kick-device = Sîgn øŭt dḗvîcḗ { $name }? [~~~]
+portal-token-copy-saved-hint = Ƈøƥŷ şàṽḗḓ ŧøķḗñ øñŀŷ [~~~]
+portal-theme-system = Şŷşŧḗṁ [~~~]
+portal-theme-light = Ŀîɠĥŧ [~~~]
+portal-theme-dark = Ďàřķ [~~~]

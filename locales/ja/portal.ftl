@@ -60,3 +60,7 @@ portal-faq-subscription-token = 購読トークンは何のためですか？
 portal-faq-subscription-token-a = 購読 URL の取得専用です。マイページでカスタマイズまたはリセットでき、変更すると旧購読と発行済み再生 URL は直ちに無効になります。
 portal-confirm-logout-all = すべてのデバイスからサインアウトしますか？サインイン中の全デバイスで再サインインが必要になります。
 portal-confirm-kick-device = デバイス { $name } をサインアウトしますか？
+portal-token-copy-saved-hint = 「コピー」は保存済みトークンをコピーします。未保存の編集はコピーされません。
+portal-theme-system = システム
+portal-theme-light = ライト
+portal-theme-dark = ダーク

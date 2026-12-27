@@ -30,23 +30,62 @@ impl Store {
         ua: Option<&str>,
         expires_at: DateTime<Utc>,
     ) -> anyhow::Result<PortalSession> {
+        // 中18：事务内锁用户行复核 status/expires——登录校验与
+        // 建会话之间封号/删号/过期时不再建会话、不留孤儿行；
+        // 与 logout_all 的锁序一致（先 app_user 行），并发
+        // logout_all 要么在本会话之前（本函数复核失败拒绝），
+        // 要么之后（把本会话一并吊销），不再有新会话存活窗口。
+        // 复核失败返回 Err（消息含 "not active"），handler 应
+        // 映射为 401 而非 500。
         let now = Utc::now();
-        let id = insert_id!(
-            self,
-            "INSERT INTO portal_session (session_hash, user_id, device_id, ip_address, user_agent, created_at, last_seen_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            session_hash.to_vec(),
-            user_id,
-            device_id,
-            ip,
-            ua,
-            epoch(now),
-            epoch(now),
-            epoch(expires_at),
-            None::<i64>
-        )?;
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            let row = sqlx::query(&ph(
+                &format!(
+                    "SELECT status, expires_at FROM app_user WHERE id = ?{}",
+                    for_update(self.dialect)
+                ),
+                self.dialect,
+            ))
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(row) = row else {
+                anyhow::bail!("portal session user not active: user {user_id} not found");
+            };
+            if r_string(&row, "status")? != "active"
+                || r_opt_i64(&row, "expires_at")?.is_some_and(|exp| exp <= epoch(now))
+            {
+                anyhow::bail!("portal session user not active: user {user_id}");
+            }
+            sqlx::query(&ph(
+                "INSERT INTO portal_session (session_hash, user_id, device_id, ip_address, user_agent, created_at, last_seen_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                self.dialect,
+            ))
+            .bind(session_hash.to_vec())
+            .bind(user_id)
+            .bind(device_id)
+            .bind(ip)
+            .bind(ua)
+            .bind(epoch(now))
+            .bind(epoch(now))
+            .bind(epoch(expires_at))
+            .bind(None::<i64>)
+            .execute(&mut *tx)
+            .await?;
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        match result {
+            Ok(()) => tx.commit().await?,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
+        }
         self.find_portal_session_by_hash(session_hash)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("新建门户会话后回查失败 id={id}"))
+            .ok_or_else(|| anyhow::anyhow!("新建门户会话后回查失败 user={user_id}"))
     }
 
     pub async fn find_portal_session_by_hash(
@@ -130,7 +169,7 @@ impl Store {
 
     pub async fn list_portal_sessions(&self, user_id: i64) -> anyhow::Result<Vec<PortalSession>> {
         let rows = sqlx::query(&ph(&format!(
-            "SELECT {PORTAL_COLS} FROM portal_session WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY last_seen_at DESC"
+            "SELECT {PORTAL_COLS} FROM portal_session WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY last_seen_at DESC LIMIT 1000"
         ), self.dialect))
         .bind(user_id)
         .bind(epoch(Utc::now()))
@@ -150,11 +189,14 @@ impl Store {
         expires_at: DateTime<Utc>,
     ) -> anyhow::Result<()> {
         sqlx::query(
-            &ph("UPDATE portal_session SET last_seen_at = ?, expires_at = ? WHERE id = ? AND revoked_at IS NULL", self.dialect),
+            // 低24：已过期会话不被 touch 复活（expires_at 必须
+            // 仍在未来才滑动续期）。
+            &ph("UPDATE portal_session SET last_seen_at = ?, expires_at = ? WHERE id = ? AND revoked_at IS NULL AND expires_at > ?", self.dialect),
         )
         .bind(epoch(now))
         .bind(epoch(expires_at))
         .bind(id)
+        .bind(epoch(now))
         .execute(&self.pool)
         .await?;
         Ok(())

@@ -14,7 +14,8 @@ pub(crate) fn row_to_user(row: &AnyRow) -> anyhow::Result<AppUser> {
     let subscription_token = r_opt_string(row, "subscription_token")?.unwrap_or_default();
     Ok(AppUser {
         id: r_i64(row, "id")?,
-        account_setup_required: username.is_none() || !has_password,
+        account_setup_required: username.as_deref().is_none_or(|u| u.trim().is_empty())
+            || !has_password,
         username,
         display_name: r_string(row, "display_name")?,
         email: r_opt_string(row, "email")?,
@@ -35,9 +36,9 @@ pub(crate) fn row_to_user(row: &AnyRow) -> anyhow::Result<AppUser> {
         has_password,
         subscription_token_masked: iptv_core::mask_subscription_token(&subscription_token),
         subscription_token_version: r_opt_i64(row, "subscription_token_version")?.unwrap_or(1),
-        // v0.1.18 H1：列由 V14 迁移添加；USER_COLS 未选该列时
-        // try_get 报错，这里按 1 处理，真实值由 get_user_account 等
-        // 入口经 load_play_credential_version 另查回填。
+        // 中14（v0.1.26）：play_credential_version 已并入
+        // USER_COLS，热路径不再每请求 +1 查询回填；try_get
+        // 兜底只为手工拼列的内部查询保留。
         play_credential_version: row
             .try_get::<Option<i64>, _>("play_credential_version")
             .ok()
@@ -64,7 +65,7 @@ pub(crate) fn status_str(s: &UserStatus) -> &'static str {
     }
 }
 
-const USER_COLS: &str = "id, username, password_hash, subscription_token, subscription_token_version, display_name, email, phone, plan_id, status, locale, theme, remark, expires_at, points_balance, created_at, updated_at";
+const USER_COLS: &str = "id, username, password_hash, subscription_token, subscription_token_version, play_credential_version, display_name, email, phone, plan_id, status, locale, theme, remark, expires_at, points_balance, created_at, updated_at";
 
 fn normalize_email(email: Option<&str>) -> Option<String> {
     email
@@ -76,10 +77,14 @@ fn normalize_email(email: Option<&str>) -> Option<String> {
 ///（见 `repair_v14`）；以下读写把“列不存在”当作版本 1 / 递增 no-op，
 /// 防止尚未跑完 V14 迁移的库在改密等路径上 500。
 fn is_missing_play_credential_column(e: &anyhow::Error) -> bool {
+    // 中14：判定收紧——错误信息必须点名该列本身。旧判定只看
+    // "does not exist" 子串，PG 表不存在（relation "app_user"
+    // does not exist）也会被吞成版本 1，掩盖真故障。
     let msg = e.to_string();
-    msg.contains("no such column") // SQLite
-        || msg.contains("Unknown column") // MySQL
-        || msg.contains("does not exist") // PostgreSQL
+    msg.contains("play_credential_version")
+        && (msg.contains("no such column") // SQLite
+            || msg.contains("Unknown column") // MySQL
+            || msg.contains("does not exist")) // PostgreSQL
 }
 
 impl Store {
@@ -122,7 +127,7 @@ impl Store {
                 "system",
                 req.remark.clone(),
                 req.expires_at.map(epoch),
-                req.points_balance.unwrap_or(0),
+                req.points_balance.unwrap_or(0).clamp(0, MAX_POINTS_DELTA),
                 epoch(now),
                 epoch(now)
             );
@@ -150,18 +155,37 @@ impl Store {
     }
 
     pub async fn get_user_account(&self, id: i64) -> anyhow::Result<Option<UserAccount>> {
-        let row = sqlx::query(&ph(
+        let row = match sqlx::query(&ph(
             &format!("SELECT {USER_COLS} FROM app_user WHERE id = ?"),
             self.dialect,
         ))
         .bind(id)
         .fetch_optional(&self.pool)
-        .await?;
+        .await
+        {
+            Ok(row) => row,
+            Err(e) => {
+                let err = anyhow::Error::from(e);
+                if !is_missing_play_credential_column(&err) {
+                    return Err(err);
+                }
+                // V14 未落地：列以字面量 1 补齐（中14 并入 USER_COLS 后
+                // 的兼容兜底，热路径正常库仍单查）。
+                let cols =
+                    USER_COLS.replace("play_credential_version", "1 AS play_credential_version");
+                sqlx::query(&ph(
+                    &format!("SELECT {cols} FROM app_user WHERE id = ?"),
+                    self.dialect,
+                ))
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?
+            }
+        };
         let Some(row) = row else {
             return Ok(None);
         };
-        let account = row_to_account(&row)?;
-        Ok(Some(self.hydrate_play_credential_version(account).await?))
+        Ok(Some(row_to_account(&row)?))
     }
 
     /// v0.1.18 H1：读用户当前播放凭据版本；列不存在（V14 未落地）
@@ -269,15 +293,6 @@ impl Store {
         }
     }
 
-    async fn hydrate_play_credential_version(
-        &self,
-        mut account: UserAccount,
-    ) -> anyhow::Result<UserAccount> {
-        account.user.play_credential_version =
-            self.load_play_credential_version(account.user.id).await?;
-        Ok(account)
-    }
-
     pub async fn find_user_by_username(
         &self,
         username: &str,
@@ -293,8 +308,7 @@ impl Store {
         let Some(row) = row else {
             return Ok(None);
         };
-        let account = row_to_account(&row)?;
-        Ok(Some(self.hydrate_play_credential_version(account).await?))
+        Ok(Some(row_to_account(&row)?))
     }
 
     /// 按邮箱精确查找（大小写不敏感）。登录走 `email_normalized` 唯一列；
@@ -323,11 +337,14 @@ impl Store {
         let Some(row) = row else {
             return Ok(None);
         };
-        let account = row_to_account(&row)?;
-        Ok(Some(self.hydrate_play_credential_version(account).await?))
+        Ok(Some(row_to_account(&row)?))
     }
 
     /// 邮箱是否已被任一用户使用（大小写不敏感，含存量重复邮箱行）。
+    /// 低25：先走 `email_normalized` 唯一索引查（正常行全覆盖）；
+    /// 未命中再查存量重复邮箱行（迁移时只有首行保留
+    /// email_normalized，其余为 NULL）——第二查只扫 NULL 行，
+    /// 且两查都是 LIMIT 1 存在性判定，不再 COUNT 全表。
     pub async fn email_exists(
         &self,
         email: &str,
@@ -336,28 +353,25 @@ impl Store {
         let Some(email_normalized) = normalize_email(Some(email)) else {
             return Ok(false);
         };
-        let n: i64 = match except_user_id {
-            Some(id) => {
-                sqlx::query_scalar(&ph(
-                    "SELECT COUNT(*) FROM app_user WHERE LOWER(TRIM(email)) = ? AND id <> ?",
-                    self.dialect,
-                ))
-                .bind(email_normalized)
-                .bind(id)
-                .fetch_one(&self.pool)
-                .await?
+        for sql in [
+            "SELECT 1 FROM app_user WHERE email_normalized = ?",
+            "SELECT 1 FROM app_user WHERE email_normalized IS NULL AND LOWER(TRIM(email)) = ?",
+        ] {
+            let sql = if except_user_id.is_some() {
+                format!("{sql} AND id <> ? LIMIT 1")
+            } else {
+                format!("{sql} LIMIT 1")
+            };
+            let sql = ph(&sql, self.dialect);
+            let mut q = sqlx::query_scalar::<_, i64>(&sql).bind(&email_normalized);
+            if let Some(id) = except_user_id {
+                q = q.bind(id);
             }
-            None => {
-                sqlx::query_scalar(&ph(
-                    "SELECT COUNT(*) FROM app_user WHERE LOWER(TRIM(email)) = ?",
-                    self.dialect,
-                ))
-                .bind(email_normalized)
-                .fetch_one(&self.pool)
-                .await?
+            if q.fetch_optional(&self.pool).await?.is_some() {
+                return Ok(true);
             }
-        };
-        Ok(n > 0)
+        }
+        Ok(false)
     }
 
     /// 只用于订阅获取：按订阅 Token 查账号。调用方绝不记录 Token 明文。
@@ -378,8 +392,7 @@ impl Store {
         let Some(row) = row else {
             return Ok(None);
         };
-        let account = row_to_account(&row)?;
-        Ok(Some(self.hydrate_play_credential_version(account).await?))
+        Ok(Some(row_to_account(&row)?))
     }
 
     pub async fn list_users(
@@ -427,46 +440,9 @@ impl Store {
         for r in &rows {
             items.push(row_to_user(r)?);
         }
-        // M-A（v0.1.19）：USER_COLS 不含 play_credential_version，
-        // 列表此前恒报 1（错值）。整页一次批量回填真实版本；
-        // 列不存在（V14 未落地）时保持 1。
-        if !items.is_empty() {
-            let mut sql =
-                String::from("SELECT id, play_credential_version FROM app_user WHERE id IN (");
-            push_in_list(&mut sql, "", items.len());
-            let sql = ph(&sql, self.dialect);
-            let mut q = sqlx::query(&sql);
-            for item in &items {
-                q = q.bind(item.id);
-            }
-            match q.fetch_all(&self.pool).await {
-                Ok(version_rows) => {
-                    let versions: std::collections::HashMap<i64, i64> = version_rows
-                        .iter()
-                        .filter_map(|r| {
-                            Some((
-                                r_i64(r, "id").ok()?,
-                                r_opt_i64(r, "play_credential_version").ok()?.unwrap_or(1),
-                            ))
-                        })
-                        .collect();
-                    for item in &mut items {
-                        if let Some(v) = versions.get(&item.id) {
-                            item.play_credential_version = *v;
-                        }
-                    }
-                }
-                Err(e) => {
-                    let e = anyhow::Error::new(e);
-                    if !is_missing_play_credential_column(&e) {
-                        return Err(e);
-                    }
-                }
-            }
-        }
         Ok(Paged {
             items,
-            total: total as u64,
+            total: clamp_u64(total),
             page: q.page.max(1),
             page_size: q.page_size.clamp(1, 100),
         })
@@ -474,39 +450,55 @@ impl Store {
 
     /// 删用户：先吊销其全部门户会话并结束播放实例，再删用户行。
     /// 历史表保留，不再用旧 Token 做任何运行时处理。
+    /// 中22：四步同事务——中途失败不留「会话已吊销但用户还在」
+    /// 或「用户已删但租约仍 active」的半状态。
     pub async fn delete_user(&self, id: i64) -> anyhow::Result<bool> {
-        let now = Utc::now();
-        sqlx::query(&ph(
-            "UPDATE portal_session SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
-            self.dialect,
-        ))
-        .bind(epoch(now))
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        sqlx::query(&ph(
-            "UPDATE playback_lease SET status = 'ended', ended_at = ?, updated_at = ? WHERE user_id = ? AND status = 'active'",
-            self.dialect,
-        ))
-        .bind(epoch(now))
-        .bind(epoch(now))
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        sqlx::query(&ph(
-            "UPDATE playback_session SET status = 'ended', ended_at = ? WHERE user_id = ? AND status = 'active'",
-            self.dialect,
-        ))
-        .bind(epoch(now))
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        let n = sqlx::query(&ph("DELETE FROM app_user WHERE id = ?", self.dialect))
+        let now = epoch(Utc::now());
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            sqlx::query(&ph(
+                "UPDATE portal_session SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+                self.dialect,
+            ))
+            .bind(now)
             .bind(id)
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
-        Ok(n > 0)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(&ph(
+                "UPDATE playback_lease SET status = 'ended', ended_at = ?, updated_at = ? WHERE user_id = ? AND status = 'active'",
+                self.dialect,
+            ))
+            .bind(now)
+            .bind(now)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(&ph(
+                "UPDATE playback_session SET status = 'ended', ended_at = ? WHERE user_id = ? AND status = 'active'",
+                self.dialect,
+            ))
+            .bind(now)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            let n = sqlx::query(&ph("DELETE FROM app_user WHERE id = ?", self.dialect))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            Ok::<bool, anyhow::Error>(n > 0)
+        }
+        .await;
+        match result {
+            Ok(v) => {
+                tx.commit().await?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     /// 只更新请求里提供的字段（动态 SET，未提供列绝不回写快照，
@@ -517,8 +509,48 @@ impl Store {
         id: i64,
         req: &UpdateUserRequest,
     ) -> anyhow::Result<Option<AppUser>> {
+        // 旧签名保持忽略 points_delta（积分走 adjust_points 或
+        // 下面的 update_user_with_points），避免已接线的 handler
+        // 两步走时重复加分。
+        match self.update_user_inner(id, req, false).await? {
+            UpdateUserOutcome::Updated(user) => Ok(Some(*user)),
+            UpdateUserOutcome::NotFound => Ok(None),
+            UpdateUserOutcome::InsufficientPoints => {
+                unreachable!("apply_points=false 不会余额不足")
+            }
+        }
+    }
+
+    /// 中15（v0.1.26）：字段更新 + `points_delta` 同事务版。
+    /// handler 应改走本方法并去掉单独的 `adjust_points` 调用：
+    /// 余额不足时整批回滚（字段也不生效）并返回
+    /// `InsufficientPoints`，与 `NotFound` 明确区分；成功返回
+    /// 更新后的用户（含新余额）。`points_delta` 为 None/0 时
+    /// 与 `update_user` 等价。
+    pub async fn update_user_with_points(
+        &self,
+        id: i64,
+        req: &UpdateUserRequest,
+    ) -> anyhow::Result<UpdateUserOutcome> {
+        self.update_user_inner(id, req, true).await
+    }
+
+    async fn update_user_inner(
+        &self,
+        id: i64,
+        req: &UpdateUserRequest,
+        apply_points: bool,
+    ) -> anyhow::Result<UpdateUserOutcome> {
+        let points_delta = if apply_points {
+            req.points_delta.unwrap_or(0)
+        } else {
+            0
+        };
+        if !(-MAX_POINTS_DELTA..=MAX_POINTS_DELTA).contains(&points_delta) {
+            anyhow::bail!("points delta out of range: {points_delta}");
+        }
         let Some(cur) = self.get_user(id).await? else {
-            return Ok(None);
+            return Ok(UpdateUserOutcome::NotFound);
         };
         let username = req
             .username
@@ -627,23 +659,69 @@ impl Store {
             if let Some(v) = req.expires_at {
                 q = q.bind(epoch(v));
             }
-            q.bind(epoch(Utc::now())).bind(id).execute(&mut *tx).await?;
+            let n = q
+                .bind(epoch(Utc::now()))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            // MySQL 同值更新 rows_affected=0 不能判不存在；以
+            // 事务内回查存在性为准（用户在检查后被并发删除时
+            // 字段/积分都不应生效）。
+            let exists: Option<i64> = sqlx::query_scalar(&ph(
+                "SELECT id FROM app_user WHERE id = ?",
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if exists.is_none() {
+                return Ok(UpdateUserOutcome::NotFound);
+            }
+            let _ = n;
+            if points_delta != 0 {
+                // 中15：积分增量与字段同事务——余额守卫不满足
+                // 返回 InsufficientPoints 由外层回滚整批。
+                let balance_cap = i64::MAX - points_delta.max(0);
+                let changed = sqlx::query(&ph(
+                    "UPDATE app_user SET points_balance = points_balance + ? WHERE id = ? AND points_balance + ? >= 0 AND points_balance <= ?",
+                    self.dialect,
+                ))
+                .bind(points_delta)
+                .bind(id)
+                .bind(points_delta)
+                .bind(balance_cap)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if changed == 0 {
+                    return Ok(UpdateUserOutcome::InsufficientPoints);
+                }
+            }
             if revoke_needed {
                 self.revoke_all_portal_sessions_tx(&mut tx, id, None)
                     .await?;
                 self.end_active_playback_leases_tx(&mut tx, id).await?;
             }
-            Ok::<(), anyhow::Error>(())
+            Ok::<UpdateUserOutcome, anyhow::Error>(UpdateUserOutcome::Updated(Box::new(cur.clone())))
         }
         .await;
         match result {
-            Ok(()) => tx.commit().await?,
+            Ok(UpdateUserOutcome::Updated(_)) => tx.commit().await?,
+            Ok(other) => {
+                // NotFound / InsufficientPoints：回滚字段更新。
+                tx.rollback().await?;
+                return Ok(other);
+            }
             Err(e) => {
                 let _ = tx.rollback().await;
                 return Err(e);
             }
         }
-        self.get_user(id).await
+        match self.get_user(id).await? {
+            Some(user) => Ok(UpdateUserOutcome::Updated(Box::new(user))),
+            None => Ok(UpdateUserOutcome::NotFound),
+        }
     }
 
     /// 存量账号补设用户名与密码。用户名与现值相同或省略时保留现值。
@@ -679,13 +757,18 @@ impl Store {
         password_hash: &str,
         revoke_except: Option<Option<i64>>,
     ) -> anyhow::Result<Option<UserAccount>> {
+        // 低23：空密码哈希直接拒绝（写进去会让
+        // account_setup_required 恒真又过不了补设守卫，永久卡死）。
+        if password_hash.trim().is_empty() {
+            anyhow::bail!("password_hash must not be empty");
+        }
         let Some(cur) = self.get_user_account(user_id).await? else {
             return Ok(None);
         };
         let username = username
             .map(iptv_core::normalize_username)
             .filter(|v| !v.is_empty())
-            .or(cur.user.username);
+            .or_else(|| cur.user.username.clone().filter(|v| !v.trim().is_empty()));
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
             let bump_sql = if self
@@ -700,7 +783,7 @@ impl Store {
             // 时可用，条件写在 UPDATE 里防并发重复补设覆盖已设密码。
             let n = sqlx::query(&ph(
                 &format!(
-                    "UPDATE app_user SET username = ?, password_hash = ?, updated_at = ?{bump_sql} WHERE id = ? AND (username IS NULL OR password_hash IS NULL)"
+                    "UPDATE app_user SET username = ?, password_hash = ?, updated_at = ?{bump_sql} WHERE id = ? AND (username IS NULL OR username = '' OR password_hash IS NULL OR password_hash = '')"
                 ),
                 self.dialect,
             ))
@@ -765,6 +848,9 @@ impl Store {
         password_hash: &str,
         revoke_except: Option<Option<i64>>,
     ) -> anyhow::Result<bool> {
+        if password_hash.trim().is_empty() {
+            anyhow::bail!("password_hash must not be empty");
+        }
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
             let bump_sql = if self

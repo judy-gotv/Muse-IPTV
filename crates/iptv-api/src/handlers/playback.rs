@@ -27,6 +27,21 @@ pub async fn start(
     headers: HeaderMap,
     Json(req): Json<PlaybackStartRequest>,
 ) -> ApiResult<PlaybackStartResponse> {
+    // 中6（v0.1.26）：start 按用户限流 + 字段限长（轮换 UA 换
+    // 指纹批量建租约/事件此前不限速）。
+    crate::check_playback_limit(
+        &state.playback_limiter,
+        &format!("playback-start:{}", auth.user_id),
+    )?;
+    if req.channel_id <= 0
+        || req.quality.as_ref().is_some_and(|q| q.len() > 64)
+        || req.device_id.as_ref().is_some_and(|d| d.len() > 128)
+    {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "invalid playback start fields",
+        ));
+    }
     let account = state
         .store
         .get_user_account(auth.user_id)
@@ -58,7 +73,34 @@ pub async fn start(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| auth.device_id.clone());
-    // 先续接/创建实例，再查余额：已扣费的同一实例续播不因余额变 0 被断。
+    // 中6（v0.1.26）余额预检前置：余额不足且无同频道已扣费的
+    // 活跃实例时，建租约前直接拒（此前先建租约+事件才拒，可
+    // 批量刷租约行）。已扣费实例续播不因余额变 0 被断的语义
+    // 保留：有同频道已扣费活跃会话则放行到租约续接。
+    let cost = state
+        .store
+        .get_setting_i64("points_cost_per_playback")
+        .await
+        .max(0);
+    if account.user.points_balance < cost {
+        let resumable = state
+            .store
+            .active_sessions_for_user(auth.user_id)
+            .await
+            .map_err(ApiError::from)?
+            .iter()
+            .any(|sess| {
+                sess.channel_id == channel.id
+                    && sess.charged_at.is_some()
+                    && now.timestamp() - sess.last_heartbeat_at.timestamp() <= 120
+            });
+        if !resumable {
+            return Err(ApiError::new(
+                ErrorCode::InsufficientPoints,
+                "insufficient points",
+            ));
+        }
+    }
     let lease = state
         .store
         .acquire_playback_lease_checked(
@@ -76,11 +118,6 @@ pub async fn start(
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::new(ErrorCode::SessionExpired, "account changed, retry"))?;
-    let cost = state
-        .store
-        .get_setting_i64("points_cost_per_playback")
-        .await
-        .max(0);
     if lease.charged_at.is_none() && account.user.points_balance < cost {
         return Err(ApiError::new(
             ErrorCode::InsufficientPoints,
@@ -88,7 +125,7 @@ pub async fn start(
         ));
     }
     if lease.created {
-        let _ = state
+        if let Err(e) = state
             .store
             .record_event(&NewPlaybackEvent {
                 session_uid: lease.instance_uid.clone(),
@@ -97,7 +134,10 @@ pub async fn start(
                 event_type: "start".into(),
                 detail: serde_json::json!({ "quality": quality }),
             })
-            .await;
+            .await
+        {
+            tracing::warn!("record playback event failed: {e:#}");
+        }
     }
     let ttl = state
         .store
@@ -133,6 +173,16 @@ pub async fn heartbeat(
     auth: PortalAuth,
     Json(req): Json<PlaybackHeartbeatRequest>,
 ) -> ApiResult<serde_json::Value> {
+    crate::check_playback_limit(
+        &state.heartbeat_limiter,
+        &format!("playback-heartbeat:{}", auth.user_id),
+    )?;
+    if req.session_uid.len() > 128 {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "session_uid too long",
+        ));
+    }
     let alive = state
         .store
         .heartbeat_session(auth.user_id, &req.session_uid, Utc::now())
@@ -154,22 +204,38 @@ pub async fn stop(
     auth: PortalAuth,
     Json(req): Json<PlaybackStopRequest>,
 ) -> ApiResult<serde_json::Value> {
+    crate::check_playback_limit(
+        &state.playback_limiter,
+        &format!("playback-stop:{}", auth.user_id),
+    )?;
+    if req.session_uid.len() > 128 {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "session_uid too long",
+        ));
+    }
     let session = state
         .store
         .get_playback_session(&req.session_uid)
         .await
-        .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "playback session not found"))?;
-    if session.user_id != auth.user_id {
-        return Err(ApiError::new(ErrorCode::Forbidden, "not your session"));
-    }
+        .map_err(ApiError::from)?;
+    // 低11（v0.1.26）：不存在与非本人统一 404，不做存在性 oracle。
+    let session = match session {
+        Some(sess) if sess.user_id == auth.user_id => sess,
+        _ => {
+            return Err(ApiError::new(
+                ErrorCode::NotFound,
+                "playback session not found",
+            ))
+        }
+    };
     let ended = state
         .store
         .end_session(auth.user_id, &req.session_uid, Utc::now(), "ended")
         .await
         .map_err(ApiError::from)?;
     if ended {
-        let _ = state
+        if let Err(e) = state
             .store
             .record_event(&NewPlaybackEvent {
                 session_uid: req.session_uid.clone(),
@@ -178,7 +244,10 @@ pub async fn stop(
                 event_type: "stop".into(),
                 detail: serde_json::json!({}),
             })
-            .await;
+            .await
+        {
+            tracing::warn!("record playback event failed: {e:#}");
+        }
     }
     ok(serde_json::json!({ "ok": true }))
 }

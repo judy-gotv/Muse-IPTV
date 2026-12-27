@@ -60,3 +60,7 @@ portal-faq-subscription-token = 구독 토큰은 무엇에 사용되나요?
 portal-faq-subscription-token-a = 구독 주소를 가져오는 데만 사용됩니다. 내 정보에서 사용자 지정하거나 재설정할 수 있으며, 변경하면 기존 구독과 발급된 재생 주소가 즉시 무효화됩니다.
 portal-confirm-logout-all = 모든 기기에서 로그아웃하시겠습니까? 로그인된 모든 기기에서 다시 로그인해야 합니다.
 portal-confirm-kick-device = 기기 { $name }을(를) 로그아웃하시겠습니까?
+portal-token-copy-saved-hint = 복사는 저장된 토큰을 복사합니다. 저장되지 않은 수정은 복사되지 않습니다.
+portal-theme-system = 시스템
+portal-theme-light = 라이트
+portal-theme-dark = 다크

@@ -62,7 +62,15 @@ pub async fn create_portal_session(
         .store
         .create_portal_session(user_id, device_id, &hash_bytes, ip, ua, expires_at)
         .await
-        .map_err(ApiError::from)?;
+        .map_err(|e| {
+            // 中18（v0.1.26）：事务内复核发现账号已封/过期/删除时
+            // store bail "not active"，映射 401 而非 500。
+            if e.to_string().contains("not active") {
+                ApiError::new(ErrorCode::Unauthorized, "account not active")
+            } else {
+                ApiError::from(e)
+            }
+        })?;
     Ok((value, days.max(1) * 86400))
 }
 
@@ -76,7 +84,7 @@ fn json_response<T: serde::Serialize>(
 
 fn device_id(req_device: Option<&str>, headers: &HeaderMap) -> String {
     req_device
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim().chars().take(128).collect::<String>())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| crate::client_fingerprint(headers, None)[..16].to_string())
 }
@@ -107,8 +115,24 @@ pub async fn login(
     };
     let identifier = req.identifier.trim().to_ascii_lowercase();
     let limit_key = format!("user-login:{identifier}:{ip}");
-    if !crate::check_login_limit(&state, &ip, &limit_key) {
+    // 中7（v0.1.26）：用户登录用自己的 IP 聚合桶；账号失败桶
+    // 在验密前拦截分布式猜测（达 60 次/10 分钟直接 429）。
+    let acct_key = crate::account_fail_key("user", &identifier);
+    if !crate::check_login_limit(&state, &state.user_login_ip_limiter, &ip, &limit_key)
+        || crate::account_fail_limited(&state, &acct_key)
+    {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+    }
+    // 中4/中7：超长 identifier/密码不进 DB/Argon2，dummy 后同
+    // 401（不区分格式问题与密码错误）。
+    if identifier.len() > 254 || req.password.len() > 1024 {
+        verify_dummy_password_async(&req.password).await;
+        return Err(ApiError::with_key(
+            ErrorCode::Unauthorized,
+            "errors.invalid-credentials",
+            "invalid username or password",
+            vec![],
+        ));
     }
     let account = if identifier.contains('@') {
         state
@@ -124,6 +148,11 @@ pub async fn login(
             .map_err(ApiError::from)?
     };
     let Some(account) = account else {
+        // 中5（v0.1.26）：Argon2 过载时未知账号与真实账号同回
+        // 503，不留存在性预言机。
+        if iptv_auth::argon2_is_overloaded() {
+            return Err(crate::argon2_overloaded());
+        }
         // 时序拉平：账号不存在也烧固定成本（M-K：不占 Argon2
         // 许可，防 dummy 洪泛占满许可让合法登录 503）。
         verify_dummy_password_async(&req.password).await;
@@ -135,6 +164,9 @@ pub async fn login(
         ));
     };
     let Some(password_hash) = account.password_hash.as_deref() else {
+        if iptv_auth::argon2_is_overloaded() {
+            return Err(crate::argon2_overloaded());
+        }
         verify_dummy_password_async(&req.password).await;
         return Err(ApiError::with_key(
             ErrorCode::Unauthorized,
@@ -146,6 +178,8 @@ pub async fn login(
     match verify_password_async(password_hash, &req.password).await {
         Argon2Outcome::Ok(true) => {}
         Argon2Outcome::Ok(false) => {
+            // 中7：账号存在且密码错才记账号失败桶（渐进延迟）。
+            crate::record_account_failure(&state, &acct_key).await;
             return Err(ApiError::with_key(
                 ErrorCode::Unauthorized,
                 "errors.invalid-credentials",
@@ -181,6 +215,7 @@ pub async fn login(
     )
     .await?;
     crate::reset_login_limit(&state, &limit_key);
+    crate::reset_account_fail(&state, &acct_key);
     let mut h = HeaderMap::new();
     h.insert(
         header::SET_COOKIE,
@@ -221,7 +256,12 @@ pub async fn register(
             "client ip unavailable",
         ));
     };
-    if !crate::check_login_limit(&state, &ip, &format!("register:{ip}")) {
+    if !crate::check_login_limit(
+        &state,
+        &state.register_ip_limiter,
+        &ip,
+        &format!("register:{ip}"),
+    ) {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     }
     if !state
@@ -245,7 +285,7 @@ pub async fn register(
             vec![],
         ));
     }
-    if req.password.chars().count() < 8 {
+    if !(8..=1024).contains(&req.password.chars().count()) {
         return Err(ApiError::with_key(
             ErrorCode::UnprocessableEntity,
             "errors.password-too-short",
@@ -265,13 +305,15 @@ pub async fn register(
             "display_name too long",
         ));
     }
+    // 低9（v0.1.26）：邮箱规范化（trim+小写）后查重/入库，
+    // 大小写/空白变体不再绕唯一性；长度上限 254。
     let email = req
         .email
         .as_ref()
-        .map(|e| e.trim().to_string())
+        .map(|e| e.trim().to_ascii_lowercase())
         .filter(|e| !e.is_empty());
     if let Some(e) = &email {
-        if !e.contains('@') {
+        if e.len() > 254 || !e.contains('@') {
             return Err(ApiError::new(ErrorCode::ValidationFailed, "email invalid"));
         }
         if state
@@ -307,6 +349,9 @@ pub async fn register(
         .as_ref()
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty());
+    if phone.as_ref().is_some_and(|p| p.len() > 32) {
+        return Err(ApiError::new(ErrorCode::ValidationFailed, "phone too long"));
+    }
     let locale = req
         .locale
         .as_deref()
@@ -429,9 +474,9 @@ pub async fn logout_all(
         .logout_all_user(auth.user_id)
         .await
         .map_err(ApiError::from)?;
-    let _ = state
-        .store
-        .write_audit(&NewAuditLog {
+    crate::write_audit_logged(
+        &state,
+        &NewAuditLog {
             actor: format!("user:{}", auth.user_id),
             actor_role: Some("portal".to_string()),
             action: "auth.logout_all".to_string(),
@@ -440,8 +485,9 @@ pub async fn logout_all(
             before_json: None,
             after_json: Some(json!({ "revoked": n })),
             ip_address: crate::client_ip(&headers, None),
-        })
-        .await;
+        },
+    )
+    .await;
     let mut h = HeaderMap::new();
     h.insert(
         header::SET_COOKIE,

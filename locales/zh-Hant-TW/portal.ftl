@@ -60,3 +60,7 @@ portal-faq-subscription-token = 訂閱 Token 有什麼用？
 portal-faq-subscription-token-a = 它只用於取得訂閱地址。你可在「我的」頁面自訂或重設；修改後舊訂閱和已簽發播放地址立即失效。
 portal-confirm-logout-all = 確定登出全部裝置嗎？所有已登入裝置都需要重新登入。
 portal-confirm-kick-device = 確定登出裝置 { $name } 嗎？
+portal-token-copy-saved-hint = 「複製」複製的是已儲存的 Token，未儲存的修改不會被複製。
+portal-theme-system = 跟隨系統
+portal-theme-light = 淺色
+portal-theme-dark = 深色

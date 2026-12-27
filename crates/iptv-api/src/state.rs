@@ -92,6 +92,9 @@ pub struct Metrics {
     pub playback_starts: AtomicU64,
     pub points_charges: AtomicU64,
     pub sync_triggers: AtomicU64,
+    /// v0.1.26（中1）：审计写失败计数（此前全部静默吞，积分追溯
+    /// 断链无感知）。`/metrics` 输出，失败同时打 error 日志。
+    pub audit_write_failures: AtomicU64,
 }
 
 pub struct AppState {
@@ -100,12 +103,21 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub metrics: Arc<Metrics>,
     /// 登录口限流（§13：IP / 账号标识 / 管理员账号）：
-    /// `login_limiter` 按复合 key 计（5 次/分钟），`login_ip_limiter`
+    /// `login_limiter` 按复合 key 计（5 次/分钟），IP 聚合桶
     /// 按 IP 聚合计（30 次/分钟），两者都过才放行。三类登录共用一个
     /// "unknown" 桶是 M2 的 bug：单端口部署下所有登录都经门户/后台中转，
     /// 不分桶时全站每分钟只能登录 5 人次。
     pub login_limiter: Arc<iptv_auth::RateLimiter>,
-    pub login_ip_limiter: Arc<iptv_auth::RateLimiter>,
+    /// v0.1.26（中7）：三入口 IP 聚合桶分开——此前用户登录/注册/
+    /// 管理员登录共用一只 30/分钟 IP 桶，同 NAT 一人刷满全员
+    /// （含管理员）被拒。各 30 次/分钟，互不挤占。
+    pub user_login_ip_limiter: Arc<iptv_auth::RateLimiter>,
+    pub register_ip_limiter: Arc<iptv_auth::RateLimiter>,
+    pub admin_login_ip_limiter: Arc<iptv_auth::RateLimiter>,
+    /// v0.1.26（中7）：账号维度失败桶（60 次/10 分钟）——分布式
+    /// IP 对同一账号猜密码此前只受单 IP 桶约束、总量不限。只记
+    /// 「账号存在且密码错」，失败超 5 次起渐进延迟，达上限 429。
+    pub account_fail_limiter: Arc<iptv_auth::RateLimiter>,
     /// v0.1.17：订阅/播放限流（§13，三只桶分开计，互不挤占）：
     /// - `sub_limiter`：`/sub/{token}.m3u` 按 IP+Token，60 次/分钟；
     /// - `manifest_limiter`：`/p/*.m3u8` 清单按用户+IP，600 次/分钟；
@@ -123,13 +135,49 @@ pub struct AppState {
     /// （按 user 与按 IP 双 key，10 次/分钟）；窃会话者不能不限速
     /// 猜当前密码。成功改密后重置 user key。
     pub password_verify_limiter: Arc<iptv_auth::RateLimiter>,
+    /// v0.1.26（H-1）：订阅 Token 修改/重置尝试桶（按 user 与按
+    /// IP 双 key，10 次/分钟）——占用 oracle 不再不限速。
+    pub token_change_limiter: Arc<iptv_auth::RateLimiter>,
+    /// v0.1.26（中6）：playback start/stop 按用户限流（60/分钟）。
+    pub playback_limiter: Arc<iptv_auth::RateLimiter>,
+    /// v0.1.26（中6）：playback heartbeat 按用户限流（240/分钟，
+    /// 正常心跳 30 秒一次，留足余量）。
+    pub heartbeat_limiter: Arc<iptv_auth::RateLimiter>,
+    /// v0.1.26（中2）：EPG 查询按用户限流（120/分钟）。
+    pub epg_limiter: Arc<iptv_auth::RateLimiter>,
+    /// v0.1.26（H-4）：播放代理并发信号量——全局上限防慢滴流
+    /// 堆积耗尽 FD/任务；每用户上限防单账号占满全局。
+    pub proxy_global_semaphore: Arc<tokio::sync::Semaphore>,
+    pub proxy_user_semaphores:
+        std::sync::Mutex<std::collections::HashMap<i64, std::sync::Weak<tokio::sync::Semaphore>>>,
     /// m-uptask + N5 (v0.1.6)：异步上传任务注册表已落库（`upload_task` 表，
     /// V8 迁移）；`UploadTaskRegistry` 只持 `Arc<Store>`，自身无内存任务表，
     /// 重启后进度仍可查，过期任务由 API 进程后台任务定期清理。
     pub upload_tasks: crate::upload_tasks::UploadTaskRegistry,
 }
 
+/// v0.1.26（H-4）：播放代理全局并发上限（清单+分片在途请求）。
+pub const PROXY_GLOBAL_MAX_CONCURRENT: usize = 512;
+/// v0.1.26（H-4）：单用户播放代理并发上限（多设备/多频道留余量，
+/// 但单账号慢滴流占不满全局）。
+pub const PROXY_USER_MAX_CONCURRENT: usize = 32;
+
 impl AppState {
+    /// v0.1.26（H-4）：取某用户的代理并发信号量（Weak 引用表，
+    /// 无在途请求时条目可回收；表过大时顺手清死条目）。
+    pub fn proxy_user_semaphore(&self, user_id: i64) -> Arc<tokio::sync::Semaphore> {
+        let mut map = self.proxy_user_semaphores.lock().unwrap();
+        if let Some(sem) = map.get(&user_id).and_then(|w| w.upgrade()) {
+            return sem;
+        }
+        if map.len() >= 10_000 {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+        let sem = Arc::new(tokio::sync::Semaphore::new(PROXY_USER_MAX_CONCURRENT));
+        map.insert(user_id, Arc::downgrade(&sem));
+        sem
+    }
+
     pub async fn new(config: Config) -> anyhow::Result<Self> {
         let store = Arc::new(Store::connect(&config.database_url).await?);
         store.migrate().await?;
@@ -147,12 +195,23 @@ impl AppState {
             // §13：登录口限流 5 次/分钟/复合 key；另按 IP 聚合 30 次/分钟，
             // 防单 IP 在多账号间轮换刷登录。
             login_limiter: Arc::new(iptv_auth::RateLimiter::new(5, 60)),
-            login_ip_limiter: Arc::new(iptv_auth::RateLimiter::new(30, 60)),
+            user_login_ip_limiter: Arc::new(iptv_auth::RateLimiter::new(30, 60)),
+            register_ip_limiter: Arc::new(iptv_auth::RateLimiter::new(30, 60)),
+            admin_login_ip_limiter: Arc::new(iptv_auth::RateLimiter::new(30, 60)),
+            account_fail_limiter: Arc::new(iptv_auth::RateLimiter::new(60, 600)),
             sub_limiter: Arc::new(iptv_auth::RateLimiter::new(60, 60)),
             manifest_limiter: Arc::new(iptv_auth::RateLimiter::new(600, 60)),
             segment_limiter: Arc::new(iptv_auth::RateLimiter::new(1800, 60)),
             preauth_fail_limiter: Arc::new(iptv_auth::RateLimiter::new(30, 60)),
             password_verify_limiter: Arc::new(iptv_auth::RateLimiter::new(10, 60)),
+            token_change_limiter: Arc::new(iptv_auth::RateLimiter::new(10, 60)),
+            playback_limiter: Arc::new(iptv_auth::RateLimiter::new(60, 60)),
+            heartbeat_limiter: Arc::new(iptv_auth::RateLimiter::new(240, 60)),
+            epg_limiter: Arc::new(iptv_auth::RateLimiter::new(120, 60)),
+            proxy_global_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                PROXY_GLOBAL_MAX_CONCURRENT,
+            )),
+            proxy_user_semaphores: std::sync::Mutex::new(std::collections::HashMap::new()),
             upload_tasks: crate::upload_tasks::UploadTaskRegistry::new(store.clone()),
         })
     }

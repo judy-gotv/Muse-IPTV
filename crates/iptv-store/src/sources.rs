@@ -87,15 +87,31 @@ impl Store {
     }
 
     pub async fn list_sources(&self) -> anyhow::Result<Vec<PlaylistSource>> {
-        let rows = sqlx::query(&ph(
-            &format!("SELECT {SOURCE_COLS} FROM playlist_source ORDER BY id ASC"),
-            self.dialect,
-        ))
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for r in &rows {
-            out.push(row_to_source(r)?);
+        // 中26：游标分页读（每页 1000）——单查询结果有界，
+        // 源总数不受限（worker 每轮要全量判到期）。
+        let mut out = Vec::new();
+        let mut after: i64 = 0;
+        loop {
+            let rows = sqlx::query(&ph(
+                &format!(
+                    "SELECT {SOURCE_COLS} FROM playlist_source WHERE id > ? ORDER BY id ASC LIMIT 1000"
+                ),
+                self.dialect,
+            ))
+            .bind(after)
+            .fetch_all(&self.pool)
+            .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for r in &rows {
+                let src = row_to_source(r)?;
+                after = src.id;
+                out.push(src);
+            }
+            if rows.len() < 1000 {
+                break;
+            }
         }
         Ok(out)
     }
@@ -178,23 +194,38 @@ impl Store {
 
     /// M19c：删订阅源——先清其同步日志（已删源的日志无处展示），再删源行；
     /// 该源同步出的频道保留（内容独立存在，删源不等同删台）。
+    /// 中22：两步同事务。
     pub async fn delete_source(&self, id: i64) -> anyhow::Result<bool> {
-        sqlx::query(&ph(
-            "DELETE FROM sync_log WHERE source_id = ?",
-            self.dialect,
-        ))
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        let n = sqlx::query(&ph(
-            "DELETE FROM playlist_source WHERE id = ?",
-            self.dialect,
-        ))
-        .bind(id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(n > 0)
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            sqlx::query(&ph(
+                "DELETE FROM sync_log WHERE source_id = ?",
+                self.dialect,
+            ))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            let n = sqlx::query(&ph(
+                "DELETE FROM playlist_source WHERE id = ?",
+                self.dialect,
+            ))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            Ok::<bool, anyhow::Error>(n > 0)
+        }
+        .await;
+        match result {
+            Ok(v) => {
+                tx.commit().await?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     pub async fn update_source_sync(
@@ -261,7 +292,20 @@ impl Store {
             .execute(&self.pool)
             .await?
             .rows_affected();
-        Ok(n > 0)
+        if n > 0 {
+            return Ok(true);
+        }
+        // 中25：MySQL 心跳同秒同值写 rows_affected=0——回查
+        // token 归属，仍是本持有者即成功（完成回写清 token，
+        // 同值场景只可能出现在心跳）。
+        let owner: Option<Option<String>> = sqlx::query_scalar(&ph(
+            "SELECT sync_claim_token FROM playlist_source WHERE id = ?",
+            self.dialect,
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(matches!(owner, Some(Some(t)) if t == token))
     }
 
     /// 原子认领同步任务（M6）：只有未认领、或认领超过 15 分钟未更新
@@ -442,7 +486,7 @@ impl Store {
         }
         Ok(Paged {
             items,
-            total: total as u64,
+            total: clamp_u64(total),
             page: q.page.max(1),
             page_size: q.page_size.clamp(1, 100),
         })

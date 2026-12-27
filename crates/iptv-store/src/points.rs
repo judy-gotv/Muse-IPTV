@@ -23,42 +23,84 @@ impl Store {
         if !(-MAX_POINTS_DELTA..=MAX_POINTS_DELTA).contains(&delta) {
             anyhow::bail!("points delta out of range: {delta}");
         }
-        if delta == 0 {
-            let balance: Option<i64> = sqlx::query_scalar(&ph(
-                "SELECT points_balance FROM app_user WHERE id = ?",
-                self.dialect,
-            ))
-            .bind(user_id)
-            .fetch_optional(&self.pool)
-            .await?;
-            return Ok(balance);
+        // 中15/24：事务内锁用户行 → 守卫更新 → 同连接回读新
+        // 余额（旧版更新后另查，读到的可能是并发增量叠加后的
+        // 值）；死锁/SQLite BUSY 有界重试。
+        for attempt in 0..4 {
+            let mut tx = match WriteTx::begin(&self.pool, self.dialect).await {
+                Ok(tx) => tx,
+                Err(e) if is_deadlock_error(&e) && attempt < 3 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)))
+                        .await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let result = async {
+                let row = sqlx::query(&ph(
+                    &format!(
+                        "SELECT points_balance FROM app_user WHERE id = ?{}",
+                        for_update(self.dialect)
+                    ),
+                    self.dialect,
+                ))
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(row) = row else {
+                    return Ok(None);
+                };
+                let balance = r_opt_i64(&row, "points_balance")?.unwrap_or(0);
+                if delta == 0 {
+                    return Ok(Some(balance));
+                }
+                // 余额接近 i64::MAX 时正增量同样溢出转 REAL：
+                // 守卫在 WHERE 里，超限/余额不足不写、返回 None。
+                let balance_cap = i64::MAX - delta.max(0);
+                let n = sqlx::query(&ph(
+                    "UPDATE app_user SET points_balance = points_balance + ?, updated_at = ? WHERE id = ? AND points_balance + ? >= 0 AND points_balance <= ?",
+                    self.dialect,
+                ))
+                .bind(delta)
+                .bind(epoch(Utc::now()))
+                .bind(user_id)
+                .bind(delta)
+                .bind(balance_cap)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if n == 0 {
+                    return Ok(None);
+                }
+                let new_balance: i64 = sqlx::query_scalar(&ph(
+                    "SELECT points_balance FROM app_user WHERE id = ?",
+                    self.dialect,
+                ))
+                .bind(user_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                Ok::<Option<i64>, anyhow::Error>(Some(new_balance))
+            }
+            .await;
+            match result {
+                Ok(v) => {
+                    tx.commit().await?;
+                    return Ok(v);
+                }
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    if is_deadlock_error(&e) && attempt < 3 {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            50 * (attempt as u64 + 1),
+                        ))
+                        .await;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
         }
-        // 余额本身已接近 i64::MAX（历史损坏/极端值）时正增量同样会
-        // 溢出转 REAL：WHERE 里加余额上限守卫，超限不写、返回 None。
-        let balance_cap = i64::MAX - delta.max(0);
-        let n = sqlx::query(&ph(
-            "UPDATE app_user SET points_balance = points_balance + ?, updated_at = ? WHERE id = ? AND points_balance + ? >= 0 AND points_balance <= ?",
-            self.dialect,
-        ))
-        .bind(delta)
-        .bind(epoch(Utc::now()))
-        .bind(user_id)
-        .bind(delta)
-        .bind(balance_cap)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        if n == 0 {
-            return Ok(None);
-        }
-        let balance: i64 = sqlx::query_scalar(&ph(
-            "SELECT points_balance FROM app_user WHERE id = ?",
-            self.dialect,
-        ))
-        .bind(user_id)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(Some(balance))
+        unreachable!("adjust_points retry loop always returns")
     }
 
     /// 首个成功分片扣费（事务版，见模块头）。`now` 为请求开始时间，
@@ -73,6 +115,11 @@ impl Store {
         amount: i64,
         now: DateTime<Utc>,
     ) -> anyhow::Result<ChargeOutcome> {
+        // 低25：扣费入参 store 守卫——负数此前被 max(0) 免费
+        // 标记已扣，超限金额同理拒绝，不进快查/事务。
+        if !(0..=MAX_POINTS_DELTA).contains(&amount) {
+            anyhow::bail!("charge amount out of range: {amount}");
+        }
         // v0.1.17 写放大节流：已扣实例先读快查，不开写事务。
         // v0.1.18 H3：快查命中已扣时刷新租约活动时间（30 秒节流在
         // `touch_playback_lease` 内）——只刷变体清单的分片请求同样
@@ -87,8 +134,11 @@ impl Store {
             )
             .await?
         {
-            let _ = self.touch_playback_lease(instance_uid, now).await;
-            return Ok(ChargeOutcome::AlreadyCharged);
+            // 中17：touch 返回 false（租约已被吊销/过期）不再
+            // 放行本分片——落到下面事务判定（Stale/NotFound）。
+            if self.touch_playback_lease(instance_uid, now).await? {
+                return Ok(ChargeOutcome::AlreadyCharged);
+            }
         }
         let scope_key = format!("playback:{instance_uid}");
         // v0.1.18 M10：唯一冲突重试；v0.1.20 H-5：死锁/锁等待
@@ -99,7 +149,7 @@ impl Store {
             // H-5：先锁 app_user 行（锁序：用户 → 租约）。用户行
             // 不存在时不报错、继续走租约判定（NotFound 语义不变）；
             // 余额扣减 UPDATE 在同一事务内复用这把行锁。
-            let _user_lock = sqlx::query(&ph(
+            let user_lock = sqlx::query(&ph(
                 &format!(
                     "SELECT id FROM app_user WHERE id = ?{}",
                     for_update(self.dialect)
@@ -109,6 +159,11 @@ impl Store {
             .bind(user_id)
             .fetch_optional(&mut *conn)
             .await?;
+            // 低25：用户已删时 amount=0 也不放行（旧逻辑继续走
+            // 租约判定，免费标记已扣）。
+            if user_lock.is_none() {
+                return Ok(ChargeOutcome::NotFound);
+            }
             let row = sqlx::query(&ph(
                 &format!(
                     "SELECT user_id, channel_id, subscription_token_version, status, last_activity_at, charged_at, charged_amount FROM playback_lease WHERE instance_uid = ?{}",
@@ -204,8 +259,11 @@ impl Store {
                     // 注意：touch 内部要从池里再取连接，commit 已消费
                     // guard 归还连接，否则 16 路并发首分片会在池满
                     // （5 连接）时互相等死。
-                    if outcome == ChargeOutcome::AlreadyCharged {
-                        let _ = self.touch_playback_lease(instance_uid, now).await;
+                    if outcome == ChargeOutcome::AlreadyCharged
+                        && !self.touch_playback_lease(instance_uid, now).await?
+                    {
+                        // 中17：已扣但租约已被吊销/过期，不放行分片。
+                        return Ok(ChargeOutcome::StaleInstance);
                     }
                     return Ok(outcome);
                 }
@@ -235,8 +293,10 @@ impl Store {
                         }
                         if let Some(lease) = self.get_playback_lease(instance_uid).await? {
                             if lease.charged_at.is_some() {
-                                let _ = self.touch_playback_lease(instance_uid, now).await;
-                                return Ok(ChargeOutcome::AlreadyCharged);
+                                if self.touch_playback_lease(instance_uid, now).await? {
+                                    return Ok(ChargeOutcome::AlreadyCharged);
+                                }
+                                return Ok(ChargeOutcome::StaleInstance);
                             }
                         }
                         return Ok(ChargeOutcome::InsufficientPoints);

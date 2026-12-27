@@ -19,8 +19,10 @@ use leptos::prelude::*;
 pub const COLOR_BG_LIGHT: &str = "#f5f5f7";
 pub const COLOR_SURFACE_LIGHT: &str = "#ffffff";
 pub const COLOR_LABEL_LIGHT: &str = "#1d1d1f";
-pub const COLOR_ACCENT_LIGHT: &str = "#007aff";
-pub const COLOR_DESTRUCTIVE: &str = "#ff3b30";
+/// N3-F18：#007aff 对白底约 4.0:1 不达 AA，加深为 #0066cc（约 5.6:1）。
+pub const COLOR_ACCENT_LIGHT: &str = "#0066cc";
+/// N3-F18：白字于 #ff3b30 约 3.6:1，加深为 #d70015（约 5.4:1）。
+pub const COLOR_DESTRUCTIVE: &str = "#d70015";
 pub const COLOR_SUCCESS: &str = "#34c759";
 pub const COLOR_WARNING: &str = "#ff9f0a";
 /// 深色语义色。
@@ -28,7 +30,7 @@ pub const COLOR_BG_DARK: &str = "#000000";
 pub const COLOR_SURFACE_DARK: &str = "#1c1c1e";
 pub const COLOR_SURFACE_ELEVATED_DARK: &str = "#2c2c2e";
 pub const COLOR_LABEL_DARK: &str = "#ffffff";
-pub const COLOR_ACCENT_DARK: &str = "#0a84ff";
+pub const COLOR_ACCENT_DARK: &str = "#409cff";
 
 /// 字体栈（§11.2：Apple 设备用系统字体，其余 Inter / Noto 回退，不打包 SF）。
 pub const FONT_UI: &str =
@@ -179,14 +181,18 @@ pub fn Sidebar(
     #[prop(into)] mobile_open: Signal<bool>,
     #[prop(optional)] on_toggle: Option<Callback<()>>,
     #[prop(optional)] on_navigate: Option<Callback<()>>,
+    /// 折叠按钮的本地化 aria 标签（N3-F19；缺省英文兜底）。
+    #[prop(optional, into)]
+    toggle_label: Option<String>,
 ) -> impl IntoView {
+    let nav_label = title.clone();
     view! {
         <nav id="admin-sidebar" class=move || match (collapsed.get(), mobile_open.get()) {
             (true, true) => "sidebar collapsed mobile-open",
             (true, false) => "sidebar collapsed",
             (false, true) => "sidebar mobile-open",
             (false, false) => "sidebar",
-        } aria-label="sidebar">
+        } aria-label=nav_label>
             <div class="sidebar-title">{title}</div>
             {items.into_iter().map(|item| {
                 let cls = if item.active { "nav-link active" } else { "nav-link" };
@@ -198,7 +204,7 @@ pub fn Sidebar(
                 }
             }).collect_view()}
             {on_toggle.map(|cb| view! {
-                <button class="btn btn-plain" type="button" on:click=move |_| cb.run(()) aria-label="toggle sidebar">
+                <button class="btn btn-plain" type="button" on:click=move |_| cb.run(()) aria-label=toggle_label.clone().unwrap_or_else(|| "toggle sidebar".to_string())>
                     {move || if collapsed.get() { "»" } else { "«" }}
                 </button>
             })}
@@ -208,11 +214,16 @@ pub fn Sidebar(
 
 /// TabBar：门户移动端底部导航（§11.5）。
 #[component]
-pub fn TabBar(items: Vec<NavItem>) -> impl IntoView {
+pub fn TabBar(
+    items: Vec<NavItem>,
+    /// 本地化 aria 标签（N3-F19；缺省英文兜底）。
+    #[prop(optional, into)]
+    aria_label: Option<String>,
+) -> impl IntoView {
     view! {
         <>
             <div class="tabbar-spacer" aria-hidden="true"></div>
-            <nav class="tabbar glass" aria-label="tab bar">
+            <nav class="tabbar glass" aria-label=aria_label.unwrap_or_else(|| "tab bar".to_string())>
                 {items.into_iter().map(|item| {
                     let cls = if item.active { "nav-link active" } else { "nav-link" };
                     view! {
@@ -232,12 +243,15 @@ pub fn TabBar(items: Vec<NavItem>) -> impl IntoView {
 pub fn Toolbar(
     #[prop(into)] title: String,
     #[prop(optional, into)] back_href: String,
+    /// 返回链接的本地化 aria 标签（N3-F19；缺省英文兜底）。
+    #[prop(optional, into)]
+    back_label: Option<String>,
     children: Children,
 ) -> impl IntoView {
     view! {
         <header class="toolbar glass">
             {(!back_href.is_empty()).then(|| view! {
-                <a class="toolbar-back" href=back_href aria-label="back">"‹"</a>
+                <a class="toolbar-back" href=back_href aria-label=back_label.clone().unwrap_or_else(|| "back".to_string())>"‹"</a>
             })}
             <div class="toolbar-title">{title}</div>
             <div class="toolbar-actions">{children()}</div>
@@ -336,7 +350,8 @@ pub fn SegmentedControl(
                 let cls = if active { "active" } else { "" };
                 match (&link_base, &on_select) {
                     (Some(base), _) => {
-                        let href = format!("{base}{value}");
+                        // 分组名含 &/#/? 时不编码会截断筛选参数。
+                        let href = format!("{base}{}", pct_encode(&value));
                         view! { <a class=cls href=href role="tab" aria-selected=active>{label}</a> }.into_any()
                     }
                     (None, Some(cb)) => {
@@ -363,7 +378,7 @@ pub fn Toggle(
 ) -> impl IntoView {
     view! {
         <label class="toggle">
-            <input type="checkbox" name=name checked=checked value="true"/>
+            <input type="checkbox" name=name checked=checked value="true" aria-label=label.clone()/>
             <span class="toggle-track" aria-hidden="true"></span>
             <span>{label}</span>
         </label>
@@ -393,6 +408,9 @@ pub fn TextField(
                 placeholder=placeholder.unwrap_or_default()
                 required=required
                 autocomplete=autocomplete.unwrap_or_default()
+                autocapitalize="off"
+
+                spellcheck="false"
             />
         </div>
     }
@@ -405,17 +423,35 @@ pub fn SearchField(
     #[prop(optional, into)] placeholder: Option<String>,
     #[prop(default = "q")] name: &'static str,
 ) -> impl IntoView {
+    let label = placeholder.clone().unwrap_or_else(|| "Search".to_string());
     view! {
         <div class="searchfield" role="search">
             <input
                 type="search"
                 name=name
                 value=value
-                placeholder=placeholder.unwrap_or_else(|| "Search".to_string())
-                aria-label="search"
+                placeholder=label.clone()
+                aria-label=label
+                autocapitalize="off"
+
+                spellcheck="false"
             />
         </div>
     }
+}
+
+/// 查询参数百分号编码（SegmentedControl 链接值用）。
+fn pct_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        let c = *b as char;
+        if c.is_ascii_alphanumeric() || "-_.~".contains(c) {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Sheet / Popover：编辑 Token、确认弹窗（§11.5）。
@@ -424,6 +460,9 @@ pub fn Sheet(
     #[prop(into)] title: String,
     open: bool,
     #[prop(optional)] on_close: Option<Callback<()>>,
+    /// 关闭按钮的本地化 aria 标签（N3-F19；缺省英文兜底）。
+    #[prop(optional, into)]
+    close_label: Option<String>,
     children: Children,
 ) -> impl IntoView {
     // Show 的 children 闭包必须是 Fn + Sync，而 children() 只能调用一次，
@@ -436,7 +475,7 @@ pub fn Sheet(
                     <div style="display:flex;justify-content:space-between;align-items:center">
                         <h2 class="sheet-title">{title}</h2>
                         {on_close.map(|cb| view! {
-                            <button class="btn btn-plain" type="button" aria-label="close"
+                            <button class="btn btn-plain" type="button" aria-label=close_label.clone().unwrap_or_else(|| "close".to_string())
                                 on:click=move |_| cb.run(())>"✕"</button>
                         })}
                     </div>
@@ -552,11 +591,11 @@ mod tests {
 
     #[test]
     fn tokens_match_doc_section_11_3() {
-        assert_eq!(COLOR_ACCENT_LIGHT, "#007aff");
-        assert_eq!(COLOR_ACCENT_DARK, "#0a84ff");
+        assert_eq!(COLOR_ACCENT_LIGHT, "#0066cc");
+        assert_eq!(COLOR_ACCENT_DARK, "#409cff");
         assert_eq!(COLOR_BG_LIGHT, "#f5f5f7");
         assert_eq!(COLOR_BG_DARK, "#000000");
-        assert_eq!(COLOR_DESTRUCTIVE, "#ff3b30");
+        assert_eq!(COLOR_DESTRUCTIVE, "#d70015");
         assert_eq!(COLOR_SUCCESS, "#34c759");
         assert_eq!(COLOR_WARNING, "#ff9f0a");
         assert_eq!(SPACE, [4, 8, 12, 16, 20, 24, 32]);
@@ -572,8 +611,8 @@ mod tests {
             "--c-bg: #f5f5f7",
             "--c-surface: #ffffff",
             "--c-label: #1d1d1f",
-            "--c-accent: #007aff",
-            "--c-accent: #0a84ff",
+            "--c-accent: #0066cc",
+            "--c-accent: #409cff",
             "--c-bg: #000000",
             ".glass",
             "backdrop-filter: blur(24px) saturate(180%)",

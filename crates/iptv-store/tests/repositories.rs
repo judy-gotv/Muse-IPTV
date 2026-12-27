@@ -96,6 +96,8 @@ where
                 url: "https://x.example/cctv1.m3u8".to_string(),
                 catchup: None,
                 catchup_source: None,
+                vlc_opts: Vec::new(),
+                kodi_props: Vec::new(),
             }],
         )
         .await

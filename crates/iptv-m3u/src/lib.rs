@@ -19,6 +19,14 @@ pub struct NormalizedChannel {
     pub url: String,
     pub catchup: Option<String>,
     pub catchup_source: Option<String>,
+    /// 中31：`#EXTVLCOPT:key=value` 扩展行（http-user-agent /
+    /// http-referrer 等），按出现顺序保留。落库/播放使用由
+    /// store/proxy 侧决定，解析层不再丢弃。
+    #[serde(default)]
+    pub vlc_opts: Vec<(String, String)>,
+    /// 中31：`#KODIPROP:key=value` 扩展行（inputstream 等）。
+    #[serde(default)]
+    pub kodi_props: Vec<(String, String)>,
 }
 
 /// 解析结果：成功频道 + 逐条错误 + 订阅级 EPG 地址。
@@ -34,8 +42,10 @@ pub struct ParseOutcome {
 /// 逐行喂入的状态机：`parse_m3u`（整串）与 `parse_m3u_reader`（流式）
 /// 共用，保证两种入口行为一致。
 pub struct M3uParser {
-    pending: Option<(usize, String, String)>, // (行号, 属性串, 标题)
-    seen_urls: std::collections::HashSet<String>,
+    pending: Option<PendingChannel>,
+    /// 中31：去重键 url+name——同 URL 不同名频道（多台共用
+    /// 一条流）不再被误杀，只跳过完全重复条目。
+    seen_keys: std::collections::HashSet<(String, String)>,
     out: ParseOutcome,
     /// 超过错误上限后丢弃的错误条数（防超大文件把 errors 撑爆内存）。
     dropped_errors: usize,
@@ -43,6 +53,32 @@ pub struct M3uParser {
 
 /// 逐条错误最多保留条数，超出后只计数，结束时补一条汇总。
 pub const MAX_ERRORS: usize = 1000;
+
+/// 中31：单行长度上限（字节）。超限行整行丢弃并记一条截断
+/// 错误——旧版 read_line 单行无界，GB 级单行直接进内存。
+pub const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// 待配播放地址的频道（EXTINF + 其后扩展行累积）。
+struct PendingChannel {
+    line_no: usize,
+    attrs: String,
+    title: String,
+    vlc_opts: Vec<(String, String)>,
+    kodi_props: Vec<(String, String)>,
+}
+
+/// 错误信息里回显的行内容截断（中31：整行回显可达 MB 级）。
+fn truncate_for_error(line: &str) -> String {
+    const MAX: usize = 200;
+    if line.len() <= MAX {
+        return line.to_string();
+    }
+    let mut end = MAX;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…(truncated, {} bytes)", &line[..end], line.len())
+}
 
 impl Default for M3uParser {
     fn default() -> Self {
@@ -54,7 +90,7 @@ impl M3uParser {
     pub fn new() -> Self {
         Self {
             pending: None,
-            seen_urls: std::collections::HashSet::new(),
+            seen_keys: std::collections::HashSet::new(),
             out: ParseOutcome::default(),
             dropped_errors: 0,
         }
@@ -71,6 +107,19 @@ impl M3uParser {
     /// 喂一行（行号从 1 起；调用方负责剥 BOM——只在首行出现）。
     pub fn feed_line(&mut self, line_no: usize, raw_line: &str) {
         self.out.total_lines += 1;
+        // 中31：单行上限——整串入口同样受限（流式入口在
+        // read_line 层另有有界读，见 parse_m3u_reader_progress）。
+        if raw_line.len() > MAX_LINE_BYTES {
+            self.push_error(
+                line_no,
+                format!(
+                    "单行超过 {} 字节上限，已跳过: {}",
+                    MAX_LINE_BYTES,
+                    truncate_for_error(raw_line.trim())
+                ),
+            );
+            return;
+        }
         let line = raw_line.trim_end_matches(['\r', '\n']).trim();
         if line.is_empty() {
             return;
@@ -83,51 +132,87 @@ impl M3uParser {
             return;
         }
         if let Some(rest) = line.strip_prefix("#EXTINF:") {
-            let (attrs, title) = match rest.split_once(',') {
-                Some((a, t)) => (a.to_string(), t.trim().to_string()),
-                None => {
-                    self.push_error(line_no, "EXTINF 缺少逗号后的频道标题".into());
-                    return;
-                }
+            // 中31：引号感知切分——group-title="新闻,综合" 里的
+            // 逗号不再把标题切坏（取引号外的第一个逗号）。
+            let Some(comma) = find_unquoted_comma(rest) else {
+                self.push_error(line_no, "EXTINF 缺少逗号后的频道标题".into());
+                return;
             };
-            self.pending = Some((line_no, attrs, title));
+            let (attrs, title) = (
+                rest[..comma].to_string(),
+                rest[comma + 1..].trim().to_string(),
+            );
+            self.pending = Some(PendingChannel {
+                line_no,
+                attrs,
+                title,
+                vlc_opts: Vec::new(),
+                kodi_props: Vec::new(),
+            });
+            return;
+        }
+        // 中31：EXTVLCOPT / KODIPROP 扩展行解析并挂到待配频道
+        // （出现在 EXTINF 与 URL 之间是标准形态；无 pending
+        // 时忽略，不报错）。
+        if let Some(rest) = line.strip_prefix("#EXTVLCOPT:") {
+            if let (Some(pending), Some(kv)) = (&mut self.pending, parse_kv(rest)) {
+                pending.vlc_opts.push(kv);
+            }
+            return;
+        }
+        if let Some(rest) = line.strip_prefix("#KODIPROP:") {
+            if let (Some(pending), Some(kv)) = (&mut self.pending, parse_kv(rest)) {
+                pending.kodi_props.push(kv);
+            }
             return;
         }
         if line.starts_with('#') {
             return; // 其他扩展行忽略
         }
         // 播放地址行
-        let Some((ext_line, attrs, title)) = self.pending.take() else {
+        let Some(pending) = self.pending.take() else {
             self.push_error(line_no, "播放地址前缺少 #EXTINF 行".into());
             return;
         };
-        let _ = ext_line;
+        let _ = pending.line_no;
         if !is_playable_url(line) {
-            self.push_error(line_no, format!("非法播放地址: {line}"));
+            self.push_error(
+                line_no,
+                format!("非法播放地址: {}", truncate_for_error(line)),
+            );
             return;
         }
-        if !self.seen_urls.insert(line.to_string()) {
-            self.push_error(line_no, format!("重复频道地址，已跳过: {line}"));
-            return;
-        }
-        let tvg_id = parse_attr(&attrs, "tvg-id");
-        let name = parse_attr(&attrs, "tvg-name")
+        let tvg_id = parse_attr(&pending.attrs, "tvg-id");
+        let name = parse_attr(&pending.attrs, "tvg-name")
             .filter(|s| !s.is_empty())
-            .unwrap_or(title);
+            .unwrap_or(pending.title);
+        if !self.seen_keys.insert((line.to_string(), name.clone())) {
+            self.push_error(
+                line_no,
+                format!(
+                    "重复频道（同地址同名），已跳过: {}",
+                    truncate_for_error(line)
+                ),
+            );
+            return;
+        }
         self.out.channels.push(NormalizedChannel {
             tvg_id,
             name,
-            logo: parse_attr(&attrs, "tvg-logo"),
-            group: parse_attr(&attrs, "group-title"),
+            logo: parse_attr(&pending.attrs, "tvg-logo"),
+            group: parse_attr(&pending.attrs, "group-title"),
             url: line.to_string(),
-            catchup: parse_attr(&attrs, "catchup"),
-            catchup_source: parse_attr(&attrs, "catchup-source"),
+            catchup: parse_attr(&pending.attrs, "catchup"),
+            catchup_source: parse_attr(&pending.attrs, "catchup-source"),
+            vlc_opts: pending.vlc_opts,
+            kodi_props: pending.kodi_props,
         });
     }
 
     /// 收尾：悬空的 #EXTINF 报错；超限丢弃的错误补一条汇总。
     pub fn finish(mut self) -> ParseOutcome {
-        if let Some((line_no, _, _)) = self.pending.take() {
+        if let Some(pending) = self.pending.take() {
+            let line_no = pending.line_no;
             self.push_error(line_no, "最后一个 #EXTINF 没有对应的播放地址".into());
         }
         if self.dropped_errors > 0 {
@@ -171,19 +256,47 @@ pub fn parse_m3u_reader_progress<R: std::io::BufRead, F: FnMut(usize, usize, usi
 ) -> std::io::Result<ParseOutcome> {
     let mut p = M3uParser::new();
     let mut line_no = 0usize;
-    let mut buf = String::new();
     loop {
-        buf.clear();
-        let n = reader.read_line(&mut buf)?;
-        if n == 0 {
+        // 中31：有界读行——最多读 MAX_LINE_BYTES+1 字节判定
+        // 超限，超限行剩余部分分块丢弃到行尾，GB 级单行不再
+        // 整行进内存。超限行以截断内容喂 feed_line 记错误。
+        let mut buf: Vec<u8> = Vec::new();
+        let mut oversized = false;
+        loop {
+            let chunk = reader.fill_buf()?;
+            if chunk.is_empty() {
+                break;
+            }
+            let (take, done) = match chunk.iter().position(|b| *b == b'\n') {
+                Some(pos) => (pos + 1, true),
+                None => (chunk.len(), false),
+            };
+            if !oversized {
+                let room = (MAX_LINE_BYTES + 1).saturating_sub(buf.len());
+                if take > room {
+                    buf.extend_from_slice(&chunk[..room]);
+                    oversized = true;
+                } else {
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            reader.consume(take);
+            if done {
+                break;
+            }
+        }
+        if buf.is_empty() && !oversized {
             break;
         }
         line_no += 1;
+        let text = String::from_utf8_lossy(&buf);
         let line = if line_no == 1 {
-            buf.strip_prefix('\u{feff}').unwrap_or(&buf)
+            text.strip_prefix('\u{feff}').unwrap_or(&text)
         } else {
-            &buf
+            &text
         };
+        // oversized 时 buf 恰为上限+1 字节，feed_line 的单行
+        // 上限判定会记截断错误并跳过。
         p.feed_line(line_no, line);
         if line_no % PROGRESS_EVERY_LINES == 0 {
             on_progress(p.out.total_lines, p.out.channels.len(), p.out.errors.len());
@@ -194,32 +307,73 @@ pub fn parse_m3u_reader_progress<R: std::io::BufRead, F: FnMut(usize, usize, usi
     Ok(out)
 }
 
+/// 引号外第一个逗号的位置（中31）：双引号内逗号不算分隔；
+/// 引号未闭合时返回 None（整行无合法标题分隔）。
+fn find_unquoted_comma(s: &str) -> Option<usize> {
+    let mut in_quotes = false;
+    for (i, b) in s.bytes().enumerate() {
+        match b {
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `key=value` 扩展行解析（EXTVLCOPT/KODIPROP）：key 去空白
+/// 小写化，value 原样去首尾空白；无 `=` 或 key 空返回 None。
+fn parse_kv(rest: &str) -> Option<(String, String)> {
+    let (k, v) = rest.split_once('=')?;
+    let key = k.trim().to_ascii_lowercase();
+    if key.is_empty() || key.len() > 128 {
+        return None;
+    }
+    Some((key, v.trim().to_string()))
+}
+
 fn is_playable_url(u: &str) -> bool {
-    (u.starts_with("http://")
-        || u.starts_with("https://")
-        || u.starts_with("rtmp://")
-        || u.starts_with("rtsp://"))
+    // 中31：scheme 大小写不敏感（HTTP:// 不再被拒）；URL
+    // 上限放宽到 8192（带长签名参数的地址合法存在，旧
+    // 2048 会误杀；单行上限另行兜底总量）。
+    let lower = u.get(..8).unwrap_or(u).to_ascii_lowercase();
+    (lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("rtmp://")
+        || lower.starts_with("rtsp://"))
         && !u.contains(' ')
-        && u.len() <= 2048
+        && u.len() <= 8192
 }
 
 /// 解析 `key="value"` 或 `key=value` 形式的属性（容错：无引号、单引号）。
+/// 中31 边界：key 必须在词边界出现（前一字符为空白或行首，
+/// 且不被更长属性名包含——`x-tvg-id=` 不再误匹配 `tvg-id`，
+/// 属性值里出现的 `key=` 子串也不再误命中：逐个候选位置
+/// 校验前置边界与引号状态）。
 fn parse_attr(attrs: &str, key: &str) -> Option<String> {
     let needle = format!("{key}=");
-    let start = attrs.find(&needle)? + needle.len();
-    let rest = &attrs[start..];
-    let value = if let Some(stripped) = rest.strip_prefix('"') {
-        stripped.split('"').next().unwrap_or("").to_string()
-    } else if let Some(stripped) = rest.strip_prefix('\'') {
-        stripped.split('\'').next().unwrap_or("").to_string()
-    } else {
-        rest.split_whitespace().next().unwrap_or("").to_string()
-    };
-    if value.is_empty() {
-        None
-    } else {
-        Some(value)
+    let bytes = attrs.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = attrs[search_from..].find(&needle) {
+        let start = search_from + rel;
+        // 词边界：前一字符须为空白（属性以空白分隔）或行首；
+        // 且该位置不在引号内（前面的双引号个数为偶数）。
+        let boundary_ok = start == 0 || bytes[start - 1].is_ascii_whitespace();
+        let quotes_before = bytes[..start].iter().filter(|b| **b == b'"').count();
+        if boundary_ok && quotes_before % 2 == 0 {
+            let rest = &attrs[start + needle.len()..];
+            let value = if let Some(stripped) = rest.strip_prefix('"') {
+                stripped.split('"').next().unwrap_or("").to_string()
+            } else if let Some(stripped) = rest.strip_prefix('\'') {
+                stripped.split('\'').next().unwrap_or("").to_string()
+            } else {
+                rest.split_whitespace().next().unwrap_or("").to_string()
+            };
+            return if value.is_empty() { None } else { Some(value) };
+        }
+        search_from = start + needle.len();
     }
+    None
 }
 
 #[cfg(test)]
@@ -235,7 +389,8 @@ mod tests {
             out.x_tvg_url.as_deref(),
             Some("https://example.com/epg.xml")
         );
-        assert_eq!(out.channels.len(), 2);
+        // 中31：同 URL 不同名（Dup）不再去重误杀，共 3 台。
+        assert_eq!(out.channels.len(), 3);
         assert_eq!(out.channels[0].name, "CCTV-5");
         assert_eq!(out.channels[0].group.as_deref(), Some("体育"));
         assert_eq!(
@@ -243,7 +398,7 @@ mod tests {
             Some("https://cdn/cctv5.png")
         );
         assert_eq!(out.channels[1].name, "CCTV-1"); // 无 tvg-name 时回退标题
-        assert_eq!(out.errors.len(), 2); // 非法 URL + 重复地址
+        assert_eq!(out.errors.len(), 1); // 仅非法 URL
     }
 
     #[test]
@@ -296,5 +451,40 @@ mod tests {
         let out = parse_m3u(&text);
         assert_eq!(out.errors.len(), MAX_ERRORS + 1);
         assert!(out.errors[MAX_ERRORS].message.contains("条错误已省略"));
+    }
+
+    #[test]
+    fn quoted_comma_extvlcopt_and_case_insensitive_scheme() {
+        let text = "#EXTM3U\n#EXTINF:-1 tvg-id=\"a\" group-title=\"新闻,综合\",标题,带逗号\n#EXTVLCOPT:http-user-agent=MyUA/1.0\n#KODIPROP:inputstream.adaptive.manifest_type=hls\nHTTP://example.com/a.m3u8\n";
+        let out = parse_m3u(text);
+        assert_eq!(out.channels.len(), 1, "{:?}", out.errors);
+        assert_eq!(out.channels[0].group.as_deref(), Some("新闻,综合"));
+        assert_eq!(out.channels[0].name, "标题,带逗号");
+        assert_eq!(
+            out.channels[0].vlc_opts,
+            vec![("http-user-agent".to_string(), "MyUA/1.0".to_string())]
+        );
+        assert_eq!(out.channels[0].kodi_props.len(), 1);
+    }
+
+    #[test]
+    fn parse_attr_word_boundary() {
+        // x-tvg-id 不误匹配 tvg-id；属性值内的子串不误命中。
+        let text = "#EXTM3U\n#EXTINF:-1 x-tvg-id=\"wrong\" tvg-name=\"tvg-id=fake\",Name\nhttps://example.com/a.m3u8\n";
+        let out = parse_m3u(text);
+        assert_eq!(out.channels.len(), 1);
+        assert_eq!(out.channels[0].tvg_id, None);
+        assert_eq!(out.channels[0].name, "tvg-id=fake");
+    }
+
+    #[test]
+    fn oversized_line_skipped_with_truncated_error() {
+        let big = "x".repeat(MAX_LINE_BYTES + 100);
+        let text =
+            format!("#EXTM3U\n#EXTINF:-1,A\n{big}\n#EXTINF:-1,B\nhttps://example.com/b.m3u8\n");
+        let out = parse_m3u_reader(std::io::Cursor::new(text.as_bytes())).unwrap();
+        assert_eq!(out.channels.len(), 1);
+        assert_eq!(out.channels[0].name, "B");
+        assert!(out.errors.iter().all(|e| e.message.len() < 1000));
     }
 }

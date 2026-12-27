@@ -75,9 +75,12 @@ jobs:
         with:
           toolchain: "1.100"
           targets: ${{ matrix.target }}
+      # N3-B6：release 构建只恢复缓存、不回写（save-if: false），
+      # main 推送污染的中间产物不能经可写缓存进入 tag 产物。
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+          save-if: false
       # B4：hydrate 产物——wasm 目标 + cargo-leptos（leptos 0.8 对应 0.3.x）。
       # 没有这一步，shell 引用的 /pkg/*.js 全是 404，语言切换与全部 WASM
       # 交互都是死的（v0.1.1 现场复现）；输出名见各包 Cargo.toml 的
@@ -291,6 +294,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: pkg-${{ matrix.pkg_os }}-${{ matrix.pkg_arch }}
+          # N3-B8：Re-run failed jobs 补包时同名 artifact 允许覆盖，
+          # 不撞 v4 不可变 artifact 名。
+          overwrite: true
           # N2-B5：无文件匹配直接失败，不静默 warn 发布残缺包集。
           if-no-files-found: error
           path: |
@@ -307,29 +313,53 @@ jobs:
     if: ${{ !cancelled() && needs.build.result != 'skipped' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 30
+    # N3-B7：构建溯源证明权限只给 release job（build job 只有
+    # 顶层 contents: write，不给 id-token/attestations）。
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
+      # N3-B13：零 artifact 时 download-artifact 先报错会遮蔽下面
+      # merge 步的明确断言文案，故容错后由 merge 步统一判定
+      # （无包硬失败并说明原因；有包但下载步失败则 warning 明示，
+      # 按部分发布语义继续，缺包清单进正文）。
       - uses: actions/download-artifact@v4
+        id: download
+        continue-on-error: true
         with:
           pattern: pkg-*
           merge-multiple: true
       - name: merge SHA256SUMS
+        id: merge
         # N2-B4：ref_name 经 env 传入，不插进 bash。
         env:
           REF_NAME: ${{ github.ref_name }}
+          DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
         run: |
           # 各 build job 的 SHA256SUMS 同名，下载时会互相覆盖，故在此按包文件重新计算汇总。
-          ls -la muse-iptv-*
-          # 部分发布：预期 6 包，实际到几个发几个；缺失逐个 ::warning::，
-          # 但 linux-x86_64（服务器主包）缺失仍硬失败，不发空 Release。
+          ls -la
+          if [ "$DOWNLOAD_OUTCOME" != "success" ]; then
+            echo "::warning::download-artifact outcome=$DOWNLOAD_OUTCOME, judging by packages present"
+          fi
+          # 部分发布：预期 6 包，实际到几个发几个；缺失逐个 ::warning::
+          # 并写入正文披露（N3-B3），但 linux-x86_64（服务器主包）
+          # 缺失仍硬失败，不发空 Release。
           expected="muse-iptv-$REF_NAME-linux-x86_64.tar.gz muse-iptv-$REF_NAME-linux-aarch64.tar.gz muse-iptv-$REF_NAME-linux-armv7.tar.gz muse-iptv-$REF_NAME-macos-x86_64.tar.gz muse-iptv-$REF_NAME-macos-aarch64.tar.gz muse-iptv-$REF_NAME-windows-x86_64.zip"
           present=""
+          missing=""
           for f in $expected; do
             if [ -f "$f" ]; then
               present="$present $f"
             else
+              missing="$missing $f"
               echo "::warning::missing release package $f (partial release)"
             fi
           done
+          if [ -z "$present" ]; then
+            echo "::error::no release packages downloaded (all build jobs failed or artifacts missing), refusing to publish empty release"
+            exit 1
+          fi
           test -f "muse-iptv-$REF_NAME-linux-x86_64.tar.gz" || { echo "::error::linux-x86_64 package missing, refusing partial release"; exit 1; }
           count="$(echo $present | wc -w)"
           echo "publishing $count of 6 packages:$present"
@@ -341,6 +371,54 @@ jobs:
           fi
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
+          # N3-B1：显式资产清单经 output 传给 create release 的
+          # files:，不用扩展名 glob——windows 唯一 zip 缺失时
+          # fail_on_unmatched_files 不再反杀整版部分发布。
+          {
+            echo "files<<EOF_FILES"
+            for f in $present; do echo "$f"; done
+            echo "SHA256SUMS"
+            echo "EOF_FILES"
+          } >> "$GITHUB_OUTPUT"
+          # N3-B3：缺包清单注入 Release 正文（无缺包时为空行）。
+          {
+            echo "missing_note<<EOF_MISSING"
+            if [ -n "$missing" ]; then
+              echo "⚠️ 部分发布：以下架构包本次缺失（构建失败或未抢到 runner），请勿尝试下载对应架构，install 脚本会明确报错；需要完整版请用 --version / -Version 指定上一完整版本：$missing"
+            fi
+            echo "EOF_MISSING"
+          } >> "$GITHUB_OUTPUT"
+      # N3-B2：发布前删除不在本次清单内的旧资产（同 tag 重跑/移
+      # tag 后旧架构包残留会与新 SHA256SUMS 对不上）。Release
+      # 不存在（首次发布）时跳过。
+      - name: prune stale release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          ASSET_FILES: ${{ steps.merge.outputs.files }}
+        run: |
+          if ! gh release view "$REF_NAME" --json assets --jq '.assets[].name' > existing-assets.txt 2>/dev/null; then
+            echo "no existing release for $REF_NAME, nothing to prune"
+            exit 0
+          fi
+          echo "existing assets:"
+          cat existing-assets.txt
+          while IFS= read -r asset; do
+            [ -n "$asset" ] || continue
+            if printf '%s\n' "$ASSET_FILES" | grep -Fxq "$asset"; then
+              echo "keep $asset"
+            else
+              echo "deleting stale asset $asset"
+              gh release delete-asset "$REF_NAME" "$asset" --yes
+            fi
+          done < existing-assets.txt
+      # N3-B7：给全部资产（含 SHA256SUMS）生成构建溯源证明，
+      # 校验不再只靠与包同源的 SHA256SUMS 自证。
+      - name: attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ steps.merge.outputs.files }}
       - name: create release
         uses: softprops/action-gh-release@v2
         with:
@@ -351,10 +429,26 @@ jobs:
           body: |
             Muse-IPTV ${{ github.ref_name }} — 全 Rust IPTV 播放平台（开发文档 v1.2）。
             架构包（linux x86_64/aarch64/armv7、macOS x86_64/arm64、windows x86_64，以下方实际资产为准），每个包 5 个二进制：iptv-api / iptv-worker / iptv-portal / iptv-admin / iptv-gateway（单端口 :8081，门户 /、后台 /admin、API /api/* 与 /healthz 全走它）+ 前端 hydrate 产物 site/（/pkg/*.js，语言切换与全部 WASM 交互由此恢复，v0.1.2 修 B4）。
+            ${{ steps.merge.outputs.missing_note }}
             一键安装：`curl -fsSL https://raw.githubusercontent.com/judy-gotv/Muse-IPTV/main/install.sh | sh`
             Windows：`irm https://raw.githubusercontent.com/judy-gotv/Muse-IPTV/main/install.ps1 | iex`
-            Docker：`ghcr.io/judy-gotv/muse-iptv:${{ github.ref_name }}`（amd64/arm64）
-          files: |
-            muse-iptv-*.tar.gz
-            muse-iptv-*.zip
-            SHA256SUMS
+            Docker：`ghcr.io/judy-gotv/muse-iptv:${{ github.ref_name }}`（amd64/arm64，镜像由 Docker workflow 独立构建，构建完成后可用；若暂时拉不到请稍后重试，进度见 https://github.com/judy-gotv/Muse-IPTV/actions/workflows/docker.yml ）
+          # N3-B1：显式清单，不用扩展名 glob。
+          files: ${{ steps.merge.outputs.files }}
+      # N3-B2：发布后断言资产集 == 清单集，残留/漏传当场红。
+      - name: assert release assets match manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          ASSET_FILES: ${{ steps.merge.outputs.files }}
+        run: |
+          gh release view "$REF_NAME" --json assets --jq '.assets[].name' | sort > actual-assets.txt
+          printf '%s\n' "$ASSET_FILES" | sed '/^$/d' | sort > expected-assets.txt
+          echo "expected assets:"; cat expected-assets.txt
+          echo "actual assets:"; cat actual-assets.txt
+          if ! diff -u expected-assets.txt actual-assets.txt; then
+            echo "::error::release assets do not match manifest"
+            exit 1
+          fi
+          echo "release assets match manifest"

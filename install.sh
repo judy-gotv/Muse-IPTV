@@ -178,8 +178,19 @@ prune_backups() { # v0.1.18（B5）：成功升级 + 健康检查通过后，只
   # 最近 2 份 .bak-* 备份，删除更旧的（每次升级留一份完整副本，
   # 无清理会逐次累积直至磁盘耗尽）。按修改时间倒序，计数超过 2
   # 的删除；无备份或删除失败只警告，不影响已成功的升级。
+  # N3-B5：只数含二进制的真备份——旧回滚 mv 消费后剩下的空壳
+  # （只有 env.bak/units）不占保留名额、不挤掉真备份（空壳本身
+  # 不删，env.bak 可能还有用，留给用户手动清理）。
   _kept=0
   for _d in $(ls -dt "$BIN_DIR".bak-* 2>/dev/null || true); do
+    _real=0
+    for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
+      [ -e "$_d/$_b" ] && _real=1
+    done
+    if [ "$_real" != "1" ]; then
+      echo "跳过非完整备份（不计入保留名额）：$_d"
+      continue
+    fi
     _kept=$((_kept + 1))
     if [ "$_kept" -gt 2 ]; then
       echo "清理旧备份：$_d"
@@ -216,23 +227,36 @@ rollback_upgrade() { # rollback_upgrade 原因：逐个文件还原备份、清�
   echo "回滚范围：5 个二进制 + site/ + .env + systemd unit；数据库（DB）不在回滚范围内（已跑的迁移不还原）。"
   if [ "${BACKUP_OK:-0}" = "1" ] && [ -n "${BACKUP_DIR:-}" ] && [ -d "$BACKUP_DIR" ]; then
     echo "正在还原备份：$BACKUP_DIR -> $BIN_DIR（逐个文件，不删除 $BIN_DIR）…"
+    # N3-B5：还原用 cp -a 不消费备份（旧 mv 还原后备份成空壳，
+    # 回滚后服务仍起不来时无第二份可恢复）；二进制先拷到 .new
+    # 临时名再原子 mv 换入，备份原样保留可反复恢复。
     _restore_failed=0
     for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
       if [ -e "$BACKUP_DIR/$_b" ]; then
         if [ "${NEED_SUDO:-0}" = "1" ]; then
-          sudo mv -f "$BACKUP_DIR/$_b" "$BIN_DIR/$_b" || { echo "警告：还原 $_b 失败，请手动从 $BACKUP_DIR 恢复"; _restore_failed=1; }
+          { sudo cp -a "$BACKUP_DIR/$_b" "$BIN_DIR/.new-$_b" && sudo mv -f "$BIN_DIR/.new-$_b" "$BIN_DIR/$_b"; } || { echo "警告：还原 $_b 失败，请手动从 $BACKUP_DIR 恢复"; _restore_failed=1; }
         else
-          mv -f "$BACKUP_DIR/$_b" "$BIN_DIR/$_b" || { echo "警告：还原 $_b 失败，请手动从 $BACKUP_DIR 恢复"; _restore_failed=1; }
+          { cp -a "$BACKUP_DIR/$_b" "$BIN_DIR/.new-$_b" && mv -f "$BIN_DIR/.new-$_b" "$BIN_DIR/$_b"; } || { echo "警告：还原 $_b 失败，请手动从 $BACKUP_DIR 恢复"; _restore_failed=1; }
         fi
       fi
     done
     if [ -d "$BACKUP_DIR/site" ]; then
       if [ "${NEED_SUDO:-0}" = "1" ]; then
-        sudo rm -rf "$BIN_DIR/site" 2>/dev/null || true
-        sudo mv "$BACKUP_DIR/site" "$BIN_DIR/site" || { echo "警告：还原 site/ 失败，请手动从 $BACKUP_DIR 恢复"; _restore_failed=1; }
+        sudo rm -rf "$BIN_DIR/.new-site" 2>/dev/null || true
+        if sudo cp -a "$BACKUP_DIR/site" "$BIN_DIR/.new-site"; then
+          sudo rm -rf "$BIN_DIR/site" 2>/dev/null || true
+          sudo mv "$BIN_DIR/.new-site" "$BIN_DIR/site" || { echo "警告：还原 site/ 失败，请手动从 $BACKUP_DIR 恢复"; _restore_failed=1; }
+        else
+          echo "警告：还原 site/ 失败，请手动从 $BACKUP_DIR 恢复"; _restore_failed=1
+        fi
       else
-        rm -rf "$BIN_DIR/site" 2>/dev/null || true
-        mv "$BACKUP_DIR/site" "$BIN_DIR/site" || { echo "警告：还原 site/ 失败，请手动从 $BACKUP_DIR 恢复"; _restore_failed=1; }
+        rm -rf "$BIN_DIR/.new-site" 2>/dev/null || true
+        if cp -a "$BACKUP_DIR/site" "$BIN_DIR/.new-site"; then
+          rm -rf "$BIN_DIR/site" 2>/dev/null || true
+          mv "$BIN_DIR/.new-site" "$BIN_DIR/site" || { echo "警告：还原 site/ 失败，请手动从 $BACKUP_DIR 恢复"; _restore_failed=1; }
+        else
+          echo "警告：还原 site/ 失败，请手动从 $BACKUP_DIR 恢复"; _restore_failed=1
+        fi
       fi
     fi
     # N-B1：还原 .env 与 systemd unit（配置/unit 阶段可能已改写；
@@ -275,7 +299,10 @@ rollback_upgrade() { # rollback_upgrade 原因：逐个文件还原备份、清�
     # 什么都不清、还把新版再 restart 一遍，.env 残留使下次重跑
     # 误判升级、管理员参数被忽略，半成品固化）。
     echo "首次安装失败，未回滚（没有旧版本可回滚），正在清理本次安装文件…"
-    if [ "${SERVICES_STARTED:-0}" = "1" ] && [ "$OS_ID" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
+    # N3-B4：无条件 stop/disable/删 unit——unit 已拷入但服务
+    # 尚未 enable --now（SERVICES_STARTED 仍 0）时失败，旧逻辑
+    # 留悬空 unit 指向已被清理的二进制。
+    if [ "$OS_ID" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
       systemctl stop muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || sudo systemctl stop muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || true
       systemctl disable muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || sudo systemctl disable muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || true
       for _u in muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway; do
@@ -290,6 +317,9 @@ rollback_upgrade() { # rollback_upgrade 原因：逐个文件还原备份、清�
     rm -f "$CONF_DIR/.env" "$CONF_DIR/.env.tmp" "$CONF_DIR/version" 2>/dev/null || sudo rm -f "$CONF_DIR/.env" "$CONF_DIR/.env.tmp" "$CONF_DIR/version" 2>/dev/null || true
     echo "本次安装的二进制、site/、.env 与 systemd unit 已清理，可直接重跑脚本重新安装。"
     echo "注意：数据目录 $DATA_DIR 未删除（可能含已建数据库）；如需完全重装请手动删除该目录。"
+    if [ -n "${DB_BACKUP_PATH:-}" ]; then
+      echo "注意：旧数据库已备份为 $DB_BACKUP_PATH（如需恢复，停服务后改名回 $DATA_DIR/iptv.db）。"
+    fi
     exit 1
   else
     # 已安装但无可用备份且已覆盖（如 BIN_DIR 被删后升级）：
@@ -298,7 +328,21 @@ rollback_upgrade() { # rollback_upgrade 原因：逐个文件还原备份、清�
   fi
   if { [ "${SERVICES_STOPPED:-0}" = "1" ] || [ "${SERVICES_STARTED:-0}" = "1" ]; } && [ "$OS_ID" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
     echo "正在重启服务…"
-    systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || sudo systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || echo "警告：服务重启失败，请手动执行 systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway"
+    if systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || sudo systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null; then
+      # N3-B5：回滚后做健康检查并区分文案——旧版恢复成功与
+      # 旧版也起不来是两种完全不同的处境，后者备份仍保留
+      # （cp -a 还原不消费）可手动再恢复。
+      _rb_port="$(env_val "$CONF_DIR/.env" GATEWAY_BIND_ADDR 2>/dev/null | sed 's/.*://')"
+      valid_port "$_rb_port" || _rb_port="${PORT:-8081}"
+      PORT="$_rb_port"
+      if check_health; then
+        echo "回滚后健康检查通过，旧版本已恢复运行。"
+      else
+        echo "警告：回滚后健康检查仍未通过，旧版本也未能正常启动；备份保留在 ${BACKUP_DIR:-（无备份）}，请查看 systemctl status muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway --no-pager 后手动处理。"
+      fi
+    else
+      echo "警告：服务重启失败，请手动执行 systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway"
+    fi
   fi
   exit 1
 }
@@ -417,7 +461,14 @@ fi
 # --- 确定目标版本 ---
 if [ -z "$VERSION" ]; then
   echo "正在查询最新版本…"
-  VERSION="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" | grep '"tag_name"' | head -1 | sed -E 's/.*"([^"]+)".*/\1/')"
+  # N3-B10：走 releases/latest 重定向解析 tag，不用未鉴权
+  # GitHub API（共享出口限流时 API 报 403 误导为查不到版本）。
+  _latest_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" 2>/dev/null || true)"
+  VERSION="${_latest_url##*/}"
+  case "$VERSION" in
+    v[0-9]*) ;;
+    *) VERSION="" ;;
+  esac
 fi
 [ -n "$VERSION" ] || { echo "无法获取最新版本，请用 --version 指定"; exit 1; }
 
@@ -464,6 +515,25 @@ if [ "$INSTALLED" = "1" ]; then
   fi
   echo "升级到 $VERSION（端口 $PORT）"
 else
+  # N3-B4：首装但数据目录已有数据库（上次首装健康失败清理删
+  # .env 留 DB、或手动删 .env 重装）：旧库里已有管理员，本次
+  # 新设的密码登不进去。先警告二选一——备份旧库全新安装
+  # （默认，含非交互；旧库改名保留可恢复），或保留旧库继续
+  # （管理员密码以旧库为准）。
+  EXISTING_DB=0
+  EXISTING_DB_ACTION=""
+  DB_BACKUP_PATH=""
+  if [ -f "$DATA_DIR/iptv.db" ]; then
+    EXISTING_DB=1
+    echo "警告：数据目录 $DATA_DIR 已有数据库 iptv.db（可能是上次安装失败残留），其中已有管理员账号。"
+    if ask_yes "备份旧数据库并全新安装（旧库改名保留）？选 n 则保留旧库，管理员密码以旧库为准"; then
+      EXISTING_DB_ACTION="backup"
+      echo "已选择：启动服务前把旧数据库改名备份，再以新密码全新安装。"
+    else
+      EXISTING_DB_ACTION="keep"
+      echo "已选择：保留旧数据库。注意管理员账号/密码以旧库为准，下面输入的密码可能登不进去。"
+    fi
+  fi
   if [ -n "$REQ_PORT" ]; then
     PORT="$REQ_PORT"
   else
@@ -499,9 +569,19 @@ TMP="$(mktemp -d)"
 # 清理 $TMP + 武装时自动回滚），此处不再覆盖。
 FILE="muse-iptv-$VERSION-$OS_ID-$ARCH_ID.tar.gz"
 URL="https://github.com/$REPO/releases/download/$VERSION/$FILE"
+# N3-B3：先下 SHA256SUMS 查本机包名——部分发布缺本架构包时
+# 友好报错并提示 --version，不再 curl 404 原样退出。
+echo "下载校验文件 SHA256SUMS…"
+curl -fsSL -o "$TMP/SHA256SUMS" "https://github.com/$REPO/releases/download/$VERSION/SHA256SUMS" || { echo "错误：无法下载 $VERSION 的 SHA256SUMS（该版本可能不存在），请用 --version 指定已有版本。"; exit 1; }
+if ! grep -q " $FILE\$" "$TMP/SHA256SUMS"; then
+  echo "错误：$VERSION 未提供 $OS_ID/$ARCH_ID 架构包 $FILE（部分发布缺失该架构）。"
+  echo "该版本实际提供的包："
+  sed 's/^[^ ]*  */  /' "$TMP/SHA256SUMS"
+  echo "请用 --version 指定上一完整版本，或稍后重试（缺包补齐后重跑即可）。"
+  exit 1
+fi
 echo "下载 $URL"
 curl -fsSL -o "$TMP/$FILE" "$URL"
-curl -fsSL -o "$TMP/SHA256SUMS" "https://github.com/$REPO/releases/download/$VERSION/SHA256SUMS"
 echo "校验 SHA-256…"
 if command -v sha256sum >/dev/null 2>&1; then
   (cd "$TMP" && grep " $FILE\$" SHA256SUMS | sha256sum -c -) || { echo "SHA-256 校验失败"; exit 1; }
@@ -703,6 +783,24 @@ else
     echo "LEPTOS_SITE_ROOT=$BIN_DIR/site" >> "$CONF_DIR/.env"
   fi
   echo "配置文件已存在：$CONF_DIR/.env（保留原密钥与管理员密码，已按单端口布局迁移）"
+fi
+
+# N3-B4：选了备份旧库时，在启动服务前改名（连 -wal/-shm 一起，
+# 否则新库会读到旧 WAL）；旧服务可能还开着库，先停再改名。
+if [ "${EXISTING_DB:-0}" = "1" ] && [ "${EXISTING_DB_ACTION:-}" = "backup" ] && [ -f "$DATA_DIR/iptv.db" ]; then
+  if [ "$OS_ID" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl stop muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || sudo systemctl stop muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || true
+  fi
+  DB_BACKUP_PATH="$DATA_DIR/iptv.db.bak-$(date +%Y%m%d%H%M%S)"
+  echo "备份旧数据库：$DATA_DIR/iptv.db -> $DB_BACKUP_PATH"
+  mv "$DATA_DIR/iptv.db" "$DB_BACKUP_PATH" 2>/dev/null || sudo mv "$DATA_DIR/iptv.db" "$DB_BACKUP_PATH" || rollback_upgrade "备份旧数据库到 $DB_BACKUP_PATH 失败"
+  for _sfx in -wal -shm; do
+    if [ -e "$DATA_DIR/iptv.db$_sfx" ]; then
+      mv "$DATA_DIR/iptv.db$_sfx" "$DB_BACKUP_PATH$_sfx" 2>/dev/null || sudo mv "$DATA_DIR/iptv.db$_sfx" "$DB_BACKUP_PATH$_sfx" || echo "警告：无法改名 $DATA_DIR/iptv.db$_sfx，请手动处理"
+    fi
+  done
+elif [ "${EXISTING_DB:-0}" = "1" ] && [ "${EXISTING_DB_ACTION:-}" = "keep" ]; then
+  echo "提醒：已保留旧数据库，管理员账号/密码以旧库为准（本次输入的密码可能无效）。"
 fi
 
 # 服务

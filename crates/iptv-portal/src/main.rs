@@ -703,6 +703,13 @@ async fn change_password(
 #[derive(Deserialize)]
 struct SubscriptionTokenForm {
     subscription_token: String,
+    // H-1（v0.1.26）：改/重置 Token 须当前密码再认证（已设密码账号）。
+    current_password: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ResetSubscriptionTokenForm {
+    current_password: Option<String>,
 }
 
 async fn update_subscription_token(
@@ -711,16 +718,22 @@ async fn update_subscription_token(
 ) -> (HeaderMap, Redirect) {
     let body = serde_json::json!({
         "token": form.subscription_token.trim(),
+        "current_password": form.current_password.filter(|v| !v.is_empty()),
     });
     let (_status, data, _cookie) =
         backend_put("/api/v1/me/subscription-token", body, &headers).await;
     me_redirect(&data, &headers)
 }
 
-async fn reset_subscription_token(headers: HeaderMap) -> (HeaderMap, Redirect) {
+async fn reset_subscription_token(
+    headers: HeaderMap,
+    Form(form): Form<ResetSubscriptionTokenForm>,
+) -> (HeaderMap, Redirect) {
     let (_status, data, _cookie) = backend_post(
         "/api/v1/me/subscription-token/reset",
-        serde_json::json!({}),
+        serde_json::json!({
+            "current_password": form.current_password.filter(|v| !v.is_empty()),
+        }),
         &headers,
     )
     .await;

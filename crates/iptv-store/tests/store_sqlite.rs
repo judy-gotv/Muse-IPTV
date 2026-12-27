@@ -245,6 +245,8 @@ async fn upsert_channels_add_update_missing() {
         url: url.to_string(),
         catchup: None,
         catchup_source: None,
+        vlc_opts: Vec::new(),
+        kodi_props: Vec::new(),
     };
     let out = s
         .upsert_channels(
@@ -322,8 +324,9 @@ async fn upsert_channels_add_update_missing() {
 
 #[tokio::test]
 async fn upsert_matches_manual_channel_by_tvg_id() {
-    // 回归：PG 契约 contract.rs:124——手动建的频道（source_id 为 NULL）
-    // 再被订阅同步同名时应算 1 次元数据变更，而非新增撞 uq_channel_tvg。
+    // 中21（v0.1.26）：手动建的频道（source_id 为 NULL）被订阅
+    // 同步同 tvg_id 命中时整条跳过记警告——不改写手工频道、
+    // 不新增撞 uq_channel_tvg。
     let fx = setup().await;
     let s = &fx.store;
     let src = s
@@ -359,14 +362,18 @@ async fn upsert_matches_manual_channel_by_tvg_id() {
                 url: "https://x.example/cctv1.m3u8".to_string(),
                 catchup: None,
                 catchup_source: None,
+                vlc_opts: Vec::new(),
+                kodi_props: Vec::new(),
             }],
         )
         .await
         .unwrap();
-    assert_eq!((out.added, out.updated, out.removed), (0, 1, 0));
-    assert_eq!(out.metadata_changed.len(), 1);
-    assert_eq!(out.metadata_changed[0].id, manual.id);
-    // 同 URL：不应误判 URL 变更、重复插入主地址。
+    assert_eq!((out.added, out.updated, out.removed), (0, 0, 0));
+    assert!(out.metadata_changed.is_empty());
+    // 手工频道原样保留（名称未被订阅改写）。
+    let after = s.get_channel(manual.id).await.unwrap().unwrap();
+    assert_eq!(after.name, "CCTV-1");
+    assert!(after.source_id.is_none());
     let eps = s.list_endpoints(manual.id).await.unwrap();
     assert_eq!(eps.len(), 1);
 }
@@ -398,6 +405,8 @@ async fn upsert_logo_only_change_updates_logo_url() {
         url: "https://x.example/cctv1.m3u8".to_string(),
         catchup: None,
         catchup_source: None,
+        vlc_opts: Vec::new(),
+        kodi_props: Vec::new(),
     };
     let first = s
         .upsert_channels(src.id, vec![ch("https://cdn.example.com/old.png")])
@@ -1113,7 +1122,7 @@ async fn update_user_does_not_rewrite_points_snapshot() {
 /// v0.1.18：版本化迁移——重复 migrate 成功，`schema_migrations` 恰好
 /// 14 行（版本 1–14），V13 的认领列与新索引存在。
 #[tokio::test]
-async fn migrate_twice_records_fourteen_versions() {
+async fn migrate_twice_records_fifteen_versions() {
     let fx = setup().await;
     let s = &fx.store;
     s.migrate().await.unwrap();
@@ -1123,7 +1132,7 @@ async fn migrate_twice_records_fourteen_versions() {
             .fetch_all(s.pool())
             .await
             .unwrap();
-    assert_eq!(versions, (1..=14).collect::<Vec<_>>());
+    assert_eq!(versions, (1..=15).collect::<Vec<_>>());
     // V13 认领列存在。
     let col: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pragma_table_info('playlist_source') WHERE name = 'sync_claim_token'",
@@ -1204,7 +1213,7 @@ async fn legacy_bootstrap_keeps_data_and_applies_v13_and_v14() {
             .fetch_all(s.pool())
             .await
             .unwrap();
-    assert_eq!(versions, (1..=14).collect::<Vec<_>>());
+    assert_eq!(versions, (1..=15).collect::<Vec<_>>());
 }
 
 async fn search_channel_names(s: &Store, q: &str) -> Vec<String> {

@@ -128,9 +128,10 @@ async fn audit(
     after: Option<serde_json::Value>,
     ip: Option<&str>,
 ) {
-    let _ = state
-        .store
-        .write_audit(&NewAuditLog {
+    // 中1（v0.1.26）：审计写失败留日志+指标，不再静默吞。
+    crate::write_audit_logged(
+        state,
+        &NewAuditLog {
             actor: admin.username.clone(),
             actor_role: Some(format!("{:?}", admin.role)),
             action: action.to_string(),
@@ -139,12 +140,139 @@ async fn audit(
             before_json: before,
             after_json: after,
             ip_address: ip.map(|s| s.to_string()),
-        })
-        .await;
+        },
+    )
+    .await;
 }
 
 fn ip_of(headers: &HeaderMap) -> Option<String> {
     crate::client_ip(headers, None)
+}
+
+/// 占位符按方言改写（PG $1..$n，其余 ?）——handler 内直连 SQL
+/// 用，与 store 的 `ph` 同规则。
+fn ph(sql: &str, dialect: iptv_store::Dialect) -> String {
+    if dialect != iptv_store::Dialect::Postgres {
+        return sql.to_string();
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut n = 0;
+    for ch in sql.chars() {
+        if ch == '?' {
+            n += 1;
+            out.push_str(&format!("${n}"));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// 中1：批量分发积分 + 审计同事务（同上 fail-closed）。
+async fn distribute_points_with_audit(
+    state: &Arc<AppState>,
+    admin: &AdminAuth,
+    amount: i64,
+    ip: Option<&str>,
+) -> Result<u64, ApiError> {
+    use sqlx::Executor as _;
+    let dialect = state.store.dialect();
+    let mut conn = state
+        .store
+        .pool()
+        .acquire()
+        .await
+        .map_err(|e| ApiError::from(anyhow::Error::from(e)))?;
+    let begin = if dialect == iptv_store::Dialect::Sqlite {
+        "BEGIN IMMEDIATE"
+    } else {
+        "BEGIN"
+    };
+    if let Err(e) = (&mut *conn).execute(begin).await {
+        conn.close_on_drop();
+        return Err(ApiError::from(anyhow::Error::from(e)));
+    }
+    let result = async {
+        let n = sqlx::query(&ph(
+            "UPDATE app_user SET points_balance = points_balance + ?, updated_at = ?",
+            dialect,
+        ))
+        .bind(amount)
+        .bind(Utc::now().timestamp())
+        .execute(&mut *conn)
+        .await
+        .map_err(anyhow::Error::from)?
+        .rows_affected();
+        sqlx::query(&ph(
+            "INSERT INTO audit_log (actor, actor_role, action, object_type, object_id, before_json, after_json, ip_address, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            dialect,
+        ))
+        .bind(&admin.username)
+        .bind(format!("{:?}", admin.role))
+        .bind("points.distribute")
+        .bind("user")
+        .bind("all")
+        .bind(Option::<String>::None)
+        .bind(serde_json::json!({ "amount": amount, "distributed_to": n }).to_string())
+        .bind(ip.map(|v| v.to_string()))
+        .bind(Utc::now().timestamp())
+        .execute(&mut *conn)
+        .await
+        .map_err(anyhow::Error::from)?;
+        Ok::<u64, anyhow::Error>(n)
+    }
+    .await;
+    match result {
+        Ok(n) => {
+            if let Err(e) = (&mut *conn).execute("COMMIT").await {
+                conn.close_on_drop();
+                state
+                    .metrics
+                    .audit_write_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(ApiError::from(anyhow::Error::from(e)));
+            }
+            Ok(n)
+        }
+        Err(e) => {
+            if (&mut *conn).execute("ROLLBACK").await.is_err() {
+                conn.close_on_drop();
+            }
+            state
+                .metrics
+                .audit_write_failures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::error!("points distribute+audit tx failed: {e:#}");
+            Err(ApiError::from(e))
+        }
+    }
+}
+
+/// 低8（v0.1.26）：用户字符串字段长度校验（建/改共用）。
+fn validate_user_field_lengths(
+    display_name: Option<&str>,
+    email: Option<&str>,
+    phone: Option<&str>,
+    remark: Option<&str>,
+) -> Result<(), ApiError> {
+    let too_long = |v: Option<&str>, max: usize| v.is_some_and(|s| s.chars().count() > max);
+    if too_long(display_name, 200)
+        || too_long(email, 254)
+        || too_long(phone, 32)
+        || too_long(remark, 500)
+    {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "user field too long",
+        ));
+    }
+    Ok(())
+}
+
+/// 低9：邮箱规范化（trim+小写），空串视为无邮箱。
+fn normalize_email(raw: Option<&str>) -> Option<String> {
+    raw.map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
 }
 
 // ---------------------------------------------------------------------------
@@ -152,6 +280,22 @@ fn ip_of(headers: &HeaderMap) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 /// POST /api/v1/admin/auth/login
+/// GET /api/v1/admin/me：当前管理员（N3-F9 角色刷新，UI 不再只靠
+/// 登录时 Cookie 说谎）。
+#[utoipa::path(get, path = "/api/v1/admin/me", tag = "admin", responses((status = 200, description = "ok")))]
+pub async fn admin_me(
+    State(state): State<Arc<AppState>>,
+    admin: AdminAuth,
+) -> ApiResult<serde_json::Value> {
+    let me = state
+        .store
+        .get_admin_by_id(admin.admin_id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::new(ErrorCode::Unauthorized, "admin not found"))?;
+    ok(serde_json::to_value(me).unwrap_or_default())
+}
+
 #[utoipa::path(post, path = "/api/v1/admin/auth/login", tag = "admin", request_body = AdminLoginRequest, responses((status = 200, description = "ok，下发 iptv_admin_sid Cookie")))]
 pub async fn login(
     State(state): State<Arc<AppState>>,
@@ -168,8 +312,23 @@ pub async fn login(
     };
     // M2：按“账号 + IP”复合 key 计（5/分钟）+ 按 IP 聚合（30/分钟），
     // 不再三类登录共用一个 "unknown" 桶。
-    if !crate::check_login_limit(&state, &ip, &format!("admin-login:{}:{ip}", req.username)) {
+    // 中7（v0.1.26）：管理员入口用自己的 IP 聚合桶 + 账号失败桶。
+    let acct_key = crate::account_fail_key("admin", &req.username.to_ascii_lowercase());
+    if !crate::check_login_limit(
+        &state,
+        &state.admin_login_ip_limiter,
+        &ip,
+        &format!("admin-login:{}:{ip}", req.username),
+    ) || crate::account_fail_limited(&state, &acct_key)
+    {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+    }
+    if req.username.len() > 254 || req.password.len() > 1024 {
+        iptv_auth::verify_dummy_password_async(&req.password).await;
+        return Err(ApiError::new(
+            ErrorCode::AdminAuthFailed,
+            "invalid username or password",
+        ));
     }
     let found = state
         .store
@@ -177,6 +336,10 @@ pub async fn login(
         .await
         .map_err(ApiError::from)?;
     let Some((admin, password_hash, totp_secret)) = found else {
+        // 中5（v0.1.26）：过载时未知管理员与真实管理员同回 503。
+        if iptv_auth::argon2_is_overloaded() {
+            return Err(crate::argon2_overloaded());
+        }
         // N12：用户不存在也烧固定成本再返回，拉平与“用户存在”
         // 路径的耗时，否则可用响应时间差枚举管理员用户名。
         // M-K（v0.1.19）：不占 Argon2 许可。
@@ -189,6 +352,7 @@ pub async fn login(
     match verify_password_async(&password_hash, &req.password).await {
         Argon2Outcome::Ok(true) => {}
         Argon2Outcome::Ok(false) => {
+            crate::record_account_failure(&state, &acct_key).await;
             return Err(ApiError::new(
                 ErrorCode::AdminAuthFailed,
                 "invalid username or password",
@@ -203,15 +367,22 @@ pub async fn login(
     if admin.totp_enabled {
         // 已启用：必须校验码。
         let Some(secret) = totp_secret else {
-            return Err(ApiError::new(ErrorCode::AdminAuthFailed, "bad totp secret"));
-        };
-        let code = req.totp_code.as_deref().unwrap_or("");
-        let totp = Totp::new(&secret)
-            .ok_or_else(|| ApiError::new(ErrorCode::AdminAuthFailed, "bad totp secret"))?;
-        if !totp.verify(code, iptv_auth::now_unix()) {
             return Err(ApiError::new(
                 ErrorCode::AdminAuthFailed,
-                "invalid totp code",
+                "invalid username or password",
+            ));
+        };
+        let code = req.totp_code.as_deref().unwrap_or("");
+        let totp = Totp::new(&secret).ok_or_else(|| {
+            ApiError::new(ErrorCode::AdminAuthFailed, "invalid username or password")
+        })?;
+        // 低2 重放防护 + 低13 阶段不区分：TOTP 错与密码错同
+        // 错误码同文案，并记账号失败桶。
+        if !totp.verify_once(code, iptv_auth::now_unix()) {
+            crate::record_account_failure(&state, &acct_key).await;
+            return Err(ApiError::new(
+                ErrorCode::AdminAuthFailed,
+                "invalid username or password",
             ));
         }
     } else if admin.totp_required {
@@ -223,20 +394,24 @@ pub async fn login(
             req.totp_code.as_deref().filter(|c| !c.is_empty()),
         ) {
             (Some(secret), Some(code)) => {
-                let totp = Totp::new(secret)
-                    .ok_or_else(|| ApiError::new(ErrorCode::AdminAuthFailed, "bad totp secret"))?;
-                if !totp.verify(code, iptv_auth::now_unix()) {
+                let totp = Totp::new(secret).ok_or_else(|| {
+                    ApiError::new(ErrorCode::AdminAuthFailed, "invalid username or password")
+                })?;
+                if !totp.verify_once(code, iptv_auth::now_unix()) {
+                    crate::record_account_failure(&state, &acct_key).await;
                     return Err(ApiError::new(
                         ErrorCode::AdminAuthFailed,
-                        "invalid totp code",
+                        "invalid username or password",
                     ));
                 }
-                let _ = state.store.set_admin_totp(admin.id, secret).await;
+                if let Err(e) = state.store.set_admin_totp(admin.id, secret).await {
+                    tracing::error!("enable admin totp {} failed: {e:#}", admin.id);
+                }
             }
             _ => {
-                let _ = state
-                    .store
-                    .write_audit(&NewAuditLog {
+                crate::write_audit_logged(
+                    &state,
+                    &NewAuditLog {
                         actor: req.username.clone(),
                         actor_role: Some(format!("{:?}", admin.role)),
                         action: "admin.login_totp_pending".to_string(),
@@ -247,8 +422,9 @@ pub async fn login(
                             serde_json::json!({"totp_required": admin.totp_required, "totp_provisioned": totp_secret.is_some()}),
                         ),
                         ip_address: Some(ip.clone()),
-                    })
-                    .await;
+                    },
+                )
+                .await;
             }
         }
     }
@@ -256,6 +432,23 @@ pub async fn login(
     let cookie = crate::sign_admin_cookie(&state.config.admin_secret, admin.id, exp.timestamp());
     // m25：登录成功，重置该复合 key 的计数——成功登录不占限流桶。
     crate::reset_login_limit(&state, &format!("admin-login:{}:{ip}", req.username));
+    crate::reset_account_fail(&state, &acct_key);
+    // 低6（v0.1.26）：管理员登录成功写审计。
+    audit(
+        &state,
+        &AdminAuth {
+            admin_id: admin.id,
+            username: admin.username.clone(),
+            role: admin.role.clone(),
+        },
+        "admin.login",
+        "admin",
+        &admin.id.to_string(),
+        None,
+        None,
+        Some(&ip),
+    )
+    .await;
     let mut h = HeaderMap::new();
     h.insert(
         header::SET_COOKIE,
@@ -352,7 +545,15 @@ pub async fn create_user(
             "display_name required",
         ));
     }
-    if let Some(email) = req.email.as_deref().filter(|e| !e.trim().is_empty()) {
+    validate_user_field_lengths(
+        Some(&req.display_name),
+        req.email.as_deref(),
+        req.phone.as_deref(),
+        req.remark.as_deref(),
+    )?;
+    // 低9：邮箱规范化后查重/入库。
+    let email = normalize_email(req.email.as_deref());
+    if let Some(email) = &email {
         if !email.contains('@') {
             return Err(ApiError::new(ErrorCode::ValidationFailed, "email invalid"));
         }
@@ -372,7 +573,7 @@ pub async fn create_user(
     }
     let password_hash = match req.password.as_deref().filter(|p| !p.is_empty()) {
         Some(password) => {
-            if password.chars().count() < 8 {
+            if !(8..=1024).contains(&password.chars().count()) {
                 return Err(ApiError::with_key(
                     ErrorCode::UnprocessableEntity,
                     "errors.password-too-short",
@@ -390,16 +591,23 @@ pub async fn create_user(
     };
     let mut req = req;
     req.username = username;
+    req.email = email;
+    req.phone = req
+        .phone
+        .as_ref()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
     if req.display_name.trim().is_empty() {
         req.display_name = req.username.clone().unwrap_or_default();
     }
     req.password = None;
     // v0.1.11：积分余额不能为负（管理员建用户默认 0，除非明确设置）。
+    // 低8（v0.1.26）：初始积分上限与单次增量上限一致，防天文数字入账。
     if let Some(p) = req.points_balance {
-        if p < 0 {
+        if !(0..=MAX_POINTS_DELTA).contains(&p) {
             return Err(ApiError::new(
                 ErrorCode::ValidationFailed,
-                "points_balance must be >= 0",
+                format!("points_balance must be between 0 and {MAX_POINTS_DELTA}"),
             ));
         }
     }
@@ -444,7 +652,7 @@ pub async fn update_user(
     admin: AdminAuth,
     headers: HeaderMap,
     Path(id): Path<i64>,
-    Json(req): Json<UpdateUserRequest>,
+    Json(mut req): Json<UpdateUserRequest>,
 ) -> ApiResult<AppUser> {
     require(
         &admin,
@@ -477,13 +685,20 @@ pub async fn update_user(
             }
         }
     }
-    if let Some(email) = req.email.as_deref().filter(|e| !e.trim().is_empty()) {
+    validate_user_field_lengths(
+        req.display_name.as_deref(),
+        req.email.as_deref(),
+        req.phone.as_deref(),
+        req.remark.as_deref(),
+    )?;
+    // 低9：邮箱规范化后查重/入库（空串保持原语义：不改）。
+    if let Some(email) = normalize_email(req.email.as_deref()) {
         if !email.contains('@') {
             return Err(ApiError::new(ErrorCode::ValidationFailed, "email invalid"));
         }
         if state
             .store
-            .email_exists(email, Some(id))
+            .email_exists(&email, Some(id))
             .await
             .map_err(ApiError::from)?
         {
@@ -494,6 +709,7 @@ pub async fn update_user(
                 vec![],
             ));
         }
+        req.email = Some(email);
     }
     // M-G（v0.1.19）：points_delta 先限幅再更新字段——超限直接
     // 400 且字段不生效（此前 adjust 在 update 之后失败会留半更新）。
@@ -506,36 +722,38 @@ pub async fn update_user(
         }
     }
     let before = state.store.get_user(id).await.map_err(ApiError::from)?;
-    let mut user = state
+    // 中15（v0.1.26）：字段与积分增量同事务（update_user_with_points），
+    // 余额不足整事务回滚，不留半更新。
+    let user = match state
         .store
-        .update_user(id, &req)
+        .update_user_with_points(id, &req)
         .await
         .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "user not found"))?;
-    // v0.1.17：积分编辑只走增量接口 `adjust_points`（原子 UPDATE，
-    // 余额不得小于 0）；绝对值 `points_balance` 已从 DTO 删除。
+    {
+        iptv_store::UpdateUserOutcome::Updated(u) => *u,
+        iptv_store::UpdateUserOutcome::NotFound => {
+            return Err(ApiError::new(ErrorCode::NotFound, "user not found"));
+        }
+        iptv_store::UpdateUserOutcome::InsufficientPoints => {
+            return Err(ApiError::new(
+                ErrorCode::ValidationFailed,
+                "insufficient points",
+            ));
+        }
+    };
     if let Some(delta) = req.points_delta {
-        match state
-            .store
-            .adjust_points(id, delta)
-            .await
-            .map_err(ApiError::from)?
-        {
-            Some(_) => {
-                user = state
-                    .store
-                    .get_user(id)
-                    .await
-                    .map_err(ApiError::from)?
-                    .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "user not found"))?;
-            }
-            // 用户刚由 update_user 查到，故 None 只可能是余额不足。
-            None => {
-                return Err(ApiError::new(
-                    ErrorCode::ValidationFailed,
-                    "insufficient points",
-                ));
-            }
+        if delta != 0 {
+            audit(
+                &state,
+                &admin,
+                "points.adjust",
+                "user",
+                &id.to_string(),
+                None,
+                Some(serde_json::json!({"delta": delta, "balance": user.points_balance})),
+                ip_of(&headers).as_deref(),
+            )
+            .await;
         }
     }
     audit(
@@ -604,22 +822,9 @@ pub async fn distribute_points(
             format!("amount must be between 1 and {MAX_POINTS_DELTA}"),
         ));
     }
-    let n = state
-        .store
-        .distribute_points(req.amount)
-        .await
-        .map_err(ApiError::from)?;
-    audit(
-        &state,
-        &admin,
-        "points.distribute",
-        "user",
-        "all",
-        None,
-        Some(serde_json::json!({ "amount": req.amount, "distributed_to": n })),
-        ip_of(&headers).as_deref(),
-    )
-    .await;
+    // 中1：分发+审计同事务 fail-closed（审计在事务内写）。
+    let n = distribute_points_with_audit(&state, &admin, req.amount, ip_of(&headers).as_deref())
+        .await?;
     ok(serde_json::json!({ "distributed_to": n, "amount": req.amount }))
 }
 
@@ -641,7 +846,7 @@ pub async fn reset_user_password(
         &[AdminRole::SuperAdmin, AdminRole::Operator],
         "reset user passwords",
     )?;
-    if req.password.chars().count() < 8 {
+    if !(8..=1024).contains(&req.password.chars().count()) {
         return Err(ApiError::with_key(
             ErrorCode::UnprocessableEntity,
             "errors.password-too-short",
@@ -702,6 +907,18 @@ pub async fn get_user_subscription_token(
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "user not found"))?;
+    // 低6（v0.1.26）：明文 Token 查看写审计（只记动作，不记值）。
+    audit(
+        &state,
+        &admin,
+        "user.subscription_token_view",
+        "user",
+        &id.to_string(),
+        None,
+        None,
+        ip_of(&headers).as_deref(),
+    )
+    .await;
     ok(super::me::subscription_response(&state, &headers, &account))
 }
 
@@ -785,10 +1002,27 @@ fn default_page_size_twenty() -> u32 {
 #[utoipa::path(get, path = "/api/v1/admin/channels", tag = "admin", params(AdminChannelListQuery), responses((status = 200, description = "频道列表，Paged<Channel>")))]
 pub async fn list_channels(
     State(state): State<Arc<AppState>>,
-    _admin: AdminAuth,
+    admin: AdminAuth,
     Query(list): Query<AdminChannelListQuery>,
 ) -> ApiResult<Paged<Channel>> {
     let group = list.group.as_deref().filter(|g| !g.trim().is_empty());
+    // 中11（v0.1.26）：Support/Readonly 只看 active+public 频道，
+    // 不再列全部频道含隐藏频道元数据；Operator 起看全量。
+    if !matches!(admin.role, AdminRole::SuperAdmin | AdminRole::Operator) {
+        let channels = state
+            .store
+            .list_public_channels(
+                &PageQuery {
+                    page: list.page,
+                    page_size: list.page_size,
+                    q: list.q,
+                },
+                group,
+            )
+            .await
+            .map_err(ApiError::from)?;
+        return ok(channels);
+    }
     let channels = state
         .store
         .list_channels(
@@ -923,7 +1157,13 @@ pub async fn update_channel(
                 .store
                 .replace_channel_endpoints(id, &play, new_backup.as_deref())
                 .await
-                .map_err(ApiError::from)?;
+                .map_err(|e| {
+                    if e.to_string().contains("channel not found") {
+                        ApiError::new(ErrorCode::NotFound, "channel not found")
+                    } else {
+                        ApiError::from(e)
+                    }
+                })?;
             channel = state
                 .store
                 .get_channel(id)
@@ -1030,9 +1270,14 @@ pub struct SourceGroupsQuery {
 #[utoipa::path(get, path = "/api/v1/admin/channels/source-groups", tag = "admin", params(SourceGroupsQuery), responses((status = 200, description = "源内分组统计（SourceGroupCount[]）")))]
 pub async fn list_source_groups(
     State(state): State<Arc<AppState>>,
-    _admin: AdminAuth,
+    admin: AdminAuth,
     Query(q): Query<SourceGroupsQuery>,
 ) -> ApiResult<Vec<SourceGroupCount>> {
+    // 中11（v0.1.26）：与 list_sources 同权限，补 can_read_sources
+    //（此前无校验，Support 可绕源读限制探源内分组）。
+    if !admin.role.can_read_sources() {
+        return Err(ApiError::new(ErrorCode::Forbidden, "cannot read sources"));
+    }
     state
         .store
         .get_source(q.source_id)
@@ -1081,7 +1326,16 @@ pub async fn batch_move_channels(
         "channel",
         "batch",
         None,
-        Some(serde_json::json!({ "affected": affected, "target_group": req.target_group })),
+        Some(serde_json::json!({
+            "affected": affected,
+            "target_group": req.target_group,
+            "selector": {
+                "channel_ids_count": req.channel_ids.len(),
+                "group_title": req.group_title,
+                "source_id": req.source_id,
+                "q": req.q,
+            }
+        })),
         ip_of(&headers).as_deref(),
     )
     .await;
@@ -1114,7 +1368,15 @@ pub async fn batch_delete_channels(
         "channel",
         "batch",
         None,
-        Some(serde_json::json!({ "affected": affected })),
+        Some(serde_json::json!({
+            "affected": affected,
+            "selector": {
+                "channel_ids_count": req.channel_ids.len(),
+                "group_title": req.group_title,
+                "source_id": req.source_id,
+                "q": req.q,
+            }
+        })),
         ip_of(&headers).as_deref(),
     )
     .await;
@@ -1169,11 +1431,35 @@ pub async fn import_source_groups(
         &[AdminRole::SuperAdmin, AdminRole::Operator],
         "update channels",
     )?;
-    if req.groups.is_empty() {
+    // 中12（v0.1.26）：groups 上限 500 + 全部先校验再逐项执行
+    //（此前无上限逐项全表操作，中途校验失败留半成品且无审计）。
+    if req.groups.is_empty() || req.groups.len() > 500 {
         return Err(ApiError::new(
             ErrorCode::ValidationFailed,
-            "groups required",
+            "groups must contain 1 to 500 items",
         ));
+    }
+    let mut items: Vec<(String, String)> = Vec::with_capacity(req.groups.len());
+    let mut seen = std::collections::HashSet::new();
+    for item in &req.groups {
+        let source_group = item.source_group.trim().to_string();
+        let target = if item.target_group.trim().is_empty() {
+            source_group.clone()
+        } else {
+            item.target_group.trim().to_string()
+        };
+        if source_group.is_empty()
+            || source_group.chars().count() > 200
+            || target.chars().count() > 200
+        {
+            return Err(ApiError::new(
+                ErrorCode::ValidationFailed,
+                "source_group/target_group invalid",
+            ));
+        }
+        if seen.insert(source_group.clone()) {
+            items.push((source_group, target));
+        }
     }
     state
         .store
@@ -1192,44 +1478,44 @@ pub async fn import_source_groups(
     let mut created_groups = Vec::new();
     let mut moved = 0u64;
     let mut per_group = Vec::new();
-    for item in &req.groups {
-        let source_group = item.source_group.trim().to_string();
-        if source_group.is_empty() {
-            return Err(ApiError::new(
-                ErrorCode::ValidationFailed,
-                "source_group required",
-            ));
+    // 中途 DB 失败：已执行部分写审计（partial）再返回错误，不静默。
+    let mut failure: Option<ApiError> = None;
+    for (source_group, target) in &items {
+        if !existing.contains(target) {
+            match state.store.ensure_group(target).await {
+                Ok(_) => {
+                    existing.insert(target.clone());
+                    created_groups.push(target.clone());
+                }
+                Err(e) => {
+                    failure = Some(ApiError::from(e));
+                    break;
+                }
+            }
         }
-        let target = if item.target_group.trim().is_empty() {
-            source_group.clone()
-        } else {
-            item.target_group.trim().to_string()
-        };
-        if !existing.contains(&target) {
-            state
-                .store
-                .ensure_group(&target)
-                .await
-                .map_err(ApiError::from)?;
-            existing.insert(target.clone());
-            created_groups.push(target.clone());
-        }
-        let n = state
+        match state
             .store
             .batch_move_channels(&BatchMoveChannelsRequest {
                 channel_ids: vec![],
                 group_title: Some(source_group.clone()),
                 source_id: Some(req.source_id),
                 q: None,
-                target_group: target,
+                target_group: target.clone(),
             })
             .await
-            .map_err(ApiError::from)?;
-        moved += n;
-        per_group.push(SourceGroupCount {
-            group_title: source_group,
-            count: n,
-        });
+        {
+            Ok(n) => {
+                moved += n;
+                per_group.push(SourceGroupCount {
+                    group_title: source_group.clone(),
+                    count: n,
+                });
+            }
+            Err(e) => {
+                failure = Some(ApiError::from(e));
+                break;
+            }
+        }
     }
     audit(
         &state,
@@ -1238,10 +1524,18 @@ pub async fn import_source_groups(
         "channel",
         &req.source_id.to_string(),
         None,
-        Some(serde_json::json!({ "created_groups": created_groups, "moved": moved })),
+        Some(serde_json::json!({
+            "created_groups": created_groups,
+            "moved": moved,
+            "groups_requested": items.len(),
+            "partial": failure.is_some(),
+        })),
         ip_of(&headers).as_deref(),
     )
     .await;
+    if let Some(e) = failure {
+        return Err(e);
+    }
     ok(ImportGroupsResult {
         created_groups,
         moved,
@@ -1276,6 +1570,21 @@ pub async fn create_source(
     Json(req): Json<CreateSourceRequest>,
 ) -> ApiResult<PlaylistSource> {
     require(&admin, &[AdminRole::SuperAdmin], "create sources")?;
+    // 中29 的 handler 侧（v0.1.26）：http_headers 入库校验
+    //（数量/长度/CRLF/hop-by-hop），与播放代理同一份规则。
+    if let Some(headers) = &req.http_headers {
+        crate::proxy::validate_http_headers(headers)
+            .map_err(|e| ApiError::new(ErrorCode::ValidationFailed, e))?;
+    }
+    if req.name.chars().count() > 200
+        || req.url.as_ref().is_some_and(|u| u.len() > 4096)
+        || req.epg_url.as_ref().is_some_and(|u| u.len() > 4096)
+    {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "source field too long",
+        ));
+    }
     if let Some(interval) = req.sync_interval_sec {
         // N10：同步周期上限 30 天（2592000 秒），超大值会在 `Duration::seconds`
         // 换算时 panic；下限 300 秒不变。
@@ -1315,6 +1624,19 @@ pub async fn update_source(
     Json(req): Json<UpdateSourceRequest>,
 ) -> ApiResult<PlaylistSource> {
     require(&admin, &[AdminRole::SuperAdmin], "update sources")?;
+    if let Some(headers) = &req.http_headers {
+        crate::proxy::validate_http_headers(headers)
+            .map_err(|e| ApiError::new(ErrorCode::ValidationFailed, e))?;
+    }
+    if req.name.as_ref().is_some_and(|n| n.chars().count() > 200)
+        || req.url.as_ref().is_some_and(|u| u.len() > 4096)
+        || req.epg_url.as_ref().is_some_and(|u| u.len() > 4096)
+    {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "source field too long",
+        ));
+    }
     if let Some(interval) = req.sync_interval_sec {
         // N10：同步周期上限 30 天（2592000 秒），下限 300 秒不变。
         if !(300..=2_592_000).contains(&interval) {
@@ -1398,6 +1720,22 @@ pub async fn upload_m3u(
 ) -> ApiResult<UploadTaskCreated> {
     require(&admin, &[AdminRole::SuperAdmin], "upload sources")?;
     use tokio::io::AsyncWriteExt;
+    // 中20（v0.1.26）：并发上传护栏——同时最多 2 个落盘中，
+    // 超限 429，不无限占磁盘/任务（大小仍不限，用户已批）。
+    static UPLOAD_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _upload_permit = UPLOAD_SEMAPHORE
+        .try_acquire()
+        .map_err(|_| ApiError::new(ErrorCode::RateLimited, "too many concurrent uploads"))?;
+    // 临时文件 RAII：任何提前返回都删文件，成功移交后台任务才解除。
+    struct TmpGuard(Option<std::path::PathBuf>);
+    impl Drop for TmpGuard {
+        fn drop(&mut self) {
+            if let Some(path) = &self.0 {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    let mut tmp_guard = TmpGuard(None);
     let mut tmp_path: Option<std::path::PathBuf> = None;
     let mut filename = "upload.m3u".to_string();
     let mut source_id: Option<i64> = None;
@@ -1411,18 +1749,21 @@ pub async fn upload_m3u(
         let name = field.name().unwrap_or("").to_string();
         if name == "file" {
             filename = field.file_name().unwrap_or("upload.m3u").to_string();
+            // 多 file 字段：旧临时文件先删，不泄漏（中20）。
+            if let Some(old) = tmp_guard.0.take() {
+                let _ = tokio::fs::remove_file(&old).await;
+            }
             // 流式落盘：chunk 边读边写临时文件，文件多大内存都不涨。
-            let path = std::env::temp_dir().join(format!(
-                "iptv-upload-{}-{}.m3u",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
-            let mut file = tokio::fs::File::create(&path)
+            // 随机名 + O_EXCL，不跟随预置 symlink（中20）。
+            let path =
+                std::env::temp_dir().join(format!("iptv-upload-{}.m3u", uuid::Uuid::new_v4()));
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
                 .await
                 .map_err(|_| ApiError::new(ErrorCode::Internal, "create temp file failed"))?;
+            tmp_guard.0 = Some(path.clone());
             loop {
                 match field.chunk().await {
                     Ok(Some(chunk)) => {
@@ -1447,17 +1788,31 @@ pub async fn upload_m3u(
             }
             drop(file);
             tmp_path = Some(path);
-        } else if name == "source_id" {
-            let v = field.text().await.unwrap_or_default();
-            source_id = v.trim().parse().ok();
-        } else if name == "force" {
-            // v0.1.17：骤降守卫放行确认（见 run_upload_task）。
-            let v = field.text().await.unwrap_or_default();
-            force = matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+        } else if name == "source_id" || name == "force" {
+            // 中20：文本字段限读 1KiB，不整读无上限。
+            let mut buf = Vec::new();
+            while let Ok(Some(chunk)) = field.chunk().await {
+                if buf.len() + chunk.len() > 1024 {
+                    return Err(ApiError::new(ErrorCode::BadRequest, "field too large"));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            let v = String::from_utf8_lossy(&buf).into_owned();
+            if name == "source_id" {
+                source_id = v.trim().parse().ok();
+            } else {
+                // v0.1.17：骤降守卫放行确认（见 run_upload_task）。
+                force = matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+            }
+        } else {
+            // 未知字段：流式丢弃，不整读进内存。
+            while let Ok(Some(_)) = field.chunk().await {}
         }
     }
     let tmp_path =
         tmp_path.ok_or_else(|| ApiError::new(ErrorCode::BadRequest, "missing file field"))?;
+    // 文件移交后台任务，解除 RAII 删除。
+    tmp_guard.0 = None;
     // M16：只注册任务、起后台任务，立即返回任务 id，不等解析完成。
     // m-uptask：任务行落库（V8 `upload_task` 表），重启后仍可查进度。
     let task_id = uuid::Uuid::new_v4().to_string();
@@ -1990,6 +2345,7 @@ pub(crate) async fn run_upload_task(
 pub async fn trigger_sync(
     State(state): State<Arc<AppState>>,
     admin: AdminAuth,
+    headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> ApiResult<serde_json::Value> {
     require(&admin, &[AdminRole::SuperAdmin], "trigger sync")?;
@@ -2019,6 +2375,18 @@ pub async fn trigger_sync(
         .metrics
         .sync_triggers
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // 低6（v0.1.26）：手动触发同步写审计。
+    audit(
+        &state,
+        &admin,
+        "source.trigger_sync",
+        "source",
+        &id.to_string(),
+        None,
+        None,
+        ip_of(&headers).as_deref(),
+    )
+    .await;
     ok(serde_json::json!({ "triggered": true }))
 }
 
@@ -2529,6 +2897,96 @@ pub async fn delete_plan(
     ok(serde_json::json!({ "deleted": true }))
 }
 
+/// 中3（v0.1.26）：最后超管守卫同事务实现——此前 count 检查与
+/// 写不同事务，两超管并发互降/互删可至零超管。事务内先按 id
+/// 序锁全部 super_admin 行（PG/MySQL FOR UPDATE；SQLite
+/// BEGIN IMMEDIATE 串行化写者），再以 WHERE 守卫执行降级/删除
+/// （守卫子查询用派生表避 MySQL 同表限制）。事务语句走
+/// `Executor::execute(&str)` 文本协议。
+/// 返回 Ok(true)=已执行，Ok(false)=被守卫拦下（最后超管）。
+async fn guarded_admin_write(
+    state: &Arc<AppState>,
+    sql_template: &str,
+    binds: Vec<AdminBind>,
+) -> Result<bool, ApiError> {
+    use sqlx::Executor as _;
+    let dialect = state.store.dialect();
+    let mut conn = state
+        .store
+        .pool()
+        .acquire()
+        .await
+        .map_err(|e| ApiError::from(anyhow::Error::from(e)))?;
+    let begin = if dialect == iptv_store::Dialect::Sqlite {
+        "BEGIN IMMEDIATE"
+    } else {
+        "BEGIN"
+    };
+    if let Err(e) = (&mut *conn).execute(begin).await {
+        conn.close_on_drop();
+        return Err(ApiError::from(anyhow::Error::from(e)));
+    }
+    let result = async {
+        if dialect != iptv_store::Dialect::Sqlite {
+            // 按 id 序锁全部超管行：并发互降/互删在此串行化，
+            // 后到者重读计数看到已降至 1 而被 WHERE 守卫拦下。
+            sqlx::query(
+                "SELECT id FROM admin_user WHERE role = 'super_admin' ORDER BY id FOR UPDATE",
+            )
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(anyhow::Error::from)?;
+        }
+        let sql = ph(sql_template, dialect);
+        let mut q = sqlx::query(&sql);
+        for bind in binds {
+            q = match bind {
+                AdminBind::Text(v) => q.bind(v),
+                AdminBind::Int(v) => q.bind(v),
+            };
+        }
+        let n = q
+            .execute(&mut *conn)
+            .await
+            .map_err(anyhow::Error::from)?
+            .rows_affected();
+        Ok::<bool, anyhow::Error>(n > 0)
+    }
+    .await;
+    match result {
+        Ok(done) => {
+            if let Err(e) = (&mut *conn).execute("COMMIT").await {
+                conn.close_on_drop();
+                return Err(ApiError::from(anyhow::Error::from(e)));
+            }
+            Ok(done)
+        }
+        Err(e) => {
+            if (&mut *conn).execute("ROLLBACK").await.is_err() {
+                conn.close_on_drop();
+            }
+            Err(ApiError::from(e))
+        }
+    }
+}
+
+enum AdminBind {
+    Text(String),
+    Int(i64),
+}
+
+fn admin_role_str(role: &AdminRole) -> &'static str {
+    match role {
+        AdminRole::SuperAdmin => "super_admin",
+        AdminRole::Operator => "operator",
+        AdminRole::Support => "support",
+        AdminRole::Readonly => "readonly",
+    }
+}
+
+/// 最后超管守卫子句：目标是超管时要求超管总数 > 1。
+const LAST_SUPER_GUARD: &str = "(role <> 'super_admin' OR (SELECT COUNT(*) FROM (SELECT id FROM admin_user WHERE role = 'super_admin') AS t) > 1)";
+
 #[utoipa::path(get, path = "/api/v1/admin/admins", tag = "admin", responses((status = 200, description = "管理员列表（超管），AdminUser[]")))]
 pub async fn list_admins(
     State(state): State<Arc<AppState>>,
@@ -2547,7 +3005,10 @@ pub async fn create_admin(
     Json(req): Json<CreateAdminRequest>,
 ) -> ApiResult<CreateAdminResponse> {
     require(&admin, &[AdminRole::SuperAdmin], "create admins")?;
-    if req.username.trim().is_empty() || req.password.len() < 8 {
+    if req.username.trim().is_empty()
+        || req.username.chars().count() > 64
+        || !(8..=1024).contains(&req.password.chars().count())
+    {
         return Err(ApiError::new(
             ErrorCode::ValidationFailed,
             "username required and password must be >= 8 chars",
@@ -2640,29 +3101,48 @@ pub async fn update_admin(
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "admin not found"))?;
-    if before.role == AdminRole::SuperAdmin
+    // 中3：降级超管走同事务守卫写（锁行+WHERE 守卫），并发
+    // 互降至多成功一个；其余更新走 store 原路径。
+    let demoting_super = before.role == AdminRole::SuperAdmin
         && req
             .role
             .as_ref()
-            .is_some_and(|r| *r != AdminRole::SuperAdmin)
-        && state
+            .is_some_and(|r| *r != AdminRole::SuperAdmin);
+    let updated = if demoting_super {
+        let new_role = req.role.clone().unwrap();
+        let mut sets = vec!["role = ?"];
+        let mut binds = vec![AdminBind::Text(admin_role_str(&new_role).to_string())];
+        if let Some(totp) = req.totp_required {
+            sets.push("totp_required = ?");
+            binds.push(AdminBind::Int(i64::from(totp)));
+        }
+        sets.push("updated_at = ?");
+        binds.push(AdminBind::Int(Utc::now().timestamp()));
+        binds.push(AdminBind::Int(id));
+        let sql = format!(
+            "UPDATE admin_user SET {} WHERE id = ? AND {LAST_SUPER_GUARD}",
+            sets.join(", ")
+        );
+        if !guarded_admin_write(&state, &sql, binds).await? {
+            return Err(ApiError::new(
+                ErrorCode::Forbidden,
+                "cannot demote the last super admin",
+            ));
+        }
+        state
             .store
-            .count_super_admins()
+            .get_admin_by_id(id)
             .await
             .map_err(ApiError::from)?
-            <= 1
-    {
-        return Err(ApiError::new(
-            ErrorCode::Forbidden,
-            "cannot demote the last super admin",
-        ));
-    }
-    let updated = state
-        .store
-        .update_admin(id, req.role, req.totp_required)
-        .await
-        .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "admin not found"))?;
+            .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "admin not found"))?
+    } else {
+        state
+            .store
+            .update_admin(id, req.role, req.totp_required)
+            .await
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "admin not found"))?
+    };
     audit(
         &state,
         &admin,
@@ -2699,20 +3179,19 @@ pub async fn delete_admin(
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "admin not found"))?;
-    if before.role == AdminRole::SuperAdmin
-        && state
-            .store
-            .count_super_admins()
-            .await
-            .map_err(ApiError::from)?
-            <= 1
-    {
-        return Err(ApiError::new(
-            ErrorCode::Forbidden,
-            "cannot delete the last super admin",
-        ));
-    }
-    let deleted = state.store.delete_admin(id).await.map_err(ApiError::from)?;
+    // 中3：删超管走同事务守卫写；删非超管走 store 原路径。
+    let deleted = if before.role == AdminRole::SuperAdmin {
+        let sql = format!("DELETE FROM admin_user WHERE id = ? AND {LAST_SUPER_GUARD}");
+        if !guarded_admin_write(&state, &sql, vec![AdminBind::Int(id)]).await? {
+            return Err(ApiError::new(
+                ErrorCode::Forbidden,
+                "cannot delete the last super admin",
+            ));
+        }
+        true
+    } else {
+        state.store.delete_admin(id).await.map_err(ApiError::from)?
+    };
     if !deleted {
         return Err(ApiError::new(ErrorCode::NotFound, "admin not found"));
     }
@@ -2817,6 +3296,7 @@ pub async fn list_audit(
 pub async fn export_audit(
     State(state): State<Arc<AppState>>,
     admin: AdminAuth,
+    headers: HeaderMap,
     Query(q): Query<AuditQuery>,
 ) -> Result<Response, ApiError> {
     if !admin.role.can_read_audit() {
@@ -2858,6 +3338,18 @@ pub async fn export_audit(
         }
         page_no += 1;
     }
+    // 低6（v0.1.26）：审计导出本身写审计（导出行数入 after）。
+    audit(
+        &state,
+        &admin,
+        "audit.export",
+        "audit_log",
+        "export",
+        None,
+        Some(serde_json::json!({ "rows": fetched })),
+        ip_of(&headers).as_deref(),
+    )
+    .await;
     let filename = format!("audit-{}.csv", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -2929,20 +3421,25 @@ pub async fn update_settings(
                 format!("unknown setting: {k}"),
             ));
         }
-        // N10 + v0.1.20：全部数值键限幅（此前漏 audit_retention_days
-        // 与 heartbeat/session/alert 三键，0/负数写得进、读侧静默
-        // 变保留 1 天删审计）。超限值直接 400，杜绝超大值写入后在
-        // 各处 `Duration::days/seconds` 换算时 panic。非整数值不
-        // 参与限幅（读侧 `get_setting_i64` 会回退到默认值）。
-        if let Some(n) = v.as_i64() {
-            if let Some((lo, hi)) = setting_numeric_range(k) {
-                if n < lo || n > hi {
-                    return Err(ApiError::new(
-                        ErrorCode::ValidationFailed,
-                        format!("{k} must be between {lo} and {hi}"),
-                    ));
-                }
+        // N10 + v0.1.20：全部数值键限幅。低4（v0.1.26）：类型
+        // 严格校验——数值键必须是整数（字符串/浮点/布尔此前写
+        // 得进、读侧静默回退默认，配置看似生效实则没有）；布尔/
+        // 字符串/数组键同理校验类型与长度。
+        if let Some((lo, hi)) = setting_numeric_range(k) {
+            let Some(n) = v.as_i64() else {
+                return Err(ApiError::new(
+                    ErrorCode::ValidationFailed,
+                    format!("{k} must be an integer"),
+                ));
+            };
+            if n < lo || n > hi {
+                return Err(ApiError::new(
+                    ErrorCode::ValidationFailed,
+                    format!("{k} must be between {lo} and {hi}"),
+                ));
             }
+        } else {
+            validate_setting_value(k, v)?;
         }
     }
     for (k, v) in obj {
@@ -2988,6 +3485,63 @@ fn setting_numeric_range(key: &str) -> Option<(i64, i64)> {
     }
 }
 
+/// 低4（v0.1.26）：非数值系统设置的类型/长度校验。
+fn validate_setting_value(key: &str, v: &serde_json::Value) -> Result<(), ApiError> {
+    let invalid = |msg: &str| ApiError::new(ErrorCode::ValidationFailed, format!("{key}: {msg}"));
+    match key {
+        "allow_public_registration" => {
+            if !v.is_boolean() {
+                return Err(invalid("must be a boolean"));
+            }
+        }
+        "default_locale" => {
+            let Some(s) = v.as_str() else {
+                return Err(invalid("must be a string"));
+            };
+            if iptv_i18n::normalize_locale(s).is_none() {
+                return Err(invalid("unsupported locale"));
+            }
+        }
+        "available_locales" => {
+            let Some(arr) = v.as_array() else {
+                return Err(invalid("must be an array"));
+            };
+            if arr.is_empty() || arr.len() > 16 {
+                return Err(invalid("must contain 1 to 16 locales"));
+            }
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err(invalid("locales must be strings"));
+                };
+                if iptv_i18n::normalize_locale(s).is_none() {
+                    return Err(invalid("unsupported locale"));
+                }
+            }
+        }
+        "cdn_domain" => {
+            let Some(s) = v.as_str() else {
+                return Err(invalid("must be a string"));
+            };
+            if s.len() > 255
+                || s.chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '#' | '?'))
+            {
+                return Err(invalid("invalid domain"));
+            }
+        }
+        _ => {
+            // 其余已知键（default_settings 新增时）：至少限字符串
+            // 长度，防任意大值入库。
+            if let Some(s) = v.as_str() {
+                if s.len() > 4096 {
+                    return Err(invalid("value too long"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // m22：文案覆盖（§12.8 `i18n_override`）
 // ---------------------------------------------------------------------------
@@ -3031,12 +3585,19 @@ async fn refresh_overrides(state: &Arc<AppState>) {
     }
 }
 
-/// m22：文案覆盖列表（任意管理员可读，与 `list_settings` 同权限）。
+/// m22：文案覆盖列表（与 `list_settings` 同权限：仅超管。
+/// 中11，v0.1.26：此前注释称同权限但实现任意管理员可读）。
 #[utoipa::path(get, path = "/api/v1/admin/i18n-overrides", tag = "admin", responses((status = 200, description = "文案覆盖列表，I18nOverride[]")))]
 pub async fn list_i18n_overrides(
     State(state): State<Arc<AppState>>,
-    _admin: AdminAuth,
+    admin: AdminAuth,
 ) -> ApiResult<Vec<iptv_dto::I18nOverride>> {
+    if !admin.role.can_write_settings() {
+        return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "cannot read i18n overrides",
+        ));
+    }
     let list = state
         .store
         .list_i18n_overrides()

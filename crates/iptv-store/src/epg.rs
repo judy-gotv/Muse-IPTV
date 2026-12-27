@@ -64,15 +64,30 @@ impl Store {
     }
 
     pub async fn list_epg_sources(&self) -> anyhow::Result<Vec<EpgSource>> {
-        let rows = sqlx::query(&ph(
-            &format!("SELECT {EPG_SOURCE_COLS} FROM epg_source ORDER BY id ASC"),
-            self.dialect,
-        ))
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for r in &rows {
-            out.push(row_to_epg_source(r)?);
+        // 中26：游标分页（每页 1000），单查询有界、总数不限。
+        let mut out = Vec::new();
+        let mut after: i64 = 0;
+        loop {
+            let rows = sqlx::query(&ph(
+                &format!(
+                    "SELECT {EPG_SOURCE_COLS} FROM epg_source WHERE id > ? ORDER BY id ASC LIMIT 1000"
+                ),
+                self.dialect,
+            ))
+            .bind(after)
+            .fetch_all(&self.pool)
+            .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for r in &rows {
+                let src = row_to_epg_source(r)?;
+                after = src.id;
+                out.push(src);
+            }
+            if rows.len() < 1000 {
+                break;
+            }
         }
         Ok(out)
     }
@@ -122,21 +137,35 @@ impl Store {
     }
 
     /// M19f：删 EPG 源——先清 `epg_channel_map` 里的节目映射（已生成的
-    /// `epg_program` 节目行保留），再删源行。
+    /// `epg_program` 节目行保留），再删源行。中22：两步同事务。
     pub async fn delete_epg_source(&self, id: i64) -> anyhow::Result<bool> {
-        sqlx::query(&ph(
-            "DELETE FROM epg_channel_map WHERE epg_source_id = ?",
-            self.dialect,
-        ))
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        let n = sqlx::query(&ph("DELETE FROM epg_source WHERE id = ?", self.dialect))
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            sqlx::query(&ph(
+                "DELETE FROM epg_channel_map WHERE epg_source_id = ?",
+                self.dialect,
+            ))
             .bind(id)
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
-        Ok(n > 0)
+            .execute(&mut *tx)
+            .await?;
+            let n = sqlx::query(&ph("DELETE FROM epg_source WHERE id = ?", self.dialect))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            Ok::<bool, anyhow::Error>(n > 0)
+        }
+        .await;
+        match result {
+            Ok(v) => {
+                tx.commit().await?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     /// m19：列出 EPG 频道映射；两个过滤条件都可空（都不给 = 全表）。
@@ -157,19 +186,39 @@ impl Store {
             sql.push_str(" WHERE ");
             sql.push_str(&conds.join(" AND "));
         }
-        sql.push_str(" ORDER BY epg_source_id ASC, id ASC");
-        let sql = ph(&sql, self.dialect);
-        let mut q = sqlx::query(&sql);
-        if let Some(id) = epg_source_id {
-            q = q.bind(id);
-        }
-        if let Some(id) = channel_id {
-            q = q.bind(id);
-        }
-        let rows = q.fetch_all(&self.pool).await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for r in &rows {
-            out.push(row_to_epg_channel_map(r)?);
+        // 中26：游标分页（id 递增、每页 5000），单查询有界；
+        // worker 匹配需要本源全部映射，总数不截断。
+        let base_sql = sql;
+        let mut out = Vec::new();
+        let mut after: i64 = 0;
+        loop {
+            let mut page_sql = base_sql.clone();
+            if conds.is_empty() {
+                page_sql.push_str(" WHERE id > ?");
+            } else {
+                page_sql.push_str(" AND id > ?");
+            }
+            page_sql.push_str(" ORDER BY id ASC LIMIT 5000");
+            let page_sql = ph(&page_sql, self.dialect);
+            let mut q = sqlx::query(&page_sql);
+            if let Some(id) = epg_source_id {
+                q = q.bind(id);
+            }
+            if let Some(id) = channel_id {
+                q = q.bind(id);
+            }
+            let rows = q.bind(after).fetch_all(&self.pool).await?;
+            if rows.is_empty() {
+                break;
+            }
+            for r in &rows {
+                let m = row_to_epg_channel_map(r)?;
+                after = m.id;
+                out.push(m);
+            }
+            if rows.len() < 5000 {
+                break;
+            }
         }
         Ok(out)
     }
@@ -323,7 +372,18 @@ impl Store {
             .execute(&self.pool)
             .await?
             .rows_affected();
-        Ok(n > 0)
+        if n > 0 {
+            return Ok(true);
+        }
+        // 中25：MySQL 心跳同秒同值 0 行——回查 token 归属判定。
+        let owner: Option<Option<String>> = sqlx::query_scalar(&ph(
+            "SELECT sync_claim_token FROM epg_source WHERE id = ?",
+            self.dialect,
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(matches!(owner, Some(Some(t)) if t == token))
     }
 
     /// 按 (channel_id, start_at) 去重后写入：先删同键旧节目再插新节目。
@@ -382,8 +442,11 @@ impl Store {
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> anyhow::Result<Vec<EpgProgram>> {
+        // 中26/中2：范围钳制 ≤14 天 + LIMIT 2000——任意
+        // from/to 不再无界 fetch_all（节目单窗口本就数天）。
+        let to = to.min(from + Duration::days(14));
         let rows = sqlx::query(&ph(&format!(
-            "SELECT {PROGRAM_COLS} FROM epg_program WHERE channel_id = ? AND start_at >= ? AND start_at < ? ORDER BY start_at ASC"
+            "SELECT {PROGRAM_COLS} FROM epg_program WHERE channel_id = ? AND start_at >= ? AND start_at < ? ORDER BY start_at ASC LIMIT 2000"
         ), self.dialect))
         .bind(channel_id)
         .bind(epoch(from))

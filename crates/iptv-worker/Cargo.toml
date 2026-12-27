@@ -24,9 +24,12 @@ tracing = { workspace = true }
 anyhow = { workspace = true }
 tracing-subscriber = { workspace = true }
 dotenvy = { workspace = true }
+# 中28：EPG .xml.gz 源解压（已在 Cargo.lock 中，tower-http 传递依赖同版）。
+flate2 = "1"
 
 [dev-dependencies]
 tokio = { workspace = true }
 # 认领续租单测用：直接把 playlist_source/epg_source 行的 updated_at /
 # last_sync_at 拨旧，验证超期后重新认领（仅测试，不进生产依赖）。
 sqlx = { workspace = true }
+

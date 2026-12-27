@@ -109,7 +109,7 @@ impl Store {
 
     pub async fn list_admins(&self) -> anyhow::Result<Vec<AdminUser>> {
         let rows = sqlx::query(&ph(
-            &format!("SELECT {ADMIN_COLS} FROM admin_user ORDER BY id ASC"),
+            &format!("SELECT {ADMIN_COLS} FROM admin_user ORDER BY id ASC LIMIT 1000"),
             self.dialect,
         ))
         .fetch_all(&self.pool)
@@ -298,7 +298,7 @@ impl Store {
         }
         Ok(Paged {
             items,
-            total: total as u64,
+            total: clamp_u64(total),
             page: q.page.max(1),
             page_size: q.page_size.clamp(1, 100),
         })
@@ -306,15 +306,22 @@ impl Store {
 
     /// 审计保留 180 天（§13）：删掉 `before` 之前的审计，返回删除条数。
     pub async fn delete_old_audit(&self, before: DateTime<Utc>) -> anyhow::Result<u64> {
-        let n = sqlx::query(&ph(
-            "DELETE FROM audit_log WHERE created_at < ?",
-            self.dialect,
-        ))
-        .bind(epoch(before))
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(n)
+        // 中16：分批删（每批 1000），不长持写锁。
+        let mut total: u64 = 0;
+        loop {
+            let n = sqlx::query(&ph(
+                "DELETE FROM audit_log WHERE id IN (SELECT id FROM (SELECT id FROM audit_log WHERE created_at < ? LIMIT 1000) AS batch_ids)",
+                self.dialect,
+            ))
+            .bind(epoch(before))
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+            total += n;
+            if n < 1000 {
+                return Ok(total);
+            }
+        }
     }
 
     /// 仪表盘聚合（§5.1）：全部取自真实查询，不返回写死数字。
@@ -359,10 +366,11 @@ impl Store {
             None => (None, None),
         };
         // 告警：同步失败的订阅源（真实数据）。
-        let failed: Vec<String> =
-            sqlx::query_scalar("SELECT name FROM playlist_source WHERE last_status = 'failed'")
-                .fetch_all(&self.pool)
-                .await?;
+        let failed: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM playlist_source WHERE last_status = 'failed' LIMIT 100",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         let alerts: Vec<String> = failed
             .iter()
             .map(|n| format!("订阅源 {n} 同步失败"))

@@ -77,7 +77,13 @@ impl ApiError {
         }
         let message = state.i18n.error_message(locale, self.code as i32);
         if message == format!("errors.e{}", self.code as i32) {
-            self.message.clone()
+            // 低10（v0.1.26）：Internal 错误永不回业务 message
+            // （可能含 DB 原文），文案缺失时也只给通用句。
+            if self.code == ErrorCode::Internal {
+                "internal error".to_string()
+            } else {
+                self.message.clone()
+            }
         } else {
             message
         }
@@ -94,7 +100,11 @@ impl ApiError {
                 args,
                 message_key: None,
             },
-            iptv_core::CoreError::Internal(m) => Self::new(ErrorCode::Internal, m),
+            iptv_core::CoreError::Internal(m) => {
+                // 低10（v0.1.26）：内部错误原文只进日志，不进响应。
+                tracing::error!("core internal error: {m}");
+                Self::new(ErrorCode::Internal, "internal error")
+            }
         }
     }
     fn localized(self, state: &AppState, locale: &str) -> (StatusCode, Json<Envelope<()>>) {
@@ -118,17 +128,20 @@ impl From<anyhow::Error> for ApiError {
         if iptv_store::is_unique_violation_error(&e) {
             return Self::new(ErrorCode::Conflict, "resource already exists");
         }
-        Self::new(ErrorCode::Internal, e.to_string())
+        // 低10（v0.1.26）：DB/内部错误原文（含连接串、SQL 细节）
+        // 只进日志，响应只给通用句；此前靠 localize 遮蔽，locale
+        // 异常或错误体过大时原文直达客户端。
+        tracing::error!("internal error: {e:#}");
+        Self::new(ErrorCode::Internal, "internal error")
     }
 }
 
 /// 上游拉流失败 → §6.4 频道源不可用（50301）。
 impl From<reqwest::Error> for ApiError {
     fn from(e: reqwest::Error) -> Self {
-        Self::new(
-            ErrorCode::SourceUnavailable,
-            format!("upstream fetch failed: {e}"),
-        )
+        // 上游 URL 可能含 token，错误原文只进日志。
+        tracing::warn!("upstream fetch failed: {e}");
+        Self::new(ErrorCode::SourceUnavailable, "upstream fetch failed")
     }
 }
 
@@ -229,18 +242,26 @@ async fn negotiate_locale_with_settings(
 /// 的 XFF 不可信，网关默认覆盖，见 iptv-gateway）；直连 API 时没有 XFF，
 /// 回落到 ConnectInfo 的对端地址，避免全站共用 "unknown" 桶。
 pub fn client_ip(headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> Option<String> {
+    // v0.1.26（中9 的 API 侧）：转发头里的 IP 必须能 parse 成
+    // 真实 IP 才采信——任意字符串此前直进限流 key、指纹与审计
+    // ip_address。格式非法逐级回落（XFF 首项 → X-Real-IP →
+    // 直连对端）。可信链语义（网关覆盖 XFF）不变。
+    let valid = |s: &str| {
+        s.trim()
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .map(|ip| ip.to_string())
+    };
     headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(',').next())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .and_then(valid)
         .or_else(|| {
             headers
                 .get("x-real-ip")
                 .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+                .and_then(valid)
         })
         .or_else(|| peer.map(|p| p.ip().to_string()))
 }
@@ -261,15 +282,74 @@ pub fn client_fingerprint(headers: &HeaderMap, peer: Option<std::net::SocketAddr
 /// 复合 key 的桶（5 次/分钟），两者都过才放行。`key` 由调用方按登录类型
 /// 拼（`admin-login:{username}:{ip}` / `user-login:{identifier}:{ip}` /
 /// `register:{ip}`），避免不同登录入口共用一个 "unknown" 桶。
-pub fn check_login_limit(state: &AppState, ip: &str, key: &str) -> bool {
-    state.login_ip_limiter.check(&format!("ip:{ip}")) && state.login_limiter.check(key)
+/// v0.1.26（中7）：IP 聚合桶按入口分开传入（三只独立桶），同 NAT
+/// 一人刷满注册不再连带锁死管理员登录。
+pub fn check_login_limit(
+    state: &AppState,
+    ip_limiter: &iptv_auth::RateLimiter,
+    ip: &str,
+    key: &str,
+) -> bool {
+    ip_limiter.check(&format!("ip:{ip}")) && state.login_limiter.check(key)
 }
 
 /// m25：成功登录后重置该复合 key 的计数——成功登录不占限流桶。
-/// 只重置复合 key（`login_limiter`），按 IP 聚合的桶（`login_ip_limiter`）
-/// 不动：同一 IP 多账号轮换刷登录仍受 30 次/分钟聚合桶约束。
+/// 只重置复合 key（`login_limiter`），按 IP 聚合的桶不动：
+/// 同一 IP 多账号轮换刷登录仍受 30 次/分钟聚合桶约束。
 pub fn reset_login_limit(state: &AppState, key: &str) {
     state.login_limiter.reset(key);
+}
+
+/// v0.1.26（中7）：账号维度失败桶 key（用户/管理员分命名空间，
+/// identifier 已由调用方规范化小写）。
+pub fn account_fail_key(kind: &str, identifier: &str) -> String {
+    format!("{kind}-acct-fail:{identifier}")
+}
+
+/// v0.1.26（中7）：账号失败桶已达上限（60 次/10 分钟）时在验密
+/// 前直接拦截——分布式 IP 对同一账号的总猜测量有界。
+pub fn account_fail_limited(state: &AppState, key: &str) -> bool {
+    state.account_fail_limiter.is_limited(key)
+}
+
+/// v0.1.26（中7）：记一笔账号失败并渐进延迟：失败超 5 次后每次
+/// 响应前多等 200ms×超出数（上限 2 秒），抬高分布式猜测成本；
+/// 成功登录后由调用方 `reset_account_fail` 清桶。只对「账号
+/// 存在且密码错」调用，未知账号不记（防借桶锁死他人标识）。
+pub async fn record_account_failure(state: &AppState, key: &str) {
+    state.account_fail_limiter.record_failure(key);
+    let count = state.account_fail_limiter.failure_count(key);
+    if count > 5 {
+        let delay_ms = ((count - 5) as u64 * 200).min(2000);
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    }
+}
+
+pub fn reset_account_fail(state: &AppState, key: &str) {
+    state.account_fail_limiter.reset(key);
+}
+
+/// v0.1.26（中1）：审计写统一入口——失败打 error 日志 + 指标
+/// 计数，不再 `let _ =` 静默吞。返回是否写成功；积分类调用方
+/// 据此 fail-closed，其余调用方至少留痕可观测。
+pub async fn write_audit_logged(state: &AppState, log: &iptv_store::NewAuditLog) -> bool {
+    match state.store.write_audit(log).await {
+        Ok(_) => true,
+        Err(e) => {
+            state
+                .metrics
+                .audit_write_failures
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::error!(
+                "audit write failed action={} actor={} object={}:{}: {e:#}",
+                log.action,
+                log.actor,
+                log.object_type,
+                log.object_id
+            );
+            false
+        }
+    }
 }
 
 /// v0.1.17：Argon2 信号量满时返回的 503（`ErrorCode::SourceUnavailable`，
@@ -371,9 +451,19 @@ fn csrf_check(headers: &HeaderMap, method: &Method) -> bool {
     }
     // 3. Origin 兜底：有 Origin 时必须同源；无 Origin 的放行（服务端调用）。
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        // v0.1.9：页面带 `<meta name="referrer" content="no-referrer"/>` 时，
-        // Chrome 在表单 POST 里发 `Origin: null`（不透明源，无 host 信息）；
-        // "null" 无 "://" 故 origin_host 为空，不能按失配拒——按无 Origin 处理。
+        // 中8（v0.1.26）：`Origin: null`（不透明源）此前无条件按
+        // 无 Origin 放行——同站子域沙箱 iframe 表单 POST（same-site、
+        // Lax cookie 照发、无双提交头）可达写操作。现在：带会话
+        // Cookie 的写请求遇 Origin: null 且无双提交头（能走到这里
+        // 即无头）直接拒；本站 SSR 转发一律带双提交头走第 1 条，
+        // 不受影响。无会话的登录/注册（v0.1.9 no-referrer 页面
+        // 表单 POST 发 Origin: null）仍放行，无会话可劫持。
+        if origin.trim().eq_ignore_ascii_case("null") {
+            let has_session = ["iptv_portal_sid", "iptv_admin_sid"]
+                .iter()
+                .any(|name| cookie_value(cookies, name).is_some_and(|v| !v.is_empty()));
+            return !has_session;
+        }
         let origin_host = origin.split("://").nth(1).unwrap_or("");
         if !origin_host.is_empty() {
             // 经网关来的请求：reqwest 按上游 URL 把 Host 重写成内网
@@ -485,7 +575,16 @@ async fn localize_errors_middleware(
     let body = std::mem::replace(resp.body_mut(), axum::body::Body::empty());
     let body_bytes = match axum::body::to_bytes(body, 1024 * 1024).await {
         Ok(b) => b,
-        Err(_) => return resp,
+        Err(_) => {
+            // 低10（v0.1.26）：错误体超 1MB/读失败时回通用错误包，
+            // 不把未本地化的原始错误体（可能含 DB 原文）直达客户端。
+            let env = Envelope::<()>::err(ErrorCode::Internal, "internal error");
+            return rebuild(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                resp.headers().clone(),
+                serde_json::to_vec(&env).unwrap_or_default(),
+            );
+        }
     };
     let mut v: serde_json::Value = match serde_json::from_slice(&body_bytes) {
         Ok(v) => v,
@@ -521,6 +620,9 @@ async fn localize_errors_middleware(
             };
             if let Some(rendered) = rendered {
                 v["message"] = serde_json::Value::String(rendered);
+            } else if code == ErrorCode::Internal as i64 {
+                // 低10：Internal 文案缺失时强制通用句，不留业务原文。
+                v["message"] = serde_json::Value::String("internal error".to_string());
             }
         }
     }
@@ -684,10 +786,12 @@ impl FromRequestParts<Arc<AppState>> for AdminAuth {
             .ok_or_else(|| ApiError::new(ErrorCode::Unauthorized, "missing admin session"))?;
         let admin_id = verify_admin_cookie(&state.config.admin_secret, &cookie)
             .ok_or_else(|| ApiError::new(ErrorCode::Unauthorized, "invalid admin session"))?;
-        let admins = state.store.list_admins().await.map_err(ApiError::from)?;
-        let admin = admins
-            .into_iter()
-            .find(|a| a.id == admin_id)
+        // 低7（v0.1.26）：按 id 单查，不再每请求 list_admins 全表扫。
+        let admin = state
+            .store
+            .get_admin_by_id(admin_id)
+            .await
+            .map_err(ApiError::from)?
             .ok_or_else(|| ApiError::new(ErrorCode::Unauthorized, "admin not found"))?;
         Ok(Self {
             admin_id,
@@ -845,6 +949,7 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
         // 后台登录（尚无会话）
         ("/api/v1/admin/auth/login", "post") => ("Envelope_Value", NONE),
         // 后台（iptv_admin_sid）
+        ("/api/v1/admin/me", "get") => ("Envelope_Value", ADMIN),
         ("/api/v1/admin/stats/overview", "get") => ("Envelope_StatsOverview", ADMIN),
         ("/api/v1/admin/users", "get") => ("Envelope_Paged_AppUser", ADMIN),
         ("/api/v1/admin/users", "post") => ("Envelope_AppUser", ADMIN),
@@ -946,6 +1051,7 @@ fn openapi_response_for(path: &str, method: &str) -> Option<(&'static str, Optio
         handlers::public::epg_programs,
         handlers::public::epg_now,
         handlers::admin::login,
+        handlers::admin::admin_me,
         handlers::admin::stats_overview,
         handlers::admin::list_users,
         handlers::admin::create_user,
@@ -1158,10 +1264,11 @@ async fn health(
 #[utoipa::path(get, path = "/metrics", tag = "auth", responses((status = 200, description = "Prometheus 指标")))]
 async fn metrics(axum::extract::State(state): axum::extract::State<Arc<AppState>>) -> Response {
     let body = format!(
-        "# HELP iptv_http_requests_total Total HTTP requests\n# TYPE iptv_http_requests_total counter\niptv_http_requests_total {}\n# HELP iptv_playback_starts_total Playback starts\n# TYPE iptv_playback_starts_total counter\niptv_playback_starts_total {}\n# HELP iptv_points_charges_total First-segment point charges\n# TYPE iptv_points_charges_total counter\niptv_points_charges_total {}\n",
+        "# HELP iptv_http_requests_total Total HTTP requests\n# TYPE iptv_http_requests_total counter\niptv_http_requests_total {}\n# HELP iptv_playback_starts_total Playback starts\n# TYPE iptv_playback_starts_total counter\niptv_playback_starts_total {}\n# HELP iptv_points_charges_total First-segment point charges\n# TYPE iptv_points_charges_total counter\niptv_points_charges_total {}\n# HELP iptv_audit_write_failures_total Audit log write failures\n# TYPE iptv_audit_write_failures_total counter\niptv_audit_write_failures_total {}\n",
         state.metrics.http_requests.load(Ordering::Relaxed),
         state.metrics.playback_starts.load(Ordering::Relaxed),
         state.metrics.points_charges.load(Ordering::Relaxed),
+        state.metrics.audit_write_failures.load(Ordering::Relaxed),
     );
     Response::builder()
         .header(header::CONTENT_TYPE, "text/plain; version=0.0.4")
@@ -1227,6 +1334,7 @@ impl AppState {
             )
             // §5.2 后台
             .route("/admin/auth/login", post(handlers::admin::login))
+            .route("/admin/me", get(handlers::admin::admin_me))
             .route(
                 "/admin/stats/overview",
                 get(handlers::admin::stats_overview),
@@ -1397,8 +1505,17 @@ impl AppState {
             // axum 0.8 不允许一段路径里参数与 `.m3u8` 后缀混写，故用通配
             // 路由接 `/p/{channel_id}.m3u8`，id 由 handler 从 rest 里拆。
             .route("/sub/{*rest}", get(handlers::me::subscription_m3u))
-            .route("/p/seg", get(proxy::proxy_segment))
-            .route("/p/{*rest}", get(proxy::proxy_manifest))
+            // 中32（v0.1.26）：HEAD 显式 405——axum 的 get 路由默认
+            // 同时响应 HEAD 并执行同一 handler，HEAD 分片未收字节
+            // 就会建租约/扣费。播放只认 GET。
+            .route(
+                "/p/seg",
+                get(proxy::proxy_segment).head(proxy::head_not_allowed),
+            )
+            .route(
+                "/p/{*rest}",
+                get(proxy::proxy_manifest).head(proxy::head_not_allowed),
+            )
             .nest("/api/v1", api)
             // 注意：from_fn 的中间件拿不到 with_state 的 state（metrics 计数
             // 因此长期是 0），必须用 from_fn_with_state 把 state 显式传进去。
@@ -1505,15 +1622,26 @@ mod csrf_tests {
     }
 
     #[test]
-    fn origin_null_passes_without_token() {
-        // v0.1.9：页面带 no-referrer meta 时 Chrome 发 `Origin: null`
-        // （不透明源，无 host 信息），按无 Origin 处理，不应按失配拒。
+    fn origin_null_with_session_rejected_without_token() {
+        // 中8（v0.1.26）：带会话写请求 Origin: null 且无双提交头
+        // 拒绝（同站沙箱 iframe 表单 POST 面）；带双提交头放行；
+        // 无会话的登录/注册仍放行（v0.1.9 no-referrer 表单）。
         let h = headers(&[
             ("cookie", "iptv_portal_sid=abc"),
             ("origin", "null"),
             ("x-forwarded-host", "127.0.0.1:8081"),
         ]);
+        assert!(!csrf_check(&h, &Method::POST));
+        let h = headers(&[("cookie", "iptv_admin_sid=abc"), ("origin", "null")]);
+        assert!(!csrf_check(&h, &Method::DELETE));
+        let h = headers(&[
+            ("cookie", "iptv_portal_sid=abc; iptv_csrf=tok123"),
+            ("x-csrf-token", "tok123"),
+            ("origin", "null"),
+        ]);
         assert!(csrf_check(&h, &Method::POST));
+        let h = headers(&[("origin", "null"), ("x-forwarded-host", "127.0.0.1:8081")]);
+        assert!(csrf_check(&h, &Method::POST), "无会话登录/注册放行");
     }
 
     #[test]

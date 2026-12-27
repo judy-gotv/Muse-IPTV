@@ -44,9 +44,10 @@ async fn audit(
     after: Option<serde_json::Value>,
     ip: Option<&str>,
 ) {
-    let _ = state
-        .store
-        .write_audit(&NewAuditLog {
+    // 中1（v0.1.26）：审计写失败留日志+指标，不再静默吞。
+    crate::write_audit_logged(
+        state,
+        &NewAuditLog {
             actor: admin.username.clone(),
             actor_role: Some(format!("{:?}", admin.role)),
             action: action.to_string(),
@@ -55,8 +56,9 @@ async fn audit(
             before_json: before,
             after_json: after,
             ip_address: ip.map(|s| s.to_string()),
-        })
-        .await;
+        },
+    )
+    .await;
 }
 
 fn ip_of(headers: &HeaderMap) -> Option<String> {

@@ -114,8 +114,32 @@ fn detect_image_format(bytes: &[u8]) -> Option<DetectedImage> {
 ///（`thumbnail` 保持宽高比、不放大），按原格式重编码；返回
 /// `(128px 字节, 256px 字节)`。任一步失败返回 `None`，调用方回退
 /// 到原图转存（不阻塞入库）。动图 GIF 只取首帧（动画丢失，见注释）。
+/// 中27：解码像素上限——台标缩略图目标最大 256px，原图
+/// 超过 4096x4096（16.7M 像素）按解压炸弹拒绝解码、回退
+/// 原图转存；解码器 Limits 再钳单次分配 64MB（image 默认
+/// max_alloc 512MB，5MB PNG 可分配 512MB 量级）。
+pub const LOGO_MAX_PIXELS: u64 = 4096 * 4096;
+pub const LOGO_DECODE_MAX_ALLOC: u64 = 64 * 1024 * 1024;
+
 fn make_thumbnails(bytes: &[u8], format: image::ImageFormat) -> Option<(Vec<u8>, Vec<u8>)> {
-    let img = image::load_from_memory_with_format(bytes, format).ok()?;
+    // 先只读图片头拿尺寸钳像素，不全量解码。
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(LOGO_DECODE_MAX_ALLOC);
+    reader.limits(limits);
+    let (w, h) = reader.into_dimensions().ok()?;
+    if u64::from(w) * u64::from(h) > LOGO_MAX_PIXELS {
+        return None;
+    }
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(LOGO_DECODE_MAX_ALLOC);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
     let encode = |max_px: u32| -> Option<Vec<u8>> {
         let thumb = img.thumbnail(max_px, max_px);
         let mut buf = Vec::new();
@@ -259,7 +283,10 @@ pub async fn mirror_logo_if_configured(
     match mirror_logo(cfg, logo_url).await {
         Ok(url) => Ok(Some(url)),
         Err(e) => {
-            tracing::warn!("logo mirror failed for {logo_url}: {e:#}");
+            tracing::warn!(
+                "logo mirror failed for {}: {e:#}",
+                crate::redact_url_for_log(logo_url)
+            );
             Ok(None)
         }
     }
@@ -322,7 +349,12 @@ async fn try_upload_thumbnails(
     format: image::ImageFormat,
     detected: DetectedImage,
 ) -> Option<String> {
-    let (thumb128, thumb256) = make_thumbnails(bytes, format)?;
+    // 中27：解码+缩放是纯 CPU，spawn_blocking 不占 tokio
+    // async 线程（旧版同步解码阻塞 worker/API 任务线程）。
+    let owned = bytes.to_vec();
+    let (thumb128, thumb256) = tokio::task::spawn_blocking(move || make_thumbnails(&owned, format))
+        .await
+        .ok()??;
     let key128 = thumbnail_key_for(&thumb128, detected.ext());
     let key256 = thumbnail_key_for(&thumb256, detected.ext());
     let content_type = detected.content_type();
@@ -354,7 +386,10 @@ async fn fetch_logo_checked(url: &str) -> anyhow::Result<(Vec<u8>, Option<String
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.to_string())
             else {
-                anyhow::bail!("logo redirect without location: {current}");
+                anyhow::bail!(
+                    "logo redirect without location: {}",
+                    crate::redact_url_for_log(&current)
+                );
             };
             let base = reqwest::Url::parse(&current)?;
             let next = base.join(&loc)?;
@@ -426,10 +461,22 @@ async fn put_object(
     if let Some(ct) = content_type {
         req = req.header(reqwest::header::CONTENT_TYPE, ct);
     }
-    let resp = req.send().await?;
+    let mut resp = req.send().await?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        // 低31：错误体限读 4KB（旧版 resp.text() 无界读入，
+        // 恶意/故障端点可回 GB 级错误体撑爆内存）。
+        let mut body = Vec::new();
+        while body.len() < 4096 {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    let take = (4096 - body.len()).min(chunk.len());
+                    body.extend_from_slice(&chunk[..take]);
+                }
+                _ => break,
+            }
+        }
+        let body = String::from_utf8_lossy(&body);
         anyhow::bail!(
             "s3 put failed: {status} {}",
             body.chars().take(300).collect::<String>()

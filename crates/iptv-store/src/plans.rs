@@ -8,7 +8,7 @@ pub(crate) fn row_to_plan(row: &AnyRow) -> anyhow::Result<Plan> {
     Ok(Plan {
         id: r_i64(row, "id")?,
         name: r_string(row, "name")?,
-        duration_days: r_i64(row, "duration_days")? as i32,
+        duration_days: clamp_i32(r_i64(row, "duration_days")?),
         price_cents: r_i64(row, "price_cents")?,
         currency: r_string(row, "currency")?,
         created_at: r_ts(row, "created_at")?,
@@ -19,10 +19,45 @@ pub(crate) fn row_to_group(row: &AnyRow) -> anyhow::Result<ChannelGroup> {
     Ok(ChannelGroup {
         id: r_i64(row, "id")?,
         name: r_string(row, "name")?,
-        sort_weight: r_i64(row, "sort_weight")? as i32,
+        sort_weight: clamp_i32(r_i64(row, "sort_weight")?),
         icon: r_opt_string(row, "icon")?,
         is_default: r_bool(row, "is_default")?,
     })
+}
+
+/// 事务内取新行 id（与 channels.rs 的 insert_id_tx 同款：
+/// PG RETURNING，MySQL/SQLite 同连接 LAST_INSERT_ID）。
+macro_rules! insert_id_tx_group {
+    ($tx:expr, $dialect:expr, $sql:literal, $($arg:expr),* $(,)?) => {{
+        match $dialect {
+            Dialect::Postgres => {
+                sqlx::query_scalar::<_, i64>(&ph(
+                    concat!($sql, " RETURNING id"),
+                    $dialect,
+                ))
+                    $(.bind($arg))*
+                    .fetch_one(&mut *$tx)
+                    .await
+                    .map_err(anyhow::Error::from)
+            }
+            _ => {
+                sqlx::query($sql)
+                    $(.bind($arg))*
+                    .execute(&mut *$tx)
+                    .await?;
+                match $dialect {
+                    Dialect::MySql => sqlx::query_scalar("SELECT LAST_INSERT_ID()")
+                        .fetch_one(&mut *$tx)
+                        .await
+                        .map_err(anyhow::Error::from),
+                    _ => sqlx::query_scalar("SELECT last_insert_rowid()")
+                        .fetch_one(&mut *$tx)
+                        .await
+                        .map_err(anyhow::Error::from),
+                }
+            }
+        }
+    }};
 }
 
 const PLAN_COLS: &str = "id, name, duration_days, price_cents, currency, created_at";
@@ -47,7 +82,7 @@ impl Store {
 
     pub async fn list_plans(&self) -> anyhow::Result<Vec<Plan>> {
         let rows = sqlx::query(&ph(
-            &format!("SELECT {PLAN_COLS} FROM plan ORDER BY id ASC"),
+            &format!("SELECT {PLAN_COLS} FROM plan ORDER BY id ASC LIMIT 1000"),
             self.dialect,
         ))
         .fetch_all(&self.pool)
@@ -71,14 +106,37 @@ impl Store {
     }
 
     pub async fn create_group(&self, req: &CreateGroupRequest) -> anyhow::Result<ChannelGroup> {
-        let id = insert_id!(
-            self,
-            "INSERT INTO channel_group (name, sort_weight, icon, is_default) VALUES (?, ?, ?, ?)",
-            &req.name,
-            i64::from(req.sort_weight.unwrap_or(0)),
-            req.icon.clone(),
-            i64::from(req.is_default.unwrap_or(false))
-        )?;
+        // 低24/中22：is_default 全局唯一——新建默认分组时同
+        // 事务清掉其他分组的 is_default，不再多默认并存。
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            if req.is_default.unwrap_or(false) {
+                sqlx::query("UPDATE channel_group SET is_default = 0 WHERE is_default <> 0")
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            let id = insert_id_tx_group!(
+                tx,
+                self.dialect,
+                "INSERT INTO channel_group (name, sort_weight, icon, is_default) VALUES (?, ?, ?, ?)",
+                &req.name,
+                i64::from(req.sort_weight.unwrap_or(0)),
+                req.icon.clone(),
+                i64::from(req.is_default.unwrap_or(false))
+            )?;
+            Ok::<i64, anyhow::Error>(id)
+        }
+        .await;
+        let id = match result {
+            Ok(id) => {
+                tx.commit().await?;
+                id
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
+        };
         let row = sqlx::query(&ph(
             &format!("SELECT {GROUP_COLS} FROM channel_group WHERE id = ?"),
             self.dialect,
@@ -114,15 +172,16 @@ impl Store {
         let inserted = self
             .create_group(&CreateGroupRequest {
                 name: name.to_string(),
-                sort_weight: Some(weight as i32),
+                sort_weight: Some(clamp_i32(weight)),
                 icon: None,
                 is_default: None,
             })
             .await;
         match inserted {
             Ok(g) => Ok(g),
-            Err(_) => {
-                // 并发下对方已建好（唯一约束冲突）：回查返回现有的。
+            // 低24：只吞唯一冲突（并发下对方已建好）；其他错误
+            // 原样返回，不再用回查失败掩盖真故障。
+            Err(e) if is_unique_violation_error(&e) => {
                 let row = sqlx::query(&ph(
                     &format!("SELECT {GROUP_COLS} FROM channel_group WHERE name = ?"),
                     self.dialect,
@@ -132,12 +191,13 @@ impl Store {
                 .await?;
                 row_to_group(&row)
             }
+            Err(e) => Err(e),
         }
     }
 
     pub async fn list_groups(&self) -> anyhow::Result<Vec<ChannelGroup>> {
         let rows = sqlx::query(&ph(
-            &format!("SELECT {GROUP_COLS} FROM channel_group ORDER BY sort_weight ASC, id ASC"),
+            &format!("SELECT {GROUP_COLS} FROM channel_group ORDER BY sort_weight ASC, id ASC LIMIT 1000"),
             self.dialect,
         ))
         .fetch_all(&self.pool)
@@ -232,9 +292,9 @@ impl Store {
         id: i64,
         req: &UpdateGroupRequest,
     ) -> anyhow::Result<Option<ChannelGroup>> {
-        if self.get_group(id).await?.is_none() {
+        let Some(old_group) = self.get_group(id).await? else {
             return Ok(None);
-        }
+        };
         let mut sets: Vec<&str> = Vec::new();
         if req.name.is_some() {
             sets.push("name = ?");
@@ -266,25 +326,82 @@ impl Store {
         if let Some(v) = req.is_default {
             q = q.bind(i64::from(v));
         }
-        q.bind(id).execute(&self.pool).await?;
+        // N3-F6（v0.1.26）：改名级联频道 group_title（频道靠字符串挂组），
+        // 与组名更新同事务，频道不再被孤儿化。
+        let rename = req
+            .name
+            .as_ref()
+            .filter(|n| *n != &old_group.name)
+            .map(|n| (old_group.name.clone(), n.clone()));
+        if req.is_default == Some(true) || rename.is_some() {
+            // 低24/中22：置默认与清其他默认同事务。
+            let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+            let result = async {
+                if req.is_default == Some(true) {
+                    sqlx::query(&ph(
+                        "UPDATE channel_group SET is_default = 0 WHERE is_default <> 0 AND id <> ?",
+                        self.dialect,
+                    ))
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                q.bind(id).execute(&mut *tx).await?;
+                if let Some((old_name, new_name)) = &rename {
+                    sqlx::query(&ph(
+                        "UPDATE channel SET group_title = ? WHERE group_title = ?",
+                        self.dialect,
+                    ))
+                    .bind(new_name.clone())
+                    .bind(old_name.clone())
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            match result {
+                Ok(()) => tx.commit().await?,
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
+            }
+        } else {
+            q.bind(id).execute(&self.pool).await?;
+        }
         self.get_group(id).await
     }
 
     /// M19e：删分组——先清 `channel_group_map` 里的映射（频道本身保留，
-    /// 只是不再属于该分组），再删分组行。
+    /// 只是不再属于该分组），再删分组行。中22：两步同事务。
     pub async fn delete_group(&self, id: i64) -> anyhow::Result<bool> {
-        sqlx::query(&ph(
-            "DELETE FROM channel_group_map WHERE group_id = ?",
-            self.dialect,
-        ))
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        let n = sqlx::query(&ph("DELETE FROM channel_group WHERE id = ?", self.dialect))
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            sqlx::query(&ph(
+                "DELETE FROM channel_group_map WHERE group_id = ?",
+                self.dialect,
+            ))
             .bind(id)
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
-        Ok(n > 0)
+            .execute(&mut *tx)
+            .await?;
+            let n = sqlx::query(&ph("DELETE FROM channel_group WHERE id = ?", self.dialect))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            Ok::<bool, anyhow::Error>(n > 0)
+        }
+        .await;
+        match result {
+            Ok(v) => {
+                tx.commit().await?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 }

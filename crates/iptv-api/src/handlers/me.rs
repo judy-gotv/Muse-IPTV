@@ -49,14 +49,68 @@ async fn load_account(state: &Arc<AppState>, user_id: i64) -> Result<UserAccount
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "user not found"))
 }
 
+/// 低5（v0.1.26）：Host 头格式校验——只接受 `hostname[:port]` /
+/// `[ipv6][:port]`，拒绝含 `@`、`/`、空白、控制字符的注入值
+/// （此前任意 Host 直拼进订阅 URL，可生成指向攻击者域的地址）。
+fn valid_host_header(raw: &str) -> Option<String> {
+    let host = raw.trim();
+    if host.is_empty() || host.len() > 255 {
+        return None;
+    }
+    if host
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '\\' | '#' | '?'))
+    {
+        return None;
+    }
+    // 拆端口：[ipv6]:port 或 hostname:port。
+    let (name, port) = if let Some(rest) = host.strip_prefix('[') {
+        let (ip, tail) = rest.split_once(']')?;
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            None
+        } else {
+            Some(tail.strip_prefix(':')?)
+        };
+        (host, port)
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+                (name, Some(port))
+            }
+            _ => (host, None),
+        }
+    };
+    if let Some(port) = port {
+        if port.parse::<u16>().is_err() {
+            return None;
+        }
+    }
+    if !host.starts_with('[') {
+        let name_ok = !name.is_empty()
+            && name.len() <= 253
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+            && !name.starts_with(['-', '.'])
+            && !name.ends_with(['-', '.'])
+            && !name.contains("..");
+        if !name_ok {
+            return None;
+        }
+    }
+    Some(host.to_string())
+}
+
 /// 对外 origin（订阅 URL / M3U 台地址用）。
 pub fn public_origin(state: &AppState, headers: &HeaderMap) -> String {
     let host = headers
         .get("x-forwarded-host")
         .or_else(|| headers.get(header::HOST))
         .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.trim().to_string());
+        .and_then(valid_host_header);
     let scheme = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
@@ -91,9 +145,10 @@ pub fn subscription_response(
 
 async fn audit_user(state: &Arc<AppState>, user_id: i64, action: &str, headers: &HeaderMap) {
     // 审计只记动作与用户 id，绝不记订阅 Token 或密码相关值。
-    let _ = state
-        .store
-        .write_audit(&NewAuditLog {
+    // 中1（v0.1.26）：写失败走统一入口留日志+指标，不再静默吞。
+    crate::write_audit_logged(
+        state,
+        &NewAuditLog {
             actor: format!("user:{user_id}"),
             actor_role: Some("portal".to_string()),
             action: action.to_string(),
@@ -102,8 +157,9 @@ async fn audit_user(state: &Arc<AppState>, user_id: i64, action: &str, headers: 
             before_json: None,
             after_json: None,
             ip_address: crate::client_ip(headers, None),
-        })
-        .await;
+        },
+    )
+    .await;
 }
 
 /// GET /api/v1/me：账号、积分、订阅地址与补设状态。
@@ -198,7 +254,7 @@ pub async fn setup_account(
             vec![],
         ));
     }
-    if req.password.chars().count() < 8 {
+    if !(8..=1024).contains(&req.password.chars().count()) {
         return Err(ApiError::with_key(
             ErrorCode::UnprocessableEntity,
             "errors.password-too-short",
@@ -270,7 +326,7 @@ pub async fn change_password(
             Argon2Outcome::Overloaded => return Err(crate::argon2_overloaded()),
         }
     }
-    if req.new_password.chars().count() < 8 {
+    if !(8..=1024).contains(&req.new_password.chars().count()) {
         return Err(ApiError::with_key(
             ErrorCode::UnprocessableEntity,
             "errors.password-too-short",
@@ -292,14 +348,88 @@ pub async fn change_password(
     ok(serde_json::json!({ "updated": true }))
 }
 
+/// H-1（v0.1.26）：Token 修改请求体——在 DTO 字段外加当前密码
+/// 再认证。`current_password` 也可经 `x-current-password` 头传
+/// （SSR 表单转发用）；账号已设密码时必填且须验过，窃会话者
+/// 不能改/重置 Token 劫持订阅。未设密码的存量账号（待补设）
+/// 无密码可验，只受限流约束。
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct UpdateSubscriptionTokenBody {
+    pub token: String,
+    #[serde(default)]
+    pub current_password: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default, utoipa::ToSchema)]
+pub struct ResetSubscriptionTokenBody {
+    #[serde(default)]
+    pub current_password: Option<String>,
+}
+
+/// H-1：Token 修改/重置共同护栏——尝试限流（user+IP 双 key，
+/// 10 次/分钟，成功失败都计数，占用 oracle 与审计灌表都被钳）
+/// + 当前密码再认证（验密失败另记 password_verify 失败桶）。
+async fn guard_token_change(
+    state: &Arc<AppState>,
+    auth: &PortalAuth,
+    headers: &HeaderMap,
+    current_password: Option<&str>,
+) -> Result<(), ApiError> {
+    let ip = crate::client_ip(headers, None).unwrap_or_else(|| "unknown".to_string());
+    let user_key = format!("token-change-user:{}", auth.user_id);
+    let ip_key = format!("token-change-ip:{ip}");
+    if !state.token_change_limiter.check(&user_key) || !state.token_change_limiter.check(&ip_key) {
+        return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+    }
+    let account = load_account(state, auth.user_id).await?;
+    let Some(password_hash) = account.password_hash.as_deref() else {
+        return Ok(());
+    };
+    let verify_user_key = format!("change-pw-user:{}", auth.user_id);
+    let verify_ip_key = format!("change-pw-ip:{ip}");
+    if state.password_verify_limiter.is_limited(&verify_user_key)
+        || state.password_verify_limiter.is_limited(&verify_ip_key)
+    {
+        return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+    }
+    let current = current_password
+        .map(|s| s.to_string())
+        .or_else(|| {
+            headers
+                .get("x-current-password")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_default();
+    match verify_password_async(password_hash, &current).await {
+        Argon2Outcome::Ok(true) => Ok(()),
+        Argon2Outcome::Ok(false) => {
+            state
+                .password_verify_limiter
+                .record_failure(&verify_user_key);
+            state.password_verify_limiter.record_failure(&verify_ip_key);
+            Err(ApiError::with_key(
+                ErrorCode::Unauthorized,
+                "errors.current-password-invalid",
+                "current password invalid",
+                vec![],
+            ))
+        }
+        Argon2Outcome::Overloaded => Err(crate::argon2_overloaded()),
+    }
+}
+
 /// PUT /api/v1/me/subscription-token：自定义订阅 Token。
 #[utoipa::path(put, path = "/api/v1/me/subscription-token", tag = "me", request_body = UpdateSubscriptionTokenRequest, responses((status = 200, description = "自定义成功"), (status = 409, description = "Token 已被使用"), (status = 422, description = "Token 格式不合法")))]
 pub async fn update_subscription_token(
     State(state): State<Arc<AppState>>,
     auth: PortalAuth,
     headers: HeaderMap,
-    Json(req): Json<UpdateSubscriptionTokenRequest>,
+    Json(req): Json<UpdateSubscriptionTokenBody>,
 ) -> ApiResult<SubscriptionTokenResponse> {
+    // H-1：先限流+再认证，再验格式/占用——未过再认证者连占用
+    // 与否都探不到；冲突失败同样消耗尝试桶（失败计数）。
+    guard_token_change(&state, &auth, &headers, req.current_password.as_deref()).await?;
     let token = req.token.trim();
     if !iptv_core::validate_subscription_token(token) {
         return Err(ApiError::with_key(
@@ -342,7 +472,10 @@ pub async fn reset_subscription_token(
     State(state): State<Arc<AppState>>,
     auth: PortalAuth,
     headers: HeaderMap,
+    body: Option<Json<ResetSubscriptionTokenBody>>,
 ) -> ApiResult<SubscriptionTokenResponse> {
+    let current_password = body.and_then(|Json(b)| b.current_password);
+    guard_token_change(&state, &auth, &headers, current_password.as_deref()).await?;
     let account = state
         .store
         .reset_subscription_token(auth.user_id)
@@ -576,6 +709,16 @@ pub async fn patch_settings(
     auth: PortalAuth,
     Json(req): Json<MeSettingsPatch>,
 ) -> ApiResult<serde_json::Value> {
+    if req
+        .display_name
+        .as_ref()
+        .is_some_and(|n| n.chars().count() > 200)
+    {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "display_name too long",
+        ));
+    }
     if req.display_name.is_some() || req.locale.is_some() || req.theme.is_some() {
         let locale = req
             .locale

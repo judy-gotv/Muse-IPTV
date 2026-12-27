@@ -84,6 +84,8 @@ async fn seed_source(state: &Arc<AppState>) -> (i64, Vec<(i64, String)>) {
             url: format!("http://127.0.0.1/live/{tvg}.m3u8"),
             catchup: None,
             catchup_source: None,
+            vlc_opts: Vec::new(),
+            kodi_props: Vec::new(),
         })
         .collect();
     state.store.upsert_channels(src.id, norm).await.unwrap();

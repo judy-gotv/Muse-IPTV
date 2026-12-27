@@ -55,7 +55,7 @@ pub use repositories::{
     ChannelRepository, EpgRepository, GroupRepository, PlanRepository, SourceRepository,
     UserRepository,
 };
-pub use upload_tasks::{UPLOAD_TASK_MAX_ROWS, UPLOAD_TASK_RETENTION_SECS};
+pub use upload_tasks::{UPLOAD_TASK_MAX_ROWS, UPLOAD_TASK_RETENTION_SECS, UPLOAD_TASK_STALE_SECS};
 
 /// 数据库方言（由 `DATABASE_URL` 的 scheme 判定）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,9 +103,9 @@ impl Store {
         } else if lower.starts_with("sqlite") {
             Dialect::Sqlite
         } else {
-            anyhow::bail!(
-                "不支持的 DATABASE_URL（仅支持 postgres://、mysql://、sqlite://）：{database_url}"
-            );
+            // 低25：URL 可能含密码，错误信息只报支持的 scheme，
+            // 绝不回显 DATABASE_URL 原文。
+            anyhow::bail!("不支持的 DATABASE_URL（仅支持 postgres://、mysql://、sqlite://）");
         };
         // SQLite 首次启动要建库文件：sqlx 默认 create_if_missing=false，
         // 不带 mode 参数的 sqlite URL 一律补 ?mode=rwc（显式带 mode 的不动）。
@@ -134,23 +134,58 @@ impl Store {
         //   `after_connect` 钩子（已核实 sqlx 0.8.6：`AnyPoolOptions` 即
         //   `PoolOptions<Any>`，`PoolOptions::after_connect` 可用），而不是
         //   只在 `migrate()` 里对一条连接执行一次。15 秒。
-        let mut options = sqlx::any::AnyPoolOptions::new().max_connections(5);
-        if dialect == Dialect::Sqlite {
-            options = options.after_connect(|conn, _meta| {
-                Box::pin(async move {
-                    sqlx::query("PRAGMA journal_mode=WAL")
-                        .execute(&mut *conn)
-                        .await?;
-                    sqlx::query("PRAGMA synchronous=NORMAL")
-                        .execute(&mut *conn)
-                        .await?;
-                    sqlx::query("PRAGMA busy_timeout = 15000")
-                        .execute(&mut *conn)
-                        .await?;
-                    Ok(())
-                })
-            });
-        }
+        // 中19：显式 acquire_timeout（此前靠 sqlx 默认 30 秒，
+        // 长事务占满 5 连接时热路径排队半分钟才报错）；方言级
+        // lock/statement timeout 在 after_connect 里对每条连接
+        // 设置——锁等待 15 秒、单语句 120 秒，长同步的分批短
+        // 事务单语句远在此内，真正卡死的语句不再无限占连接。
+        // 迁移连接在 migrate() 里临时放宽（见该函数）。
+        let mut options = sqlx::any::AnyPoolOptions::new()
+            .max_connections(5)
+            .acquire_timeout(std::time::Duration::from_secs(10));
+        options = options.after_connect(move |conn, _meta| {
+            Box::pin(async move {
+                match dialect {
+                    Dialect::Sqlite => {
+                        sqlx::query("PRAGMA journal_mode=WAL")
+                            .execute(&mut *conn)
+                            .await?;
+                        sqlx::query("PRAGMA synchronous=NORMAL")
+                            .execute(&mut *conn)
+                            .await?;
+                        sqlx::query("PRAGMA busy_timeout = 15000")
+                            .execute(&mut *conn)
+                            .await?;
+                    }
+                    Dialect::Postgres => {
+                        sqlx::query("SET lock_timeout = '15s'")
+                            .execute(&mut *conn)
+                            .await?;
+                        sqlx::query("SET statement_timeout = '120s'")
+                            .execute(&mut *conn)
+                            .await?;
+                    }
+                    Dialect::MySql => {
+                        sqlx::query("SET SESSION innodb_lock_wait_timeout = 15")
+                            .execute(&mut *conn)
+                            .await?;
+                        // max_execution_time 只作用于 SELECT（毫秒）；
+                        // MariaDB 变量名是 max_statement_time（秒），
+                        // 两者都设不上也不断连接（best-effort）。
+                        if sqlx::query("SET SESSION max_execution_time = 120000")
+                            .execute(&mut *conn)
+                            .await
+                            .is_err()
+                        {
+                            let _ = sqlx::query("SET SESSION max_statement_time = 120")
+                                .execute(&mut *conn)
+                                .await;
+                        }
+                    }
+                }
+                Ok(())
+            })
+        });
         let pool = options.connect(url).await?;
         Ok(Self {
             pool,
@@ -160,7 +195,7 @@ impl Store {
     }
 
     /// 版本化迁移（v0.1.17）：按 `schema_migrations` 记录逐版执行
-    /// V1–V14（`migrations/{dialect}/`），每版成功后记一行；已记录的
+    /// V1–V15（`migrations/{dialect}/`），每版成功后记一行；已记录的
     /// 版本跳过，不再全量重跑。
     ///
     /// - 老库引导：`schema_migrations` 不存在且 `app_user` 已存在时，
@@ -168,14 +203,14 @@ impl Store {
     ///   只执行 V13 与 V14 并记 13、14。例外：`app_user.subscription_token` 列
     ///   缺失说明是 V11 半迁移库，此时补跑 V12 脚本 + 收尾再记版本
     ///   （见 `migrate_locked`），否则列与数据会对不上。
-    /// - 全新库：顺序执行 V1–V14，V12 后跑 `finish_v12_migration()`。
+    /// - 全新库：顺序执行 V1–V15，V12 后跑 `finish_v12_migration()`。
     /// - H2（v0.1.18）：MySQL 的 DDL 隐式提交，V13 中途被杀会留半迁移
     ///   库；V13 本身用 `apply_v13` 重跑（先幂等补齐 4 列 + 3 索引，
     ///   再容忍重复列/重复键错误重跑脚本），V14 用 `repair_v14`
     ///   补齐 H1 列与 V1 的 MySQL 索引；两者都可重跑，第二遍是空操作。
     /// - 跨进程锁：同一连接上 PG 用 `pg_advisory_xact_lock(20261210)`
     ///   （事务内，COMMIT/ROLLBACK 后释放）、MySQL 用
-    ///   `GET_LOCK('muse_iptv_migrate', 10)`、SQLite 用
+    ///   `GET_LOCK('muse_iptv_migrate_<库名哈希>', 600)`、SQLite 用
     ///   `BEGIN IMMEDIATE`；API 与 Worker 先后启动必须都成功。
     /// - 同一版本重复记录（唯一冲突）直接返回 Err，不静默跳过。
     pub async fn migrate(&self) -> anyhow::Result<()> {
@@ -237,6 +272,10 @@ impl Store {
                     14,
                     include_str!("../../../migrations/postgres/V14__idempotent_v13_repair.sql"),
                 ),
+                (
+                    15,
+                    include_str!("../../../migrations/postgres/V15__points_bigint.sql"),
+                ),
             ],
             Dialect::MySql => &[
                 (1, include_str!("../../../migrations/mysql/V1__init.sql")),
@@ -290,6 +329,10 @@ impl Store {
                 (
                     14,
                     include_str!("../../../migrations/mysql/V14__idempotent_v13_repair.sql"),
+                ),
+                (
+                    15,
+                    include_str!("../../../migrations/mysql/V15__points_bigint.sql"),
                 ),
             ],
             Dialect::Sqlite => &[
@@ -347,6 +390,10 @@ impl Store {
                     14,
                     include_str!("../../../migrations/sqlite/V14__idempotent_v13_repair.sql"),
                 ),
+                (
+                    15,
+                    include_str!("../../../migrations/sqlite/V15__points_bigint.sql"),
+                ),
             ],
         };
         // H-A（v0.1.19）：迁移连接全程由 guard 持有——任何失败/取消/
@@ -359,49 +406,143 @@ impl Store {
         // 跨进程锁（同一连接持有到迁移结束；见 migrate() 文档）。
         // MySQL 的 DDL 会隐式提交，故不走事务，只靠连接级 GET_LOCK；
         // PG/SQLite 走单事务，锁随 COMMIT/ROLLBACK 释放。
-        match self.dialect {
-            Dialect::Postgres => {
-                (&mut **conn).execute("BEGIN").await?;
-                (&mut **conn)
-                    .execute("SELECT pg_advisory_xact_lock(20261210)")
-                    .await?;
-            }
-            Dialect::MySql => {
-                let locked: Option<i64> =
-                    sqlx::query_scalar("SELECT GET_LOCK('muse_iptv_migrate', 10)")
+        // 中13/19：GET_LOCK 拉长到 600 秒且锁名带库名哈希
+        // （同实例多库不再互挡）；PG advisory lock 用事务级
+        // lock_timeout=600s 给等待封顶；迁移期间语句超时放宽
+        // （大表 DDL 可超日常 120 秒），收尾时恢复/随事务失效。
+        let mut mysql_lock_name: Option<String> = None;
+        let lock_result: anyhow::Result<()> = async {
+            match self.dialect {
+                Dialect::Postgres => {
+                    (&mut **conn).execute("BEGIN").await?;
+                    sqlx::query("SET LOCAL lock_timeout = '600s'")
+                        .execute(&mut **conn)
+                        .await?;
+                    sqlx::query("SET LOCAL statement_timeout = '0'")
+                        .execute(&mut **conn)
+                        .await?;
+                    (&mut **conn)
+                        .execute("SELECT pg_advisory_xact_lock(20261210)")
+                        .await?;
+                }
+                Dialect::MySql => {
+                    sqlx::query("SET SESSION innodb_lock_wait_timeout = 600")
+                        .execute(&mut **conn)
+                        .await?;
+                    // MariaDB 无此变量，失败忽略（其默认
+                    // max_statement_time=0 即不限）。
+                    let _ = sqlx::query("SET SESSION max_execution_time = 0")
+                        .execute(&mut **conn)
+                        .await;
+                    let db_name: Option<String> = sqlx::query_scalar("SELECT DATABASE()")
                         .fetch_one(&mut **conn)
                         .await?;
-                if locked != Some(1) {
-                    anyhow::bail!("迁移锁获取失败（GET_LOCK 10 秒超时或被占用）");
+                    let hash = iptv_core::logo_store::sha256_hex(
+                        db_name.as_deref().unwrap_or("").as_bytes(),
+                    );
+                    let lock_name = format!("muse_iptv_migrate_{}", &hash[..16]);
+                    let locked: Option<i64> =
+                        sqlx::query_scalar(&ph("SELECT GET_LOCK(?, 600)", self.dialect))
+                            .bind(&lock_name)
+                            .fetch_one(&mut **conn)
+                            .await?;
+                    if locked != Some(1) {
+                        anyhow::bail!("迁移锁获取失败（GET_LOCK 600 秒超时或被占用）");
+                    }
+                    mysql_lock_name = Some(lock_name);
+                }
+                Dialect::Sqlite => {
+                    // PRAGMA foreign_keys 在事务内是 no-op，故先关再 BEGIN；
+                    // finish_v12 的 SQLite 表重建需 FK 关闭，结束后恢复 ON。
+                    sqlx::query("PRAGMA foreign_keys = OFF")
+                        .execute(&mut **conn)
+                        .await?;
+                    (&mut **conn).execute("BEGIN IMMEDIATE").await?;
                 }
             }
-            Dialect::Sqlite => {
-                // PRAGMA foreign_keys 在事务内是 no-op，故先关再 BEGIN；
-                // finish_v12 的 SQLite 表重建需 FK 关闭，结束后恢复 ON。
-                sqlx::query("PRAGMA foreign_keys = OFF")
-                    .execute(&mut **conn)
-                    .await?;
-                (&mut **conn).execute("BEGIN IMMEDIATE").await?;
-            }
+            Ok(())
         }
-        let result = self.migrate_locked(conn, files).await;
+        .await;
+        let result = match lock_result {
+            Ok(()) => {
+                let r = self.migrate_locked(conn, files).await;
+                // 低18：迁移后校验版本记录连续 1..=15——记录残缺
+                // （缺版/跳版）当场报错回滚，不带病启动；未来版本
+                // 在 migrate_locked 入口已拒绝（旧二进制跑未来 schema）。
+                if r.is_ok() {
+                    let recorded: anyhow::Result<Vec<i64>> = sqlx::query_scalar(
+                        "SELECT version FROM schema_migrations ORDER BY version ASC",
+                    )
+                    .fetch_all(&mut **conn)
+                    .await
+                    .map_err(anyhow::Error::from);
+                    match recorded {
+                        Ok(v) if v == (1..=15).collect::<Vec<i64>>() => r,
+                        Ok(v) => Err(anyhow::anyhow!(
+                            "迁移后版本记录不连续（期望 1..=15，实际 {v:?}）"
+                        )),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    r
+                }
+            }
+            Err(e) => Err(e),
+        };
         // finally 等价：无论迁移成败都先收尾事务/锁、再恢复 FK；
         // 收尾任一步失败都保持 guard armed（Drop 时关连接），错误
         // 优先报迁移本身的错误，其次报收尾错误。
         let mut finish_err: Option<anyhow::Error> = None;
         match self.dialect {
             Dialect::Postgres | Dialect::Sqlite => {
+                // 锁获取阶段失败时事务可能未开启：COMMIT/ROLLBACK
+                // 失败只在迁移本身成功时才算收尾错误（guard armed
+                // 关连接兜底），迁移已失败时不掩盖原错误。
                 let stmt = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
                 if let Err(e) = (&mut **conn).execute(stmt).await {
-                    finish_err = Some(e.into());
+                    if result.is_ok() {
+                        finish_err = Some(e.into());
+                    }
                 }
             }
             Dialect::MySql => {
-                if let Err(e) = sqlx::query("SELECT RELEASE_LOCK('muse_iptv_migrate')")
+                if let Some(lock_name) = &mysql_lock_name {
+                    // 低26：RELEASE_LOCK 必须查返回值——返回 0/NULL
+                    // 说明锁已不在本连接持有（被杀/超时释放），
+                    // 连接状态不可信，关连接不回池。
+                    match sqlx::query_scalar::<_, Option<i64>>(&ph(
+                        "SELECT RELEASE_LOCK(?)",
+                        self.dialect,
+                    ))
+                    .bind(lock_name)
+                    .fetch_one(&mut **conn)
+                    .await
+                    {
+                        Ok(Some(1)) => {}
+                        Ok(other) => {
+                            finish_err = Some(anyhow::anyhow!(
+                                "RELEASE_LOCK 返回 {other:?}，迁移锁状态异常"
+                            ));
+                        }
+                        Err(e) => finish_err = Some(e.into()),
+                    }
+                }
+                // 恢复日常会话超时再回池（迁移期放宽过）。
+                if let Err(e) = sqlx::query("SET SESSION innodb_lock_wait_timeout = 15")
                     .execute(&mut **conn)
                     .await
                 {
-                    finish_err = Some(e.into());
+                    finish_err.get_or_insert_with(|| e.into());
+                }
+                // MariaDB 无 max_execution_time，best-effort。
+                if sqlx::query("SET SESSION max_execution_time = 120000")
+                    .execute(&mut **conn)
+                    .await
+                    .is_err()
+                {
+                    let _ = sqlx::query("SET SESSION max_statement_time = 120")
+                        .execute(&mut **conn)
+                        .await;
                 }
             }
         }
@@ -442,8 +583,24 @@ impl Store {
         } else {
             Vec::new()
         };
+        // 低18：记录里出现本二进制不认识的未来版本（>15）说明
+        // 库已被新版迁移过，旧二进制继续跑会踩未知 schema——
+        // 直接拒绝启动；重复版本同理（主键本应挡住，防手工改表）。
+        if let Some(v) = recorded.iter().max() {
+            if *v > 15 {
+                anyhow::bail!("数据库迁移版本 {v} 高于本程序支持的 15，请升级程序后再启动");
+            }
+        }
+        {
+            let mut sorted = recorded.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            if sorted.len() != recorded.len() {
+                anyhow::bail!("schema_migrations 存在重复版本记录：{recorded:?}");
+            }
+        }
         if !self.table_exists(conn, "app_user").await? {
-            // 全新库：顺序执行未记录版本（正常即 V1–V14），V12 后跑收尾。
+            // 全新库：顺序执行未记录版本（正常即 V1–V15），V12 后跑收尾。
             for (version, sql) in files {
                 if recorded.contains(version) {
                     continue;
@@ -462,12 +619,12 @@ impl Store {
         // 永久缺失。改按 schema 标记判别：标记齐全（已跑到 V10/V11
         // 的老库）才走引导补记；标记不全（半装/极老库）逐版容忍
         // 重复补跑全部版本、补记缺失记录，缺什么补什么。
-        // 记录 1–12 齐全时信任记录走正常升级（只跑 13/14），
+        // 记录 1–12 齐全时信任记录走正常升级（只跑 13/14/15），
         // 不因标记缺失重跑全部版本；标记判别只用于记录残缺时
         // 区分老库引导与半装补跑。
         if (1..=12).all(|v| recorded.contains(&v)) || self.legacy_schema_complete(conn).await? {
             // H-B（v0.1.19）：老库引导——记录残缺时补记缺失 ≤12
-            // 版本不重跑脚本；记录齐全时只跑未记录的 13/14。
+            // 版本不重跑脚本；记录齐全时只跑未记录的 13/14/15。
             if (1..=12).any(|v| !recorded.contains(&v)) {
                 return self.bootstrap_legacy_versions(conn, files, &recorded).await;
             }
@@ -548,6 +705,7 @@ impl Store {
             12 => self.apply_v12(conn, sql).await,
             13 => self.apply_v13(conn, sql).await,
             14 => self.apply_v14(conn, sql).await,
+            15 => self.apply_v15(conn, sql).await,
             _ => self.exec_script_tolerant_filtered(conn, sql, false).await,
         }
     }
@@ -623,7 +781,7 @@ impl Store {
 
     /// 老库引导（H-B）：`app_user` 已存在 ⇒ 1–12 已由旧版全量迁移
     /// 跑过，只补记 `recorded` 里缺失的 ≤12 版本、不重跑脚本；
-    /// 13/14 未记录时幂等应用并记版本。`recorded` 为空即首次引导。
+    /// 13/14/15 未记录时幂等应用并记版本。`recorded` 为空即首次引导。
     /// 例外：V12 是否已应用以 `app_user.subscription_token` 列为准
     /// ——只有 V11 半迁移库缺该列，此时补跑 V12 脚本 + 收尾再记
     /// 版本，否则数据会丢列（12 已记录但列缺失的极端残缺同样补跑，
@@ -648,7 +806,7 @@ impl Store {
                 self.record_version(conn, version).await?;
             }
         }
-        for version in [13, 14] {
+        for version in [13, 14, 15] {
             if recorded.contains(&version) {
                 continue;
             }
@@ -673,6 +831,7 @@ impl Store {
             12 => self.apply_v12(conn, sql).await,
             13 => self.apply_v13(conn, sql).await,
             14 => self.apply_v14(conn, sql).await,
+            15 => self.apply_v15(conn, sql).await,
             _ => self.exec_script_strict(conn, sql).await,
         }
     }
@@ -707,6 +866,73 @@ impl Store {
     ) -> anyhow::Result<()> {
         self.exec_script_strict(conn, sql).await?;
         self.repair_v14(conn).await
+    }
+
+    /// 中15：V15 积分列扩宽 BIGINT。先查列类型、已是 BIGINT
+    /// 的列跳过（MySQL 半迁移重跑 MODIFY 会整表重建 2 张表；
+    /// PG ALTER TYPE 同理重写）；SQLite INTEGER 本就是 64 位，
+    /// 直接跳过。脚本文件与此处语句同语义。
+    async fn apply_v15(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        _sql: &str,
+    ) -> anyhow::Result<()> {
+        if self.dialect == Dialect::Sqlite {
+            return Ok(());
+        }
+        for (table, column, stmt) in [
+            (
+                "app_user",
+                "points_balance",
+                match self.dialect {
+                    Dialect::MySql => {
+                        "ALTER TABLE app_user MODIFY points_balance BIGINT NOT NULL DEFAULT 0"
+                    }
+                    _ => "ALTER TABLE app_user ALTER COLUMN points_balance TYPE BIGINT",
+                },
+            ),
+            (
+                "point_charge",
+                "amount",
+                match self.dialect {
+                    Dialect::MySql => "ALTER TABLE point_charge MODIFY amount BIGINT NOT NULL",
+                    _ => "ALTER TABLE point_charge ALTER COLUMN amount TYPE BIGINT",
+                },
+            ),
+        ] {
+            let data_type = self.column_data_type(conn, table, column).await?;
+            if data_type.as_deref() == Some("bigint") {
+                continue;
+            }
+            sqlx::query(stmt).execute(&mut **conn).await?;
+        }
+        Ok(())
+    }
+
+    /// 列的 information_schema data_type（小写，如 `bigint` /
+    /// `text` / `varchar`）；SQLite 无此视图，返回 None。
+    /// `table`/`column` 是内部常量，非用户输入。
+    async fn column_data_type(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        table: &str,
+        column: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let sql = match self.dialect {
+            Dialect::Postgres => {
+                "SELECT data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?"
+            }
+            Dialect::MySql => {
+                "SELECT data_type FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?"
+            }
+            Dialect::Sqlite => return Ok(None),
+        };
+        let v: Option<String> = sqlx::query_scalar(&ph(sql, self.dialect))
+            .bind(table)
+            .bind(column)
+            .fetch_optional(&mut **conn)
+            .await?;
+        Ok(v.map(|t| t.to_ascii_lowercase()))
     }
 
     /// H2：V13 的 4 列 + 3 索引逐项存在性检测，缺失才补（幂等）。
@@ -806,7 +1032,11 @@ impl Store {
         name: &str,
         def: &str,
     ) -> anyhow::Result<()> {
-        if !self.index_exists(conn, name).await? {
+        let table = def
+            .split('(')
+            .next()
+            .map(|t| t.trim().trim_matches('"').trim_matches('`'));
+        if !self.index_exists(conn, name, table).await? {
             sqlx::query(&format!("CREATE INDEX {name} ON {def}"))
                 .execute(&mut **conn)
                 .await?;
@@ -819,20 +1049,24 @@ impl Store {
         &self,
         conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
         name: &str,
+        table: Option<&str>,
     ) -> anyhow::Result<bool> {
         let n: i64 = match self.dialect {
             Dialect::Sqlite => {
+                // 低16：索引名只在表内唯一，带表名查防误判。
                 sqlx::query_scalar(&ph(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ? AND (? IS NULL OR tbl_name = ?)",
                     self.dialect,
                 ))
                 .bind(name)
+                .bind(table)
+                .bind(table)
                 .fetch_one(&mut **conn)
                 .await?
             }
             Dialect::Postgres => {
                 sqlx::query_scalar(&ph(
-                    "SELECT COUNT(*) FROM pg_catalog.pg_class WHERE relkind = 'i' AND relname = ?",
+                    "SELECT COUNT(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'i' AND c.relname = ? AND n.nspname = current_schema()",
                     self.dialect,
                 ))
                 .bind(name)
@@ -840,14 +1074,14 @@ impl Store {
                 .await?
             }
             Dialect::MySql => {
-                // `statistics` 按（表，索引）各列一行；只判索引名需
-                // 要表名——此处只传了索引名，故按索引名全局判重
-                // （本项目索引名全局唯一，见 V1/V13 脚本）。
+                // 低16：带表名查，别表同名索引不误判已存在。
                 sqlx::query_scalar(&ph(
-                    "SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name = ?",
+                    "SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name = ? AND (? IS NULL OR table_name = ?)",
                     self.dialect,
                 ))
                 .bind(name)
+                .bind(table)
+                .bind(table)
                 .fetch_one(&mut **conn)
                 .await?
             }
@@ -900,7 +1134,7 @@ impl Store {
             }
             Dialect::Postgres => {
                 let n: i64 = sqlx::query_scalar(&ph(
-                    "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = ? AND column_name = ?",
+                    "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?",
                     self.dialect,
                 ))
                 .bind(table)
@@ -941,7 +1175,7 @@ impl Store {
             }
             Dialect::Postgres => {
                 sqlx::query_scalar(&ph(
-                    "SELECT COUNT(*) FROM pg_catalog.pg_tables WHERE tablename = ?",
+                    "SELECT COUNT(*) FROM pg_catalog.pg_tables WHERE schemaname = current_schema() AND tablename = ?",
                     self.dialect,
                 ))
                 .bind(table)
@@ -982,6 +1216,7 @@ impl Store {
         .fetch_all(&mut **conn)
         .await?;
         for user_id in missing {
+            let mut filled = false;
             for _ in 0..16 {
                 let token = iptv_core::generate_subscription_token();
                 let result = sqlx::query(&ph(
@@ -993,7 +1228,10 @@ impl Store {
                 .execute(&mut **conn)
                 .await;
                 match result {
-                    Ok(_) => break,
+                    Ok(_) => {
+                        filled = true;
+                        break;
+                    }
                     Err(e) => {
                         let err = anyhow::Error::from(e);
                         if is_unique_violation_error(&err) {
@@ -1003,33 +1241,52 @@ impl Store {
                     }
                 }
             }
+            // 低20：16 次全碰撞不再静默留空 Token。
+            if !filled {
+                anyhow::bail!("subscription token generation collided 16 times for user {user_id}");
+            }
         }
 
-        let rows = sqlx::query("SELECT id, email, email_normalized FROM app_user ORDER BY id")
+        // 低20：email 规范化查重 id 游标分页，不全表载入。
+        let mut seen = std::collections::HashSet::new();
+        let mut last_id: i64 = 0;
+        loop {
+            let rows = sqlx::query(&ph(
+                "SELECT id, email, email_normalized FROM app_user WHERE id > ? ORDER BY id LIMIT 5000",
+                self.dialect,
+            ))
+            .bind(last_id)
             .fetch_all(&mut **conn)
             .await?;
-        let mut seen = std::collections::HashSet::new();
-        for row in &rows {
-            let id = r_i64(row, "id")?;
-            let email = r_opt_string(row, "email")?;
-            let normalized = email
-                .as_deref()
-                .map(|e| e.trim().to_ascii_lowercase())
-                .filter(|e| !e.is_empty());
-            let current = r_opt_string(row, "email_normalized")?;
-            let desired = match normalized {
-                Some(value) if seen.insert(value.clone()) => Some(value),
-                _ => None,
-            };
-            if current != desired {
-                sqlx::query(&ph(
-                    "UPDATE app_user SET email_normalized = ? WHERE id = ?",
-                    self.dialect,
-                ))
-                .bind(desired)
-                .bind(id)
-                .execute(&mut **conn)
-                .await?;
+            if rows.is_empty() {
+                break;
+            }
+            last_id = r_i64(rows.last().unwrap(), "id")?;
+            for row in &rows {
+                let id = r_i64(row, "id")?;
+                let email = r_opt_string(row, "email")?;
+                let normalized = email
+                    .as_deref()
+                    .map(|e| e.trim().to_ascii_lowercase())
+                    .filter(|e| !e.is_empty());
+                let current = r_opt_string(row, "email_normalized")?;
+                let desired = match normalized {
+                    Some(value) if seen.insert(value.clone()) => Some(value),
+                    _ => None,
+                };
+                if current != desired {
+                    sqlx::query(&ph(
+                        "UPDATE app_user SET email_normalized = ? WHERE id = ?",
+                        self.dialect,
+                    ))
+                    .bind(desired)
+                    .bind(id)
+                    .execute(&mut **conn)
+                    .await?;
+                }
+            }
+            if rows.len() < 5000 {
+                break;
             }
         }
         let index_sql = match self.dialect {
@@ -1194,15 +1451,49 @@ impl Store {
             if skip_add_column && stmt.to_ascii_uppercase().contains("ADD COLUMN") {
                 continue;
             }
-            if let Err(e) = sqlx::query(stmt).execute(&mut **conn).await {
-                let msg = e.to_string().to_ascii_lowercase();
-                if msg.contains("duplicate column")
-                    || msg.contains("duplicate key")
-                    || msg.contains("already exists")
-                {
-                    continue;
+            // 中13：MySQL `ALTER TABLE x MODIFY y TEXT ...` 在列
+            // 已是 TEXT 时跳过——半迁移重跑 V13 此前无条件 MODIFY
+            // 重建 6 张表（大表小时级）。解析失败/查不到类型时
+            // 照常执行（不掩盖真问题）。
+            if self.dialect == Dialect::MySql {
+                if let Some((table, column)) = parse_mysql_modify_text(stmt) {
+                    if let Ok(Some(t)) = self.column_data_type(conn, &table, &column).await {
+                        if matches!(t.as_str(), "text" | "mediumtext" | "longtext") {
+                            continue;
+                        }
+                    }
                 }
-                return Err(e.into());
+            }
+            // 低19：PG 事务内一条语句报错会把整个事务打成
+            // aborted，后续语句全报 "current transaction is
+            // aborted"——容忍错误前先 SAVEPOINT，失败回滚到
+            // savepoint 再继续（MySQL/SQLite 无此问题）。
+            let use_savepoint = self.dialect == Dialect::Postgres;
+            if use_savepoint {
+                (&mut **conn).execute("SAVEPOINT mig_stmt").await?;
+            }
+            match sqlx::query(stmt).execute(&mut **conn).await {
+                Ok(_) => {
+                    if use_savepoint {
+                        (&mut **conn).execute("RELEASE SAVEPOINT mig_stmt").await?;
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string().to_ascii_lowercase();
+                    if msg.contains("duplicate column")
+                        || msg.contains("duplicate key")
+                        || msg.contains("already exists")
+                    {
+                        if use_savepoint {
+                            (&mut **conn)
+                                .execute("ROLLBACK TO SAVEPOINT mig_stmt")
+                                .await?;
+                            (&mut **conn).execute("RELEASE SAVEPOINT mig_stmt").await?;
+                        }
+                        continue;
+                    }
+                    return Err(e.into());
+                }
             }
         }
         Ok(())
@@ -1298,15 +1589,36 @@ pub(crate) struct WriteTx {
 
 impl WriteTx {
     pub(crate) async fn begin(pool: &AnyPool, dialect: Dialect) -> anyhow::Result<Self> {
-        let mut guard = ConnGuard::new(pool.acquire().await?);
         let sql = if dialect == Dialect::Sqlite {
             "BEGIN IMMEDIATE"
         } else {
             "BEGIN"
         };
-        // BEGIN 失败时 guard 仍 armed，Drop 关连接（状态未知不回池）。
-        (&mut **guard).execute(sql).await?;
-        Ok(Self { guard })
+        // 中24：BEGIN 阶段的 SQLite BUSY/死锁有界重试（大同步
+        // 持写锁超 busy_timeout 时所有多步写都受益，不只扣费/
+        // 租约两条已重试路径）。每次尝试换新连接，失败连接
+        // guard armed 关掉不回池。
+        let mut last_err = None;
+        for attempt in 0..4 {
+            let mut guard = ConnGuard::new(pool.acquire().await?);
+            match (&mut **guard).execute(sql).await {
+                Ok(_) => return Ok(Self { guard }),
+                Err(e) => {
+                    let e = anyhow::Error::from(e);
+                    drop(guard);
+                    if is_deadlock_error(&e) && attempt < 3 {
+                        last_err = Some(e);
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            50 * (attempt as u64 + 1),
+                        ))
+                        .await;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("BEGIN retry exhausted")))
     }
 
     pub(crate) async fn commit(mut self) -> anyhow::Result<()> {
@@ -1345,6 +1657,27 @@ impl std::ops::Deref for WriteTx {
 impl std::ops::DerefMut for WriteTx {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.guard.conn
+    }
+}
+
+/// 解析 `ALTER TABLE <t> MODIFY <c> TEXT ...`（中13 跳过已是
+/// TEXT 列的 MODIFY 用）；非此形态返回 None。标识符只认
+/// `[A-Za-z0-9_]`（内部迁移脚本常量形态）。
+fn parse_mysql_modify_text(stmt: &str) -> Option<(String, String)> {
+    let upper = stmt.to_ascii_uppercase();
+    let rest = upper.strip_prefix("ALTER TABLE ")?.trim_start();
+    let (table, rest) = rest.split_once(char::is_whitespace)?;
+    let rest = rest.trim_start().strip_prefix("MODIFY ")?.trim_start();
+    let (column, rest) = rest.split_once(char::is_whitespace)?;
+    if !rest.trim_start().starts_with("TEXT") {
+        return None;
+    }
+    let ident =
+        |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if ident(table) && ident(column) {
+        Some((table.to_ascii_lowercase(), column.to_ascii_lowercase()))
+    } else {
+        None
     }
 }
 
@@ -1465,12 +1798,15 @@ pub fn is_unique_violation_error(e: &anyhow::Error) -> bool {
     })
 }
 
-/// H-5（v0.1.20）：识别死锁/锁等待超时——PG `40P01`
-/// （deadlock_detected）、MySQL `1213`（ER_LOCK_DEADLOCK）与
-/// `1205`（ER_LOCK_WAIT_TIMEOUT）。锁序已统一为「用户行 → 租约
-/// 行」，死锁只剩极端交错（如多租约批量结束与单租约扣费），
-/// 调用方有界重试即可，不向用户报 500。SQLite BEGIN IMMEDIATE
-/// 串行化写者，无此错误。
+/// H-5（v0.1.20）+ 中24（v0.1.26）：识别死锁/锁等待超时/
+/// SQLite BUSY——PG `40P01`（deadlock_detected）、MySQL `1213`
+/// （ER_LOCK_DEADLOCK）与 `1205`（ER_LOCK_WAIT_TIMEOUT）、
+/// SQLite `5`（SQLITE_BUSY）/`6`（SQLITE_LOCKED）/`517`
+/// （SQLITE_BUSY_SNAPSHOT）。锁序已统一为「用户行 → 租约行」，
+/// 死锁只剩极端交错；SQLite 大同步/清理持写锁超 busy_timeout
+/// 15 秒时 BEGIN/写语句直接 BUSY（默认部署形态），此前不在
+/// 重试集、扣费/租约直接 500。调用方有界重试即可，不向用户
+/// 报 500。
 pub fn is_deadlock_error(e: &anyhow::Error) -> bool {
     e.chain().any(|cause| {
         let Some(db_err) = cause.downcast_ref::<sqlx::Error>() else {
@@ -1479,15 +1815,51 @@ pub fn is_deadlock_error(e: &anyhow::Error) -> bool {
         match db_err {
             sqlx::Error::Database(db) => {
                 let code = db.code().map(|c| c.into_owned()).unwrap_or_default();
+                let msg = db.message();
                 code == "40P01"
                     || code == "1213"
                     || code == "1205"
-                    || db.message().contains("Deadlock found")
-                    || db.message().contains("deadlock detected")
+                    || code == "5"
+                    || code == "6"
+                    || code == "517"
+                    || msg.contains("Deadlock found")
+                    || msg.contains("deadlock detected")
+                    || msg.contains("database is locked")
+                    || msg.contains("database table is locked")
+                    || msg.contains("database is busy")
             }
             _ => false,
         }
     })
+}
+
+/// 中24：SQLite BUSY/LOCKED 的别名（语义同 `is_deadlock_error`
+/// 的可重试集，供新调用点表意）。
+pub fn is_busy_error(e: &anyhow::Error) -> bool {
+    is_deadlock_error(e)
+}
+
+/// 低25：i64 → i32 钳制（DB 里脏的超范围值不再 `as i32`
+/// 静默截断成负数/小值）。
+pub(crate) fn clamp_i32(v: i64) -> i32 {
+    i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX })
+}
+
+/// 低25：i64 计数 → u64 钳制（负数脏值按 0）。
+pub(crate) fn clamp_u64(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
+}
+
+/// 中26：`SyncOutcome` 样本列表上限——计数（added/updated/
+/// removed）保持全量，列表只留前 1000 条样本（与 sync_diff
+/// 落库截断同值；worker 台标转存单轮上限 200、探测取前 5，
+/// 样本足够）。495k 台同步不再把全量 Channel clone 进 outcome。
+pub(crate) const OUTCOME_SAMPLE_CAP: usize = 1000;
+
+pub(crate) fn push_outcome_sample(list: &mut Vec<Channel>, ch: Channel) {
+    if list.len() < OUTCOME_SAMPLE_CAP {
+        list.push(ch);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1618,6 +1990,10 @@ pub struct SyncOutcome {
     pub added: i64,
     pub updated: i64,
     pub removed: i64,
+    /// 中26：三类变更的全量计数（列表只留前 1000 条样本，
+    /// 见 `push_outcome_sample`；sync_diff 的 *_total 以此为准）。
+    pub metadata_changed_count: i64,
+    pub url_changed_count: i64,
     pub added_channels: Vec<Channel>,
     pub metadata_changed: Vec<Channel>,
     pub url_changed: Vec<Channel>,
@@ -1672,6 +2048,16 @@ pub struct PlaybackLease {
     pub created: bool,
 }
 
+/// 中15：`update_user_with_points` 的结果——字段更新与积分
+/// 增量同事务，余额不足整批回滚（字段也不生效），与用户不
+/// 存在明确区分（旧 handler 两步走时三者混在 None 里）。
+#[derive(Debug, Clone)]
+pub enum UpdateUserOutcome {
+    Updated(Box<AppUser>),
+    NotFound,
+    InsufficientPoints,
+}
+
 /// 首个分片扣费结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChargeOutcome {
@@ -1698,6 +2084,8 @@ pub struct CleanupOutcome {
     pub playback_events: u64,
     /// M1（v0.1.18）：保留期外且不在每源最近 5 行保留集里的同步日志行数。
     pub sync_logs: u64,
+    /// v0.1.26（低21）：已结束（stop_at 过保留期）的 EPG 节目行数。
+    pub epg_programs: u64,
 }
 
 #[derive(Debug, Clone)]

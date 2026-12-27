@@ -14,7 +14,8 @@
 
 use chrono::{Duration, Utc};
 use iptv_core::{
-    is_sensitive_header, pin_target, redirect_allowed, resolve_checked_ip, same_origin,
+    is_cross_origin_safe_header, is_sensitive_header, pin_target, redact_url_for_log,
+    redirect_allowed, resolve_checked_ip, same_origin,
 };
 use iptv_epg::parse_xmltv;
 use iptv_m3u::parse_m3u;
@@ -573,15 +574,23 @@ impl Worker {
         headers: Option<&serde_json::Map<String, serde_json::Value>>,
     ) -> anyhow::Result<reqwest::Response> {
         let mut current = url.to_string();
-        let mut strip_sensitive = false;
+        // 中29：跨源后只留安全名单头（旧版只剥 7 个敏感头，
+        // X-Custom-Token 等自定义凭证跨源泄漏）。
+        let mut strip_custom = false;
         for _ in 0..=3 {
             let ip = resolve_checked_ip(&current).await?;
             let parsed = reqwest::Url::parse(&current)?;
             let client = pinned_client(&parsed, ip);
             let mut req = client.request(method.clone(), &current);
             if let Some(headers) = headers {
-                for (k, v) in headers {
-                    if strip_sensitive && is_sensitive_header(k) {
+                // 中29 转发侧校验：数量/长度/CRLF/hop-by-hop
+                // 不合法的头直接跳过（入库校验归 handler，这里
+                // 防存量脏数据让 reqwest panic 或走私请求头）。
+                for (k, v) in headers.iter().take(32) {
+                    if strip_custom && !is_cross_origin_safe_header(k) {
+                        continue;
+                    }
+                    if !valid_forward_header(k, v.as_str().unwrap_or("")) {
                         continue;
                     }
                     if let Some(v) = v.as_str() {
@@ -601,15 +610,18 @@ impl Worker {
                 };
                 let base = reqwest::Url::parse(&current)?;
                 let next = base.join(&loc)?;
-                let has_sensitive = !strip_sensitive
+                let has_sensitive = !strip_custom
                     && headers
-                        .map(|h| h.keys().any(|k| is_sensitive_header(k)))
+                        .map(|h| {
+                            h.keys()
+                                .any(|k| is_sensitive_header(k) || !is_cross_origin_safe_header(k))
+                        })
                         .unwrap_or(false);
                 if !redirect_allowed(&base, &next, has_sensitive) {
                     anyhow::bail!("redirect downgrade with credentials refused");
                 }
                 if !same_origin(&base, &next) {
-                    strip_sensitive = true;
+                    strip_custom = true;
                 }
                 current = next.to_string();
                 continue;
@@ -618,6 +630,52 @@ impl Worker {
         }
         anyhow::bail!("too many redirects");
     }
+}
+
+/// 中29：转发头合法性（名 token 字符、值无 CRLF、长度
+/// 有界、非 hop-by-hop）。不合法跳过该头，不整源失败。
+fn valid_forward_header(name: &str, value: &str) -> bool {
+    if name.is_empty() || name.len() > 128 || value.len() > 4096 {
+        return false;
+    }
+    if value.contains(['\r', '\n']) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "host"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
+    ) {
+        return false;
+    }
+    name.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    })
 }
 
 /// N2：按校验过的 IP 建客户端（`ClientBuilder::resolve` 覆盖本次 DNS
@@ -921,7 +979,10 @@ impl Worker {
                 log_result?;
             }
             Err(e) => {
-                let msg = e.to_string();
+                // 低30：错误串进 last_error/sync_log/审计前剥掉
+                // 上游 URL 的 userinfo/query（reqwest 错误常带
+                // 完整 URL，token 藏 query 里）。
+                let msg = e.to_string().replace(&url, &redact_url_for_log(&url));
                 let failures = self.record_failure(source.id).await;
                 // M-D：同上，finish log 失败只记 warn、仍走下面的
                 // claim.finish 释放认领，原同步错误优先返回。
@@ -1027,6 +1088,25 @@ impl Worker {
         claim.maybe_heartbeat().await?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
         let outcome = parse_m3u(&text);
+        // 低32：解析 errors 不再静默丢弃——记计数+首条样本；
+        // x-tvg-url 记录可见（自动建 EPG 源属产品决策，不在此
+        // 擅自落库）。
+        if !outcome.errors.is_empty() {
+            tracing::warn!(
+                "source {} m3u parse: {} error(s), first: line {} {}",
+                source.id,
+                outcome.errors.len(),
+                outcome.errors[0].line,
+                outcome.errors[0].message
+            );
+        }
+        if let Some(epg_url) = &outcome.x_tvg_url {
+            tracing::info!(
+                "source {} m3u x-tvg-url: {}",
+                source.id,
+                redact_url_for_log(epg_url)
+            );
+        }
         let existing = self.store.count_channels_for_source(source.id).await?;
         if let Some(reason) = source_sync_rejection(existing, outcome.channels.len() as i64) {
             anyhow::bail!("{reason}");
@@ -1086,7 +1166,11 @@ impl Worker {
                     }
                 }
                 None => {
-                    tracing::info!("logo kept direct for channel {}: {logo_url}", ch.id);
+                    tracing::info!(
+                        "logo kept direct for channel {}: {}",
+                        ch.id,
+                        redact_url_for_log(&logo_url)
+                    );
                 }
             }
             claim.maybe_heartbeat().await?;
@@ -1110,12 +1194,16 @@ impl Worker {
         {
             Ok(f) => f,
             Err(e) => {
-                tracing::warn!("logo fetch {logo_url} failed: {e:#}");
+                tracing::warn!("logo fetch {} failed: {e:#}", redact_url_for_log(logo_url));
                 return None;
             }
         };
         if !fetched.status.is_success() {
-            tracing::warn!("logo fetch {logo_url} failed: {}", fetched.status);
+            tracing::warn!(
+                "logo fetch {} failed: {}",
+                redact_url_for_log(logo_url),
+                fetched.status
+            );
             return None;
         }
         match iptv_core::upload_logo(
@@ -1128,7 +1216,7 @@ impl Worker {
         {
             Ok(url) => Some(url),
             Err(e) => {
-                tracing::warn!("logo upload {logo_url} failed: {e:#}");
+                tracing::warn!("logo upload {} failed: {e:#}", redact_url_for_log(logo_url));
                 None
             }
         }
@@ -1152,15 +1240,11 @@ impl Worker {
         if sources.is_empty() {
             return Ok(());
         }
-        // M7：开局一次查出全部频道匹配键，后面在内存里匹配，不再每节目查库。
+        // M7/H-3：开局一次查出全部频道匹配键并预建索引
+        // （tvg 精确 + 规范化名/tvg 精确），匹配 O(1) 查表，
+        // 不再每节目全表子串扫描。
         let match_keys = self.store.list_channel_match_keys().await?;
-        let mut by_tvg_id: std::collections::HashMap<String, i64> =
-            std::collections::HashMap::new();
-        for (id, tvg_id, _name, _w) in &match_keys {
-            if let Some(t) = tvg_id {
-                by_tvg_id.entry(t.clone()).or_insert(*id);
-            }
-        }
+        let index = EpgChannelIndex::build(&match_keys);
         for source in sources {
             // v0.1.17：认领失败（另一实例正在同步该源）或认领本身出错
             // 都跳过该源、继续下一个；认领成功才导入，导入结束带 token
@@ -1180,9 +1264,7 @@ impl Worker {
                 continue;
             };
             let mut claim = EpgSyncClaim::new(self.store.clone(), source.id, token);
-            match import_epg_source(&*self.store, &source, &by_tvg_id, &match_keys, &mut claim)
-                .await
-            {
+            match import_epg_source(&*self.store, &source, &index, &mut claim).await {
                 Ok(true) => claim.finish("ok").await,
                 Ok(false) => claim.finish("failed").await,
                 Err(e) => {
@@ -1309,6 +1391,16 @@ fn log_retention_duration(log_days: i64) -> Duration {
 /// `Store`——`sync_source_inner` 以 `&*self.store` 传入，trait 层真实
 /// 接线而非摆设；换实现只需换传入对象。
 async fn probe_sample<R: ChannelRepository>(repo: &R, channels: &[iptv_dto::Channel]) {
+    // 低29：整轮抽样探测总预算（5 台 × 单台预算之外再封顶，
+    // 慢上游不拖住同步轮尾巴）。
+    let _ = tokio::time::timeout(
+        StdDuration::from_secs(180),
+        probe_sample_inner(repo, channels),
+    )
+    .await;
+}
+
+async fn probe_sample_inner<R: ChannelRepository>(repo: &R, channels: &[iptv_dto::Channel]) {
     for ch in channels.iter().take(5) {
         let endpoints = match repo.list_endpoints(ch.id).await {
             Ok(e) => e,
@@ -1323,17 +1415,30 @@ async fn probe_sample<R: ChannelRepository>(repo: &R, channels: &[iptv_dto::Chan
         if url.scheme() != "http" && url.scheme() != "https" {
             continue;
         }
-        let available = match Worker::fetch_checked(reqwest::Method::HEAD, &ep.url, None).await {
-            Ok(resp) if resp.status().is_success() => {
+        // 低29：HEAD 本身套单台总预算（旧版只有 manifest
+        // 取数有预算，HEAD 慢滴流可无限挂）。
+        let head = tokio::time::timeout(
+            PROBE_FETCH_BUDGET,
+            Worker::fetch_checked(reqwest::Method::HEAD, &ep.url, None),
+        )
+        .await;
+        let available = match head {
+            Err(_) => false,
+            Ok(Err(e)) => {
+                tracing::warn!("probe channel {} failed: {e}", ch.id);
+                false
+            }
+            Ok(Ok(resp)) if resp.status().is_success() => {
                 // 再取 manifest 前 1 KB：HEAD 成功不代表清单可解析。
                 fetch_manifest_head_ok(&ep.url).await
             }
-            Ok(resp) => {
-                tracing::info!("probe channel {} {} -> {}", ch.id, ep.url, resp.status());
-                false
-            }
-            Err(e) => {
-                tracing::warn!("probe channel {} failed: {e}", ch.id);
+            Ok(Ok(resp)) => {
+                tracing::info!(
+                    "probe channel {} {} -> {}",
+                    ch.id,
+                    redact_url_for_log(&ep.url),
+                    resp.status()
+                );
                 false
             }
         };
@@ -1392,8 +1497,7 @@ async fn fetch_manifest_head_inner(url: &str) -> bool {
 async fn import_epg_source<E: EpgRepository>(
     epg: &E,
     source: &iptv_dto::EpgSource,
-    by_tvg_id: &std::collections::HashMap<String, i64>,
-    match_keys: &[(i64, Option<String>, String, i64)],
+    index: &EpgChannelIndex,
     claim: &mut EpgSyncClaim,
 ) -> anyhow::Result<bool> {
     // M3/M17①：EPG 拉取与订阅同款逐跳 SSRF 校验（此前完全无校验，
@@ -1404,23 +1508,44 @@ async fn import_epg_source<E: EpgRepository>(
     {
         Ok(f) => f,
         Err(e) => {
-            tracing::warn!("epg fetch {} blocked/failed: {e:#}", source.url);
+            tracing::warn!(
+                "epg fetch {} blocked/failed: {e:#}",
+                redact_url_for_log(&source.url)
+            );
             return Ok(false);
         }
     };
     if !fetched.status.is_success() {
         return Ok(false);
     }
-    let bytes = fetched.bytes;
-    let data = match parse_xmltv(&bytes) {
-        Ok(d) => d,
+    // 中28：.xml.gz 源支持——按 gzip 魔数（或 URL 后缀/
+    // Content-Type）解压，解压输出套 64MB 上限防解压炸弹。
+    let bytes = match maybe_gunzip(&fetched.bytes, &source.url, fetched.content_type.as_deref()) {
+        Ok(b) => b,
         Err(e) => {
-            tracing::warn!("epg parse {} failed: {e}", source.url);
+            tracing::warn!(
+                "epg gunzip {} failed: {e:#}",
+                redact_url_for_log(&source.url)
+            );
             return Ok(false);
         }
     };
-    // m19：先取本源已配的映射（`epg_channel_map`），匹配时优先用；
-    // 拉取/解析失败的源直接跳过，不浪费这次查询。
+    let data = match parse_xmltv(&bytes) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!("epg parse {} failed: {e}", redact_url_for_log(&source.url));
+            return Ok(false);
+        }
+    };
+    // 中28：零节目记 failed（旧版记 ok，6 小时后才重试，
+    // 空/错误页源长期假健康）。
+    if data.programmes.is_empty() {
+        tracing::warn!(
+            "epg {} has zero programmes, marking failed",
+            redact_url_for_log(&source.url)
+        );
+        return Ok(false);
+    }
     let mapped: std::collections::HashMap<String, i64> = epg
         .list_epg_channel_maps(Some(source.id), None)
         .await?
@@ -1430,16 +1555,44 @@ async fn import_epg_source<E: EpgRepository>(
             _ => None,
         })
         .collect();
+    // XMLTV channel id → display-name（prog.channel 命名与库
+    // 不一致时用显示名规范化精确匹配兜底）。
+    let display_names: std::collections::HashMap<&str, &str> = data
+        .channels
+        .iter()
+        .filter(|c| !c.display_name.trim().is_empty())
+        .map(|c| (c.id.as_str(), c.display_name.as_str()))
+        .collect();
+    // H-3：按 prog.channel 记忆化 + 索引查表 + 单源匹配
+    // 总时限——旧版每个未命中节目对全部频道两次子串扫描，
+    // 命名不一致的源可挂死整个 Worker 小时级。
+    let deadline = std::time::Instant::now() + EPG_MATCH_BUDGET;
+    let mut memo: std::collections::HashMap<String, Option<i64>> = std::collections::HashMap::new();
     let mut inputs = Vec::new();
-    for prog in data.programmes {
-        // m19：映射命中直接用；再精确 tvg-id；最后按旧 LIKE 语义
-        //（name/tvg_id 含子串，sort_weight DESC、id ASC 的首个）
-        // 在内存里扫一遍。
-        let channel_id = resolve_epg_channel(&mapped, by_tvg_id, match_keys, &prog.channel);
+    for (i, prog) in data.programmes.into_iter().enumerate() {
+        if i % 4096 == 4095 && std::time::Instant::now() > deadline {
+            tracing::warn!(
+                "epg {} matching exceeded budget, marking failed",
+                redact_url_for_log(&source.url)
+            );
+            return Ok(false);
+        }
+        let channel_id = match memo.get(&prog.channel) {
+            Some(v) => *v,
+            None => {
+                let v = index.resolve(&mapped, &prog.channel).or_else(|| {
+                    display_names
+                        .get(prog.channel.as_str())
+                        .and_then(|name| index.resolve_normalized(name))
+                });
+                memo.insert(prog.channel.clone(), v);
+                v
+            }
+        };
         if let Some(channel_id) = channel_id {
             inputs.push(EpgProgramInput {
                 channel_id,
-                tvg_id: Some(prog.channel.clone()),
+                tvg_id: Some(prog.channel),
                 title: prog.title,
                 description: prog.desc,
                 category: prog.category,
@@ -1448,21 +1601,67 @@ async fn import_epg_source<E: EpgRepository>(
             });
         }
     }
-    if !inputs.is_empty() {
-        // v0.1.17：拉取+解析+匹配完成即条件心跳一次（大 XMLTV 解析
-        // 本身就可能耗时），再分批入库、每批后条件心跳续租。
-        claim.maybe_heartbeat().await?;
-        let mut total: u64 = 0;
-        let mut rest = inputs;
-        while !rest.is_empty() {
-            let n = rest.len().min(EPG_IMPORT_BATCH);
-            let chunk: Vec<EpgProgramInput> = rest.drain(..n).collect();
-            total += epg.upsert_epg_programs(chunk).await?;
-            claim.maybe_heartbeat().await?;
-        }
-        tracing::info!("epg {} imported {} programmes", source.url, total);
+    // 中28：零匹配记 failed（命名全不一致/映射缺失时假 ok
+    // 会掩盖问题 6 小时）。
+    if inputs.is_empty() {
+        tracing::warn!(
+            "epg {} matched zero channels, marking failed",
+            redact_url_for_log(&source.url)
+        );
+        return Ok(false);
     }
+    claim.maybe_heartbeat().await?;
+    let mut total: u64 = 0;
+    let mut rest = inputs;
+    while !rest.is_empty() {
+        let n = rest.len().min(EPG_IMPORT_BATCH);
+        let chunk: Vec<EpgProgramInput> = rest.drain(..n).collect();
+        total += epg.upsert_epg_programs(chunk).await?;
+        claim.maybe_heartbeat().await?;
+    }
+    tracing::info!(
+        "epg {} imported {} programmes",
+        redact_url_for_log(&source.url),
+        total
+    );
     Ok(true)
+}
+
+/// H-3：单源 EPG 匹配总时限（索引查表下正常毫秒级；时限
+/// 只兜极端节目量/病理输入，超时记 failed 走退避）。
+pub const EPG_MATCH_BUDGET: StdDuration = StdDuration::from_secs(120);
+
+/// 中28：gzip 解压上限（压缩体已受 20MB 拉取上限，解压后
+/// 64MB 封顶防炸弹）。
+pub const EPG_GUNZIP_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+fn maybe_gunzip(bytes: &[u8], url: &str, content_type: Option<&str>) -> anyhow::Result<Vec<u8>> {
+    let is_gzip = bytes.starts_with(&[0x1f, 0x8b])
+        || url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(url)
+            .to_ascii_lowercase()
+            .ends_with(".gz")
+        || content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("gzip"));
+    if !is_gzip {
+        return Ok(bytes.to_vec());
+    }
+    use std::io::Read;
+    let mut decoder = flate2::read::GzDecoder::new(bytes);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = decoder.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > EPG_GUNZIP_MAX_BYTES {
+            anyhow::bail!("gunzipped epg too large (max {EPG_GUNZIP_MAX_BYTES} bytes)");
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
 }
 
 /// v0.1.17：EPG 单源分批入库的每批大小（与 store 内部分批一致）。
@@ -1497,12 +1696,82 @@ pub fn epg_source_due(source: &iptv_dto::EpgSource, now: chrono::DateTime<Utc>) 
     last + interval <= now
 }
 
-/// m19：EPG 节目 → 频道的匹配优先级（纯函数，可单测）。
+/// H-3：EPG 频道匹配索引——tvg-id 精确表 + 规范化
+/// （小写、去空白/连字符/下划线）name/tvg 精确表，构建
+/// 一次、查表 O(1)。旧子串回退已取消（低27：channel="1"
+/// 命中任意含 1 的频道，且 O(节目×频道) 可挂死 Worker）；
+/// 规范化精确匹配保留 "CCTV-5"/"cctv5" 类命名差异的命中。
+pub struct EpgChannelIndex {
+    by_tvg_id: std::collections::HashMap<String, i64>,
+    by_normalized: std::collections::HashMap<String, i64>,
+}
+
+fn normalize_epg_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_' && *c != '.')
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+impl EpgChannelIndex {
+    pub fn build(match_keys: &[(i64, Option<String>, String, i64)]) -> Self {
+        let mut by_tvg_id = std::collections::HashMap::new();
+        let mut by_normalized = std::collections::HashMap::new();
+        // match_keys 按 sort_weight DESC、id ASC：先到先得，
+        // 与旧子串回退的首选语义一致。
+        for (id, tvg_id, name, _w) in match_keys {
+            if let Some(t) = tvg_id {
+                by_tvg_id.entry(t.clone()).or_insert(*id);
+                let key = normalize_epg_key(t);
+                if !key.is_empty() {
+                    by_normalized.entry(key).or_insert(*id);
+                }
+            }
+            let key = normalize_epg_key(name);
+            if !key.is_empty() {
+                by_normalized.entry(key).or_insert(*id);
+            }
+        }
+        Self {
+            by_tvg_id,
+            by_normalized,
+        }
+    }
+
+    /// 映射 > tvg 精确 > 规范化精确。
+    pub fn resolve(
+        &self,
+        mapped: &std::collections::HashMap<String, i64>,
+        epg_channel: &str,
+    ) -> Option<i64> {
+        if epg_channel.trim().is_empty() {
+            return None;
+        }
+        if let Some(id) = mapped.get(epg_channel) {
+            return Some(*id);
+        }
+        if let Some(id) = self.by_tvg_id.get(epg_channel) {
+            return Some(*id);
+        }
+        self.resolve_normalized(epg_channel)
+    }
+
+    pub fn resolve_normalized(&self, name: &str) -> Option<i64> {
+        let key = normalize_epg_key(name);
+        if key.is_empty() {
+            return None;
+        }
+        self.by_normalized.get(&key).copied()
+    }
+}
+
+/// m19：EPG 节目 → 频道的匹配优先级（纯函数，可单测；
+/// 内部建索引后查表，批量匹配请直接用 `EpgChannelIndex`
+/// + 记忆化，见 `import_epg_source`）。
 ///
-/// 1. `epg_channel_map` 映射命中直接用（管理员显式配置，哪怕该 EPG
-///    频道的 tvg-id 与频道自身的 tvg-id 不同也以映射为准）；
-/// 2. tvg-id 精确命中；3. 旧 LIKE 语义：name/tvg_id 含子串，
-///    sort_weight DESC、id ASC 的首个。
+/// 优先级：`epg_channel_map` 映射命中，其次 tvg-id 精确命中，
+/// 再次规范化（小写去分隔符）name/tvg 精确命中。子串回退
+/// 已取消（H-3/低27）。
 pub fn resolve_epg_channel(
     mapped: &std::collections::HashMap<String, i64>,
     by_tvg_id: &std::collections::HashMap<String, i64>,
@@ -1518,12 +1787,7 @@ pub fn resolve_epg_channel(
     if let Some(id) = by_tvg_id.get(epg_channel) {
         return Some(*id);
     }
-    match_keys
-        .iter()
-        .find(|(_, tvg_id, name, _)| {
-            tvg_id.as_deref().is_some_and(|t| t.contains(epg_channel)) || name.contains(epg_channel)
-        })
-        .map(|(id, _, _, _)| *id)
+    EpgChannelIndex::build(match_keys).resolve_normalized(epg_channel)
 }
 
 /// 失败退避档位表（§7.3 第 9 步）：连续失败 0/1/2/3+ 次 → 60/300/1800/7200 秒。
@@ -1584,7 +1848,11 @@ async fn fetch_capped_with_budget(
     };
     match tokio::time::timeout(budget, fetch).await {
         Ok(result) => result,
-        Err(_) => anyhow::bail!("fetch total budget exceeded ({}s): {url}", budget.as_secs()),
+        Err(_) => anyhow::bail!(
+            "fetch total budget exceeded ({}s): {}",
+            budget.as_secs(),
+            redact_url_for_log(url)
+        ),
     }
 }
 
@@ -2655,6 +2923,38 @@ mod tests {
             .create_epg_source(
                 "好 EPG",
                 &format!("http://127.0.0.1:{}/epg.xml", addr.port()),
+            )
+            .await
+            .unwrap();
+        // 中28（v0.1.26）：零匹配记 failed，故先种一台 tvg-id=cctv1
+        // 的频道让好源真匹配上节目、合法标 ok。
+        let src = store
+            .create_source(&iptv_dto::CreateSourceRequest {
+                name: "种频道".to_string(),
+                url: Some("https://example.com/list.m3u".to_string()),
+                sync_interval_sec: None,
+                http_headers: None,
+                epg_url: None,
+                on_missing: None,
+                auto_enable_new: None,
+                enabled: Some(true),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_channels(
+                src.id,
+                vec![iptv_m3u::NormalizedChannel {
+                    tvg_id: Some("cctv1".to_string()),
+                    name: "CCTV-1".to_string(),
+                    logo: None,
+                    group: None,
+                    url: "https://example.com/cctv1.m3u8".to_string(),
+                    catchup: None,
+                    catchup_source: None,
+                    vlc_opts: Vec::new(),
+                    kodi_props: Vec::new(),
+                }],
             )
             .await
             .unwrap();

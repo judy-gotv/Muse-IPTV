@@ -28,9 +28,10 @@ pub use play_url::{
 };
 pub use policy::{ensure_channel_public, ensure_user_can_play};
 pub use ssrf::{
-    all_ips_public, check_url_allowed, ip_is_blocked, ips_overlap, is_private_host,
-    is_sensitive_header, pin_target, redirect_allowed, resolve_checked_ip, resolve_host_ips,
-    resolve_segment_ip, same_origin, test_allow_private_upstreams,
+    all_ips_public, check_url_allowed, ip_is_blocked, ips_overlap, is_cross_origin_safe_header,
+    is_private_host, is_sensitive_header, pin_target, redact_url_for_log, redirect_allowed,
+    resolve_checked_ip, resolve_host_ips, resolve_segment_ip, same_origin,
+    test_allow_private_upstreams,
 };
 
 /// 应用版本号（与 workspace version 一致）。

@@ -162,8 +162,20 @@ if ($installed -and $Port -and -not $Version -and -not $Reinstall) {
 # --- 确定目标版本 ---
 if (-not $Version) {
   Write-Host "正在查询最新版本…"
-  $rel = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest"
-  $Version = $rel.tag_name
+  # N3-B10：走 releases/latest 重定向解析 tag，不用未鉴权
+  # GitHub API（限流时 403 误导为查不到版本）。HttpWebRequest
+  # 关自动重定向读 Location，PS 5.1 / PS 7 都可用。
+  try {
+    $req = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
+    $req.AllowAutoRedirect = $false
+    $req.UserAgent = "muse-iptv-install"
+    $resp = $req.GetResponse()
+    $loc = $resp.Headers["Location"]
+    $resp.Close()
+    if ($loc -match '/tag/(v[0-9][^/]*)$') { $Version = $Matches[1] }
+  } catch {
+    $Version = ""
+  }
 }
 if (-not $Version) { throw "无法获取最新版本，请用 -Version 指定" }
 
@@ -226,11 +238,20 @@ $File = "muse-iptv-$Version-windows-x86_64.zip"
 $Url = "https://github.com/$Repo/releases/download/$Version/$File"
 $Tmp = Join-Path $env:TEMP "muse-iptv-install"
 New-Item -ItemType Directory -Force -Path $Tmp | Out-Null
+# N3-B3：先下 SHA256SUMS 查本机包名——部分发布缺 windows 包时
+# 友好报错并提示 -Version，不再下载 404 原样抛错。
+try {
+  Invoke-WebRequest -Uri "https://github.com/$Repo/releases/download/$Version/SHA256SUMS" -OutFile (Join-Path $Tmp "SHA256SUMS")
+} catch {
+  throw "无法下载 $Version 的 SHA256SUMS（该版本可能不存在），请用 -Version 指定已有版本。"
+}
+$__shaMatch = Select-String -Path (Join-Path $Tmp "SHA256SUMS") -Pattern $File -SimpleMatch
+if (-not $__shaMatch) {
+  $avail = (Get-Content (Join-Path $Tmp "SHA256SUMS") | ForEach-Object { ($_ -split '\s+')[-1] }) -join ", "
+  throw "$Version 未提供 windows/x86_64 包 $File（部分发布缺失该架构）。该版本实际提供的包：$avail。请用 -Version 指定上一完整版本，或稍后重试（缺包补齐后重跑即可）。"
+}
 Invoke-WebRequest -Uri $Url -OutFile (Join-Path $Tmp $File)
-Invoke-WebRequest -Uri "https://github.com/$Repo/releases/download/$Version/SHA256SUMS" -OutFile (Join-Path $Tmp "SHA256SUMS")
 # 校验 SHA-256
-$__shaMatch = Select-String -Path (Join-Path $Tmp "SHA256SUMS") -Pattern $File
-if (-not $__shaMatch) { throw "SHA-256 校验失败：SHA256SUMS 里找不到 $File（该 Release 可能未附 SHA256SUMS，或文件名与 Release 资产不符）。" }
 $expected = $__shaMatch.Line.Split()[0]
 $actual = (Get-FileHash -Algorithm SHA256 (Join-Path $Tmp $File)).Hash.ToLower()
 if ($expected -ne $actual) { throw "SHA-256 校验失败：期望 $expected，实际 $actual" }

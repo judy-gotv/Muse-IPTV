@@ -244,6 +244,12 @@ fn focusable_elements(document: &web_sys::Document) -> Vec<(web_sys::HtmlElement
         if el.has_attribute("disabled") {
             continue;
         }
+        // N3-F19：全屏遮罩（侧栏 overlay / sheet overlay）不是
+        // dpad 目标，跳过；几何上覆盖近全视口的元素同理。
+        let class = el.get_attribute("class").unwrap_or_default();
+        if class.contains("sidebar-overlay") || class.contains("sheet-overlay") {
+            continue;
+        }
         if el
             .get_attribute("tabindex")
             .is_some_and(|t| t.trim() == "-1")
@@ -254,6 +260,21 @@ fn focusable_elements(document: &web_sys::Document) -> Vec<(web_sys::HtmlElement
         let rect = Rect::new(r.x(), r.y(), r.width(), r.height());
         if rect.is_empty() {
             continue;
+        }
+        if let Some(window) = web_sys::window() {
+            let vw = window
+                .inner_width()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let vh = window
+                .inner_height()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            if vw > 0.0 && vh > 0.0 && rect.width >= vw * 0.95 && rect.height >= vh * 0.95 {
+                continue;
+            }
         }
         out.push((el, rect));
     }

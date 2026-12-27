@@ -1,0 +1,4 @@
+-- V15: v0.1.26 积分列扩宽 BIGINT（审计中 15）。
+-- SQLite 的 INTEGER 本就是 64 位，points_balance 与
+-- point_charge.amount 无需改型；本文件只作版本登记，
+-- Store::apply_v15 对 SQLite 直接跳过。

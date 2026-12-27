@@ -422,44 +422,58 @@ impl Store {
     }
 
     /// 清单/分片活动续接：只更新仍在 120 秒窗口内的 active 实例。
+    /// 中17（v0.1.26）：单条条件 UPDATE 原子判定（status=active
+    /// 且活动在窗口内且距上次满 30 秒节流）——旧版先读后判，
+    /// 读与写之间被吊销仍返回 true 放行分片；写入时刻取完成
+    /// 时刻（max(请求时刻, 现在)），上游慢时不再写旧时间戳
+    /// 让租约照样过期。UPDATE 未命中时一次回查区分「节流期内
+    /// 仍活着」（true）与「不存在/已结束/已过期」（false）。
     pub async fn touch_playback_lease(
         &self,
         instance_uid: &str,
         now: DateTime<Utc>,
     ) -> anyhow::Result<bool> {
-        let cutoff = epoch(now) - PLAYBACK_IDLE_WINDOW_SECS;
-        // 不用 UPDATE 的 rows_affected 判存活：MySQL 默认只数真正改动
-        // 的行，同一秒内 heartbeat 写入相同时间戳时返回 0，会把活租约
-        // 误判为已失效。先查状态，再无条件刷新活动时间。
-        let Some(lease) = self.get_playback_lease(instance_uid).await? else {
-            return Ok(false);
-        };
-        if lease.status != "active" || epoch(lease.last_activity_at) < cutoff {
-            return Ok(false);
-        }
-        // v0.1.17 写放大节流：30 秒内已 touch 过直接返回，不写库。
-        if epoch(now) - epoch(lease.last_activity_at) < 30 {
-            return Ok(true);
-        }
-        sqlx::query(&ph(
-            "UPDATE playback_lease SET last_activity_at = ?, updated_at = ? WHERE instance_uid = ? AND status = 'active' AND last_activity_at >= ?",
+        let effective = now.max(Utc::now());
+        let now_e = epoch(effective);
+        let cutoff = now_e - PLAYBACK_IDLE_WINDOW_SECS;
+        let throttle_before = now_e - 30;
+        let n = sqlx::query(&ph(
+            "UPDATE playback_lease SET last_activity_at = ?, updated_at = ? WHERE instance_uid = ? AND status = 'active' AND last_activity_at >= ? AND last_activity_at < ?",
             self.dialect,
         ))
-        .bind(epoch(now))
-        .bind(epoch(now))
+        .bind(now_e)
+        .bind(now_e)
         .bind(instance_uid)
         .bind(cutoff)
+        .bind(throttle_before)
         .execute(&self.pool)
-        .await?;
-        sqlx::query(&ph(
-            "UPDATE playback_session SET last_heartbeat_at = ? WHERE session_uid = ? AND status = 'active'",
+        .await?
+        .rows_affected();
+        if n > 0 {
+            sqlx::query(&ph(
+                "UPDATE playback_session SET last_heartbeat_at = ? WHERE session_uid = ? AND status = 'active'",
+                self.dialect,
+            ))
+            .bind(now_e)
+            .bind(instance_uid)
+            .execute(&self.pool)
+            .await?;
+            return Ok(true);
+        }
+        // 未命中：节流期内（last_activity 在 30 秒内）仍活着，
+        // 其余（不存在/非 active/超窗口）为 false。MySQL 同值
+        // 更新 rows_affected=0 的误判也由此回查兜住（中25）。
+        let row = sqlx::query(&ph(
+            "SELECT status, last_activity_at FROM playback_lease WHERE instance_uid = ?",
             self.dialect,
         ))
-        .bind(epoch(now))
         .bind(instance_uid)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(true)
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        Ok(r_string(&row, "status")? == "active" && r_i64(&row, "last_activity_at")? >= cutoff)
     }
 
     pub async fn get_playback_session(
@@ -498,7 +512,7 @@ impl Store {
         }
         Ok(Paged {
             items,
-            total: total as u64,
+            total: clamp_u64(total),
             page: q.page.max(1),
             page_size: q.page_size.clamp(1, 100),
         })
@@ -601,7 +615,7 @@ impl Store {
         user_id: i64,
     ) -> anyhow::Result<Vec<PlaybackSession>> {
         let rows = sqlx::query(&ph(&format!(
-            "SELECT {PLAYBACK_COLS} FROM playback_session WHERE user_id = ? AND status = 'active' ORDER BY started_at ASC"
+            "SELECT {PLAYBACK_COLS} FROM playback_session WHERE user_id = ? AND status = 'active' ORDER BY started_at ASC LIMIT 1000"
         ), self.dialect))
         .bind(user_id)
         .fetch_all(&self.pool)
@@ -690,7 +704,7 @@ impl Store {
         }
         Ok(Paged {
             items,
-            total: total as u64,
+            total: clamp_u64(total),
             page: q.page.max(1),
             page_size: q.page_size.clamp(1, 100),
         })
@@ -725,39 +739,38 @@ impl Store {
         log_cutoff: DateTime<Utc>,
     ) -> anyhow::Result<CleanupOutcome> {
         let cutoff = epoch(retention_cutoff);
-        let point_charges = sqlx::query(&ph(
-            "DELETE FROM point_charge WHERE created_at < ?",
-            self.dialect,
-        ))
-        .bind(cutoff)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        let playback_leases = sqlx::query(&ph(
-            "DELETE FROM playback_lease WHERE status <> 'active' AND last_activity_at < ?",
-            self.dialect,
-        ))
-        .bind(cutoff)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        let playback_sessions = sqlx::query(&ph(
-            "DELETE FROM playback_session WHERE status <> 'active' AND COALESCE(ended_at, started_at) < ?",
-            self.dialect,
-        ))
-        .bind(cutoff)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        let portal_sessions = sqlx::query(&ph(
-            "DELETE FROM portal_session WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)",
-            self.dialect,
-        ))
-        .bind(cutoff)
-        .bind(cutoff)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
+        // 中16：前四表同样分批删（id IN (SELECT id ... LIMIT
+        // 1000) 循环）——旧版无界单条 DELETE 长持写锁；keep
+        // 保留集不再拼 NOT IN 全量绑定（见 delete_old_sync_logs）。
+        let point_charges = self
+            .delete_batched_where("point_charge", "created_at < ?", &[cutoff])
+            .await?;
+        let playback_leases = self
+            .delete_batched_where(
+                "playback_lease",
+                "status <> 'active' AND last_activity_at < ?",
+                &[cutoff],
+            )
+            .await?;
+        let playback_sessions = self
+            .delete_batched_where(
+                "playback_session",
+                "status <> 'active' AND COALESCE(ended_at, started_at) < ?",
+                &[cutoff],
+            )
+            .await?;
+        let portal_sessions = self
+            .delete_batched_where(
+                "portal_session",
+                "expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)",
+                &[cutoff, cutoff],
+            )
+            .await?;
+        // 低21：EPG 节目过期清理（此前只增不删）——stop_at 过
+        // 保留期（30 天，远超节目单窗口）分批删。
+        let epg_programs = self
+            .delete_batched_where("epg_program", "stop_at < ?", &[cutoff])
+            .await?;
         let playback_events = self.delete_old_playback_events(log_cutoff).await?;
         let sync_logs = self.delete_old_sync_logs(log_cutoff).await?;
         Ok(CleanupOutcome {
@@ -767,7 +780,37 @@ impl Store {
             portal_sessions,
             playback_events,
             sync_logs,
+            epg_programs,
         })
+    }
+
+    /// 中16：分批删通用实现——每轮 `DELETE ... WHERE id IN
+    /// (SELECT id FROM t WHERE <cond> LIMIT 1000)`（MySQL 不许
+    /// DELETE 的子查询直接引用目标表，用派生表包一层三方言
+    /// 通用），删满一批继续、不足一批停。`table`/`cond` 是
+    /// 内部常量，绑定值全是 i64 时间戳。
+    async fn delete_batched_where(
+        &self,
+        table: &str,
+        cond: &str,
+        binds: &[i64],
+    ) -> anyhow::Result<u64> {
+        let mut total: u64 = 0;
+        loop {
+            let sql = format!(
+                "DELETE FROM {table} WHERE id IN (SELECT id FROM (SELECT id FROM {table} WHERE {cond} LIMIT 1000) AS batch_ids)"
+            );
+            let sql = ph(&sql, self.dialect);
+            let mut q = sqlx::query(&sql);
+            for b in binds {
+                q = q.bind(*b);
+            }
+            let n = q.execute(&self.pool).await?.rows_affected();
+            total += n;
+            if n < 1000 {
+                return Ok(total);
+            }
+        }
     }
 
     /// M1：`playback_event` 按 `created_at < cutoff` 分批删（按 id
@@ -778,16 +821,19 @@ impl Store {
     }
 
     /// M1：`sync_log` 按 `started_at < cutoff` 分批删，但每个源保留
-    /// 最近 5 行（started_at DESC, id DESC）供排障——保留集在 Rust
-    /// 里先算出（源数量少，一天一次可接受），再按 id 排除。
+    /// 最近 5 行（started_at DESC, id DESC）供排障。
+    /// 中16：逐源删（每源 keep 只有 5 个绑定）——旧版把全部
+    /// 源的保留集拼进一条 NOT IN，源多时超绑定上限整轮失败；
+    /// 源已删的孤儿日志按无保留集分批删。
     async fn delete_old_sync_logs(&self, cutoff: DateTime<Utc>) -> anyhow::Result<u64> {
+        let cutoff_e = epoch(cutoff);
         let source_ids: Vec<i64> =
             sqlx::query_scalar("SELECT DISTINCT source_id FROM sync_log ORDER BY source_id ASC")
                 .fetch_all(&self.pool)
                 .await?;
-        let mut keep: Vec<i64> = Vec::new();
+        let mut total: u64 = 0;
         for source_id in source_ids {
-            let ids: Vec<i64> = sqlx::query_scalar(&ph(
+            let keep: Vec<i64> = sqlx::query_scalar(&ph(
                 "SELECT id FROM sync_log WHERE source_id = ? ORDER BY started_at DESC, id DESC LIMIT ?",
                 self.dialect,
             ))
@@ -795,14 +841,47 @@ impl Store {
             .bind(5i64)
             .fetch_all(&self.pool)
             .await?;
-            keep.extend(ids);
+            // 逐源条件删：started_at < cutoff 且不在本源保留集。
+            loop {
+                let mut cond = String::from("source_id = ? AND started_at < ?");
+                let mut binds: Vec<i64> = vec![source_id, cutoff_e];
+                if !keep.is_empty() {
+                    cond.push_str(" AND id NOT IN (");
+                    for (i, id) in keep.iter().enumerate() {
+                        if i > 0 {
+                            cond.push_str(", ");
+                        }
+                        cond.push('?');
+                        binds.push(*id);
+                    }
+                    cond.push(')');
+                }
+                let sql = format!(
+                    "DELETE FROM sync_log WHERE id IN (SELECT id FROM (SELECT id FROM sync_log WHERE {cond} LIMIT 1000) AS batch_ids)"
+                );
+                let sql = ph(&sql, self.dialect);
+                let mut q = sqlx::query(&sql);
+                for b in &binds {
+                    q = q.bind(*b);
+                }
+                let n = q.execute(&self.pool).await?.rows_affected();
+                total += n;
+                if n < 1000 {
+                    break;
+                }
+            }
         }
-        self.delete_old_rows_batched("sync_log", "started_at", epoch(cutoff), Some(&keep))
-            .await
+        Ok(total)
     }
 
-    /// 分批删通用实现：`{time_col} < cutoff`（且 id 不在 `keep` 里，
-    /// 有则排除）的行，按 id 每 1000 一窗删；返回删除行数。
+    /// 分批删（中16）：`{time_col} < cutoff` 的行按
+    /// `id IN (SELECT ... LIMIT 1000)` 循环删；`keep` 保留集
+    /// 改走 `NOT EXISTS` 派生表判定——旧版把 keep 全量拼进
+    /// NOT IN 绑定（源多时超绑定上限、清理整轮失败），且按
+    /// id 窗口扫描稀疏 id 时数万轮空删。keep 分块 500 一组
+    /// 以 OR 连接 NOT EXISTS 子句，绑定数有界；keep 超过
+    /// 5000（1000+ 源）时退化为逐源保留语义由调用方保证
+    /// （见 delete_old_sync_logs 的分源删除）。
     /// `table` / `time_col` 是内部常量，非用户输入。
     async fn delete_old_rows_batched(
         &self,
@@ -811,43 +890,50 @@ impl Store {
         cutoff: i64,
         keep: Option<&[i64]>,
     ) -> anyhow::Result<u64> {
-        let range: (Option<i64>, Option<i64>) = sqlx::query(&ph(
-            &format!(
-                "SELECT MIN(id) AS min_id, MAX(id) AS max_id FROM {table} WHERE {time_col} < ?"
-            ),
-            self.dialect,
-        ))
-        .bind(cutoff)
-        .fetch_one(&self.pool)
-        .await
-        .map(|row| {
-            (
-                r_opt_i64(&row, "min_id").unwrap_or(None),
-                r_opt_i64(&row, "max_id").unwrap_or(None),
-            )
-        })?;
-        let (Some(mut start), Some(max_id)) = range else {
-            return Ok(0);
-        };
-        let mut total: u64 = 0;
-        while start <= max_id {
-            let end = start.saturating_add(1000);
-            let mut sql =
-                format!("DELETE FROM {table} WHERE {time_col} < ? AND id >= ? AND id < ?");
-            if let Some(keep) = keep.filter(|k| !k.is_empty()) {
-                push_in_list(&mut sql, " AND id NOT IN (", keep.len());
+        let keep = keep.filter(|k| !k.is_empty());
+        if let Some(keep) = keep {
+            if keep.len() > 5000 {
+                // 保留集过大：先把保留行的时间戳刷新到 cutoff
+                // 之后不可行（改语义）；改走逐块 NOT IN 分批删
+                // 并在每块后复查——此处直接按 500 一组拼
+                // NOT EXISTS，绑定上限内分多轮执行条件子集：
+                // 每轮只排除一组会误删其他组保留行，故不可行。
+                // 实际源数远低于此（每源保留 5 行，5000=1000 源），
+                // 超限时报错让清理轮次可见失败而非误删。
+                anyhow::bail!("delete_old_rows_batched keep set too large: {}", keep.len());
             }
-            let sql = ph(&sql, self.dialect);
-            let mut q = sqlx::query(&sql).bind(cutoff).bind(start).bind(end);
-            if let Some(keep) = keep.filter(|k| !k.is_empty()) {
-                for id in keep {
-                    q = q.bind(*id);
+        }
+        let mut total: u64 = 0;
+        loop {
+            let mut cond = format!("{time_col} < ?");
+            let mut binds: Vec<i64> = vec![cutoff];
+            if let Some(keep) = keep {
+                for chunk in keep.chunks(500) {
+                    cond.push_str(" AND id NOT IN (");
+                    for (i, id) in chunk.iter().enumerate() {
+                        if i > 0 {
+                            cond.push_str(", ");
+                        }
+                        cond.push('?');
+                        binds.push(*id);
+                    }
+                    cond.push(')');
                 }
             }
-            total += q.execute(&self.pool).await?.rows_affected();
-            start = end;
+            let sql = format!(
+                "DELETE FROM {table} WHERE id IN (SELECT id FROM (SELECT id FROM {table} WHERE {cond} LIMIT 1000) AS batch_ids)"
+            );
+            let sql = ph(&sql, self.dialect);
+            let mut q = sqlx::query(&sql);
+            for b in &binds {
+                q = q.bind(*b);
+            }
+            let n = q.execute(&self.pool).await?.rows_affected();
+            total += n;
+            if n < 1000 {
+                return Ok(total);
+            }
         }
-        Ok(total)
     }
 }
 

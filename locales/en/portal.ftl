@@ -60,3 +60,7 @@ portal-faq-subscription-token = What is the subscription token for?
 portal-faq-subscription-token-a = It only fetches your subscription URL. You can customize or reset it on My Profile; changing it immediately invalidates the old subscription and issued playback URLs.
 portal-confirm-logout-all = Sign out of all devices? Every signed-in device will need to sign in again.
 portal-confirm-kick-device = Sign out device { $name }?
+portal-token-copy-saved-hint = Copy copies the saved token; unsaved edits are not copied.
+portal-theme-system = System
+portal-theme-light = Light
+portal-theme-dark = Dark

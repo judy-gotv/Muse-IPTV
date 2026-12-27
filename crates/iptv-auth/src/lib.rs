@@ -85,7 +85,21 @@ pub async fn hash_password_async(password: &str) -> anyhow::Result<String> {
         hash_password(&password).map_err(|e| anyhow::anyhow!("argon2 hash failed: {e}"))
     })
     .await
-    .map_err(|e| anyhow::anyhow!("argon2 task failed: {e}"))?
+    .map_err(|e| {
+        // 低14（v0.1.26）：JoinError（阻塞任务 panic/取消）必须留日志，
+        // 不能与普通哈希失败混为一谈静默吞掉。
+        tracing::error!("argon2 hash task join failed: {e}");
+        anyhow::anyhow!("argon2 task failed: {e}")
+    })?
+}
+
+/// v0.1.26（中5）：Argon2 信号量当前是否已满。未知账号路径在跑
+/// dummy 前先探一次：过载时与真实账号同回 503，避免「真实账号
+/// 503、未知账号 401」的存在性预言机。探针只 try_acquire 后
+/// 立即释放，不占许可；与真实校验之间存在竞态窗口，但过载
+/// 持续期间两条路径的响应类别一致。
+pub fn argon2_is_overloaded() -> bool {
+    argon2_semaphore().try_acquire().is_err()
 }
 
 /// 异步校验密码：信号量满时返回 `Argon2Outcome::Overloaded`（不抛错，
@@ -103,7 +117,12 @@ pub async fn verify_password_async(hash: &str, password: &str) -> Argon2Outcome 
     .await
     {
         Ok(matched) => Argon2Outcome::Ok(matched),
-        Err(_) => Argon2Outcome::Ok(false),
+        Err(e) => {
+            // 低14（v0.1.26）：JoinError 当密码错误返回（不泄漏内部
+            // 状态给登录口），但必须留 error 日志供定位阻塞池故障。
+            tracing::error!("argon2 verify task join failed: {e}");
+            Argon2Outcome::Ok(false)
+        }
     }
 }
 
@@ -115,6 +134,30 @@ pub async fn verify_password_async(hash: &str, password: &str) -> Argon2Outcome 
 /// 默认参数校验的量级），不占许可、不占 blocking 池；合法登录
 /// 的许可与 CPU 不受 dummy 洪泛影响。结论恒为 false（调用方
 /// 本就只烧时间后返回 401）。
+/// v0.1.26（中5）：dummy 目标时长按本机一次真实 Argon2id 校验
+/// 实测校准（进程内只测一次）。此前写死 50ms：慢机器上真实校验
+/// 远超 50ms、快机器上又短于 50ms，时序差仍可枚举账号。校准
+/// 在阻塞池跑一次 dummy 哈希校验（不占 Argon2 信号量许可——
+/// 校准只发生一次，不构成洪泛面），结果钳制在 20–500ms。
+async fn dummy_target_duration() -> Duration {
+    static TARGET: tokio::sync::OnceCell<Duration> = tokio::sync::OnceCell::const_new();
+    *TARGET
+        .get_or_init(|| async {
+            let measured = tokio::task::spawn_blocking(|| {
+                let started = Instant::now();
+                std::hint::black_box(verify_password(DUMMY_PASSWORD_HASH, "calibration"));
+                started.elapsed()
+            })
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!("argon2 dummy calibration task failed: {e}");
+                Duration::from_millis(50)
+            });
+            measured.clamp(Duration::from_millis(20), Duration::from_millis(500))
+        })
+        .await
+}
+
 pub async fn verify_dummy_password_async(password: &str) {
     use hmac::Mac as _;
     let started = Instant::now();
@@ -129,9 +172,9 @@ pub async fn verify_dummy_password_async(password: &str) {
         acc = mac.finalize().into_bytes();
     }
     std::hint::black_box(acc);
-    // 睡到固定总时长，拉平与真实校验的响应时间量级。
-    const DUMMY_TARGET: Duration = Duration::from_millis(50);
-    if let Some(rest) = DUMMY_TARGET.checked_sub(started.elapsed()) {
+    // 睡到校准后的总时长，拉平与真实校验的响应时间量级。
+    let target = dummy_target_duration().await;
+    if let Some(rest) = target.checked_sub(started.elapsed()) {
         tokio::time::sleep(rest).await;
     }
 }
@@ -221,8 +264,16 @@ pub struct Totp {
 
 impl Totp {
     pub fn new(secret_base32: &str) -> Option<Self> {
+        let secret = base32_decode(secret_base32)?;
+        // 低13（v0.1.26）：空/过短 secret 的码可预测（空 secret 时
+        // 任何人都能算出当前码），直接视为坏 secret 拒绝构造。
+        // 本系统配给的 secret 为 160 bit（20 字节），下限 10 字节
+        // 只挡空串与明显损坏值。
+        if secret.len() < 10 {
+            return None;
+        }
         Some(Self {
-            secret: base32_decode(secret_base32)?,
+            secret,
             digits: 6,
             step: 30,
         })
@@ -244,16 +295,55 @@ impl Totp {
 
     /// 校验当前码，允许前后 1 步漂移（`window = 1`）。
     pub fn verify(&self, code: &str, now_unix: u64) -> bool {
+        self.verify_counter(code, now_unix).is_some()
+    }
+
+    /// 同 `verify`，命中时返回命中的时间步计数器（供重放防护记账）。
+    fn verify_counter(&self, code: &str, now_unix: u64) -> Option<u64> {
         if code.len() != self.digits as usize || !code.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
+            return None;
         }
         for delta in [0i64, -1, 1] {
             let t = (now_unix as i64 + delta * self.step as i64).max(0) as u64;
-            if self.code_at(t) == code {
-                return true;
+            let expected = self.code_at(t);
+            // 等时比较：普通 == 会泄漏逐字节时序。
+            let eq = expected
+                .bytes()
+                .zip(code.bytes())
+                .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+            if eq == 0 {
+                return Some(t / self.step);
             }
         }
-        false
+        None
+    }
+
+    /// 低2（v0.1.26）TOTP 重放防护：同一 secret 的同一时间步码
+    /// 只接受一次。90 秒窗口（前后 1 步）内截获的码不能二次登录。
+    /// 状态为进程内最小实现：`sha256(secret) -> 已接受的最大计数器`，
+    /// 只记哈希不记 secret 本身；表有界（超上限清掉旧计数器条目）。
+    /// 多实例部署时各实例独立记账（单端口单 API 进程为默认形态，
+    /// 跨实例重放窗口仍受 90 秒有效期约束）。
+    pub fn verify_once(&self, code: &str, now_unix: u64) -> bool {
+        let Some(counter) = self.verify_counter(code, now_unix) else {
+            return false;
+        };
+        use sha2::{Digest, Sha256};
+        let key = hex::encode(Sha256::digest(&self.secret));
+        static ACCEPTED: std::sync::OnceLock<Mutex<HashMap<String, u64>>> =
+            std::sync::OnceLock::new();
+        let table = ACCEPTED.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = table.lock().unwrap();
+        if guard.get(&key).is_some_and(|&last| counter <= last) {
+            return false;
+        }
+        // 有界：条目过多时清掉计数器明显过期的（当前步 -10 以前）。
+        if guard.len() >= 4096 {
+            let floor = counter.saturating_sub(10);
+            guard.retain(|_, &mut last| last >= floor);
+        }
+        guard.insert(key, counter);
+        true
     }
 
     pub fn provisioning_uri(&self, account: &str, issuer: &str) -> String {
@@ -324,6 +414,16 @@ impl RateLimiter {
         }
     }
 
+    /// 中4（v0.1.26）：桶 key 一律哈希截断后入库——调用方拼的
+    /// key 可能含无长度校验的 identifier（单 key 近 2MB），原样
+    /// 存 HashMap 是内存放大面。SHA-256 前 16 字节 hex（32 字符）
+    /// 碰撞概率可忽略，桶语义不变。
+    fn bucket_key(key: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(key.as_bytes());
+        hex::encode(&digest[..16])
+    }
+
     /// 命中一次；超限返回 false。
     /// M-J（v0.1.19）：清理改抽样/按需——此前每次 check 持全局
     /// Mutex 全表 `retain`，segment 高频下锁内扫描串行化所有
@@ -332,6 +432,7 @@ impl RateLimiter {
     /// 时抽样淘汰过期/最旧桶，桶数有界。已存在 key 的计数路径
     /// 不做任何扫描。
     pub fn check(&self, key: &str) -> bool {
+        let key = &Self::bucket_key(key);
         let mut inner = self.buckets.lock().unwrap();
         let now = Instant::now();
         inner.checks = inner.checks.wrapping_add(1);
@@ -366,27 +467,33 @@ impl RateLimiter {
             return true;
         }
         // ③ 新 key 且达上限：抽样淘汰——先清样本内过期桶，仍满
-        // 则淘汰样本内最旧的一个（有界 O(样本)，不全表扫描）。
+        // 则淘汰样本内计数最低的一个（同计数取最旧）。中4
+        // （v0.1.26）：此前只看新旧，洪泛新 key 可把受害者已接近
+        // 上限的登录失败桶挤掉、重置其计数；避开高计数桶后，
+        // 被淘汰的只是低计数（多为洪泛自身）桶。
         if inner.buckets.len() >= self.max_buckets {
-            let mut oldest: Option<(String, Instant)> = None;
+            let mut victim: Option<(String, u32, Instant)> = None;
             let mut expired: Vec<String> = Vec::new();
-            for (k, (_, t)) in inner.buckets.iter().take(128) {
+            for (k, (count, t)) in inner.buckets.iter().take(256) {
                 if now.duration_since(*t) > self.window {
                     expired.push(k.clone());
-                } else if oldest.as_ref().is_none_or(|(_, ot)| *t < *ot) {
-                    oldest = Some((k.clone(), *t));
+                } else if victim
+                    .as_ref()
+                    .is_none_or(|(_, vc, vt)| *count < *vc || (*count == *vc && *t < *vt))
+                {
+                    victim = Some((k.clone(), *count, *t));
                 }
             }
             for k in expired {
                 inner.buckets.remove(&k);
             }
             if inner.buckets.len() >= self.max_buckets {
-                if let Some((k, _)) = oldest {
+                if let Some((k, _, _)) = victim {
                     inner.buckets.remove(&k);
                 }
             }
         }
-        inner.buckets.insert(key.to_string(), (1, now));
+        inner.buckets.insert(key.clone(), (1, now));
         true
     }
 
@@ -396,7 +503,7 @@ impl RateLimiter {
     /// 占桶（合法流量不被失败预算误伤，猜测流量在查库前被挡）。
     pub fn is_limited(&self, key: &str) -> bool {
         let inner = self.buckets.lock().unwrap();
-        match inner.buckets.get(key) {
+        match inner.buckets.get(&Self::bucket_key(key)) {
             Some((count, started)) => {
                 Instant::now().duration_since(*started) <= self.window && *count >= self.limit
             }
@@ -413,7 +520,19 @@ impl RateLimiter {
     /// m25：清掉某 key 的计数（成功登录后调用，成功不占限流桶）。
     pub fn reset(&self, key: &str) {
         let mut inner = self.buckets.lock().unwrap();
-        inner.buckets.remove(key);
+        inner.buckets.remove(&Self::bucket_key(key));
+    }
+
+    /// v0.1.26（中7 账号失败桶渐进延迟）：当前窗口内该 key 的
+    /// 计数（过期/不存在为 0），只读不计数。
+    pub fn failure_count(&self, key: &str) -> u32 {
+        let inner = self.buckets.lock().unwrap();
+        match inner.buckets.get(&Self::bucket_key(key)) {
+            Some((count, started)) if Instant::now().duration_since(*started) <= self.window => {
+                *count
+            }
+            _ => 0,
+        }
     }
 
     /// 仅测试用：当前桶数。
@@ -503,6 +622,44 @@ mod tests {
     }
 
     #[test]
+    fn totp_replay_and_empty_secret_rejected() {
+        // 低2/低13（v0.1.26）：同一码第二次 verify_once 拒绝；
+        // 空/短 secret 构造失败。
+        assert!(Totp::new("").is_none());
+        assert!(Totp::new("GEZDGNBV").is_none());
+        let totp = Totp::new(&generate_totp_secret()).unwrap();
+        let now = now_unix();
+        let code = totp.code_at(now);
+        assert!(totp.verify_once(&code, now));
+        assert!(!totp.verify_once(&code, now), "同一 TOTP 码不得重放");
+        // 下一时间步的新码仍可接受。
+        let next = totp.code_at(now + 30);
+        if next != code {
+            assert!(totp.verify_once(&next, now + 30));
+        }
+    }
+
+    #[test]
+    fn rate_limiter_eviction_keeps_high_count_bucket() {
+        // 中4（v0.1.26）：桶满洪泛时淘汰低计数桶，受害者高计数
+        // 失败桶不被挤掉重置。
+        let rl = RateLimiter::with_max_buckets(5, 60, 8);
+        for _ in 0..5 {
+            rl.record_failure("victim");
+        }
+        assert!(rl.is_limited("victim"));
+        for i in 0..200 {
+            assert!(rl.check(&format!("flood-{i}")));
+        }
+        assert!(rl.is_limited("victim"), "高计数桶不得被洪泛淘汰");
+        assert_eq!(rl.failure_count("victim"), 5);
+        // 超长 key 哈希截断后正常计数。
+        let long = "x".repeat(100_000);
+        assert!(rl.check(&long));
+        assert_eq!(rl.failure_count(&long), 1);
+    }
+
+    #[test]
     fn mask_ip_cases() {
         assert_eq!(mask_ip("192.168.1.23"), "192.168.***.**");
         assert_eq!(mask_ip("10.0.0.1"), "10.0.***.**");
@@ -557,7 +714,9 @@ mod tests {
         let started = Instant::now();
         verify_dummy_password_async("whatever").await;
         assert!(
-            started.elapsed() >= std::time::Duration::from_millis(40),
+            // v0.1.26 校准后目标为本机实测 Argon2 时长（钳制
+            // 20–500ms），下限断言随钳制下限走。
+            started.elapsed() >= std::time::Duration::from_millis(18),
             "dummy must burn fixed cost for timing flattening"
         );
         for h in holders {

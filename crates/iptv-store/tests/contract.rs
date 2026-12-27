@@ -136,14 +136,17 @@ async fn contract_core() {
                 url: channel_url,
                 catchup: None,
                 catchup_source: None,
+                vlc_opts: Vec::new(),
+                kodi_props: Vec::new(),
             }],
         )
         .await
         .unwrap();
+    // 中21：手工频道被订阅同 tvg_id 命中整条跳过，不改写。
     assert_eq!(
         (outcome.added, outcome.updated, outcome.removed),
-        (0, 1, 0),
-        "同 URL 改名应算 1 次元数据变更"
+        (0, 0, 0),
+        "跨源/手工频道应跳过不改写"
     );
 
     // 订阅/频道列表只看 active/public，不看套餐、分组授权或订阅 Token。

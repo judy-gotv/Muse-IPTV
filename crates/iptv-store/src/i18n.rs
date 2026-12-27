@@ -31,7 +31,7 @@ impl Store {
     pub async fn list_i18n_overrides(&self) -> anyhow::Result<Vec<iptv_dto::I18nOverride>> {
         let kc = key_col(self.dialect);
         let rows = sqlx::query(&format!(
-            "SELECT id, locale, {kc}, value, updated_at FROM i18n_override ORDER BY locale ASC, {kc} ASC"
+            "SELECT id, locale, {kc}, value, updated_at FROM i18n_override ORDER BY locale ASC, {kc} ASC LIMIT 10000"
         ))
         .fetch_all(&self.pool)
         .await?;

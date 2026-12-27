@@ -29,7 +29,7 @@ use iptv_ui::{
 use leptos::prelude::*;
 use leptos_meta::{provide_meta_context, MetaTags, Title};
 use leptos_router::components::{Route, Router, Routes};
-use leptos_router::hooks::{use_params_map, use_query_map};
+use leptos_router::hooks::{use_location, use_params_map, use_query_map};
 use leptos_router::path;
 #[cfg(feature = "ssr")]
 use serde::de::DeserializeOwned;
@@ -412,13 +412,16 @@ pub async fn api_channels_with_now(
     let ids: Vec<String> = page.items.iter().map(|c| c.id.to_string()).collect();
     let mut now_programs = Vec::new();
     if !ids.is_empty() {
-        let (programs, _) = api_get::<Vec<EpgProgram>>(
+        // N3-F5：EPG 是次要数据，失败降级为空列表，不拖垮频道页
+        //（此前 EPG 500 时整页只剩错误条，频道列表也看不到）。
+        if let Ok((programs, _)) = api_get::<Vec<EpgProgram>>(
             &format!("/api/v1/epg/now?channel_ids={}", ids.join(",")),
             sid.as_deref(),
         )
         .await
-        .map_err(ServerFnError::new)?;
-        now_programs = programs.unwrap_or_default();
+        {
+            now_programs = programs.unwrap_or_default();
+        }
     }
     Ok(Some((page, now_programs)))
 }
@@ -434,12 +437,14 @@ pub async fn api_history(page: u32) -> Result<Option<Paged<PlaybackEvent>>, Serv
     .map_err(ServerFnError::new)
 }
 
-/// 播放页数据：公开频道 + 开始播放（只查积分余额）+ EPG。
+/// 播放页数据：公开频道 + 开始播放（只查积分余额）。
+/// N3-F5：EPG 拆到独立 server fn `api_watch_epg`，播放器先渲染，
+/// EPG 失败/慢不拖垮播放页、不让已建会话成孤儿。
 #[server(prefix = "/api/p")]
 pub async fn api_watch_data(
     channel_id: i64,
     quality: Option<String>,
-) -> Result<Option<(Channel, PlaybackStartResponse, Vec<EpgProgram>)>, ServerFnError> {
+) -> Result<Option<(Channel, PlaybackStartResponse)>, ServerFnError> {
     let sid = portal_sid();
     // N-F1：按 id 单查频道（此前拉前 200 台内存 find，第 201 台起
     // 直链/收藏直接报 channel not found，与频道是否存在无关）。
@@ -463,13 +468,19 @@ pub async fn api_watch_data(
     let Some(start) = start else {
         return Err(ServerFnError::new("not logged in".to_string()));
     };
-    let (programs, _) = api_get::<Vec<EpgProgram>>(
+    Ok(Some((channel, start)))
+}
+
+/// 播放页 EPG（次要数据，N3-F5）：失败由页面降级为空侧栏。
+#[server(prefix = "/api/p")]
+pub async fn api_watch_epg(channel_id: i64) -> Result<Option<Vec<EpgProgram>>, ServerFnError> {
+    api_get::<Vec<EpgProgram>>(
         &format!("/api/v1/epg/channels/{channel_id}/programs"),
-        sid.as_deref(),
+        portal_sid().as_deref(),
     )
     .await
-    .map_err(ServerFnError::new)?;
-    Ok(Some((channel, start, programs.unwrap_or_default())))
+    .map(|(d, _)| d)
+    .map_err(ServerFnError::new)
 }
 
 /// 结束播放实例（Player 5 次重连失败后调用）。
@@ -575,7 +586,7 @@ pub fn shell(props: leptos::config::LeptosOptions) -> impl IntoView {
         <html lang=negotiated_locale() data-theme=data_theme data-device=device>
             <head>
                 <meta charset="utf-8"/>
-                <meta name="viewport" content="width=device-width, initial-scale=1"/>
+                <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
                 <meta name="referrer" content="no-referrer"/>
                 <AutoReload options=props.clone()/>
                 <HydrationScripts options=props.clone()/>
@@ -670,14 +681,17 @@ fn PortalLayout(
         ),
     ];
     view! {
-        <Toolbar title=title back_href=back_href.unwrap_or_default()>
-            <LanguageSwitcher redirect_to="/me"/>
+        <Toolbar title=title back_href=back_href.unwrap_or_default() back_label=t_or("common.back", "Back")>
+            <LanguageSwitcher redirect_to={
+                let loc = use_location();
+                format!("{}{}", loc.pathname.get_untracked(), loc.search.get_untracked())
+            }/>
             <form method="post" action="/logout" style="display:inline">
                 <button class="btn btn-plain" type="submit">{t_or("common.logout", "Sign out")}</button>
             </form>
         </Toolbar>
         <div class="page">{children()}</div>
-        <TabBar items=tabs/>
+        <TabBar items=tabs aria_label=t_or("common.navigation", "Navigation")/>
     }
 }
 
@@ -706,6 +720,25 @@ fn NotFoundPage() -> impl IntoView {
 #[component]
 fn LoadingSkeleton() -> impl IntoView {
     view! { <p role="status">{t_or("common.loading", "Loading…")}</p> }
+}
+
+/// Resource 报错提示 + 重试按钮（N3-F20：此前报错只有错误条，
+/// 用户只能整页刷新）。
+#[component]
+fn ErrorNotice(
+    #[prop(into)] message: String,
+    #[prop(optional)] on_retry: Option<Callback<()>>,
+) -> impl IntoView {
+    view! {
+        <div class="notice notice-error" role="alert">
+            <p style="margin:0">{message}</p>
+            {on_retry.map(|cb| view! {
+                <button class="btn btn-tinted" type="button" style="margin-top:8px" on:click=move |_| cb.run(())>
+                    {t_or("portal.player-retry", "Retry")}
+                </button>
+            })}
+        </div>
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -788,7 +821,7 @@ fn RegisterPage() -> impl IntoView {
                             <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("portal.register-hint", "Registering creates your account and subscription token — you'll be signed straight in.")}</p>
                         }.into_any(),
                         Ok(false) => view! { <div class="notice" role="alert">{t_or("portal.register-closed", "Registration is closed")}</div> }.into_any(),
-                        Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
+                        Err(e) => view! { <ErrorNotice message=error_text(&e) on_retry=Callback::new(move |_| reg_open.refetch())/> }.into_any(),
                     })}
                 </Suspense>
                 <p><a href="/">{t_or("common.back", "Back")}</a></p>
@@ -931,7 +964,10 @@ fn MePage() -> impl IntoView {
                             Some(p) => format!("{} · {}", p.name, p.expires_at.map(fmt_dt).unwrap_or_default()),
                             None => t_or("portal.no-plan", "No plan"),
                         };
-                        let groups: Vec<(String, String)> = m.channel_groups.iter().map(|g| (g.clone(), g.clone())).collect();
+                        // N3-F11：/me 分组入口不预选第一个分组（此前恒标
+                        // 第一个选中，误导当前筛选）；加「全部」并选中它。
+                        let mut groups: Vec<(String, String)> = vec![("".to_string(), t_or("common.all", "All"))];
+                        groups.extend(m.channel_groups.iter().map(|g| (g.clone(), g.clone())));
                         let subscription_url = m.subscription_url.clone();
                         let username = m.user.username.clone().unwrap_or_default();
                         let email = m.user.email.clone().unwrap_or_default();
@@ -984,18 +1020,25 @@ fn MePage() -> impl IntoView {
                                     .and_then(|el| {
                                         el.dyn_into::<web_sys::HtmlInputElement>().ok()
                                     });
-                                let text = input
-                                    .as_ref()
-                                    .map(|i| i.value())
-                                    .filter(|v| !v.is_empty())
-                                    .unwrap_or_else(|| token_value.clone());
+                                // N3-F14：复制已保存的 Token，不复制输入框
+                                // 里改了未保存的值（那串 Token 并不存在）。
+                                // execCommand 兜底靠选中输入框复制，故
+                                // 临时把输入框值换成已保存值、复制后还原
+                                // 用户未保存的编辑。
+                                let edited = input.as_ref().map(|i| i.value());
+                                if let Some(i) = &input {
+                                    i.set_value(&token_value);
+                                }
                                 copy_text(
-                                    text,
+                                    token_value.clone(),
                                     copied_token,
                                     seq_token,
                                     copy_failed_token,
-                                    input,
+                                    input.clone(),
                                 );
+                                if let (Some(i), Some(v)) = (&input, edited) {
+                                    i.set_value(&v);
+                                }
                             }
                             #[cfg(feature = "ssr")]
                             let _ = (token_value.clone(), copied_token, seq_token, copy_failed_token);
@@ -1042,7 +1085,7 @@ fn MePage() -> impl IntoView {
                                 <h3 style="margin-top:0">{t_or("portal.subscription-title", "Subscription URL")}</h3>
                                 <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("portal.subscription-hint", "Paste this URL into your player to get your channel list. The subscription token only fetches the subscription.")}</p>
                                 <div style="display:flex;gap:8px;flex-wrap:wrap">
-                                    <input class="textfield mono" readonly value=subscription_url node_ref=url_ref style="flex:1;min-width:0"/>
+                                    <input class="textfield mono" readonly value=subscription_url node_ref=url_ref style="flex:1;min-width:0" autocapitalize="off" spellcheck="false" aria-label=t_or("portal.subscription-title", "Subscription URL")/>
                                     <button class="btn btn-tinted" type="button" on:click=on_copy_url>{move || if copied_url.get() { t_or("portal.copied", "Copied") } else { t_or("portal.copy", "Copy") }}</button>
                                 </div>
                                 {move || copy_failed_url.get().then(|| view! {
@@ -1050,6 +1093,7 @@ fn MePage() -> impl IntoView {
                                 })}
                                 <form method="post" action="/me/subscription-token" style="margin-top:16px">
                                     <TextField label=t_or("portal.subscription-token-label", "Subscription token") name="subscription_token" value=m.subscription_token.clone() required=true autocomplete="off"/>
+                                    <TextField label=t_or("portal.current-password", "Current password") name="current_password" input_type="password" autocomplete="current-password"/>
                                     <div style="display:flex;gap:8px;flex-wrap:wrap">
                                         <button class="btn btn-tinted" type="button" on:click=on_copy_token>{move || if copied_token.get() { t_or("portal.copied", "Copied") } else { t_or("portal.copy", "Copy") }}</button>
                                     </div>
@@ -1057,9 +1101,11 @@ fn MePage() -> impl IntoView {
                                         <div class="notice notice-error" role="alert" style="margin-top:8px">{t_or("portal.copy-failed", "Copy failed. Please select the text and copy it manually.")}</div>
                                     })}
                                     <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("portal.subscription-token-hint", "8–64 letters, numbers, underscores or hyphens. Changing it immediately invalidates the old subscription URL and issued playback URLs.")}</p>
+                                    <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("portal.token-copy-saved-hint", "Copy copies the saved token; unsaved edits are not copied.")}</p>
                                     <button class="btn btn-filled" type="submit">{t_or("portal.subscription-token-save", "Save subscription token")}</button>
                                 </form>
                                 <form method="post" action="/me/subscription-token/reset" style="margin-top:12px" on:submit=on_reset_submit>
+                                    <TextField label=t_or("portal.current-password", "Current password") name="current_password" input_type="password" autocomplete="current-password"/>
                                     <button class="btn btn-destructive" type="submit">{t_or("portal.subscription-token-reset", "Reset subscription token randomly")}</button>
                                 </form>
                             </div>
@@ -1068,7 +1114,7 @@ fn MePage() -> impl IntoView {
                                 {if groups.is_empty() {
                                     view! { <EmptyState title=t_or("portal.no-groups-set", "No channel groups") icon="▤">{view! { <></> }}</EmptyState> }.into_any()
                                 } else {
-                                    view! { <SegmentedControl options=groups selected=m.channel_groups.first().cloned().unwrap_or_default() link_base="/channels?group="/> }.into_any()
+                                    view! { <SegmentedControl options=groups selected="".to_string() link_base="/channels?group="/> }.into_any()
                                 }}
                                 <p><a href="/me/devices">{t_or("common.nav-devices", "Devices")}" ›"</a></p>
                             </div>
@@ -1085,7 +1131,7 @@ fn MePage() -> impl IntoView {
                         }.into_any()
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
+                    Err(e) => view! { <ErrorNotice message=error_text(&e) on_retry=Callback::new(move |_| me.refetch())/> }.into_any(),
                 })}
             </Suspense>
         </PortalLayout>
@@ -1112,7 +1158,7 @@ fn DevicesPage() -> impl IntoView {
                         }
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
+                    Err(e) => view! { <ErrorNotice message=error_text(&e) on_retry=Callback::new(move |_| devices.refetch())/> }.into_any(),
                 })}
             </Suspense>
         </PortalLayout>
@@ -1151,6 +1197,11 @@ fn ChannelsPage() -> impl IntoView {
                         let mut opts: Vec<(String, String)> = vec![("".to_string(), t_or("common.all", "All"))];
                         for g in &m.channel_groups { opts.push((g.clone(), g.clone())); }
                         let sel = group().unwrap_or_default();
+                        // N3-F11：当前筛选分组已被删/不在列表时仍保留为
+                        // 选中项，不回落「全部」却继续按它过滤。
+                        if !sel.is_empty() && !opts.iter().any(|(v, _)| *v == sel) {
+                            opts.push((sel.clone(), sel.clone()));
+                        }
                         view! { <div style="margin-bottom:12px"><SegmentedControl options=opts selected=sel link_base="/channels?group="/></div> }.into_any()
                     }
                     _ => view! { "" }.into_any(),
@@ -1187,7 +1238,7 @@ fn ChannelsPage() -> impl IntoView {
                         }
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
+                    Err(e) => view! { <ErrorNotice message=error_text(&e) on_retry=Callback::new(move |_| data.refetch())/> }.into_any(),
                 })}
             </Suspense>
         </PortalLayout>
@@ -1211,6 +1262,8 @@ fn WatchPage() -> impl IntoView {
         move || (channel_id(), quality()),
         |(id, q)| async move { api_watch_data(id, q).await },
     );
+    // N3-F5：EPG 独立资源，播放器先渲染；EPG 失败降级空侧栏。
+    let epg = Resource::new_blocking(channel_id, |id| async move { api_watch_epg(id).await });
     // 播放失败回调：真实调 POST /api/v1/playback/stop 释放会话（§4.6）。
     let stop_action = Action::new(|uid: &String| {
         let uid = uid.clone();
@@ -1233,13 +1286,24 @@ fn WatchPage() -> impl IntoView {
         <PortalLayout title=t_or("portal.watch", "Watch") back_href="/channels" active="channels">
             <Suspense fallback=LoadingSkeleton>
                 {move || data.get().map(|res| match res {
-                    Ok(Some((channel, start, programs))) => {
+                    Ok(Some((channel, start))) => {
                         let name = channel.display_name.clone().unwrap_or_else(|| channel.name.clone());
+                        // N3-F3：当前档位传给 Player 初始化信号，续签
+                        // 不再把档位打回 auto。
+                        let current_quality = quality();
                         view! {
                             <h2 style="font-size:var(--text-title1);margin-top:0">{name}</h2>
                             <div style="display:grid;grid-template-columns:1fr;gap:16px">
-                                <Player channel=channel initial=start on_failed=on_failed refresh_action=refresh_action/>
-                                <EpgSidebar programs=programs/>
+                                <Player channel=channel initial=start on_failed=on_failed refresh_action=refresh_action initial_quality=current_quality.unwrap_or_default()/>
+                                <Suspense fallback=LoadingSkeleton>
+                                    {move || epg.get().map(|res| {
+                                        let programs = match res {
+                                            Ok(Some(list)) => list,
+                                            _ => Vec::new(),
+                                        };
+                                        view! { <EpgSidebar programs=programs/> }
+                                    })}
+                                </Suspense>
                             </div>
                         }.into_any()
                     }
@@ -1247,7 +1311,7 @@ fn WatchPage() -> impl IntoView {
                     Err(e) => {
                         let msg = error_text(&e);
                         view! {
-                            <div class="notice notice-error" role="alert">{msg.clone()}</div>
+                            <ErrorNotice message=msg.clone() on_retry=Callback::new(move |_| data.refetch())/>
                             <p><a class="btn btn-filled" href="/me">{t_or("common.nav-me", "My Profile")}</a></p>
                             <p><a href="/channels">{t_or("common.nav-channels", "My Channels")}</a></p>
                         }.into_any()
@@ -1288,7 +1352,16 @@ fn HistoryPage() -> impl IntoView {
                                         <Row
                                             title=format!("channel #{} · {}", e.channel_id, e.event_type)
                                             subtitle=fmt_dt(e.created_at)
-                                            value=e.session_uid.clone()
+                                            // N3-F17：完整 session_uid 撑宽手机行，
+                                            // 只显示前 12 位。
+                                            value={
+                                                let uid = e.session_uid.clone();
+                                                if uid.chars().count() > 12 {
+                                                    format!("{}…", uid.chars().take(12).collect::<String>())
+                                                } else {
+                                                    uid
+                                                }
+                                            }
                                         />
                                     }).collect_view()}
                                 </InsetGroupedList>
@@ -1297,7 +1370,7 @@ fn HistoryPage() -> impl IntoView {
                         }
                     }
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
+                    Err(e) => view! { <ErrorNotice message=error_text(&e) on_retry=Callback::new(move |_| history.refetch())/> }.into_any(),
                 })}
             </Suspense>
         </PortalLayout>
@@ -1321,29 +1394,29 @@ fn SettingsPage() -> impl IntoView {
                         <div class="card">
                             <form method="post" action="/me/settings">
                                 <TextField label=t_or("portal.display-name", "Display name") name="display_name" value=m.user.display_name.clone()/>
+                                // N3-F10：语言/主题与页眉切换器同源取值
+                                // （Cookie 协商值，即当前页面实际生效值），
+                                // 不再表单取 DB、切换器取 Cookie 显示不一
+                                // 且保存覆盖切换器选择。
                                 <div class="field">
                                     <label for="theme-select">{t_or("portal.theme", "Appearance")}</label>
                                     <select id="theme-select" name="theme" class="textfield">
-                                        <option value="system" selected=m.user.theme == "system">system</option>
-                                        <option value="light" selected=m.user.theme == "light">light</option>
-                                        <option value="dark" selected=m.user.theme == "dark">dark</option>
+                                        <option value="system" selected=cookie_theme() == "system">{t_or("portal.theme-system", "System")}</option>
+                                        <option value="light" selected=cookie_theme() == "light">{t_or("portal.theme-light", "Light")}</option>
+                                        <option value="dark" selected=cookie_theme() == "dark">{t_or("portal.theme-dark", "Dark")}</option>
                                     </select>
                                 </div>
                                 <div class="field">
-                                    <label for="locale-select">{t_or("common.language", "Language")}</label>
-                                    <select id="locale-select" name="locale" class="textfield">
+                                    <label for="settings-locale-select">{t_or("common.language", "Language")}</label>
+                                    <select id="settings-locale-select" name="locale" class="textfield">
                                         {iptv_i18n::I18n::supported_locales().into_iter().map(|l| {
-                                            let sel = l == m.user.locale;
+                                            let sel = l == negotiated_locale();
                                             view! { <option value=l selected=sel>{iptv_i18n::locale_display_name(l)}</option> }
                                         }).collect_view()}
                                     </select>
                                 </div>
                                 <button class="btn btn-filled" type="submit">{t_or("common.save", "Save")}</button>
                             </form>
-                        </div>
-                        <div class="card">
-                            <h3 style="margin-top:0">{t_or("common.language", "Language")}</h3>
-                            <LanguageSwitcher redirect_to="/settings"/>
                         </div>
                         <div class="card">
                             <h3 style="margin-top:0">{t_or("portal.devices", "Devices")}</h3>
@@ -1354,7 +1427,7 @@ fn SettingsPage() -> impl IntoView {
                         </div>
                     }.into_any(),
                     Ok(None) => view! { <LoginPrompt/> }.into_any(),
-                    Err(e) => view! { <div class="notice notice-error" role="alert">{error_text(&e)}</div> }.into_any(),
+                    Err(e) => view! { <ErrorNotice message=error_text(&e) on_retry=Callback::new(move |_| me.refetch())/> }.into_any(),
                 })}
             </Suspense>
         </PortalLayout>
@@ -1365,7 +1438,7 @@ fn SettingsPage() -> impl IntoView {
 #[component]
 fn HelpPage() -> impl IntoView {
     view! {
-        <PortalLayout title=t_or("common.nav-help", "Help") active="settings">
+        <PortalLayout title=t_or("common.nav-help", "Help") active="help">
             <div class="card">
                 <h2 style="margin-top:0">{t_or("portal.help-title", "Help & support")}</h2>
                 <InsetGroupedList title=t_or("portal.faq", "FAQ")>

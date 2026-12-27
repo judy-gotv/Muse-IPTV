@@ -41,7 +41,9 @@ uuid = { workspace = true }
 tracing-subscriber = { workspace = true }
 dotenvy = { workspace = true }
 url = { workspace = true }
+# v0.1.26：最后超管守卫/积分+审计同事务在 handler 内直连 SQL
+# （store 接口无事务句柄），sqlx 升为正式依赖。
+sqlx = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
-sqlx = { workspace = true }

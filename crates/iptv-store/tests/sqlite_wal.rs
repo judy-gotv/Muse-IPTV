@@ -47,6 +47,8 @@ fn ch(i: usize, batch: usize) -> NormalizedChannel {
         url: format!("https://x.example/mb-{batch}-{i}.m3u8"),
         catchup: None,
         catchup_source: None,
+        vlc_opts: Vec::new(),
+        kodi_props: Vec::new(),
     }
 }
 

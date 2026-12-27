@@ -73,7 +73,7 @@ async fn audit_total(state: &Arc<AppState>, action: &str) -> u64 {
 
 const PASTE_OK: &str = "\u{feff}#EXTM3U x-tvg-url=\"https://example.com/epg.xml\"\r\n#EXTINF:-1 tvg-id=\"cctv1.cn\" tvg-name=\"CCTV-1\",CCTV-1\r\nhttps://example.com/live/cctv1.m3u8\r\n#EXTINF:-1 tvg-id=\"cctv5.cn\",CCTV-5\r\nhttps://example.com/live/cctv5.m3u8\r\n";
 
-const PASTE_BAD: &str = "#EXTM3U\n#EXTINF:-1 tvg-id=\"good\",Good\nhttps://example.com/live/good.m3u8\n#EXTINF:-1 tvg-id=\"bad\",Bad\nnot a url\n#EXTINF:-1 tvg-id=\"dup\",Dup\nhttps://example.com/live/good.m3u8\n";
+const PASTE_BAD: &str = "#EXTM3U\n#EXTINF:-1 tvg-id=\"good\",Good\nhttps://example.com/live/good.m3u8\n#EXTINF:-1 tvg-id=\"bad\",Bad\nnot a url\n#EXTINF:-1 tvg-id=\"dup\",Good\nhttps://example.com/live/good.m3u8\n";
 
 /// N8：粘贴只注册任务、立即返回 task_id（不再同步返回报告）。
 async fn paste(state: &Arc<AppState>, req: PasteM3uRequest) -> UploadTaskCreated {
@@ -334,10 +334,7 @@ async fn m18_paste_uses_same_parser_as_parse_m3u() {
     assert_eq!(done.total_lines, direct.total_lines);
     // 逐条错误仍由同一解析器产生（进度接口只汇总条数，明细见解析器）。
     assert!(direct.errors[0].message.contains("非法播放地址"));
-    assert!(direct
-        .errors
-        .iter()
-        .any(|e| e.message.contains("重复频道地址")));
+    assert!(direct.errors.iter().any(|e| e.message.contains("重复频道")));
 }
 
 #[tokio::test]

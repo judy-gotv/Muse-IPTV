@@ -91,6 +91,12 @@ pub fn status_label(debug: &str) -> String {
         "Disabled" | "disabled" => t_or("common.status-disabled", "Disabled"),
         "Suspended" | "suspended" => t_or("common.status-suspended", "Suspended"),
         "Expired" | "expired" => t_or("common.status-expired", "Expired"),
+        // N3-F16：同步状态串（last_status / 同步日志 status）本地化，
+        // 不再英文直出；未知值原样返回不吞信息。
+        "syncing" | "running" => t_or("common.status-syncing", "Syncing"),
+        "ok" | "success" | "succeeded" => t_or("common.status-ok", "Succeeded"),
+        "failed" | "error" => t_or("common.status-failed", "Failed"),
+        "queued" | "pending" => t_or("common.status-queued", "Queued"),
         other => other.to_string(),
     }
 }
@@ -145,7 +151,19 @@ pub fn ChannelCard(
     view! {
         <article class="channel-card">
             {match logo {
-                Some(url) => view! { <img class="channel-card-logo" src=url alt=name.clone() loading="lazy"/> }.into_any(),
+                // N3-F17：坏链 logo 隐藏不留破图图标；alt 置空避免与
+                // 相邻频道名重复朗读。
+                Some(url) => view! { <img class="channel-card-logo" src=url alt="" loading="lazy" on:error=move |ev| {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        use wasm_bindgen::JsCast;
+                        if let Some(el) = ev.target().and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok()) {
+                            let _ = el.style().set_property("display", "none");
+                        }
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let _ = ev;
+                }/> }.into_any(),
                 None => view! { <div class="channel-card-logo-fallback" aria-hidden="true">{initial}</div> }.into_any(),
             }}
             <div class="channel-card-body">
@@ -222,7 +240,7 @@ pub fn EpgSidebar(
     let current = current.into_iter().next();
     let upcoming: Vec<_> = upcoming.into_iter().take(6).collect();
     view! {
-        <aside class="epg-sidebar" aria-label="epg">
+        <aside class="epg-sidebar" aria-label=t_or("admin.epg", "Program guide")>
             <h3 style="margin-top:0">{t_or("admin.epg", "Program guide")}</h3>
             {match current {
                 Some(p) => view! {
@@ -260,7 +278,12 @@ pub fn EpgSidebar(
 pub fn LanguageSwitcher(
     #[prop(optional, into)] action: Option<String>,
     #[prop(optional, into)] redirect_to: Option<String>,
+    /// select 的 id（同页有另一语言下拉时传不同值，避免重复 id
+    /// 使 label 指向错控件，N3-F10/F19）。
+    #[prop(optional, into)]
+    select_id: Option<String>,
 ) -> impl IntoView {
+    let select_id = select_id.unwrap_or_else(|| "locale-select".to_string());
     let loc = locale();
     let action = action.unwrap_or_else(|| "/locale".to_string());
     let label = t_or("common.language", "Language");
@@ -268,8 +291,8 @@ pub fn LanguageSwitcher(
     let locales = I18n::supported_locales();
     view! {
         <form method="post" action=action class="inline-form" aria-label=aria>
-            <label for="locale-select" style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{label}</label>
-            <select id="locale-select" name="locale" style="min-height:44px;border-radius:var(--radius-m);border:1px solid var(--c-separator);background:var(--c-surface)">
+            <label for=select_id.clone() style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{label}</label>
+            <select id=select_id name="locale" style="min-height:44px;border-radius:var(--radius-m);border:1px solid var(--c-separator);background:var(--c-surface)">
                 {locales.into_iter().map(|l| {
                     let selected = l == loc;
                     view! { <option value=l selected=selected>{iptv_i18n::locale_display_name(l)}</option> }
@@ -479,9 +502,16 @@ thread_local! {
 static PLAYER_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 thread_local! {
-    /// 本代次播放器登记的全部定时器句柄，卸载时逐个 clear。
-    static PLAYER_TIMERS: RefCell<Vec<TimeoutHandle>> = const { RefCell::new(Vec::new()) };
+    /// 本代次播放器登记的待触发定时器句柄（id, handle），卸载时
+    /// 逐个 clear；回调触发时自摘除，句柄表只含待触发项，长播
+    /// 不无界累积（N3-F1）。
+    static PLAYER_TIMERS: RefCell<Vec<(u64, TimeoutHandle)>> = const { RefCell::new(Vec::new()) };
+    /// 主动续签定时器单独一槽：重新武装前先取消旧的（N3-F1，
+    /// 此前每次成功续签新武装、旧的不取消，续签越播越密）。
+    static REFRESH_TIMER: RefCell<Option<TimeoutHandle>> = const { RefCell::new(None) };
 }
+
+static PLAYER_TIMER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn player_generation_current(gen: u64) -> bool {
     PLAYER_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == gen
@@ -493,27 +523,73 @@ fn player_timer(gen: u64, delay: Duration, cb: impl FnOnce() + 'static) {
     if !cfg!(target_arch = "wasm32") {
         return;
     }
+    let id = PLAYER_TIMER_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     if let Ok(handle) = set_timeout_with_handle(
         move || {
+            // 触发即自摘除，句柄表不累积已执行项（N3-F1）。
+            PLAYER_TIMERS.with(|timers| timers.borrow_mut().retain(|(tid, _)| *tid != id));
             if player_generation_current(gen) {
                 cb();
             }
         },
         delay,
     ) {
-        PLAYER_TIMERS.with(|timers| timers.borrow_mut().push(handle));
+        PLAYER_TIMERS.with(|timers| timers.borrow_mut().push((id, handle)));
     }
+}
+
+/// 武装主动续签定时器：先取消上一只（N3-F1），触发时清槽再回调。
+fn arm_refresh_timer_handle(gen: u64, delay: Duration, cb: impl FnOnce() + 'static) {
+    if !cfg!(target_arch = "wasm32") {
+        return;
+    }
+    clear_refresh_timer();
+    if let Ok(handle) = set_timeout_with_handle(
+        move || {
+            REFRESH_TIMER.with(|slot| *slot.borrow_mut() = None);
+            if player_generation_current(gen) {
+                cb();
+            }
+        },
+        delay,
+    ) {
+        REFRESH_TIMER.with(|slot| *slot.borrow_mut() = Some(handle));
+    }
+}
+
+fn clear_refresh_timer() {
+    if !cfg!(target_arch = "wasm32") {
+        return;
+    }
+    REFRESH_TIMER.with(|slot| {
+        if let Some(handle) = slot.borrow_mut().take() {
+            handle.clear();
+        }
+    });
 }
 
 fn clear_player_timers() {
     if !cfg!(target_arch = "wasm32") {
         return;
     }
+    clear_refresh_timer();
     PLAYER_TIMERS.with(|timers| {
-        for handle in timers.borrow_mut().drain(..) {
+        for (_, handle) in timers.borrow_mut().drain(..) {
             handle.clear();
         }
     });
+}
+
+/// 当前时刻毫秒（wasm）；非 wasm 返回 0（SSR 不用）。
+fn now_ms() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        0.0
+    }
 }
 
 /// 播放 URL 提前刷新延迟（纯函数）：TTL 剩余 30 秒时刷新换新签；
@@ -845,6 +921,10 @@ pub fn Player(
     /// 刷新换新签；未注入时退回重拉旧 URL 的旧行为。
     #[prop(optional)]
     refresh_action: Option<PlaybackRefreshAction>,
+    /// 当前清晰度（N3-F3：WatchPage 把 `?quality=` 传入初始化
+    /// 信号，此前恒 auto，续签把用户选的档位打回 auto）。
+    #[prop(optional, into)]
+    initial_quality: Option<String>,
 ) -> impl IntoView {
     // N-F4：本挂载的代次。全部定时器（退避/轮询/刷新）登记句柄
     // 并校验代次；卸载时 clear 句柄 + 代次失效 + 销毁 hls 实例，
@@ -858,15 +938,28 @@ pub fn Player(
             "480p".to_string(),
         ]
     });
+    // play_url = 最新签发的 URL；loaded_url = 播放器当前实际加载的
+    // URL。主动续签只更新 play_url 不重载（N3-F1），两者不一致即
+    // 有待应用的新签（pending_url），下次重载/出错/恢复播放时换上。
     let play_url = RwSignal::new(initial.play_url.clone());
+    let loaded_url = RwSignal::new(initial.play_url.clone());
+    let pending_url = RwSignal::new(false);
+    // 当前加载 URL 的到期时刻（毫秒，wasm）；恢复播放时据此决定
+    // 是否必须换新签重载。
+    let loaded_deadline_ms =
+        RwSignal::new(now_ms() + (initial.expires_in_sec.max(0) as f64) * 1000.0);
     let session_uid = RwSignal::new(initial.session_uid.clone());
     let expires_in = RwSignal::new(initial.expires_in_sec);
     let quality = RwSignal::new(
-        qualities
-            .first()
-            .cloned()
+        initial_quality
+            .filter(|q| qualities.contains(q))
+            .or_else(|| qualities.first().cloned())
             .unwrap_or_else(|| "1080p".to_string()),
     );
+    // 用户暂停态（N3-F1：暂停时续签/重载不 autoplay 恢复播放）。
+    let paused = RwSignal::new(false);
+    // 重试进行中（N3-F3：Retry 防连点，播放中反复 start_playback）。
+    let retrying = RwSignal::new(false);
     let attempts = RwSignal::new(0u32);
     let reload_nonce = RwSignal::new(0u32);
     let status = RwSignal::new(String::new());
@@ -880,7 +973,12 @@ pub fn Player(
     // 重试（后者刷新结果回来必须重载，前者同样重载换新 URL）；
     // refresh_failures = 主动续签连续失败次数。
     let awaiting_refresh = RwSignal::new(0usize);
+    // N3-F2：15 秒超时后迟到的成功结果仍接收——记录超时那次的
+    // version，结果到达时照常换新签并重新武装，不再整链死亡。
+    let timed_out_refresh = RwSignal::new(0usize);
     let refresh_for_retry = RwSignal::new(false);
+    // N3-F2 超时后重新武装的触发信号（见 dispatch_refresh 超时回调）。
+    let rearm_trigger = RwSignal::new(0u32);
     let refresh_failures = RwSignal::new(0u32);
     let video_ref = NodeRef::<leptos::html::Video>::new();
     let channel_id = channel.id;
@@ -889,8 +987,10 @@ pub fn Player(
         .clone()
         .unwrap_or_else(|| channel.name.clone());
     // src 只在 reload_nonce 变化时变；退避延迟到时才由定时器 bump 它。
+    // 基准是 loaded_url 而非 play_url：主动续签换 play_url 不触发
+    // src 变化、不重载（N3-F1）。
     let video_src = move || {
-        let base = play_url.get();
+        let base = loaded_url.get();
         let n = reload_nonce.get();
         if n == 0 {
             base
@@ -898,11 +998,21 @@ pub fn Player(
             format!("{base}&retry={n}")
         }
     };
-    // 重载当前 URL（原生刷 src / MSE loadSource）。
+    // 重载：把最新签发的 play_url 应用到播放器（原生刷 src / MSE
+    // loadSource）。暂停态重载后立即再 pause，不靠 autoplay 恢复
+    // （N3-F1；autoplay 属性亦随 paused 动态摘除，见视图）。
     let reload_current = move || {
+        loaded_url.set(play_url.get_untracked());
+        pending_url.set(false);
+        loaded_deadline_ms.set(now_ms() + (expires_in.get_untracked().max(0) as f64) * 1000.0);
         reload_nonce.update(|v| *v += 1);
         if hls_active.get_untracked() {
             hls_reload(&video_src());
+        }
+        if paused.get_untracked() {
+            if let Some(video) = video_ref.get() {
+                let _ = video.pause();
+            }
         }
     };
     // 发起一次刷新（for_retry=true 为错误重试/手动重试触发）。
@@ -924,13 +1034,32 @@ pub fn Player(
         }
         let awaiting = action.version().get_untracked() + 1;
         awaiting_refresh.set(awaiting);
+        // 新一次 dispatch 取代旧的超时等待（旧迟到结果不再接收，
+        // 避免旧 URL 覆盖新签）。
+        timed_out_refresh.set(0);
         refresh_for_retry.set(for_retry);
+        // N3-F3：续签传当前档位（quality 信号已由 initial_quality
+        // 初始化、按钮点击同步更新）。
         action.dispatch(Some(quality.get_untracked()));
         player_timer(gen, Duration::from_secs(15), move || {
             if awaiting_refresh.get_untracked() == awaiting {
                 awaiting_refresh.set(0);
+                // N3-F2：超时不丢弃——记下 version，迟到成功仍由
+                // 结果 Effect 接收并重新武装；同时主动续签场景
+                // 10 秒后重新武装一次，不让续签链死亡。
+                timed_out_refresh.set(awaiting);
                 if refresh_for_retry.get_untracked() {
                     reload_current();
+                } else {
+                    player_timer(gen, Duration::from_secs(10), move || {
+                        // 迟到结果已到达并重新武装时 awaiting/
+                        // timed_out 均已清，不重复 dispatch。经
+                        // rearm_trigger 信号触发（闭包不能递归引用
+                        // 自身，见下方 Effect）。
+                        if timed_out_refresh.get_untracked() == awaiting {
+                            rearm_trigger.update(|v| *v += 1);
+                        }
+                    });
                 }
             }
         });
@@ -940,22 +1069,44 @@ pub fn Player(
         if refresh_action.is_none() {
             return;
         }
-        player_timer(
+        // N3-F1：单槽武装，旧定时器先取消。
+        arm_refresh_timer_handle(
             gen,
             Duration::from_secs(refresh_delay_sec(ttl_sec)),
             move || dispatch_refresh(false),
         );
     };
 
+    // N3-F2：超时重武装触发（dispatch_refresh 闭包不能递归引用
+    // 自身，经信号转一手）。
+    Effect::new(move |_| {
+        if rearm_trigger.get() > 0 {
+            dispatch_refresh(false);
+        }
+    });
+
     // 指数退避重连：错误后按 2^attempts 秒延迟，延迟到时先刷新
     // 签名 URL 再重载（N-F4：403 多为签名过期，重拉旧 URL 必死；
     // 刷新失败则重载旧 URL 兜底，见下方 action 结果 Effect）。
     // 由 `on:error` 与 hls.js 致命 ERROR 共用。
     let schedule_retry = move || {
+        // N3-F1：已有续签好的新 URL 待应用时出错，多半是旧签到期
+        // 403——立即换新签重载，不走退避（仍计一次尝试防死循环：
+        // 重载后 pending 已清，再出错走正常退避）。
+        if pending_url.get_untracked() && !failed.get_untracked() {
+            let n = attempts.get_untracked() + 1;
+            attempts.set(n);
+            if n <= 5 {
+                retrying.set(true);
+                reload_current();
+                return;
+            }
+        }
         let n = attempts.get_untracked() + 1;
         attempts.set(n);
         if n > 5 {
             failed.set(true);
+            retrying.set(false);
             status.set(t_or("errors.e50301", "Channel source unavailable"));
             clear_player_timers();
             // 真实结束播放实例：父级（WatchPage）把 `stop_playback` server fn
@@ -965,6 +1116,7 @@ pub fn Player(
             }
             return;
         }
+        retrying.set(true);
         let delay = 1u64 << n.min(5);
         status.set(t_args_or(
             "portal.player-retrying",
@@ -982,10 +1134,21 @@ pub fn Player(
         Effect::new(move |_| {
             let version = action.version().get();
             let awaiting = awaiting_refresh.get();
-            if awaiting == 0 || version < awaiting {
+            let timed_out = timed_out_refresh.get();
+            // N3-F2：正常结果（version >= awaiting）或超时迟到
+            // 结果（version == timed_out 且无更新的在飞请求已
+            // 取代它——取代时 timed_out 已被清）都接收。
+            let is_current = awaiting != 0 && version >= awaiting;
+            let is_late = timed_out != 0 && version >= timed_out;
+            if !is_current && !is_late {
                 return;
             }
-            awaiting_refresh.set(0);
+            if is_current {
+                awaiting_refresh.set(0);
+                timed_out_refresh.set(0);
+            } else {
+                timed_out_refresh.set(0);
+            }
             match action.value().get() {
                 Some(Ok(Some(resp))) => {
                     play_url.set(resp.play_url.clone());
@@ -993,7 +1156,17 @@ pub fn Player(
                     expires_in.set(resp.expires_in_sec);
                     refresh_failures.set(0);
                     arm_refresh_timer(resp.expires_in_sec);
-                    reload_current();
+                    if refresh_for_retry.get_untracked() {
+                        // 错误重试/手动重试：必须重载换新签（暂停态
+                        // reload_current 内会再 pause，不 autoplay）。
+                        reload_current();
+                    } else {
+                        // N3-F1：主动续签只换存档 URL，不重载当前
+                        // 流（不再每约 270 秒重新缓冲，暂停时也不
+                        // 自行恢复）；新签在下次出错/重载/恢复播放
+                        // 且旧签临期时应用。
+                        pending_url.set(true);
+                    }
                 }
                 _ => {
                     if refresh_for_retry.get_untracked() {
@@ -1025,8 +1198,14 @@ pub fn Player(
         schedule_retry();
     };
     let on_retry = move |_| {
+        // N3-F3：重试进行中/刷新在飞时防连点，不反复 start_playback。
+        if retrying.get_untracked() || awaiting_refresh.get_untracked() != 0 {
+            return;
+        }
         attempts.set(0);
         failed.set(false);
+        paused.set(false);
+        retrying.set(true);
         status.set(String::new());
         dispatch_refresh(true);
     };
@@ -1047,7 +1226,14 @@ pub fn Player(
         let on_levels = move |levels: Vec<(usize, u32, u64)>| {
             hls_levels.set(levels);
             attempts.set(0);
+            retrying.set(false);
             status.set(String::new());
+            // N3-F3：重载后把用户选的档位重新应用到 hls.js，
+            // 高亮与实际档位一致（此前重载回 auto、高亮不复位）。
+            let level = hls_level.get_untracked();
+            if level >= 0 {
+                hls_set_level(level);
+            }
         };
         let on_fatal = move |_code: Option<u16>| schedule_retry();
         video_ref.on_load(move |video| {
@@ -1065,17 +1251,54 @@ pub fn Player(
                 <video
                     node_ref=video_ref
                     controls
-                    autoplay
+                    // N3-F1：暂停后摘除 autoplay，续签/重载换 src
+                    // 不自行恢复播放。
+                    autoplay=move || !paused.get()
                     playsinline
                     preload="auto"
                     src=move || if hls_active.get() { None } else { Some(video_src()) }
                     aria-label=channel_name.clone()
                     on:error=on_error
+                    on:pause=move |_| paused.set(true)
+                    on:play=move |_| {
+                        let was_paused = paused.get_untracked();
+                        paused.set(false);
+                        // 恢复播放且有待应用新签、旧签已临期/过期
+                        // 时换新签重载；旧签仍有效则无缝继续。
+                        if was_paused
+                            && pending_url.get_untracked()
+                            && now_ms() > loaded_deadline_ms.get_untracked() - 10_000.0
+                        {
+                            reload_current();
+                        }
+                    }
+                    on:loadedmetadata=move |ev| {
+                        // 重载已生效（暂停态不会有 playing 事件），
+                        // 解锁 Retry 防连点标记。
+                        retrying.set(false);
+                        // 暂停态重载后元数据就绪仍保持暂停（双保险，
+                        // 防 autoplay 属性残留触发播放）。
+                        if paused.get_untracked() {
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                use wasm_bindgen::JsCast;
+                                if let Some(video) = ev
+                                    .target()
+                                    .and_then(|t| t.dyn_into::<web_sys::HtmlVideoElement>().ok())
+                                {
+                                    let _ = video.pause();
+                                }
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let _ = ev;
+                        }
+                    }
                     on:playing=move |_| {
                         // N-F4：原生模式实际出画即清退避计数
                         //（此前只有 hls MANIFEST_PARSED 清零，
                         // Safari 累计 6 次瞬时错误即 failed）。
                         attempts.set(0);
+                        retrying.set(false);
                         status.set(String::new());
                     }
                 ></video>
@@ -1089,6 +1312,7 @@ pub fn Player(
                 {qualities.into_iter().map(|q| {
                     let q2 = q.clone();
                     let active = move || quality.get() == q2;
+                    let q3 = q.clone();
                     let label = q.clone();
                     view! {
                         <form method="post" action=format!("/watch/{channel_id}/quality") style="display:inline">
@@ -1097,11 +1321,21 @@ pub fn Player(
                             <button
                                 type="submit"
                                 class=move || if active() { "btn btn-filled" } else { "btn btn-tinted" }
+                                aria-pressed=move || (quality.get() == q3).to_string()
+                                on:click={
+                                    let q = q.clone();
+                                    move |_| quality.set(q.clone())
+                                }
                             >{label}</button>
                         </form>
                     }
                 }).collect_view()}
-                <button class="btn btn-plain" type="button" on:click=on_retry>
+                <button
+                    class="btn btn-plain"
+                    type="button"
+                    on:click=on_retry
+                    disabled=move || retrying.get() || awaiting_refresh.get() != 0
+                >
                     {t_or("portal.player-retry", "Retry")}
                 </button>
             </div>
@@ -1115,6 +1349,7 @@ pub fn Player(
                         <button
                             type="button"
                             class=move || if hls_level.get() == -1 { "btn btn-filled" } else { "btn btn-tinted" }
+                            aria-pressed=move || (hls_level.get() == -1).to_string()
                             on:click=move |_| { hls_set_level(-1); hls_level.set(-1); }
                         >{t_or("portal.player-hls-auto", "Auto")}</button>
                         {levels.into_iter().map(|(i, height, _bitrate)| {
@@ -1123,6 +1358,7 @@ pub fn Player(
                                 <button
                                     type="button"
                                     class=move || if hls_level.get() == i as i32 { "btn btn-filled" } else { "btn btn-tinted" }
+                                    aria-pressed=move || (hls_level.get() == i as i32).to_string()
                                     on:click=move |_| { hls_set_level(i as i32); hls_level.set(i as i32); }
                                 >{label}</button>
                             }

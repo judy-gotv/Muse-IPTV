@@ -86,13 +86,30 @@ pub fn parse_xmltv(input: &[u8]) -> Result<XmltvData, EpgError> {
                         .xml10_content()
                         .map_err(|e| EpgError::Xml(e.to_string()))?
                         .to_string();
-                    match kind {
-                        "display-name" => cur_display = Some(text),
-                        "title" => cur_title = Some(text),
-                        "desc" => cur_desc = Some(text),
-                        "category" => cur_cat = Some(text),
-                        _ => {}
-                    }
+                    append_text(
+                        kind,
+                        &text,
+                        &mut cur_display,
+                        &mut cur_title,
+                        &mut cur_desc,
+                        &mut cur_cat,
+                    );
+                }
+            }
+            // 中28：CDATA 标题/简介不再整段丢弃（不少 XMLTV
+            // 源用 <![CDATA[...]]> 包标题）；与 Text 同口径拼接
+            // （混合文本+CDATA 时累积而非覆盖）。
+            Ok(Event::CData(e)) => {
+                if let Some(kind) = cur_text_for {
+                    let text = String::from_utf8_lossy(&e).into_owned();
+                    append_text(
+                        kind,
+                        &text,
+                        &mut cur_display,
+                        &mut cur_title,
+                        &mut cur_desc,
+                        &mut cur_cat,
+                    );
                 }
             }
             Ok(Event::End(e)) => {
@@ -111,8 +128,20 @@ pub fn parse_xmltv(input: &[u8]) -> Result<XmltvData, EpgError> {
                             // 非法（stop<=start）只跳过该条，不中断
                             // 整批、更不 panic——远程 EPG 不可信，
                             // 一条坏数据不能让整个源同步失败。
+                            // 低33：缺 stop 不再整条丢弃——按
+                            // start+1 小时推导（XMLTV 部分源省略
+                            // stop，节目单展示/now-next 需要区间；
+                            // 下一节目入库后同 channel 的 now
+                            // 查询按 start 倒序取最新，推导区间
+                            // 不会遮蔽真实节目）。
                             let parsed = parse_xmltv_time(&start)
-                                .and_then(|start| parse_xmltv_time(&stop).map(|stop| (start, stop)))
+                                .and_then(|start| {
+                                    if stop.trim().is_empty() {
+                                        Ok((start, start + chrono::Duration::hours(1)))
+                                    } else {
+                                        parse_xmltv_time(&stop).map(|stop| (start, stop))
+                                    }
+                                })
                                 .ok()
                                 .filter(|(start, stop)| stop > start);
                             if let Some((start, stop)) = parsed {
@@ -143,6 +172,29 @@ pub fn parse_xmltv(input: &[u8]) -> Result<XmltvData, EpgError> {
         buf.clear();
     }
     Ok(data)
+}
+
+/// 文本累积（Text 与 CData 共用）：同一元素内多段文本拼接
+/// 而非后段覆盖前段；首段为空白时不引入前导空格。
+fn append_text(
+    kind: &str,
+    text: &str,
+    display: &mut Option<String>,
+    title: &mut Option<String>,
+    desc: &mut Option<String>,
+    cat: &mut Option<String>,
+) {
+    let slot = match kind {
+        "display-name" => display,
+        "title" => title,
+        "desc" => desc,
+        "category" => cat,
+        _ => return,
+    };
+    match slot {
+        Some(existing) => existing.push_str(text),
+        None => *slot = Some(text.to_string()),
+    }
 }
 
 fn attr(e: &quick_xml::events::BytesStart, key: &[u8]) -> Option<String> {
@@ -309,5 +361,22 @@ mod tests {
         assert_eq!(d.programmes.len(), 1);
         assert_eq!(d.programmes[0].title, "好节目");
         assert_eq!(d.programmes[0].channel, "a&b");
+    }
+
+    #[test]
+    fn cdata_title_and_missing_stop() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tv><channel id="a"><display-name><![CDATA[频道A]]></display-name></channel>
+<programme start="20261124080000 +0800" channel="a"><title><![CDATA[新闻<联播>]]></title><desc>前段<![CDATA[后段]]></desc></programme></tv>"#;
+        let d = parse_xmltv(xml.as_bytes()).unwrap();
+        assert_eq!(d.channels[0].display_name, "频道A");
+        assert_eq!(d.programmes.len(), 1);
+        assert_eq!(d.programmes[0].title, "新闻<联播>");
+        assert_eq!(d.programmes[0].desc.as_deref(), Some("前段后段"));
+        // 缺 stop 推导 start+1h。
+        assert_eq!(
+            (d.programmes[0].stop - d.programmes[0].start).num_seconds(),
+            3600
+        );
     }
 }

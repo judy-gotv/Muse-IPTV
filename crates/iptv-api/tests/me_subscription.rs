@@ -297,8 +297,9 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
         State(state.clone()),
         portal_auth(user.id),
         headers_with_host(),
-        Json(UpdateSubscriptionTokenRequest {
+        Json(me::UpdateSubscriptionTokenBody {
             token: "my-custom-token_1".to_string(),
+            current_password: None,
         }),
     )
     .await
@@ -351,8 +352,9 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
         State(state.clone()),
         portal_auth(other.id),
         headers_with_host(),
-        Json(UpdateSubscriptionTokenRequest {
+        Json(me::UpdateSubscriptionTokenBody {
             token: "my-custom-token_1".to_string(),
+            current_password: None,
         }),
     )
     .await
@@ -362,8 +364,9 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
         State(state.clone()),
         portal_auth(other.id),
         headers_with_host(),
-        Json(UpdateSubscriptionTokenRequest {
+        Json(me::UpdateSubscriptionTokenBody {
             token: "bad token!".to_string(),
+            current_password: None,
         }),
     )
     .await

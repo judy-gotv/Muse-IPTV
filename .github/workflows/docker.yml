@@ -70,7 +70,9 @@ jobs:
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
             org.opencontainers.image.created=${{ steps.meta.outputs.created }}
           cache-from: type=gha,scope=amd64
-          cache-to: type=gha,mode=max,scope=amd64
+          # N3-B6：只有 main 回写缓存，tag 构建只读不写，main
+          # 污染的中间产物不能经可写缓存进入 tag 镜像。
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=amd64' || '' }}
 
   build-arm64:
     runs-on: ubuntu-24.04-arm
@@ -117,7 +119,8 @@ jobs:
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
             org.opencontainers.image.created=${{ steps.meta.outputs.created }}
           cache-from: type=gha,scope=arm64
-          cache-to: type=gha,mode=max,scope=arm64
+          # N3-B6：同 amd64 腿，tag 只读缓存不回写。
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=arm64' || '' }}
 
   manifest:
     runs-on: ubuntu-22.04
@@ -139,7 +142,17 @@ jobs:
             type=ref,event=tag
             type=raw,value=latest,enable={{is_default_branch}}
       - name: Create multi-arch manifest
+        # N3-B11：digest 经 env 传入、标签逐个引号拼数组，不再
+        # 未引号命令替换拼命令行（与 ref_name 经 env 规范一致）。
+        env:
+          AMD64_DIGEST: ${{ needs.build-amd64.outputs.digest }}
+          ARM64_DIGEST: ${{ needs.build-arm64.outputs.digest }}
         run: |
-          docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            ghcr.io/judy-gotv/muse-iptv@${{ needs.build-amd64.outputs.digest }} \
-            ghcr.io/judy-gotv/muse-iptv@${{ needs.build-arm64.outputs.digest }}
+          mapfile -t tags < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          args=()
+          for t in "${tags[@]}"; do
+            args+=(-t "$t")
+          done
+          docker buildx imagetools create "${args[@]}" \
+            "ghcr.io/judy-gotv/muse-iptv@$AMD64_DIGEST" \
+            "ghcr.io/judy-gotv/muse-iptv@$ARM64_DIGEST"

@@ -22,3 +22,7 @@ tower-http.workspace = true
 # v0.1.18（G2）：`/p/*` 上游 body 流的空闲超时包装（unfold）与 chunk 类型。
 futures-util.workspace = true
 bytes = "1"
+# 后端审计 10：自管 accept 循环（连接上限/请求头超时），
+# hyper-util auto builder + TowerToHyperService 桥接 axum Router。
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }

@@ -43,10 +43,19 @@ pub async fn epg_programs(
     Path(channel_id): Path<i64>,
     Query(q): Query<EpgQuery>,
 ) -> ApiResult<Vec<EpgProgram>> {
+    // 中2（v0.1.26）：per-user 限流 + 查询范围钳制——此前
+    // from/to 任意、fetch_all 无 LIMIT，单请求可拉全表节目。
+    // 窗口钳到 [now-14天, now+14天] 且跨度 ≤14 天，结果截断
+    // 2000 条（store 侧 LIMIT 由数据层路补，API 侧先钳范围）。
+    crate::check_playback_limit(&state.epg_limiter, &format!("epg:{}", auth.user_id))?;
     let now = Utc::now();
-    let from = q.from.unwrap_or(now);
-    let to = q.to.unwrap_or(now + chrono::Duration::days(7));
-    let _ = auth;
+    let floor = now - chrono::Duration::days(14);
+    let ceil = now + chrono::Duration::days(14);
+    let from = q.from.unwrap_or(now).clamp(floor, ceil);
+    let to =
+        q.to.unwrap_or(now + chrono::Duration::days(7))
+            .clamp(from, ceil)
+            .min(from + chrono::Duration::days(14));
     // 非公开频道返回空节目单，不泄露频道是否存在。
     let Some(_) = state
         .store
@@ -56,11 +65,12 @@ pub async fn epg_programs(
     else {
         return ok(vec![]);
     };
-    let programs = state
+    let mut programs = state
         .store
         .programs_for_channel(channel_id, from, to)
         .await
         .map_err(ApiError::from)?;
+    programs.truncate(2000);
     ok(programs)
 }
 
@@ -76,11 +86,22 @@ pub async fn epg_now(
     auth: PortalAuth,
     Query(q): Query<NowQuery>,
 ) -> ApiResult<Vec<EpgProgram>> {
+    crate::check_playback_limit(&state.epg_limiter, &format!("epg:{}", auth.user_id))?;
     let now = Utc::now();
+    // 中2：去重（重复 id 此前重复查库+重复返回）；原始串限长
+    // 防超大 query 解析放大。
+    if q.channel_ids.len() > 4096 {
+        return Err(ApiError::new(
+            iptv_dto::ErrorCode::ValidationFailed,
+            "channel_ids too long",
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
     let ids: Vec<i64> = q
         .channel_ids
         .split(',')
         .filter_map(|part| part.trim().parse::<i64>().ok())
+        .filter(|id| seen.insert(*id))
         .collect();
     // N11：channel_ids 封顶 100，超了回 400（此前无上限）。
     if ids.len() > 100 {
@@ -89,7 +110,6 @@ pub async fn epg_now(
             "channel_ids must contain at most 100 ids",
         ));
     }
-    let _ = auth;
     let mut out = Vec::new();
     for id in ids {
         // 非公开频道跳过，不泄露频道是否存在。

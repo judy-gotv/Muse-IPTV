@@ -9,9 +9,12 @@ impl Store {
     /// 单键读取（M1：60 秒整表缓存；缓存失效或过期时一次读出整表填缓存）。
     /// 缺失的键返回 None，由调用方用 `iptv_core::default_setting()` 兜底。
     pub async fn get_setting(&self, key: &str) -> anyhow::Result<Option<serde_json::Value>> {
+        // 低1（v0.1.26）：负缓存——缓存新鲜时缺失键直接回 None，
+        // 不再每请求整表重读。
         if let Some(v) = self.get_setting_cached(key) {
-            return Ok(Some(v));
+            return Ok(v);
         }
+        let started = std::time::Instant::now();
         // 缓存未命中/过期：整表读出并填缓存（一次查询供后续 60 秒内所有键用）。
         let all = self.list_settings().await?;
         let mut map = HashMap::with_capacity(all.len());
@@ -20,19 +23,24 @@ impl Store {
         }
         let value = map.get(key).cloned();
         if let Ok(mut cache) = self.settings_cache.write() {
-            *cache = Some((std::time::Instant::now(), map));
+            // 回填竞态：期间已有更新的缓存（set_setting 已失效或他人
+            // 先回填）时不覆盖，避免旧值续命。
+            let stale = cache.as_ref().is_none_or(|(at, _)| *at <= started);
+            if stale {
+                *cache = Some((std::time::Instant::now(), map));
+            }
         }
         Ok(value)
     }
 
-    /// 缓存命中才返回（不触 DB）；过期缓存视为未命中。
-    fn get_setting_cached(&self, key: &str) -> Option<serde_json::Value> {
+    /// 缓存新鲜时返回 Some(值或 None=负缓存)；无缓存/过期返回 None。
+    fn get_setting_cached(&self, key: &str) -> Option<Option<serde_json::Value>> {
         let cache = self.settings_cache.read().ok()?;
         let (at, map) = cache.as_ref()?;
         if at.elapsed() > std::time::Duration::from_secs(60) {
             return None;
         }
-        map.get(key).cloned()
+        Some(map.get(key).cloned())
     }
 
     /// 整型设置：读不到或类型不对时用 `iptv_core::default_setting()` 兜底，
@@ -133,7 +141,7 @@ impl Store {
 
     pub async fn list_settings(&self) -> anyhow::Result<Vec<SystemSetting>> {
         let rows = sqlx::query(
-            "SELECT setting_key, setting_value, updated_at FROM system_setting ORDER BY setting_key ASC",
+            "SELECT setting_key, setting_value, updated_at FROM system_setting ORDER BY setting_key ASC LIMIT 1000",
         )
         .fetch_all(&self.pool)
         .await?;
