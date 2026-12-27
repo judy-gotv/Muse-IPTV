@@ -301,6 +301,10 @@ jobs:
   release:
     name: publish release
     needs: build
+    # 部分发布（2026-12-27 用户定）：macOS hosted runner 连续多版抢不到，
+    # 不能挡住其余架构。build 部分失败也照常发布已成功的包，
+    # 缺的架构在日志里 ::warning:: 明示；linux-x86_64 缺失仍硬失败。
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
@@ -315,21 +319,24 @@ jobs:
         run: |
           # 各 build job 的 SHA256SUMS 同名，下载时会互相覆盖，故在此按包文件重新计算汇总。
           ls -la muse-iptv-*
-          # N2-B5：断言恰 6 个预期包齐全（5 tar.gz + 1 zip），
-          # 缺任一架构直接失败，不发布残缺包集（SHA 自洽也拦不住）。
+          # 部分发布：预期 6 包，实际到几个发几个；缺失逐个 ::warning::，
+          # 但 linux-x86_64（服务器主包）缺失仍硬失败，不发空 Release。
           expected="muse-iptv-$REF_NAME-linux-x86_64.tar.gz muse-iptv-$REF_NAME-linux-aarch64.tar.gz muse-iptv-$REF_NAME-linux-armv7.tar.gz muse-iptv-$REF_NAME-macos-x86_64.tar.gz muse-iptv-$REF_NAME-macos-aarch64.tar.gz muse-iptv-$REF_NAME-windows-x86_64.zip"
+          present=""
           for f in $expected; do
-            test -f "$f" || { echo "::error::missing release package $f"; exit 1; }
+            if [ -f "$f" ]; then
+              present="$present $f"
+            else
+              echo "::warning::missing release package $f (partial release)"
+            fi
           done
-          count="$(ls muse-iptv-*.tar.gz muse-iptv-*.zip | wc -l)"
-          if [ "$count" -ne 6 ]; then
-            echo "::error::expected exactly 6 release packages, found $count"
-            exit 1
-          fi
-          sha256sum $expected > SHA256SUMS
+          test -f "muse-iptv-$REF_NAME-linux-x86_64.tar.gz" || { echo "::error::linux-x86_64 package missing, refusing partial release"; exit 1; }
+          count="$(echo $present | wc -w)"
+          echo "publishing $count of 6 packages:$present"
+          sha256sum $present > SHA256SUMS
           lines="$(wc -l < SHA256SUMS)"
-          if [ "$lines" -ne 6 ]; then
-            echo "::error::SHA256SUMS must have exactly 6 lines, found $lines"
+          if [ "$lines" -ne "$count" ]; then
+            echo "::error::SHA256SUMS lines $lines != package count $count"
             exit 1
           fi
           sha256sum -c SHA256SUMS
@@ -343,7 +350,7 @@ jobs:
           name: Muse-IPTV ${{ github.ref_name }}
           body: |
             Muse-IPTV ${{ github.ref_name }} — 全 Rust IPTV 播放平台（开发文档 v1.2）。
-            包含 6 个架构包（linux x86_64/aarch64/armv7、macOS x86_64/arm64、windows x86_64），每个包 5 个二进制：iptv-api / iptv-worker / iptv-portal / iptv-admin / iptv-gateway（单端口 :8081，门户 /、后台 /admin、API /api/* 与 /healthz 全走它）+ 前端 hydrate 产物 site/（/pkg/*.js，语言切换与全部 WASM 交互由此恢复，v0.1.2 修 B4）。
+            架构包（linux x86_64/aarch64/armv7、macOS x86_64/arm64、windows x86_64，以下方实际资产为准），每个包 5 个二进制：iptv-api / iptv-worker / iptv-portal / iptv-admin / iptv-gateway（单端口 :8081，门户 /、后台 /admin、API /api/* 与 /healthz 全走它）+ 前端 hydrate 产物 site/（/pkg/*.js，语言切换与全部 WASM 交互由此恢复，v0.1.2 修 B4）。
             一键安装：`curl -fsSL https://raw.githubusercontent.com/judy-gotv/Muse-IPTV/main/install.sh | sh`
             Windows：`irm https://raw.githubusercontent.com/judy-gotv/Muse-IPTV/main/install.ps1 | iex`
             Docker：`ghcr.io/judy-gotv/muse-iptv:${{ github.ref_name }}`（amd64/arm64）
