@@ -449,8 +449,13 @@ pub async fn proxy_manifest(
     // 自身为 origin，playlist 埋的备端点可收走源凭证）。
     // 备源带头校验的兼容性无回归：其分片旧版同样被剥头、
     // 本就播不了，现在清单与分片口径一致。
-    let anchor_origin = reqwest::Url::parse(&endpoints[0])
-        .map_err(|_| ApiError::new(iptv_dto::ErrorCode::SourceUnavailable, "bad upstream url"))?;
+    // C-L2：锚点取首个可解析端点——主端点 URL 畸形不再
+    // 整单 502 不试备；全部不可解析时锚定占位 origin，
+    // 源 headers 全剥离、逐端点尝试后自然失败。
+    let anchor_origin = endpoints
+        .iter()
+        .find_map(|e| reqwest::Url::parse(e).ok())
+        .unwrap_or_else(|| reqwest::Url::parse("https://invalid.invalid/").unwrap());
     let segment_exp = clamp_segment_exp(q.exp, now.timestamp());
     let deadline = tokio::time::Instant::now() + MANIFEST_TOTAL_BUDGET;
     let mut last_err: Option<ApiError> = None;
@@ -543,49 +548,159 @@ async fn fetch_manifest_rewritten(
             "upstream manifest unavailable",
         ));
     }
-    let gzipped = is_gzip_encoding(&resp);
+    let encoding = manifest_encoding(&resp);
     let bytes = read_capped(resp, MANIFEST_MAX_BYTES, deadline).await?;
-    let bytes = maybe_gunzip_manifest(bytes, gzipped)?;
-    let body = String::from_utf8_lossy(&bytes).into_owned();
-    // H-2：顶层清单必须验 #EXTM3U，任意文本不再逐行改写放大。
-    if !is_hls_manifest(&body) {
-        return Err(ApiError::new(
-            ErrorCode::SourceUnavailable,
-            "upstream manifest invalid",
-        ));
-    }
     let base = reqwest::Url::parse(&final_url)
         .map_err(|_| ApiError::new(iptv_dto::ErrorCode::SourceUnavailable, "bad upstream url"))?;
-    rewrite_manifest(&body, &base, state, lease, segment_exp)
+    // C-M6：解压+改写移 blocking（信号量钳并发），剩余
+    // deadline 内完成；H-2 顶层清单必须验 #EXTM3U。
+    let (_, rewritten) =
+        decompress_rewrite_blocking(bytes, encoding, base, state, lease, segment_exp, deadline)
+            .await?;
+    rewritten
+        .ok_or_else(|| ApiError::new(ErrorCode::SourceUnavailable, "upstream manifest invalid"))
+}
+
+/// C-M6：清单解压+改写 blocking 并发上限——超时弃任务的
+/// 僵尸仍占许可，不无限累积占满 blocking 线程池。
+fn manifest_rewrite_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4)))
+}
+
+/// C-M6/C-L4：解压（gzip/deflate）+ 验 HLS + 改写在
+/// blocking 线程跑，async 线程不再同步烧 CPU 拖死同
+/// worker 的其他请求。返回 (解压后字节, 改写文本)；
+/// 非 HLS 时改写为 None（变体路径透传字节）。
+#[allow(clippy::too_many_arguments)]
+async fn decompress_rewrite_blocking(
+    bytes: Vec<u8>,
+    encoding: ManifestEncoding,
+    base: reqwest::Url,
+    state: &Arc<AppState>,
+    lease: &PlaybackLease,
+    segment_exp: i64,
+    deadline: tokio::time::Instant,
+) -> Result<(Vec<u8>, Option<String>), ApiError> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(ApiError::new(
+            ErrorCode::SourceUnavailable,
+            "upstream fetch timed out",
+        ));
+    }
+    let permit = tokio::time::timeout(
+        remaining,
+        manifest_rewrite_semaphore().clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            ErrorCode::SourceUnavailable,
+            "upstream manifest rewrite busy",
+        )
+    })?
+    .map_err(|_| ApiError::new(ErrorCode::Internal, "internal error"))?;
+    let secret = state.config.play_secret.clone().into_bytes();
+    let lease = lease.clone();
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let bytes = maybe_decompress_manifest(bytes, encoding)?;
+        let body = String::from_utf8_lossy(&bytes);
+        if !is_hls_manifest(&body) {
+            return Ok::<_, ApiError>((bytes, None));
+        }
+        let rewritten = rewrite_manifest_with(&body, &base, |abs| {
+            sign_segment_url(
+                &secret,
+                "/p/seg",
+                &lease.instance_uid,
+                lease.user_id,
+                lease.channel_id,
+                lease.subscription_token_version,
+                segment_exp,
+                abs,
+            )
+        })?;
+        Ok((bytes, Some(rewritten)))
+    });
+    tokio::time::timeout(remaining, task)
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                ErrorCode::SourceUnavailable,
+                "upstream manifest rewrite timed out",
+            )
+        })?
+        .map_err(|_| ApiError::new(ErrorCode::Internal, "internal error"))?
 }
 
 /// 低2（v0.1.27）：上游强行 gzip 的清单受限解压——源
 /// headers 已禁 accept-encoding 且请求带 identity，仍有
 /// 上游无视。解压后同 MANIFEST_MAX_BYTES 上限。
-fn is_gzip_encoding(resp: &reqwest::Response) -> bool {
-    resp.headers()
-        .get(header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManifestEncoding {
+    None,
+    Gzip,
+    Deflate,
 }
 
-fn maybe_gunzip_manifest(bytes: Vec<u8>, gzipped: bool) -> Result<Vec<u8>, ApiError> {
-    if !gzipped && !bytes.starts_with(&[0x1f, 0x8b]) {
-        return Ok(bytes);
+fn manifest_encoding(resp: &reqwest::Response) -> ManifestEncoding {
+    let v = resp
+        .headers()
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if v.contains("gzip") {
+        ManifestEncoding::Gzip
+    } else if v.contains("deflate") {
+        ManifestEncoding::Deflate
+    } else {
+        ManifestEncoding::None
     }
+}
+
+/// C-L4：清单解压补 deflate（zlib 包装与 raw deflate 都
+/// 试）；gzip 魔数兜底保留。解压后同上限。
+fn maybe_decompress_manifest(
+    bytes: Vec<u8>,
+    encoding: ManifestEncoding,
+) -> Result<Vec<u8>, ApiError> {
     use std::io::Read as _;
-    let mut out = Vec::new();
-    flate2::read::MultiGzDecoder::new(&bytes[..])
-        .take((MANIFEST_MAX_BYTES + 1) as u64)
-        .read_to_end(&mut out)
-        .map_err(|_| ApiError::new(ErrorCode::SourceUnavailable, "upstream manifest invalid"))?;
-    if out.len() > MANIFEST_MAX_BYTES {
-        return Err(ApiError::new(
-            ErrorCode::SourceUnavailable,
-            "upstream manifest too large",
-        ));
+    let invalid = || ApiError::new(ErrorCode::SourceUnavailable, "upstream manifest invalid");
+    let read_capped = |mut r: Box<dyn std::io::Read>| -> Result<Vec<u8>, ApiError> {
+        let mut out = Vec::new();
+        r.by_ref()
+            .take((MANIFEST_MAX_BYTES + 1) as u64)
+            .read_to_end(&mut out)
+            .map_err(|_| invalid())?;
+        if out.len() > MANIFEST_MAX_BYTES {
+            return Err(ApiError::new(
+                ErrorCode::SourceUnavailable,
+                "upstream manifest too large",
+            ));
+        }
+        Ok(out)
+    };
+    match encoding {
+        ManifestEncoding::Gzip => {
+            read_capped(Box::new(flate2::read::MultiGzDecoder::new(&bytes[..])))
+        }
+        ManifestEncoding::Deflate => {
+            // HTTP deflate 名义 zlib 包装，实际不少上游发 raw。
+            read_capped(Box::new(flate2::read::ZlibDecoder::new(&bytes[..])))
+                .or_else(|_| read_capped(Box::new(flate2::read::DeflateDecoder::new(&bytes[..]))))
+        }
+        ManifestEncoding::None => {
+            if bytes.starts_with(&[0x1f, 0x8b]) {
+                read_capped(Box::new(flate2::read::MultiGzDecoder::new(&bytes[..])))
+            } else {
+                Ok(bytes)
+            }
+        }
     }
-    Ok(out)
 }
 
 /// 清单首个非空行是否为 #EXTM3U（容忍 BOM）。
@@ -741,6 +856,7 @@ struct SegmentStreamGuard {
     )>,
     lease_check: Option<(Arc<AppState>, String, i64)>,
     last_lease_check: tokio::time::Instant,
+    lease_check_failures: u32,
 }
 
 impl SegmentStreamGuard {
@@ -751,6 +867,7 @@ impl SegmentStreamGuard {
             _permits: None,
             lease_check: None,
             last_lease_check: tokio::time::Instant::now(),
+            lease_check_failures: 0,
         }
     }
 }
@@ -796,19 +913,61 @@ where
                 return;
             }
             // 租约周期复核：60 秒一次查 status/exp，吊销即断。
+            // C-L1：复核带 5 秒超时且响应客户端断开；DB 瞬时
+            // 错误不立即断流，连续 3 次失败才断（明确吊销/
+            // 过期仍立即断）。
             if let Some((state, instance_uid, exp)) = &guard.lease_check {
                 if now.duration_since(guard.last_lease_check) >= Duration::from_secs(60) {
                     guard.last_lease_check = now;
-                    let alive = Utc::now().timestamp() <= *exp
-                        && matches!(
-                            state.store.get_playback_lease(instance_uid).await,
-                            Ok(Some(lease)) if lease.status == "active"
-                        );
-                    if !alive {
+                    if Utc::now().timestamp() > *exp {
                         let _ = tx
                             .send(Err(std::io::Error::other("playback lease revoked")))
                             .await;
                         return;
+                    }
+                    let check = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        state.store.get_playback_lease(instance_uid),
+                    );
+                    let result = tokio::select! {
+                        biased;
+                        _ = tx.closed() => return,
+                        r = check => r,
+                    };
+                    match result {
+                        Ok(Ok(Some(lease))) if lease.status == "active" => {
+                            guard.lease_check_failures = 0;
+                        }
+                        Ok(Ok(_)) => {
+                            let _ = tx
+                                .send(Err(std::io::Error::other("playback lease revoked")))
+                                .await;
+                            return;
+                        }
+                        Ok(Err(e)) => {
+                            guard.lease_check_failures += 1;
+                            tracing::warn!(
+                                "segment lease check failed ({}/3): {e:#}",
+                                guard.lease_check_failures
+                            );
+                            if guard.lease_check_failures >= 3 {
+                                let _ = tx
+                                    .send(Err(std::io::Error::other("playback lease check failed")))
+                                    .await;
+                                return;
+                            }
+                        }
+                        Err(_) => {
+                            guard.lease_check_failures += 1;
+                            if guard.lease_check_failures >= 3 {
+                                let _ = tx
+                                    .send(Err(std::io::Error::other(
+                                        "playback lease check timed out",
+                                    )))
+                                    .await;
+                                return;
+                            }
+                        }
                     }
                 }
             }
@@ -907,17 +1066,6 @@ async fn read_capped(
     Ok(buf)
 }
 
-/// 把 manifest 里的相对 URI 改写为绑定播放实例的 `/p/seg` 签名地址。
-fn rewrite_manifest(
-    body: &str,
-    base: &reqwest::Url,
-    state: &AppState,
-    lease: &PlaybackLease,
-    exp: i64,
-) -> Result<String, ApiError> {
-    rewrite_manifest_with(body, base, |abs| seg_url(abs, state, lease, exp))
-}
-
 /// H-2（v0.1.26）：改写前钳行数、改写中钳输出总字节——极短行
 /// 清单不再膨胀为 GB 级响应/HMAC 风暴，超限 502。
 fn rewrite_manifest_with<F: Fn(&str) -> String>(
@@ -976,7 +1124,28 @@ fn rewrite_uri_attrs<F: Fn(&str) -> String>(
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
     let mut copied = 0usize;
+    // C-L3：跟踪引号状态——其他属性值引号内的 URI= 文本
+    // 不再被误认改写。引号只在 = 后（值起始）进入。
+    let mut in_quote: Option<u8> = None;
     while i + 3 <= bytes.len() {
+        if let Some(q) = in_quote {
+            if bytes[i] == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let mut k = i;
+            while k > 0 && (bytes[k - 1] == b' ' || bytes[k - 1] == b'\t') {
+                k -= 1;
+            }
+            if k > 0 && bytes[k - 1] == b'=' {
+                in_quote = Some(bytes[i]);
+            }
+            i += 1;
+            continue;
+        }
         let is_uri = bytes[i..i + 3].eq_ignore_ascii_case(b"uri")
             && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-'));
         if !is_uri {
@@ -1074,19 +1243,6 @@ fn is_manifest_response(url: &reqwest::Url, content_type: Option<&str>) -> bool 
             .unwrap_or(false)
 }
 
-fn seg_url(abs: &str, state: &AppState, lease: &PlaybackLease, exp: i64) -> String {
-    sign_segment_url(
-        state.config.play_secret.as_bytes(),
-        "/p/seg",
-        &lease.instance_uid,
-        lease.user_id,
-        lease.channel_id,
-        lease.subscription_token_version,
-        exp,
-        abs,
-    )
-}
-
 /// 首个成功分片扣费：事务内锁租约、写凭据、扣余额、标记已扣。
 /// 余额不足整事务回滚，调用方不送分片；审计 actor 为 user:{id}。
 async fn charge_first_segment(
@@ -1141,6 +1297,14 @@ async fn charge_first_segment(
             .await
         }
     };
+    // A-L2：审计检查+补写 per-instance 串行——并发
+    // AlreadyCharged 不再双查双写重复审计行；Charged
+    // 写审计同锁，避免与补写竞态。
+    let audit_sem = AppState::keyed_semaphore(&state.charge_audit_semaphores, &lease.instance_uid);
+    let _audit_permit = audit_sem
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::Internal, "internal error"))?;
     let mark_audited = |state: &Arc<AppState>, instance_uid: &str| {
         let mut set = state
             .audited_charge_instances
@@ -1176,7 +1340,11 @@ async fn charge_first_segment(
             }
             let exists = state
                 .store
-                .has_points_charge_audit(&lease.instance_uid)
+                .has_points_charge_audit(
+                    &lease.instance_uid,
+                    lease.user_id,
+                    lease.started_at.timestamp() - 3600,
+                )
                 .await
                 .map_err(ApiError::from)?;
             if exists {
@@ -1304,20 +1472,21 @@ pub async fn proxy_segment(
     // resolve_checked_ip）。源 headers 以主端点 origin 为准
     // 跨源剥离后带入。
     let endpoints = channel_endpoints(&state, q.ch).await?;
-    let upstream_url = reqwest::Url::parse(&endpoints[0])
-        .map_err(|_| ApiError::new(iptv_dto::ErrorCode::SourceUnavailable, "bad upstream url"))?;
+    // C-L2：锚点取首个可解析端点；全不可解析锚占位
+    // origin（源 headers 全剥），分片仍按签名地址拉取。
+    let upstream_url = endpoints
+        .iter()
+        .find_map(|e| reqwest::Url::parse(e).ok())
+        .unwrap_or_else(|| reqwest::Url::parse("https://invalid.invalid/").unwrap());
     let target = reqwest::Url::parse(&segment_upstream)
         .map_err(|_| ApiError::new(iptv_dto::ErrorCode::BadRequest, "bad segment url"))?;
     let src_headers = source_headers(&state, &channel).await;
     let range = headers.get(header::RANGE).cloned();
-    let (resp, final_url) = fetch_segment_checked(
-        &upstream_url,
-        target,
-        range,
-        &src_headers,
-        tokio::time::Instant::now() + MANIFEST_TOTAL_BUDGET,
-    )
-    .await?;
+    // C-M6：fetch 与变体清单读/改写共享同一 deadline，
+    // 不再各给 60 秒叠加占用。
+    let deadline = tokio::time::Instant::now() + MANIFEST_TOTAL_BUDGET;
+    let (resp, final_url) =
+        fetch_segment_checked(&upstream_url, target, range, &src_headers, deadline).await?;
     // 上游 2xx 才扣；非 2xx 原样透传状态且不扣。扣费失败不送分片。
     if resp.status().is_success() {
         charge_first_segment(&state, &lease, &headers, now).await?;
@@ -1337,20 +1506,23 @@ pub async fn proxy_segment(
         .map(|v| v.to_string());
     // 变体清单经 seg 拉取时二次改写：内部地址全换签名地址，不下发上游相对地址。
     if status.is_success() && is_manifest_response(&final_url, raw_content_type.as_deref()) {
-        let gzipped = is_gzip_encoding(&resp);
-        let bytes = read_capped(
-            resp,
-            MANIFEST_MAX_BYTES,
-            tokio::time::Instant::now() + MANIFEST_TOTAL_BUDGET,
+        let encoding = manifest_encoding(&resp);
+        let bytes = read_capped(resp, MANIFEST_MAX_BYTES, deadline).await?;
+        // v0.1.18（G4）：嵌套变体清单二次改写同样用钳制后的
+        // segment_exp（与顶层清单一致），不用原始 q.exp。
+        // C-M6：解压+改写 blocking + 共享 deadline。
+        let segment_exp = clamp_segment_exp(q.exp, now.timestamp());
+        let (bytes, rewritten) = decompress_rewrite_blocking(
+            bytes,
+            encoding,
+            final_url.clone(),
+            &state,
+            &lease,
+            segment_exp,
+            deadline,
         )
         .await?;
-        let bytes = maybe_gunzip_manifest(bytes, gzipped)?;
-        let body = String::from_utf8_lossy(&bytes).into_owned();
-        if is_hls_manifest(&body) {
-            // v0.1.18（G4）：嵌套变体清单二次改写同样用钳制后的
-            // segment_exp（与顶层清单一致），不用原始 q.exp。
-            let segment_exp = clamp_segment_exp(q.exp, now.timestamp());
-            let rewritten = rewrite_manifest(&body, &final_url, &state, &lease, segment_exp)?;
+        if let Some(rewritten) = rewritten {
             return Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
@@ -1375,7 +1547,12 @@ pub async fn proxy_segment(
         .headers()
         .get(header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
-        .filter(|v| v.eq_ignore_ascii_case("gzip") || v.eq_ignore_ascii_case("deflate"))
+        // C-L4：br 透传（旧版剥掉后浏览器按未压缩解码乱码）。
+        .filter(|v| {
+            v.eq_ignore_ascii_case("gzip")
+                || v.eq_ignore_ascii_case("deflate")
+                || v.eq_ignore_ascii_case("br")
+        })
         .map(|v| v.to_ascii_lowercase());
     let content_length = resp.headers().get(header::CONTENT_LENGTH).cloned();
     let content_range = resp.headers().get(header::CONTENT_RANGE).cloned();
@@ -1389,6 +1566,7 @@ pub async fn proxy_segment(
             _permits: Some(permits),
             lease_check: Some((state.clone(), lease.instance_uid.clone(), q.exp)),
             last_lease_check: tokio::time::Instant::now(),
+            lease_check_failures: 0,
         },
     );
     let mut builder = Response::builder()

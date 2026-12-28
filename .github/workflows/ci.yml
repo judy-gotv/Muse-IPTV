@@ -53,6 +53,23 @@ jobs:
               for f in want:
                   if f not in text:
                       bad.append(name + " missing site/pkg reference " + f)
+          # L13: presence of a filename (even in a comment) used
+          # to pass; require the actual assertion statements, so
+          # deleting the real check turns this step red.
+          assertions = {
+              "install.sh": ['[ -f "$PKG_DIR/site/pkg/$_f" ]',
+                             '[ -f "$BIN_DIR/site/pkg/$_f" ]'],
+              "install.ps1": ['Test-Path (Join-Path $PkgDir "site\\pkg\\$f")',
+                              'Test-Path (Join-Path $InstallDir "site\\pkg\\$f")'],
+              ".github/workflows/release.yml": ['test -f "$PKG/site/pkg/$f"',
+                                                'Test-Path "$Pkg/site/pkg/$f"'],
+              "Dockerfile": ['test -f "/out/site/pkg/$f"'],
+          }
+          for name, needles in assertions.items():
+              text = (root / name).read_text(encoding="utf-8")
+              for needle in needles:
+                  if needle not in text:
+                      bad.append(name + " missing site assertion: " + needle)
           cargo = (root / "Cargo.toml").read_text(encoding="utf-8")
           m = re.search(r"(?ms)^\[workspace\.package\].*?^version\s*=\s*\"([^\"]+)\"", cargo)
           if not m:
@@ -85,10 +102,22 @@ jobs:
           PY
           sh -n install.sh
           sh -n deploy/entrypoint.sh
+          sh -n deploy/healthcheck.sh
+          # L13: shellcheck missing is a failure, not a skip
+          # (ubuntu runners preinstall it); install.ps1 gets a
+          # real pwsh parse so syntax errors surface in CI, not
+          # on a user machine.
           if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck --severity=error install.sh deploy/entrypoint.sh
+            shellcheck --severity=error install.sh deploy/entrypoint.sh deploy/healthcheck.sh
           else
-            echo "shellcheck not available, skipped"
+            echo "::error::shellcheck not available on runner"
+            exit 1
+          fi
+          if command -v pwsh >/dev/null 2>&1; then
+            pwsh -NoProfile -Command '$t=$null; $e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path install.ps1).Path, [ref]$t, [ref]$e); if ($e -and $e.Count -gt 0) { $e | ForEach-Object { Write-Host $_.Message }; exit 1 }; Write-Host "install.ps1 parse ok"'
+          else
+            echo "::error::pwsh not available on runner"
+            exit 1
           fi
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch pinned 2026-12-27
         with:

@@ -1,0 +1,17 @@
+# Muse-IPTV Dependabot：action 全钉 SHA 后靠这里定期提 PR 升版，
+# 否则钉死即永不更新（L12）。Docker 基础镜像 digest 同理。
+# 作者: Passwd Word
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "ci"
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "docker"

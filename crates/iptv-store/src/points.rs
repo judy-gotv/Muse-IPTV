@@ -216,24 +216,25 @@ impl Store {
             // 与本次一致才标记已扣（scope 含随机 instance_uid
             // 实际不可达，防御性收紧：不一致按未扣继续走
             // INSERT 撞唯一键回滚，不免费放行）。
-            let existing: i64 = sqlx::query_scalar(&ph(
-                "SELECT COUNT(*) FROM point_charge WHERE scope_key = ? AND user_id = ? AND amount = ?",
+            // B-L5（v0.1.31 审计）：凭据已存在但金额与本次单价
+            // 不一致（单价中途改过/旧流程残留）时，钱已经扣过
+            // ——按凭据真实金额标记已扣放行，不再落到 INSERT
+            // 撞唯一键误报余额不足、永不标记。凭据 user 不符
+            // 说明数据损坏，按 Stale 拒绝（不免费放行）。
+            let existing = sqlx::query(&ph(
+                "SELECT user_id, amount FROM point_charge WHERE scope_key = ?",
                 self.dialect,
             ))
             .bind(&scope_key)
-            .bind(user_id)
-            .bind(amount.max(0))
-            .fetch_one(&mut *conn)
+            .fetch_optional(&mut *conn)
             .await?;
-            if existing > 0 {
-                Self::mark_charged_tx(
-                    &mut conn,
-                    self.dialect,
-                    instance_uid,
-                    amount.max(0),
-                    now,
-                )
-                .await?;
+            if let Some(row) = existing {
+                if r_i64(&row, "user_id")? != user_id {
+                    return Ok(ChargeOutcome::StaleInstance);
+                }
+                let charged_amount = r_i64(&row, "amount")?.max(0);
+                Self::mark_charged_tx(&mut conn, self.dialect, instance_uid, charged_amount, now)
+                    .await?;
                 return Ok(ChargeOutcome::AlreadyCharged);
             }
             sqlx::query(&ph(
@@ -418,32 +419,51 @@ impl Store {
     /// 返回 None）——补审计时取真实扣费额而非当前单价。
     pub async fn point_charge_amount(&self, instance_uid: &str) -> anyhow::Result<Option<i64>> {
         let row = sqlx::query(&ph(
-            "SELECT amount FROM point_charge WHERE scope_key = ?",
+            "SELECT amount AS amount FROM point_charge WHERE scope_key = ?",
             self.dialect,
         ))
         .bind(format!("playback:{instance_uid}"))
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(|r| r.get::<i64, _>(0)))
+        // B-L8：不用 r.get 直接解码（类型不符 panic），走
+        // r_opt_i64 的容错解码。
+        match row {
+            Some(r) => r_opt_i64(&r, "amount"),
+            None => Ok(None),
+        }
     }
 
     /// 低2（v0.1.27）：该实例是否已有 points.charge 审计
     /// （after_json 含 instance_uid）。LIKE 通配符转义，
     /// ESCAPE 显式指定（三方言一致）。
-    pub async fn has_points_charge_audit(&self, instance_uid: &str) -> anyhow::Result<bool> {
+    pub async fn has_points_charge_audit(
+        &self,
+        instance_uid: &str,
+        user_id: i64,
+        since_epoch: i64,
+    ) -> anyhow::Result<bool> {
         let escaped = instance_uid
             .replace('\\', "\\\\")
             .replace('%', "\\%")
             .replace('_', "\\_");
         let pattern = format!("%\"instance_uid\":\"{escaped}\"%");
-        let count: i64 = sqlx::query_scalar(&ph(
+        // B-M1（v0.1.31 审计）：ESCAPE 必须走 like_escape(dialect)
+        // ——硬编码 ESCAPE '\\' 在 MySQL 默认 sql_mode 下是未
+        // 闭合字符串（1064 语法错误），重启后已扣费分片全 500。
+        // A-L2：再加 object/created_at 窗口走 idx_audit_action
+        // 范围，不再对全部 points.charge 审计 LIKE 全表扫。
+        let sql = format!(
             "SELECT COUNT(*) FROM audit_log WHERE action = 'points.charge' \
-             AND after_json LIKE ? ESCAPE '\\'",
-            self.dialect,
-        ))
-        .bind(pattern)
-        .fetch_one(&self.pool)
-        .await?;
+             AND object_type = 'user' AND object_id = ? AND created_at >= ? \
+             AND after_json LIKE ?{}",
+            like_escape(self.dialect)
+        );
+        let count: i64 = sqlx::query_scalar(&ph(&sql, self.dialect))
+            .bind(user_id.to_string())
+            .bind(since_epoch)
+            .bind(pattern)
+            .fetch_one(&self.pool)
+            .await?;
         Ok(count > 0)
     }
 

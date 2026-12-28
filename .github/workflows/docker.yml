@@ -3,6 +3,11 @@
 # 多架构拆 job：build-amd64 / build-arm64 各 360 分钟预算并行构建、
 # 只按 digest 推送；manifest job 再合并 tag。
 # 根因：单 job 同时打双架构撞 360 分钟托管上限被取消（v0.1.7 Docker(main) 46150842308）。
+# L11 策略（既定）：manifest 必须双架构腿全绿才发布。单腿失败时
+# 旧 manifest 原样保留、整版镜像不更新——不做单架构部分发布，
+# 否则 latest 会被单架构 manifest 覆盖、另一架构用户拉到错架构。
+# 与 Release 部分发布不同：Release 缺包只是少一个下载，镜像
+# manifest 缩减会直接打断已有用户。每腿构建后先冒烟再进 manifest。
 # v0.1.13 提速：build-arm64 改跑 GitHub 原生 ARM64 runner（ubuntu-24.04-arm），
 # 不再用 QEMU 模拟——v0.1.12 Docker(tag) #50 的 arm64 腿在 QEMU 下编译
 # 5h59m49s 撞 360 分钟上限被取消；去掉 setup-qemu-action，原生编译
@@ -30,6 +35,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      # (write token also pulls the digest back for the smoke step)
     runs-on: ubuntu-22.04
     timeout-minutes: 360
     outputs:
@@ -83,11 +89,34 @@ jobs:
           # cargo layer hashes still verify inputs.
           cache-from: type=gha,scope=amd64
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=amd64' || '' }}
+      # L11: smoke the just-pushed digest on this native runner
+      # before it can enter the manifest -- entrypoint
+      # supervision and the health probe previously had no CI
+      # coverage at all.
+      - name: smoke image by digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker run -d --name muse-iptv-smoke -p 127.0.0.1:8081:8081 "ghcr.io/judy-gotv/muse-iptv@$DIGEST"
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 3 http://127.0.0.1:8081/healthz > /tmp/health.json 2>/dev/null \
+               && grep -q '"status":"ok"' /tmp/health.json; then
+              ok=1; break
+            fi
+            sleep 2
+          done
+          docker logs muse-iptv-smoke || true
+          cat /tmp/health.json 2>/dev/null || true
+          docker rm -f muse-iptv-smoke || true
+          [ "$ok" = "1" ] || { echo "::error::image smoke failed: gateway healthz not ok"; exit 1; }
+          echo "image smoke ok"
 
   build-arm64:
     permissions:
       contents: read
       packages: write
+      # (write token also pulls the digest back for the smoke step)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 360
     outputs:
@@ -136,6 +165,28 @@ jobs:
           # B-M5: same as amd64 leg (restore shared, write main-only).
           cache-from: type=gha,scope=arm64
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=arm64' || '' }}
+      # L11: smoke the just-pushed digest on this native runner
+      # before it can enter the manifest -- entrypoint
+      # supervision and the health probe previously had no CI
+      # coverage at all.
+      - name: smoke image by digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker run -d --name muse-iptv-smoke -p 127.0.0.1:8081:8081 "ghcr.io/judy-gotv/muse-iptv@$DIGEST"
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 3 http://127.0.0.1:8081/healthz > /tmp/health.json 2>/dev/null \
+               && grep -q '"status":"ok"' /tmp/health.json; then
+              ok=1; break
+            fi
+            sleep 2
+          done
+          docker logs muse-iptv-smoke || true
+          cat /tmp/health.json 2>/dev/null || true
+          docker rm -f muse-iptv-smoke || true
+          [ "$ok" = "1" ] || { echo "::error::image smoke failed: gateway healthz not ok"; exit 1; }
+          echo "image smoke ok"
 
   manifest:
     permissions:

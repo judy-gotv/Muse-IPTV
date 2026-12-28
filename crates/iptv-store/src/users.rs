@@ -139,12 +139,24 @@ impl Store {
                         .ok_or_else(|| anyhow::anyhow!("新建用户后回查失败 id={id}"));
                 }
                 Err(e) if is_unique_violation_error(&e) => {
-                    // 低14（v0.1.27）：只有随机订阅 Token 撞键才
-                    // 值得换 Token 重试；username/email 冲突重试
-                    // 16 次纯浪费并放大时序差异，直接返回由 API
-                    // 映射 409。撞键列名三方言错误信息均含
-                    // subscription_token（索引名/列名）。
-                    if !e.to_string().contains("subscription_token") {
+                    // B-L4（v0.1.31 审计）：撞键判定不再靠错误
+                    // 文案子串（方言/版本文案变化可误判，把
+                    // username 冲突当 Token 撞键重试 16 次或
+                    // 反之）——回查 username/email 是否已被占，
+                    // 都没占才认定随机 Token 撞键换新重试。
+                    let username_taken = match &username {
+                        Some(u) => self
+                            .find_user_by_username(u)
+                            .await
+                            .map(|v| v.is_some())
+                            .unwrap_or(false),
+                        None => false,
+                    };
+                    let email_taken = match &email_normalized {
+                        Some(em) => self.email_exists(em, None).await.unwrap_or(false),
+                        None => false,
+                    };
+                    if username_taken || email_taken {
                         return Err(e);
                     }
                     last_err = Some(e);
@@ -225,10 +237,7 @@ impl Store {
         tx: &mut WriteTx,
         user_id: i64,
     ) -> anyhow::Result<bool> {
-        if !self
-            .column_exists(tx.conn_mut(), "app_user", "play_credential_version")
-            .await?
-        {
+        if !self.has_play_credential_column(tx.conn_mut()).await? {
             return Ok(false);
         }
         let n = sqlx::query(&ph(
@@ -654,7 +663,7 @@ impl Store {
         let result = async {
             if revoke_needed
                 && self
-                    .column_exists(tx.conn_mut(), "app_user", "play_credential_version")
+                    .has_play_credential_column(tx.conn_mut())
                     .await?
             {
                 sets.push("play_credential_version = COALESCE(play_credential_version, 1) + 1");
@@ -833,7 +842,7 @@ impl Store {
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
             let bump_sql = if self
-                .column_exists(tx.conn_mut(), "app_user", "play_credential_version")
+                .has_play_credential_column(tx.conn_mut())
                 .await?
             {
                 ", play_credential_version = COALESCE(play_credential_version, 1) + 1"
@@ -848,7 +857,7 @@ impl Store {
                 ),
                 self.dialect,
             ))
-            .bind(username)
+            .bind(username.clone())
             .bind(password_hash)
             .bind(epoch(Utc::now()))
             .bind(user_id)
@@ -856,7 +865,28 @@ impl Store {
             .await?
             .rows_affected();
             if n == 0 {
-                return Ok(false);
+                // B-L8：MySQL 同哈希同秒更新 rows_affected=0
+                // 与守卫未命中混淆——回查：账号已补设完成且
+                // username/哈希与本次一致即视为成功（吊销
+                // 仍须执行），否则守卫未命中返回 false。
+                let row = sqlx::query(&ph(
+                    "SELECT username, password_hash FROM app_user WHERE id = ?",
+                    self.dialect,
+                ))
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let done = match row {
+                    Some(r) => {
+                        r_opt_string(&r, "username")? == username
+                            && r_opt_string(&r, "password_hash")?.as_deref()
+                                == Some(password_hash)
+                    }
+                    None => false,
+                };
+                if !done {
+                    return Ok(false);
+                }
             }
             if let Some(except) = revoke_except {
                 self.revoke_all_portal_sessions_tx(&mut tx, user_id, except)
@@ -914,10 +944,7 @@ impl Store {
         }
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
-            let bump_sql = if self
-                .column_exists(tx.conn_mut(), "app_user", "play_credential_version")
-                .await?
-            {
+            let bump_sql = if self.has_play_credential_column(tx.conn_mut()).await? {
                 ", play_credential_version = COALESCE(play_credential_version, 1) + 1"
             } else {
                 ""
@@ -973,6 +1000,19 @@ impl Store {
 
     /// 自定义订阅 Token：递增 version，使旧订阅与已签发播放地址失效。
     /// 唯一冲突原样返回，由 API 映射 409；绝不记录 Token 明文。
+    /// A-L4（v0.1.31 审计）：最近一次无密码补设审计时刻
+    /// （user.account_setup），Token 修改冷却期判定用。
+    pub async fn latest_account_setup_at(&self, user_id: i64) -> anyhow::Result<Option<i64>> {
+        let v: Option<i64> = sqlx::query_scalar(&ph(
+            "SELECT MAX(created_at) FROM audit_log WHERE action = 'user.account_setup' AND object_type = 'user' AND object_id = ?",
+            self.dialect,
+        ))
+        .bind(user_id.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(v)
+    }
+
     pub async fn set_subscription_token(
         &self,
         user_id: i64,
@@ -989,7 +1029,16 @@ impl Store {
         .await?
         .rows_affected();
         if n == 0 {
-            return Ok(None);
+            // B-L8 同款：MySQL 同 Token 同秒更新计 0 行，
+            // 以行存在性判定，不误报用户不存在。
+            let exists: Option<i64> =
+                sqlx::query_scalar(&ph("SELECT id FROM app_user WHERE id = ?", self.dialect))
+                    .bind(user_id)
+                    .fetch_optional(&self.pool)
+                    .await?;
+            if exists.is_none() {
+                return Ok(None);
+            }
         }
         self.get_user_account(user_id).await
     }

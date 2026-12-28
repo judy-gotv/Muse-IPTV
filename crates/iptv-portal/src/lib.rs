@@ -686,7 +686,7 @@ fn PortalLayout(
     ];
     view! {
         <Toolbar title=title back_href=back_href.unwrap_or_default() back_label=t_or("common.back", "Back")>
-            <LanguageSwitcher redirect_to={
+            <LanguageSwitcher live_redirect=true redirect_to={
                 let loc = use_location();
                 strip_flash_params(&format!("{}{}", loc.pathname.get_untracked(), loc.search.get_untracked()))
             }/>
@@ -852,35 +852,37 @@ fn mark_copied(copied: RwSignal<bool>, seq: RwSignal<u32>) {
     );
 }
 
-/// `execCommand("copy")` 兜底（v0.1.18，F5；F-M4 改临时
+/// `execCommand("copy")` 同步复制（v0.1.18，F5；F-M4 改临时
 /// textarea）：明文 HTTP 非安全上下文下 `navigator.clipboard`
-/// 不可用。把要复制的文本放进临时只读 textarea 选中复制——
-/// 此前选中可见输入框，Clipboard API 异步 reject 后兜底执行时
+/// 不可用。把要复制的文本放进临时 textarea 选中复制——此前
+/// 选中可见输入框，Clipboard API 异步 reject 后兜底执行时
 /// 输入框已被还原成未保存编辑值，复制到的是不存在的 Token
 /// 却显示「已复制」。临时框与可见输入框完全解耦。
+/// iOS Safari 要求临时框可编辑且显式 setSelectionRange，
+/// readonly+opacity:0 时 execCommand 常失败；复制后恢复原
+/// 焦点元素，不把焦点留在已移除的临时框上。
 #[cfg(not(feature = "ssr"))]
-fn copy_via_exec_command(
-    text: &str,
-    copied: RwSignal<bool>,
-    seq: RwSignal<u32>,
-    copy_failed: RwSignal<bool>,
-) {
+fn copy_via_exec_command(text: &str) -> bool {
     use wasm_bindgen::JsCast;
-    let ok = (|| {
+    (|| {
         let document = web_sys::window()?.document()?;
+        let previous_focus = document
+            .active_element()
+            .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok());
         let textarea = document
             .create_element("textarea")
             .ok()?
             .dyn_into::<web_sys::HtmlTextAreaElement>()
             .ok()?;
         textarea.set_value(text);
-        textarea.set_read_only(true);
-        let _ = textarea.set_attribute(
-            "style",
-            "position:fixed;top:0;left:0;opacity:0;pointer-events:none",
-        );
+        // 可编辑（iOS 要求）+ 16px 防聚焦缩放；移出视口但不
+        // 用 opacity:0/readonly（iOS 对不可见只读框拒绝复制）。
+        let _ = textarea.set_attribute("style", "position:fixed;top:0;left:-9999px;font-size:16px");
         document.body()?.append_child(&textarea).ok()?;
+        let _ = textarea.focus();
         textarea.select();
+        let len = text.encode_utf16().count() as u32;
+        let _ = textarea.set_selection_range(0, len);
         let result =
             js_sys::Reflect::get(&document, &wasm_bindgen::JsValue::from_str("execCommand"))
                 .ok()
@@ -892,14 +894,12 @@ fn copy_via_exec_command(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
         textarea.remove();
+        if let Some(el) = previous_focus {
+            let _ = el.focus();
+        }
         Some(result)
     })()
-    .unwrap_or(false);
-    if ok {
-        mark_copied(copied, seq);
-    } else {
-        copy_failed.set(true);
-    }
+    .unwrap_or(false)
 }
 
 /// 安全上下文下的 Clipboard 对象（v0.1.18，F5）：`Navigator::clipboard()`
@@ -918,10 +918,11 @@ fn navigator_clipboard() -> Option<web_sys::Clipboard> {
     value.dyn_into::<web_sys::Clipboard>().ok()
 }
 
-/// 复制一段文本（v0.1.18，F5）：优先 `navigator.clipboard.writeText`
-///（安全上下文），失败/不可用时降级 `execCommand`，仍失败则置
-/// `copy_failed`，由调用方显示本地化错误提示。Clipboard API 不可用
-///（如明文 HTTP）时直接走兜底，不报错。
+/// 复制一段文本（v0.1.18，F5）：先同步 `execCommand`（仍在
+/// 用户手势内，iOS 要求），失败再走 `navigator.clipboard`
+/// 异步写（此前顺序相反：Clipboard reject 后异步兜底已脱离
+/// 手势，iOS 上必失败）；两者都失败置 `copy_failed`，由
+/// 调用方显示本地化错误提示。
 #[cfg(not(feature = "ssr"))]
 fn copy_text(
     text: String,
@@ -930,17 +931,21 @@ fn copy_text(
     copy_failed: RwSignal<bool>,
 ) {
     copy_failed.set(false);
+    if copy_via_exec_command(&text) {
+        mark_copied(copied, seq);
+        return;
+    }
     if let Some(clipboard) = navigator_clipboard() {
         let promise = clipboard.write_text(&text);
         leptos::task::spawn_local(async move {
             match wasm_bindgen_futures::JsFuture::from(promise).await {
                 Ok(_) => mark_copied(copied, seq),
-                Err(_) => copy_via_exec_command(&text, copied, seq, copy_failed),
+                Err(_) => copy_failed.set(true),
             }
         });
         return;
     }
-    copy_via_exec_command(&text, copied, seq, copy_failed);
+    copy_failed.set(true);
 }
 
 /// `/me`：账号、积分、订阅地址/Token、补设账号与改密码。

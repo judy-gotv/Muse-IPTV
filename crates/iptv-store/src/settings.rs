@@ -34,9 +34,11 @@ impl Store {
             // 回填竞态：代次未变（期间无 set_setting）且无更新
             // 的回填时才写入，避免旧值续命。
             let cur_gen = cache.as_ref().map(|(g, _, _)| *g).unwrap_or(0);
-            let stale = cache.as_ref().is_none_or(|(_, at, _)| *at <= started);
+            let stale = cache
+                .as_ref()
+                .is_none_or(|(_, at, _)| at.is_none_or(|at| at <= started));
             if cur_gen == gen_before && stale {
-                *cache = Some((gen_before, std::time::Instant::now(), map));
+                *cache = Some((gen_before, Some(std::time::Instant::now()), map));
             }
         }
         Ok(value)
@@ -46,6 +48,7 @@ impl Store {
     fn get_setting_cached(&self, key: &str) -> Option<Option<serde_json::Value>> {
         let cache = self.settings_cache.read().ok()?;
         let (_, at, map) = cache.as_ref()?;
+        let at = (*at)?;
         if at.elapsed() > std::time::Duration::from_secs(60) {
             return None;
         }
@@ -147,11 +150,47 @@ impl Store {
         // 过期空表占位带新代次。
         if let Ok(mut cache) = self.settings_cache.write() {
             let gen = cache.as_ref().map(|(g, _, _)| *g).unwrap_or(0) + 1;
-            *cache = Some((
-                gen,
-                std::time::Instant::now() - std::time::Duration::from_secs(3600),
-                HashMap::new(),
-            ));
+            // B-L1：失效占位用 None 时刻，不再 Instant 减法。
+            *cache = Some((gen, None, HashMap::new()));
+        }
+        Ok(())
+    }
+
+    /// A-L8（v0.1.31 审计）：多键设置同事务写入——旧版逐键
+    /// set_setting，中途失败留半更新配置。缓存失效一次。
+    pub async fn set_settings_batch(
+        &self,
+        items: &[(String, serde_json::Value)],
+    ) -> anyhow::Result<()> {
+        let sql = match self.dialect {
+            Dialect::MySql => "INSERT INTO system_setting (setting_key, setting_value, updated_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), updated_at = VALUES(updated_at)",
+            _ => "INSERT INTO system_setting (setting_key, setting_value, updated_at) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = excluded.updated_at",
+        };
+        let sql = ph(sql, self.dialect);
+        let now = epoch(Utc::now());
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            for (key, value) in items {
+                sqlx::query(&sql)
+                    .bind(key)
+                    .bind(json_text(value))
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        match result {
+            Ok(()) => tx.commit().await?,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
+        }
+        if let Ok(mut cache) = self.settings_cache.write() {
+            let gen = cache.as_ref().map(|(g, _, _)| *g).unwrap_or(0) + 1;
+            *cache = Some((gen, None, HashMap::new()));
         }
         Ok(())
     }
@@ -177,7 +216,10 @@ impl Store {
                     | "default_max_bound_devices"
                     | "single_ip_token_limit"
                     | "ticket_ttl_sec"
-            ) {
+            ) || key.starts_with("__group_rename_pending__:")
+            {
+                // __group_rename_pending__:* 是分组改名级联的
+                // 内部续跑记录（B-M4），不展示给管理员。
                 continue;
             }
             let value = r_string(r, "setting_value")?;

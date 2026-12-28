@@ -169,6 +169,38 @@ pub struct S3Config {
     pub public_base_url: Option<String>,
 }
 
+/// C-L9：endpoint/public_base 里裸 IPv6 host 补括号
+/// （`http://::1:9000` → `http://[::1]:9000`），否则拼出的
+/// URL 解析失败、SigV4 host 头无括号。已带括号/域名不动。
+fn normalize_endpoint(raw: &str) -> String {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return raw.to_string();
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if authority.starts_with('[') || authority.matches(':').count() < 2 {
+        return raw.to_string();
+    }
+    // 裸 IPv6：末段若为纯数字端口则拆出。
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p))
+            if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && h.contains(':') =>
+        {
+            (h, Some(p))
+        }
+        _ => (authority, None),
+    };
+    if host.parse::<std::net::Ipv6Addr>().is_err() {
+        return raw.to_string();
+    }
+    match port {
+        Some(p) => format!("{scheme}://[{host}]:{p}{path}"),
+        None => format!("{scheme}://[{host}]{path}"),
+    }
+}
+
 impl S3Config {
     /// 从环境变量读配置；`S3_ENDPOINT` / `S3_BUCKET` / `S3_ACCESS_KEY` /
     /// `S3_SECRET_KEY` 四项缺一或为空即返回 `None`（未配置）。
@@ -186,12 +218,12 @@ impl S3Config {
                 .filter(|v| !v.is_empty())
         };
         Some(Self {
-            endpoint: non_empty("S3_ENDPOINT")?,
+            endpoint: normalize_endpoint(&non_empty("S3_ENDPOINT")?),
             bucket: non_empty("S3_BUCKET")?,
             region: non_empty("S3_REGION").unwrap_or_else(|| "us-east-1".to_string()),
             access_key: non_empty("S3_ACCESS_KEY")?,
             secret_key: non_empty("S3_SECRET_KEY")?,
-            public_base_url: non_empty("S3_PUBLIC_BASE_URL"),
+            public_base_url: non_empty("S3_PUBLIC_BASE_URL").map(|v| normalize_endpoint(&v)),
         })
     }
 
@@ -352,11 +384,22 @@ async fn try_upload_thumbnails(
     // 中27：解码+缩放是纯 CPU，spawn_blocking 不占 tokio
     // async 线程（旧版同步解码阻塞 worker/API 任务线程）。
     let owned = bytes.to_vec();
+    // C-M4（v0.1.31 审计）：解码并发信号量（4）且许可移入
+    // blocking 任务——超时弃任务后僵尸仍占许可，后续解码
+    // 排队/超时而不是无限累积僵尸占 blocking 线程+内存。
+    static DECODE_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let permit = tokio::time::timeout(std::time::Duration::from_secs(10), DECODE_SEM.acquire())
+        .await
+        .ok()?
+        .ok()?;
     // 低9（v0.1.27）：解码加 10 秒超时——病理图片解码
     // 不再无限占 blocking 线程（超时任务跑完自弃）。
     let (thumb128, thumb256) = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        tokio::task::spawn_blocking(move || make_thumbnails(&owned, format)),
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            make_thumbnails(&owned, format)
+        }),
     )
     .await
     .ok()?
@@ -379,12 +422,24 @@ async fn try_upload_thumbnails(
 /// 无窗口；3xx 带 Location 时解析相对地址后继续，最多跟 3 跳；
 /// 响应体流式读，超 `LOGO_MAX_BYTES` 立即断流报错。
 async fn fetch_logo_checked(url: &str) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+    // C-L9：整条下载链（DNS+逐跳+读体）30 秒总预算，
+    // 不再每跳各 15 秒叠加到 60 秒+。
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut current = url.to_string();
     for _ in 0..=3 {
-        let ip = resolve_checked_ip(&current).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            anyhow::bail!("logo fetch timed out");
+        }
+        let ip = tokio::time::timeout(remaining, resolve_checked_ip(&current))
+            .await
+            .map_err(|_| anyhow::anyhow!("logo fetch timed out"))??;
         let parsed = reqwest::Url::parse(&current)?;
         let client = pinned_client(&parsed, ip);
-        let mut resp = client.get(&current).send().await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let mut resp = tokio::time::timeout(remaining, client.get(&current).send())
+            .await
+            .map_err(|_| anyhow::anyhow!("logo fetch timed out"))??;
         if resp.status().is_redirection() {
             let Some(loc) = resp
                 .headers()
@@ -398,9 +453,15 @@ async fn fetch_logo_checked(url: &str) -> anyhow::Result<(Vec<u8>, Option<String
                 );
             };
             let base = reqwest::Url::parse(&current)?;
-            let next = base.join(&loc)?;
+            let mut next = base.join(&loc)?;
             if !redirect_allowed(&base, &next, false) {
                 anyhow::bail!("logo redirect downgrade with credentials refused");
+            }
+            // C-L9：跨源重定向剥 userinfo，不把源凭证发给
+            // 新 host（与 proxy/worker 口径一致）。
+            if !crate::ssrf::same_origin(&base, &next) {
+                let _ = next.set_username("");
+                let _ = next.set_password(None);
             }
             current = next.to_string();
             continue;
@@ -415,7 +476,14 @@ async fn fetch_logo_checked(url: &str) -> anyhow::Result<(Vec<u8>, Option<String
             .map(|s| s.to_string());
         let mut buf = Vec::new();
         loop {
-            let Some(chunk) = resp.chunk().await? else {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!("logo fetch timed out");
+            }
+            let Some(chunk) = tokio::time::timeout(remaining, resp.chunk())
+                .await
+                .map_err(|_| anyhow::anyhow!("logo fetch timed out"))??
+            else {
                 break;
             };
             if buf.len() + chunk.len() > LOGO_MAX_BYTES {

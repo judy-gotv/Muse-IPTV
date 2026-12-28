@@ -5,11 +5,12 @@
 # digest deliberately, floating tag alone can change under a release).
 FROM rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
 WORKDIR /app
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
-COPY crates ./crates
-COPY xtask ./xtask
-COPY locales ./locales
-COPY migrations ./migrations
+# L14: toolchain file first (changes rarely), then the tool-install
+# layers below, and only then the source tree. Previously COPY of
+# the whole source came first, so any source change invalidated the
+# cargo-leptos/wasm-bindgen-cli install layer and every release
+# reinstalled the tools from scratch.
+COPY rust-toolchain.toml ./
 # B4：hydrate 产物——装 wasm 目标 + cargo-leptos，先构建 portal/admin 的
 # 前端（target/site-portal|site-admin/pkg/iptv-portal.js +
 # iptv-portal.wasm、iptv-admin.js + iptv-admin.wasm）与服务端二进制（编译时烘入
@@ -48,8 +49,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends binaryen \
     && rm -rf /var/lib/apt/lists/* && wasm-opt --version
 RUN rustup target add wasm32-unknown-unknown \
     && cargo install cargo-leptos --version "=0.3.12" --locked \
-    && cargo install wasm-bindgen-cli --version "=0.2.130" \
-    && cargo leptos build --release --cargo-locked -p iptv-portal \
+    && cargo install wasm-bindgen-cli --version "=0.2.130"
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY xtask ./xtask
+COPY locales ./locales
+COPY migrations ./migrations
+RUN cargo leptos build --release --cargo-locked -p iptv-portal \
     && cargo leptos build --release --cargo-locked -p iptv-admin \
     && cargo build --release --locked -p iptv-api -p iptv-worker -p iptv-gateway
 # 五个二进制 + 前端 site 目录（两项目各用各的 site-root，见各包 Cargo.toml
@@ -73,7 +79,8 @@ COPY --from=builder /out/iptv-gateway /usr/local/bin/iptv-gateway
 # buildx 算缓存键时报 "/app/target/site": not found（v0.1.2 Docker(tag) 实测）。
 COPY --from=builder /out/site /app/site
 COPY deploy/entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+COPY deploy/healthcheck.sh /healthcheck.sh
+RUN chmod +x /entrypoint.sh /healthcheck.sh
 VOLUME ["/app/data"]
 ENV DATABASE_URL=sqlite:///app/data/iptv.db
 ENV BIND_ADDR=0.0.0.0:8080
@@ -86,6 +93,11 @@ EXPOSE 8081
 # gateway-only probing hid a dead portal/admin/worker. Worker has
 # no HTTP port: entrypoint supervision exits the container if any
 # of the five processes dies. (Runtime image has wget, no curl.)
+# M10: assert the body, not just HTTP 200 -- the API healthz
+# returns 200 with "status":"degraded" when the DB is broken, and
+# a status-code-only probe reported such a container healthy.
+# L9: gateway port follows GATEWAY_BIND_ADDR (see
+# deploy/healthcheck.sh; portal/admin stay 18081/18082).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD wget -q -O /dev/null http://127.0.0.1:8081/healthz && wget -q -O /dev/null http://127.0.0.1:18081/healthz && wget -q -O /dev/null http://127.0.0.1:18082/healthz || exit 1
+  CMD ["/healthcheck.sh"]
 ENTRYPOINT ["/entrypoint.sh"]

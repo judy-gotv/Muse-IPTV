@@ -337,7 +337,10 @@ pub async fn login(
     // 中7（v0.1.26）：管理员入口用自己的 IP 聚合桶 + 账号失败桶。
     // 中1（v0.1.27）：账号失败桶不再硬拦截（分布式刷满可
     // 锁死超管登录+存在性预言机），只作渐进延迟依据。
-    let acct_key = crate::account_fail_key("admin", &req.username.trim().to_ascii_lowercase());
+    // A-L5：管理员用户名规范化（trim+小写）后查库；存量
+    // 非规范名回退原样查一次，不锁死老管理员。
+    let normalized_username = req.username.trim().to_ascii_lowercase();
+    let acct_key = crate::account_fail_key("admin", &normalized_username);
     if !crate::check_login_limit(
         &state,
         &state.admin_login_ip_limiter,
@@ -347,6 +350,9 @@ pub async fn login(
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     }
     if req.username.len() > 254 || req.password.len() > 1024 {
+        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key).await else {
+            return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+        };
         iptv_auth::verify_dummy_password_async(&req.password).await;
         crate::record_account_failure(&state, &acct_key).await;
         return Err(ApiError::new(
@@ -354,12 +360,22 @@ pub async fn login(
             "invalid username or password",
         ));
     }
-    let found = state
+    let mut found = state
         .store
-        .find_admin_by_username(&req.username)
+        .find_admin_by_username(&normalized_username)
         .await
         .map_err(ApiError::from)?;
+    if found.is_none() && normalized_username != req.username {
+        found = state
+            .store
+            .find_admin_by_username(&req.username)
+            .await
+            .map_err(ApiError::from)?;
+    }
     let Some((admin, password_hash, totp_secret)) = found else {
+        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key).await else {
+            return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+        };
         // 中5（v0.1.26）：过载时未知管理员与真实管理员同回 503。
         if iptv_auth::argon2_is_overloaded() {
             return Err(crate::argon2_overloaded());
@@ -377,6 +393,11 @@ pub async fn login(
     };
     // 中1：账号已解析，失败按 admin id 记桶。
     let acct_id_key = crate::account_fail_id_key("admin", admin.id);
+    // A-M2：串行许可+前置延迟，持有跨密码与 TOTP 校验。
+    let Some(_attempt_permit) = crate::begin_account_attempt(&state, &acct_id_key).await else {
+        return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+    };
+    let totp_key = crate::totp_fail_id_key(admin.id);
     match verify_password_async(&password_hash, &req.password).await {
         Argon2Outcome::Ok(true) => {}
         Argon2Outcome::Ok(false) => {
@@ -404,9 +425,12 @@ pub async fn login(
         let totp = Totp::new(&secret).ok_or_else(|| {
             ApiError::new(ErrorCode::AdminAuthFailed, "invalid username or password")
         })?;
+        // A-M2：TOTP 独立失败桶指数前置延迟（串行许可内）。
+        crate::totp_fail_predelay(&state, &totp_key).await;
         // 低2 重放防护 + 低13 阶段不区分：TOTP 错与密码错同
-        // 错误码同文案，并记账号失败桶。
-        if !totp.verify_once(code, iptv_auth::now_unix()) {
+        // 错误码同文案，并记账号失败桶。A-L10：重放按账号记。
+        if !totp.verify_once_for(&format!("admin:{}", admin.id), code, iptv_auth::now_unix()) {
+            crate::record_account_failure(&state, &totp_key).await;
             crate::record_account_failure(&state, &acct_id_key).await;
             return Err(ApiError::new(
                 ErrorCode::AdminAuthFailed,
@@ -425,16 +449,26 @@ pub async fn login(
                 let totp = Totp::new(secret).ok_or_else(|| {
                     ApiError::new(ErrorCode::AdminAuthFailed, "invalid username or password")
                 })?;
-                if !totp.verify_once(code, iptv_auth::now_unix()) {
+                crate::totp_fail_predelay(&state, &totp_key).await;
+                if !totp.verify_once_for(
+                    &format!("admin:{}", admin.id),
+                    code,
+                    iptv_auth::now_unix(),
+                ) {
+                    crate::record_account_failure(&state, &totp_key).await;
                     crate::record_account_failure(&state, &acct_id_key).await;
                     return Err(ApiError::new(
                         ErrorCode::AdminAuthFailed,
                         "invalid username or password",
                     ));
                 }
-                if let Err(e) = state.store.set_admin_totp(admin.id, secret).await {
-                    tracing::error!("enable admin totp {} failed: {e:#}", admin.id);
-                }
+                // A-L8：启用写库失败不再假成功放行——回 500
+                // 让管理员重试（密码+码都对，不锁死）。
+                state
+                    .store
+                    .set_admin_totp(admin.id, secret)
+                    .await
+                    .map_err(ApiError::from)?;
             }
             _ => {
                 crate::write_audit_logged(
@@ -462,6 +496,7 @@ pub async fn login(
     crate::reset_login_limit(&state, &format!("admin-login:{}:{ip}", req.username));
     crate::reset_account_fail(&state, &acct_key);
     crate::reset_account_fail(&state, &acct_id_key);
+    crate::reset_account_fail(&state, &totp_key);
     // 低6（v0.1.26）：管理员登录成功写审计。
     audit(
         &state,
@@ -602,7 +637,7 @@ pub async fn create_user(
     }
     let password_hash = match req.password.as_deref().filter(|p| !p.is_empty()) {
         Some(password) => {
-            if !(8..=1024).contains(&password.chars().count()) {
+            if !crate::password_length_ok(password) {
                 return Err(ApiError::with_key(
                     ErrorCode::UnprocessableEntity,
                     "errors.password-too-short",
@@ -870,7 +905,7 @@ pub async fn reset_user_password(
         &[AdminRole::SuperAdmin, AdminRole::Operator],
         "reset user passwords",
     )?;
-    if !(8..=1024).contains(&req.password.chars().count()) {
+    if !crate::password_length_ok(&req.password) {
         return Err(ApiError::with_key(
             ErrorCode::UnprocessableEntity,
             "errors.password-too-short",
@@ -1151,17 +1186,8 @@ pub async fn update_channel(
         ));
     }
     let before = state.store.get_channel(id).await.map_err(ApiError::from)?;
-    let mut channel = state
-        .store
-        .update_channel(id, &req)
-        .await
-        .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "channel not found"))?;
-    // v0.1.10（问题 5）：改主/备播放地址——端点在独立的 `channel_endpoint`
-    // 表，`UpdateChannelRequest.play_url`/`backup_url` 在此处理（`None` =
-    // 不改；主地址空串 = 422；备用地址空串 = 清掉备用地址）。整组端点一起
-    // 替换：未提供的那一端沿用旧值（先读旧端点再拼新值）。
-    if req.play_url.is_some() || req.backup_url.is_some() {
+    // A-L8：字段+端点同事务（旧版两步写，第二步失败半更新）。
+    let endpoints = if req.play_url.is_some() || req.backup_url.is_some() {
         let old_eps = state
             .store
             .list_endpoints(id)
@@ -1186,26 +1212,22 @@ pub async fn update_channel(
             Some(b) => Some(b.trim().to_string()),
             None => old_backup,
         };
-        if let Some(play) = new_play {
-            state
-                .store
-                .replace_channel_endpoints(id, &play, new_backup.as_deref())
-                .await
-                .map_err(|e| {
-                    if e.to_string().contains("channel not found") {
-                        ApiError::new(ErrorCode::NotFound, "channel not found")
-                    } else {
-                        ApiError::from(e)
-                    }
-                })?;
-            channel = state
-                .store
-                .get_channel(id)
-                .await
-                .map_err(ApiError::from)?
-                .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "channel not found"))?;
-        }
-    }
+        new_play.map(|play| (play, new_backup))
+    } else {
+        None
+    };
+    let mut channel = state
+        .store
+        .update_channel_with_endpoints(
+            id,
+            &req,
+            endpoints
+                .as_ref()
+                .map(|(play, backup)| (play.as_str(), backup.as_deref())),
+        )
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "channel not found"))?;
     // m9：本次改了台标且配了对象存储时转存；失败保留直链，不影响更新。
     // 只在 logo_url 本次被改写时转存，避免改名等无关更新重复下载。
     let logo_changed = req
@@ -1757,9 +1779,12 @@ pub async fn upload_m3u(
     // 中20（v0.1.26）：并发上传护栏——同时最多 2 个落盘中，
     // 超限 429，不无限占磁盘/任务（大小仍不限，用户已批）。
     // 低9（v0.1.27）：与 paste 导入共用 AppState 信号量。
-    let _upload_permit = state
+    // A-L7：许可移交后台任务全程持有（旧版只罩接收段，
+    // 后台解析/入库无并发上限，与 paste 口径统一）。
+    let upload_permit = state
         .upload_semaphore
-        .try_acquire()
+        .clone()
+        .try_acquire_owned()
         .map_err(|_| ApiError::new(ErrorCode::RateLimited, "too many concurrent uploads"))?;
     // 临时文件 RAII：任何提前返回都删文件，成功移交后台任务才解除。
     struct TmpGuard(Option<std::path::PathBuf>);
@@ -1834,7 +1859,15 @@ pub async fn upload_m3u(
             }
             let v = String::from_utf8_lossy(&buf).into_owned();
             if name == "source_id" {
-                source_id = v.trim().parse().ok();
+                // A-L7：给了 source_id 但解析失败明确 400，
+                // 不再静默新建源（频道导入错源）。
+                let v = v.trim();
+                if !v.is_empty() {
+                    source_id =
+                        Some(v.parse().map_err(|_| {
+                            ApiError::new(ErrorCode::BadRequest, "invalid source_id")
+                        })?);
+                }
             } else {
                 // v0.1.17：骤降守卫放行确认（见 run_upload_task）。
                 force = matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes");
@@ -1846,16 +1879,17 @@ pub async fn upload_m3u(
     }
     let tmp_path =
         tmp_path.ok_or_else(|| ApiError::new(ErrorCode::BadRequest, "missing file field"))?;
-    // 文件移交后台任务，解除 RAII 删除。
-    tmp_guard.0 = None;
     // M16：只注册任务、起后台任务，立即返回任务 id，不等解析完成。
     // m-uptask：任务行落库（V8 `upload_task` 表），重启后仍可查进度。
     let task_id = uuid::Uuid::new_v4().to_string();
+    // A-L7：任务注册成功后才解除 RAII——注册失败临时文件
+    // 由 guard 删除，不泄漏。
     state
         .upload_tasks
         .create_queued(task_id.clone(), filename.clone(), source_id)
         .await
         .map_err(ApiError::from)?;
+    tmp_guard.0 = None;
     let bg_state = state.clone();
     let bg_admin = AdminAuth {
         admin_id: admin.admin_id,
@@ -1863,17 +1897,22 @@ pub async fn upload_m3u(
         role: admin.role,
     };
     let bg_ip = ip_of(&headers);
-    tokio::spawn(run_upload_task(
-        bg_state,
-        task_id.clone(),
-        UploadTaskInput::File(tmp_path),
-        filename,
-        source_id,
-        bg_admin,
-        bg_ip,
-        "source.upload",
-        force,
-    ));
+    let bg_task_id = task_id.clone();
+    tokio::spawn(async move {
+        let _permit = upload_permit;
+        run_upload_task(
+            bg_state,
+            bg_task_id,
+            UploadTaskInput::File(tmp_path),
+            filename,
+            source_id,
+            bg_admin,
+            bg_ip,
+            "source.upload",
+            force,
+        )
+        .await;
+    });
     ok(UploadTaskCreated { task_id })
 }
 
@@ -2110,7 +2149,14 @@ pub(crate) async fn run_upload_task(
         };
         match input {
             UploadTaskInput::File(tmp_path) => {
-                let file = std::fs::File::open(&tmp_path)?;
+                // A-L7：打开失败也删临时文件。
+                let file = match std::fs::File::open(&tmp_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(e);
+                    }
+                };
                 let out =
                     iptv_m3u::parse_m3u_reader_progress(std::io::BufReader::new(file), &mut report);
                 let _ = std::fs::remove_file(&tmp_path);
@@ -2319,9 +2365,21 @@ pub(crate) async fn run_upload_task(
         .await;
         return;
     }
+    // C-M5：解析截断（dropped>0）跳过 missing 判定，尾部
+    // 频道不被误判消失；截断数记日志+审计。
+    if outcome.dropped_channels > 0 {
+        tracing::warn!(
+            "upload task {task_id}: m3u truncated, {} channels dropped; missing check skipped",
+            outcome.dropped_channels
+        );
+    }
     let sync = match state
         .store
-        .upsert_channels(source.id, outcome.channels.clone())
+        .upsert_channels_with_options(
+            source.id,
+            outcome.channels.clone(),
+            outcome.dropped_channels > 0,
+        )
         .await
     {
         Ok(s) => {
@@ -2355,7 +2413,7 @@ pub(crate) async fn run_upload_task(
         "source",
         &source.id.to_string(),
         None,
-        Some(serde_json::json!({ "added": sync.added, "updated": sync.updated, "force": force })),
+        Some(serde_json::json!({ "added": sync.added, "updated": sync.updated, "force": force, "dropped_channels": outcome.dropped_channels })),
         ip.as_deref(),
     )
     .await;
@@ -3071,10 +3129,14 @@ pub async fn create_admin(
     Json(req): Json<CreateAdminRequest>,
 ) -> ApiResult<CreateAdminResponse> {
     require(&admin, &[AdminRole::SuperAdmin], "create admins")?;
-    if req.username.trim().is_empty()
-        || req.username.chars().count() > 64
-        || !(8..=1024).contains(&req.password.chars().count())
-    {
+    // A-L5/A-M1：新管理员用户名规范化为小写 [a-z0-9._-]
+    // 3..=64，拒冒号等特殊字符（失败桶键域隔离的纵深）。
+    let username = req.username.trim().to_ascii_lowercase();
+    let username_ok = (3..=64).contains(&username.chars().count())
+        && username
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
+    if !username_ok || !crate::password_length_ok(&req.password) {
         return Err(ApiError::new(
             ErrorCode::ValidationFailed,
             "username required and password must be >= 8 chars",
@@ -3083,7 +3145,7 @@ pub async fn create_admin(
     // M10：建前预查用户名（store 层唯一约束兜底见 From<anyhow::Error>）。
     if state
         .store
-        .find_admin_by_username(&req.username)
+        .find_admin_by_username(&username)
         .await
         .map_err(ApiError::from)?
         .is_some()
@@ -3098,20 +3160,30 @@ pub async fn create_admin(
         .map_err(crate::argon2_error)?;
     let created = state
         .store
-        .create_admin(&req.username, &hash, req.role, req.totp_required)
+        .create_admin(&username, &hash, req.role, req.totp_required)
         .await
         .map_err(ApiError::from)?;
     // totp_required 时当场配给密钥（待验证态），密钥/URI/二维码只返回一次，
     // 调用方必须立即展示给用户扫码；丢了只能由超管重新配给。
     let (totp_secret, totp_uri, qr_png) = if req.totp_required {
         let secret = generate_totp_secret();
-        state
+        // A-L8：stage 失败回滚刚建的管理员，不留半成品账号
+        // （旧版管理员已建、密钥没配上，响应却报错）。
+        if let Err(e) = state
             .store
             .stage_admin_totp_secret(created.id, &secret)
             .await
-            .map_err(ApiError::from)?;
+        {
+            if let Err(del_e) = state.store.delete_admin(created.id).await {
+                tracing::error!(
+                    "rollback admin {} after totp stage failure failed: {del_e:#}",
+                    created.id
+                );
+            }
+            return Err(ApiError::from(e));
+        }
         let uri = Totp::new(&secret)
-            .map(|t| t.provisioning_uri(&req.username, "Muse-IPTV"))
+            .map(|t| t.provisioning_uri(&username, "Muse-IPTV"))
             .unwrap_or_default();
         let qr = make_qr_png(&uri);
         (Some(secret), Some(uri), Some(qr))
@@ -3522,13 +3594,14 @@ pub async fn update_settings(
             validate_setting_value(k, v)?;
         }
     }
-    for (k, v) in obj {
-        state
-            .store
-            .set_setting(k, v)
-            .await
-            .map_err(ApiError::from)?;
-    }
+    // A-L8：全键同事务写入，中途失败整批回滚。
+    let items: Vec<(String, serde_json::Value)> =
+        obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    state
+        .store
+        .set_settings_batch(&items)
+        .await
+        .map_err(ApiError::from)?;
     audit(
         &state,
         &admin,

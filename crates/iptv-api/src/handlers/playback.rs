@@ -82,9 +82,9 @@ pub async fn start(
         .get_setting_i64("points_cost_per_playback")
         .await
         .max(0);
-    // 低3（v0.1.27）：活跃播放实例上限 32（与每用户代理
-    // 并发对齐）——轮换指纹批量建租约此前只受 start 限流。
-    // 同频道已有新鲜活跃实例时放行（续接不新增）。
+    // A-M3（v0.1.31 审计）：活跃实例上限 32 下沉 store
+    // acquire 事务内（清单/start 共用、同指纹续接不新增），
+    // 此处只取活跃会话供余额不足续播判定，不再事务外预检。
     let active = state
         .store
         .active_sessions_for_user(auth.user_id)
@@ -94,12 +94,6 @@ pub async fn start(
         .iter()
         .filter(|sess| now.timestamp() - sess.last_heartbeat_at.timestamp() <= 120)
         .collect();
-    if fresh.len() >= 32 && !fresh.iter().any(|sess| sess.channel_id == channel.id) {
-        return Err(ApiError::new(
-            ErrorCode::RateLimited,
-            "too many active playback instances",
-        ));
-    }
     if account.user.points_balance < cost {
         let resumable = fresh
             .iter()

@@ -441,50 +441,58 @@ impl Store {
     pub async fn upsert_epg_programs(&self, items: Vec<EpgProgramInput>) -> anyhow::Result<u64> {
         let now = Utc::now();
         let mut n: u64 = 0;
-        // 块内去重：同 (channel_id, start_at) 后者胜。
-        let mut seen: std::collections::HashMap<(i64, i64), usize> =
-            std::collections::HashMap::new();
-        let mut deduped: Vec<EpgProgramInput> = Vec::with_capacity(items.len());
-        for item in items {
-            let key = (item.channel_id, epoch(item.start_at));
-            if let Some(&idx) = seen.get(&key) {
-                deduped[idx] = item;
-            } else {
-                seen.insert(key, deduped.len());
-                deduped.push(item);
-            }
-        }
         let sql = match self.dialect {
             Dialect::MySql => "INSERT INTO epg_program (channel_id, tvg_id, title, description, category, start_at, stop_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE tvg_id = VALUES(tvg_id), title = VALUES(title), description = VALUES(description), category = VALUES(category), stop_at = VALUES(stop_at)",
             _ => "INSERT INTO epg_program (channel_id, tvg_id, title, description, category, start_at, stop_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(channel_id, start_at) DO UPDATE SET tvg_id = excluded.tvg_id, title = excluded.title, description = excluded.description, category = excluded.category, stop_at = excluded.stop_at",
         };
-        for chunk in deduped.chunks(500) {
-            let mut conn = WriteTx::begin(&self.pool, self.dialect).await?;
-            let result: anyhow::Result<()> = async {
-                for item in chunk {
-                    sqlx::query(&ph(sql, self.dialect))
-                        .bind(item.channel_id)
-                        .bind(item.tvg_id.clone())
-                        .bind(&item.title)
-                        .bind(item.description.clone())
-                        .bind(item.category.clone())
-                        .bind(epoch(item.start_at))
-                        .bind(epoch(item.stop_at))
-                        .bind(epoch(now))
-                        .execute(&mut *conn)
-                        .await?;
-                }
-                Ok(())
+        // B-L7：按 5000 一块去重+入库（旧版全量 deduped 与
+        // items 双份驻留）；跨块重复由 DB upsert 后者胜。
+        let mut iter = items.into_iter();
+        loop {
+            let chunk_items: Vec<EpgProgramInput> = iter.by_ref().take(5000).collect();
+            if chunk_items.is_empty() {
+                break;
             }
-            .await;
-            match result {
-                Ok(()) => {
-                    conn.commit().await?;
-                    n += chunk.len() as u64;
+            let mut seen: std::collections::HashMap<(i64, i64), usize> =
+                std::collections::HashMap::new();
+            let mut deduped: Vec<EpgProgramInput> = Vec::with_capacity(chunk_items.len());
+            for item in chunk_items {
+                let key = (item.channel_id, epoch(item.start_at));
+                if let Some(&idx) = seen.get(&key) {
+                    deduped[idx] = item;
+                } else {
+                    seen.insert(key, deduped.len());
+                    deduped.push(item);
                 }
-                Err(e) => {
-                    let _ = conn.rollback().await;
-                    return Err(e);
+            }
+            for chunk in deduped.chunks(500) {
+                let mut conn = WriteTx::begin(&self.pool, self.dialect).await?;
+                let result: anyhow::Result<()> = async {
+                    for item in chunk {
+                        sqlx::query(&ph(sql, self.dialect))
+                            .bind(item.channel_id)
+                            .bind(item.tvg_id.clone())
+                            .bind(&item.title)
+                            .bind(item.description.clone())
+                            .bind(item.category.clone())
+                            .bind(epoch(item.start_at))
+                            .bind(epoch(item.stop_at))
+                            .bind(epoch(now))
+                            .execute(&mut *conn)
+                            .await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                match result {
+                    Ok(()) => {
+                        conn.commit().await?;
+                        n += chunk.len() as u64;
+                    }
+                    Err(e) => {
+                        let _ = conn.rollback().await;
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -523,27 +531,27 @@ impl Store {
         channel_ids: &[i64],
         now: DateTime<Utc>,
     ) -> anyhow::Result<std::collections::HashMap<i64, EpgProgram>> {
+        // B-L7：IN 分块 500，store 层自带上限。
         let mut out = std::collections::HashMap::new();
-        if channel_ids.is_empty() {
-            return Ok(out);
-        }
-        let marks = vec!["?"; channel_ids.len()].join(",");
-        let raw = format!(
-            "SELECT {PROGRAM_COLS} FROM epg_program WHERE channel_id IN ({marks}) AND start_at <= ? AND stop_at > ? ORDER BY channel_id ASC, start_at DESC"
-        );
-        let sql = ph(&raw, self.dialect);
-        let mut q = sqlx::query(&sql);
-        for id in channel_ids {
-            q = q.bind(id);
-        }
-        let rows = q
-            .bind(epoch(now))
-            .bind(epoch(now))
-            .fetch_all(&self.pool)
-            .await?;
-        for r in &rows {
-            let program = row_to_program(r)?;
-            out.entry(program.channel_id).or_insert(program);
+        for chunk in channel_ids.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(",");
+            let raw = format!(
+                "SELECT {PROGRAM_COLS} FROM epg_program WHERE channel_id IN ({marks}) AND start_at <= ? AND stop_at > ? ORDER BY channel_id ASC, start_at DESC"
+            );
+            let sql = ph(&raw, self.dialect);
+            let mut q = sqlx::query(&sql);
+            for id in chunk {
+                q = q.bind(id);
+            }
+            let rows = q
+                .bind(epoch(now))
+                .bind(epoch(now))
+                .fetch_all(&self.pool)
+                .await?;
+            for r in &rows {
+                let program = row_to_program(r)?;
+                out.entry(program.channel_id).or_insert(program);
+            }
         }
         Ok(out)
     }

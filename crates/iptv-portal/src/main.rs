@@ -182,11 +182,24 @@ async fn hls_vendor_js() -> ([(header::HeaderName, &'static str); 2], &'static [
     )
 }
 
+/// 进程级复用客户端（连接池）；构建失败直接退出，不静默降级
+/// 为默认客户端丢超时（与网关同口径）。
 fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            match reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("portal: refusing to start: cannot build HTTP client: {e}");
+                    std::process::exit(1);
+                }
+            }
+        })
+        .clone()
 }
 
 fn cookie_header(headers: &HeaderMap) -> Option<String> {
@@ -203,6 +216,110 @@ fn portal_sid(headers: &HeaderMap) -> Option<String> {
 /// m14：入站请求里的双提交 token（`iptv_csrf` Cookie 值），供转发给 API 用。
 fn csrf_token(headers: &HeaderMap) -> Option<String> {
     cookie_header(headers).and_then(|h| cookie_value(&h, "iptv_csrf"))
+}
+
+/// Origin/Host 比对归一：小写、去尾点域名、去默认端口
+/// （`Example.COM.:443` 与 `example.com` 同源不再误 403）。
+fn normalize_host_for_origin(host: &str, scheme: &str) -> String {
+    let host = host.trim().trim_end_matches('/').to_ascii_lowercase();
+    let (name, port) = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once("]:") {
+            Some((name, port)) => (format!("[{name}]"), Some(port.to_string())),
+            None => (host.clone(), None),
+        }
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => {
+                (name.to_string(), Some(port.to_string()))
+            }
+            _ => (host.clone(), None),
+        }
+    };
+    let name = name.trim_end_matches('.').to_string();
+    let is_default_port = matches!(
+        (scheme, port.as_deref()),
+        ("http", Some("80")) | ("https", Some("443"))
+    );
+    match port {
+        Some(p) if !is_default_port => format!("{name}:{p}"),
+        _ => name,
+    }
+}
+
+/// 无双提交头时的 CSRF 判定（纯函数）：返回 true 表示拒绝。
+/// - Sec-Fetch-Site cross-site / same-site 一律拒（含无会话的
+///   登录/注册/语言端点，防同站子域 login CSRF；本站页面为
+///   same-origin 不受影响）；
+/// - Origin: null（不透明源）一律拒；
+/// - Origin 与 Host/X-Forwarded-Host 归一后必须一致；网关
+///   声明 https（X-Forwarded-Proto）时 Origin 为 http 的
+///   降级请求拒；
+/// - 带会话且 Origin 与 Sec-Fetch-Site 两头皆无拒（老 WebView/
+///   剥头环境下 same-site 子域表单的 fail-open 边角）；无会话
+///   两头皆无仍放行（老浏览器登录表单）。
+fn csrf_origin_rejected(headers: &HeaderMap, has_session: bool) -> bool {
+    let sec_fetch = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_ascii_lowercase());
+    if sec_fetch
+        .as_deref()
+        .is_some_and(|v| v == "cross-site" || v == "same-site")
+    {
+        return true;
+    }
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_string());
+    match origin {
+        Some(origin) => {
+            if origin.eq_ignore_ascii_case("null") {
+                return true;
+            }
+            let Some((scheme, origin_host)) = origin.split_once("://") else {
+                return true;
+            };
+            let scheme = scheme.to_ascii_lowercase();
+            let origin_host = origin_host.split('/').next().unwrap_or("");
+            if origin_host.is_empty() {
+                return true;
+            }
+            // 降级：入口是 https 而 Origin 是 http，不是本站
+            // https 页面发出的请求。
+            if scheme == "http"
+                && headers
+                    .get("x-forwarded-proto")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|p| {
+                        p.rsplit(',')
+                            .next()
+                            .is_some_and(|last| last.trim().eq_ignore_ascii_case("https"))
+                    })
+            {
+                return true;
+            }
+            let host = headers
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+                .or_else(|| {
+                    headers
+                        .get(header::HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string())
+                });
+            match host {
+                Some(host) => {
+                    normalize_host_for_origin(origin_host, &scheme)
+                        != normalize_host_for_origin(&host, &scheme)
+                }
+                None => true,
+            }
+        }
+        None => has_session && sec_fetch.is_none(),
+    }
 }
 
 /// m14 双提交 Cookie（§13）：浏览器写请求的第一道防线在 SSR 层。
@@ -245,45 +362,8 @@ async fn csrf_middleware(req: Request, next: Next) -> Response {
             }
         } else {
             let has_session = portal_sid(&headers).is_some_and(|v| !v.trim().is_empty());
-            if headers
-                .get("sec-fetch-site")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| {
-                    let v = v.trim();
-                    v.eq_ignore_ascii_case("cross-site")
-                        // G-M1：同站子域（same-site）表单 POST 不是
-                        // 本站页面发出的（本站为 same-origin），带
-                        // 会话时直接拒，沙箱 iframe 绕不过。
-                        || (has_session && v.eq_ignore_ascii_case("same-site"))
-                })
-            {
+            if csrf_origin_rejected(&headers, has_session) {
                 return (StatusCode::FORBIDDEN, "cross-site write rejected").into_response();
-            }
-            if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-                // G-M1：与 API 中8 同步——带会话 + Origin: null
-                // （不透明源，如同站子域沙箱 iframe）+ 无双提交头
-                // 直接拒；本站页面已改 referrer=same-origin，
-                // 同源表单 POST 发真实 Origin 不受影响。无会话的
-                // 登录/注册仍放行（无会话可劫持）。
-                if origin.trim().eq_ignore_ascii_case("null") && has_session {
-                    return (StatusCode::FORBIDDEN, "cross-site write rejected").into_response();
-                }
-                let origin_host = origin.split("://").nth(1).unwrap_or("");
-                if !origin_host.is_empty() {
-                    let host_ok = headers
-                        .get("x-forwarded-host")
-                        .and_then(|v| v.to_str().ok())
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| s.trim())
-                        .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()))
-                        .is_some_and(|host| {
-                            origin_host.trim_end_matches('/') == host.trim_end_matches('/')
-                        });
-                    if !host_ok {
-                        return (StatusCode::FORBIDDEN, "cross-site write rejected")
-                            .into_response();
-                    }
-                }
             }
         }
     }
@@ -541,7 +621,15 @@ fn pct_encode(s: &str) -> String {
 }
 
 fn safe_redirect(to: &str, fallback: &str) -> String {
-    if to.starts_with('/') && !to.starts_with("//") {
+    // 只允许站内路径：`//evil.com`、`/\evil.com`（反斜杠形态
+    // 浏览器按 WHATWG 解析为协议相对地址）、含反斜杠/空白/
+    // 控制字符（如 `/\t/evil.com` 剥 tab 后同理、换行会让
+    // Redirect::to 构造非法 HeaderValue panic）一律回落默认页。
+    let ok = to.starts_with('/')
+        && !to.starts_with("//")
+        && !to.starts_with("/\\")
+        && !to.chars().any(|c| c == '\\' || c.is_control() || c == ' ');
+    if ok {
         to.to_string()
     } else {
         fallback.to_string()
@@ -1024,5 +1112,38 @@ mod tests {
                 .is_none()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn safe_redirect_rejects_backslash_and_controls() {
+        assert_eq!(safe_redirect("/me?page=2", "/me"), "/me?page=2");
+        assert_eq!(safe_redirect("//evil.com", "/me"), "/me");
+        assert_eq!(safe_redirect("/\\evil.com", "/me"), "/me");
+        assert_eq!(safe_redirect("/\t/evil.com", "/me"), "/me");
+        assert_eq!(safe_redirect("/me\nSet-Cookie: x", "/me"), "/me");
+        assert_eq!(safe_redirect("https://evil.com", "/me"), "/me");
+    }
+
+    #[test]
+    fn csrf_origin_rules() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "example.com".parse().unwrap());
+        // 带会话两头皆无拒；无会话放行（老浏览器登录）。
+        assert!(csrf_origin_rejected(&h, true));
+        assert!(!csrf_origin_rejected(&h, false));
+        // same-site / Origin:null 无会话也拒（login CSRF）。
+        let mut h2 = h.clone();
+        h2.insert("sec-fetch-site", "same-site".parse().unwrap());
+        assert!(csrf_origin_rejected(&h2, false));
+        let mut h3 = h.clone();
+        h3.insert(header::ORIGIN, "null".parse().unwrap());
+        assert!(csrf_origin_rejected(&h3, false));
+        // 同源归一：大小写/尾点/默认端口不误拒。
+        let mut h4 = h.clone();
+        h4.insert(header::ORIGIN, "https://Example.COM.:443".parse().unwrap());
+        assert!(!csrf_origin_rejected(&h4, true));
+        // 跨源拒。
+        let mut h5 = h.clone();
+        h5.insert(header::ORIGIN, "https://evil.com".parse().unwrap());
+        assert!(csrf_origin_rejected(&h5, true));
     }
 }

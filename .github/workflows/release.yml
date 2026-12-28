@@ -454,6 +454,46 @@ jobs:
             fi
             echo "EOF_MISSING"
           } >> "$GITHUB_OUTPUT"
+      # M2: anti-downgrade preflight. Partial release must never
+      # shrink an existing release: on a same-tag rerun where a
+      # build leg that previously succeeded now fails (e.g. mac
+      # runner unavailable), create+prune would replace a
+      # complete release with a partial one and drop the missing
+      # package from SHA256SUMS. If the existing release holds a
+      # package asset this run does not have, refuse to publish
+      # at all (rerun the failed jobs instead); shrinking a
+      # release is never implicit.
+      - name: refuse to shrink existing release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          ASSET_FILES: ${{ steps.merge.outputs.files }}
+        run: |
+          if gh release view "$REF_NAME" --json assets --jq '.assets[].name' > existing-assets.txt 2> view-error.txt; then
+            echo "existing assets:"
+            cat existing-assets.txt
+            shrink=0
+            while IFS= read -r asset; do
+              [ -n "$asset" ] || continue
+              case "$asset" in
+                muse-iptv-*.tar.gz|muse-iptv-*.zip)
+                  if ! printf '%s\n' "$ASSET_FILES" | grep -Fxq "$asset"; then
+                    echo "::error::existing release asset $asset is missing from this run; publishing would downgrade the release to a partial one. Rerun the failed build jobs instead."
+                    shrink=1
+                  fi
+                  ;;
+              esac
+            done < existing-assets.txt
+            [ "$shrink" = "0" ] || exit 1
+            echo "existing release is a subset of this run; safe to publish"
+          elif grep -qi "release not found" view-error.txt; then
+            echo "no existing release for $REF_NAME; first publish"
+          else
+            echo "::error::gh release view failed; cannot verify anti-downgrade preflight"
+            cat view-error.txt
+            exit 1
+          fi
       # N3-B7/B-M4: packages are attested in their build jobs;
       # this attests the merged SHA256SUMS generated here. Install
       # scripts verify the package attestation with gh when present.

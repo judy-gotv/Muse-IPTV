@@ -321,6 +321,7 @@ async fn legacy_setup_account_change_password_and_login() {
     let err = me::change_password(
         State(state.clone()),
         portal_auth(user.id),
+        ConnectInfo("192.0.2.1:1234".parse().unwrap()),
         headers(),
         Json(ChangePasswordRequest {
             current_password: Some("wrong-pass".to_string()),
@@ -333,6 +334,7 @@ async fn legacy_setup_account_change_password_and_login() {
     let _ = me::change_password(
         State(state.clone()),
         portal_auth(user.id),
+        ConnectInfo("192.0.2.1:1234".parse().unwrap()),
         headers(),
         Json(ChangePasswordRequest {
             current_password: Some("legacy-pass-1".to_string()),
@@ -604,6 +606,7 @@ async fn setup_once_and_change_password_revokes_other_sessions() {
     let _ = me::change_password(
         State(state.clone()),
         auth,
+        ConnectInfo("192.0.2.1:1234".parse().unwrap()),
         headers(),
         Json(ChangePasswordRequest {
             current_password: Some("setup-pass-1".to_string()),

@@ -11,6 +11,15 @@ use super::*;
 /// 一次播放的空闲窗口（秒）：超过后再次播放算新一次。
 pub const PLAYBACK_IDLE_WINDOW_SECS: i64 = 120;
 
+/// A-M3（v0.1.31 审计）：单用户新鲜活跃播放实例上限，与每
+/// 用户代理并发对齐。上限判定在 acquire 事务内（锁用户行
+/// 后计数），清单/start 共用；同指纹新鲜续接不新增实例、
+/// 不受上限影响，同频道换指纹算新实例照样计数。
+pub const MAX_ACTIVE_PLAYBACK_INSTANCES: i64 = 32;
+
+/// acquire 撞活跃上限的错误标记（API 层映射 429）。
+pub const PLAYBACK_INSTANCE_LIMIT_MARKER: &str = "playback instance limit reached";
+
 pub(crate) fn row_to_playback(row: &AnyRow) -> anyhow::Result<PlaybackSession> {
     Ok(PlaybackSession {
         id: r_i64(row, "id")?,
@@ -178,12 +187,29 @@ impl Store {
         let key = lease_key(user_id, channel_id, client_fingerprint);
         let mut conn = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
+            // A-M3：无论是否带期望版本都先锁 app_user 行——
+            // 活跃上限计数与新建实例在同一把用户行锁下串行化，
+            // 并发轮换指纹建租约不再竞态超额（SQLite 靠
+            // BEGIN IMMEDIATE 本就串行）。用户行不存在且无
+            // 期望版本时保持旧语义继续（测试/历史数据）。
+            if expected_play_credential_version.is_none() {
+                let _ = sqlx::query(&ph(
+                    &format!(
+                        "SELECT id FROM app_user WHERE id = ?{}",
+                        for_update(self.dialect)
+                    ),
+                    self.dialect,
+                ))
+                .bind(user_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+            }
             // M-A：先锁 app_user 行复核（锁序：用户行 → 租约行，
             // 与 bump+结束租约的事务一致）。期望版本不符、非
             // Active、已过期、用户不存在都返回 None 不建租约。
             if let Some(expected) = expected_play_credential_version {
                 let has_version_col = self
-                    .column_exists(conn.conn_mut(), "app_user", "play_credential_version")
+                    .has_play_credential_column(conn.conn_mut())
                     .await?;
                 let version_expr = if has_version_col {
                     "COALESCE(play_credential_version, 1)"
@@ -266,6 +292,11 @@ impl Store {
                     .await?;
                     return row_to_lease(&row, false).map(Some);
                 }
+                // A-M3：换新 instance 前查活跃上限（本 lease_key
+                // 的旧实例已不新鲜、不计入；其余新鲜实例达上限
+                // 即拒，不再同频道整体放行）。
+                self.ensure_instance_slot_tx(&mut conn, user_id, &key, now)
+                    .await?;
                 // 已结束或超过 120 秒无活动：旧实例收尾，换新 instance。
                 if lease.status == "active" {
                     sqlx::query(&ph(
@@ -317,6 +348,10 @@ impl Store {
                 return row_to_lease(&row, true).map(Some);
             }
 
+            // A-M3：首建新实例同样查活跃上限（清单路径此前
+            // 无上限，轮换 UA 可批量刷租约）。
+            self.ensure_instance_slot_tx(&mut conn, user_id, &key, now)
+                .await?;
             let instance_uid = uuid_like();
             sqlx::query(&ph(
                 "INSERT INTO playback_lease (lease_key, user_id, channel_id, client_fingerprint, instance_uid, subscription_token_version, status, quality, device_id, ip_address, user_agent, started_at, last_activity_at, ended_at, charged_at, charged_amount, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?)",
@@ -372,6 +407,32 @@ impl Store {
                 Err(e)
             }
         }
+    }
+
+    /// A-M3：事务内活跃实例上限判定。调用方已锁 app_user 行
+    /// （或 SQLite 写事务串行），计数与随后新建实例原子。
+    /// 只数新鲜（120 秒窗口内）active 租约、排除本 lease_key。
+    async fn ensure_instance_slot_tx(
+        &self,
+        conn: &mut WriteTx,
+        user_id: i64,
+        key: &str,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        let cutoff = epoch(now) - PLAYBACK_IDLE_WINDOW_SECS;
+        let n: i64 = sqlx::query_scalar(&ph(
+            "SELECT COUNT(*) FROM playback_lease WHERE user_id = ? AND status = 'active' AND last_activity_at >= ? AND lease_key <> ?",
+            self.dialect,
+        ))
+        .bind(user_id)
+        .bind(cutoff)
+        .bind(key)
+        .fetch_one(&mut **conn)
+        .await?;
+        if n >= MAX_ACTIVE_PLAYBACK_INSTANCES {
+            anyhow::bail!("{PLAYBACK_INSTANCE_LIMIT_MARKER}: {n} active instances");
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -634,30 +695,91 @@ impl Store {
     }
 
     /// Worker：超过空闲窗口的 active 实例标 expired。
+    /// B-M5（v0.1.31 审计）：按 id 分批 1000 短事务（旧版两条
+    /// 无界 UPDATE 同事务：全表扫+批量行锁，积压大时 PG 撞
+    /// statement_timeout 反复失败、与 charge 锁序交叉死锁无
+    /// 重试）。每批先选 id 再按 id 更新租约+会话，死锁整批
+    /// 有界重试；批间放锁。返回标 expired 的租约数。
     pub async fn expire_stale_sessions(&self, cutoff: DateTime<Utc>) -> anyhow::Result<u64> {
         let now = Utc::now();
-        // 低7：租约+会话同事务，不留一半 expired。
+        let mut total: u64 = 0;
+        loop {
+            // 选一批过期租约 id（走 idx_playback_lease_activity）。
+            let ids: Vec<i64> = sqlx::query_scalar(&ph(
+                "SELECT id FROM playback_lease WHERE status = 'active' AND last_activity_at < ? ORDER BY id ASC LIMIT 1000",
+                self.dialect,
+            ))
+            .bind(epoch(cutoff))
+            .fetch_all(&self.pool)
+            .await?;
+            if ids.is_empty() {
+                // 租约已清完后，再分批清无租约对应的过期会话
+                // （历史残留/租约已结束但会话仍 active）。
+                self.expire_stale_session_rows(cutoff, now).await?;
+                break;
+            }
+            let mut attempt = 0;
+            let batch = loop {
+                match self.expire_lease_batch(&ids, cutoff, now).await {
+                    Ok(n) => break n,
+                    Err(e) if is_deadlock_error(&e) && attempt < 3 => {
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(50 * attempt as u64))
+                            .await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            total += batch;
+            if ids.len() < 1000 {
+                self.expire_stale_session_rows(cutoff, now).await?;
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    async fn expire_lease_batch(
+        &self,
+        ids: &[i64],
+        cutoff: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<u64> {
+        let marks = vec!["?"; ids.len()].join(",");
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
-            let leases = sqlx::query(&ph(
-                "UPDATE playback_lease SET status = 'expired', ended_at = ?, updated_at = ? WHERE status = 'active' AND last_activity_at < ?",
-                self.dialect,
-            ))
-            .bind(epoch(cutoff))
-            .bind(epoch(now))
-            .bind(epoch(cutoff))
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            sqlx::query(&ph(
-                "UPDATE playback_session SET status = 'expired', ended_at = ? WHERE status = 'active' AND last_heartbeat_at < ?",
-                self.dialect,
-            ))
-            .bind(epoch(cutoff))
-            .bind(epoch(cutoff))
-            .execute(&mut *tx)
-            .await?;
-            Ok::<u64, anyhow::Error>(leases)
+            // 先按 instance_uid 对齐会话：选出本批 uid 再更新
+            // 两表，同事务不留一半 expired。
+            let raw = format!("SELECT instance_uid FROM playback_lease WHERE id IN ({marks}) AND status = 'active' AND last_activity_at < ?");
+            let uid_sql = ph(&raw, self.dialect);
+            let mut q = sqlx::query_scalar::<_, String>(&uid_sql);
+            for id in ids {
+                q = q.bind(id);
+            }
+            let uids: Vec<String> = q.bind(epoch(cutoff)).fetch_all(&mut *tx).await?;
+            if uids.is_empty() {
+                return Ok::<u64, anyhow::Error>(0);
+            }
+            let raw = format!("UPDATE playback_lease SET status = 'expired', ended_at = ?, updated_at = ? WHERE id IN ({marks}) AND status = 'active' AND last_activity_at < ?");
+            let lease_sql = ph(&raw, self.dialect);
+            let mut q = sqlx::query(&lease_sql).bind(epoch(cutoff)).bind(epoch(now));
+            for id in ids {
+                q = q.bind(id);
+            }
+            let leases = q
+                .bind(epoch(cutoff))
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            let uid_marks = vec!["?"; uids.len()].join(",");
+            let raw = format!("UPDATE playback_session SET status = 'expired', ended_at = ? WHERE session_uid IN ({uid_marks}) AND status = 'active'");
+            let sess_sql = ph(&raw, self.dialect);
+            let mut q = sqlx::query(&sess_sql).bind(epoch(cutoff));
+            for uid in &uids {
+                q = q.bind(uid);
+            }
+            q.execute(&mut *tx).await?;
+            Ok(leases)
         }
         .await;
         match result {
@@ -670,6 +792,60 @@ impl Store {
                 Err(e)
             }
         }
+    }
+
+    /// 无对应活跃租约的过期会话行分批清理（B-M5 尾段）。
+    async fn expire_stale_session_rows(
+        &self,
+        cutoff: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<u64> {
+        let _ = now;
+        let mut total: u64 = 0;
+        loop {
+            let ids: Vec<i64> = sqlx::query_scalar(&ph(
+                "SELECT id FROM playback_session WHERE status = 'active' AND last_heartbeat_at < ? ORDER BY id ASC LIMIT 1000",
+                self.dialect,
+            ))
+            .bind(epoch(cutoff))
+            .fetch_all(&self.pool)
+            .await?;
+            if ids.is_empty() {
+                break;
+            }
+            let marks = vec!["?"; ids.len()].join(",");
+            let mut attempt = 0;
+            loop {
+                let raw = format!("UPDATE playback_session SET status = 'expired', ended_at = ? WHERE id IN ({marks}) AND status = 'active' AND last_heartbeat_at < ?");
+                let sql = ph(&raw, self.dialect);
+                let mut q = sqlx::query(&sql).bind(epoch(cutoff));
+                for id in &ids {
+                    q = q.bind(id);
+                }
+                match q.bind(epoch(cutoff)).execute(&self.pool).await {
+                    Ok(r) => {
+                        total += r.rows_affected();
+                        break;
+                    }
+                    Err(e) => {
+                        let e = anyhow::Error::from(e);
+                        if is_deadlock_error(&e) && attempt < 3 {
+                            attempt += 1;
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                50 * attempt as u64,
+                            ))
+                            .await;
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+            if ids.len() < 1000 {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     /// v0.1.17：改密 / 管理员重置 / logout-all 时同步结束该用户全部

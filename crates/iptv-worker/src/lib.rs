@@ -17,8 +17,8 @@ use iptv_core::{
     is_cross_origin_safe_header, is_sensitive_header, pin_target, redact_url_for_log,
     redirect_allowed, resolve_checked_ip, same_origin,
 };
-use iptv_epg::parse_xmltv;
-use iptv_m3u::parse_m3u;
+use iptv_epg::parse_xmltv_with_deadline;
+use iptv_m3u::parse_m3u_with_deadline;
 use iptv_store::{ChannelRepository, EpgProgramInput, EpgRepository, NewAuditLog, Store};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -112,6 +112,14 @@ fn claim_throttle_slot(last: &AtomicI64, interval_secs: i64) -> bool {
     }
     last.compare_exchange(prev, now, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
+}
+
+/// C-M4（v0.1.31 审计）：解析类 spawn_blocking 并发上限
+/// ——timeout 弃任务的僵尸仍占许可，后续解析排队/超时，
+/// 不无限累积占满 blocking 线程池+内存。
+fn parse_blocking_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
 }
 
 /// v0.1.17 同步认领租约（订阅源）：`claim_source_sync_token` 发的
@@ -306,18 +314,31 @@ impl SourceSyncClaim {
             );
             return;
         }
-        match self
-            .store
-            .update_source_sync_claimed(self.id, &self.token, next, status, error)
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => tracing::warn!(
-                "sync claim token lost for source {}, status {status} not written back",
-                self.id
-            ),
-            Err(e) => {
-                tracing::warn!("sync status writeback for source {} failed: {e:#}", self.id)
+        // C-L8：回写失败退避重试 3 次——旧版一次失败即卡
+        // syncing 到陈旧窗口（15 分钟）才恢复。
+        for attempt in 1..=3 {
+            match self
+                .store
+                .update_source_sync_claimed(self.id, &self.token, next, status, error)
+                .await
+            {
+                Ok(true) => return,
+                Ok(false) => {
+                    tracing::warn!(
+                        "sync claim token lost for source {}, status {status} not written back",
+                        self.id
+                    );
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "sync status writeback for source {} failed ({attempt}/3): {e:#}",
+                        self.id
+                    );
+                    if attempt < 3 {
+                        tokio::time::sleep(StdDuration::from_millis(200 * attempt)).await;
+                    }
+                }
             }
         }
     }
@@ -420,20 +441,31 @@ impl EpgSyncClaim {
             );
             return;
         }
-        match self
-            .store
-            .update_epg_source_sync_claimed(self.id, &self.token, status)
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => tracing::warn!(
-                "epg sync claim token lost for source {}, status {status} not written back",
-                self.id
-            ),
-            Err(e) => tracing::warn!(
-                "epg sync status writeback for source {} failed: {e:#}",
-                self.id
-            ),
+        // C-L8：同订阅源 finish，退避重试 3 次。
+        for attempt in 1..=3 {
+            match self
+                .store
+                .update_epg_source_sync_claimed(self.id, &self.token, status)
+                .await
+            {
+                Ok(true) => return,
+                Ok(false) => {
+                    tracing::warn!(
+                        "epg sync claim token lost for source {}, status {status} not written back",
+                        self.id
+                    );
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "epg sync status writeback for source {} failed ({attempt}/3): {e:#}",
+                        self.id
+                    );
+                    if attempt < 3 {
+                        tokio::time::sleep(StdDuration::from_millis(200 * attempt)).await;
+                    }
+                }
+            }
         }
     }
 }
@@ -536,12 +568,17 @@ impl Worker {
                 return *n;
             }
         }
-        let n = self
-            .store
-            .consecutive_sync_failures(source_id)
-            .await
-            .unwrap_or(0)
-            .min(6);
+        // C-L8：DB 错误不再静默当 0 次重置退避——记 warn、
+        // 按保守档位 3 返回且不写缓存，下次重试真查。
+        let n = match self.store.consecutive_sync_failures(source_id).await {
+            Ok(n) => n.min(6),
+            Err(e) => {
+                tracing::warn!(
+                    "load sync failures for source {source_id} failed, assuming 3: {e:#}"
+                );
+                return 3;
+            }
+        };
         self.failures
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -598,7 +635,13 @@ impl Worker {
                 // 中29 转发侧校验：数量/长度/CRLF/hop-by-hop
                 // 不合法的头直接跳过（入库校验归 handler，这里
                 // 防存量脏数据让 reqwest panic 或走私请求头）。
+                // C-L5：大小写变体重复头只发首个（JSON Map
+                // 只按原样键去重，X-Foo/x-foo 会双发）。
+                let mut seen_headers = std::collections::HashSet::new();
                 for (k, v) in headers.iter().take(32) {
+                    if !seen_headers.insert(k.to_ascii_lowercase()) {
+                        continue;
+                    }
                     if strip_custom && !is_cross_origin_safe_header(k) {
                         continue;
                     }
@@ -678,6 +721,9 @@ fn valid_forward_header(name: &str, value: &str) -> bool {
             | "transfer-encoding"
             | "upgrade"
             | "content-length"
+            // C-L5：代理凭证头永不转发（同源也不发）。
+            | "proxy-authorization"
+            | "proxy-authenticate"
             // 低2：accept-encoding/range 不转发（拉取侧自管）。
             | "accept-encoding"
             | "range"
@@ -1043,7 +1089,7 @@ impl Worker {
                     claim
                         .finish("failed", Some(&capped_msg), Utc::now() + Duration::days(30))
                         .await;
-                    let _ = self
+                    if let Err(audit_err) = self
                         .store
                         .write_audit(&NewAuditLog {
                             actor: "system:worker".to_string(),
@@ -1058,7 +1104,11 @@ impl Worker {
                             })),
                             ip_address: None,
                         })
-                        .await;
+                        .await
+                    {
+                        // C-L8：审计写失败留日志，不再 let _ 吞。
+                        tracing::warn!("write sync_stopped audit failed: {audit_err:#}");
+                    }
                     return Err(e);
                 }
                 // M1：连续失败达到 `alert_threshold_failed_syncs`（默认 3 次）
@@ -1069,7 +1119,7 @@ impl Worker {
                         .get_setting_i64("alert_threshold_failed_syncs")
                         .await
                 {
-                    let _ = self
+                    if let Err(audit_err) = self
                         .store
                         .write_audit(&NewAuditLog {
                             actor: "system:worker".to_string(),
@@ -1084,7 +1134,10 @@ impl Worker {
                             })),
                             ip_address: None,
                         })
-                        .await;
+                        .await
+                    {
+                        tracing::warn!("write sync_alert audit failed: {audit_err:#}");
+                    }
                 }
                 // 失败退避：1m → 5m → 30m → 2h（按连续失败次数取档）。
                 let backoff = self.backoff_for(source.id).await;
@@ -1125,12 +1178,29 @@ impl Worker {
         // v0.1.17：拉取完成即条件心跳——token 已失效（被他人接管）
         // 时在此中止，不再继续解析/入库。
         claim.maybe_heartbeat().await?;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        // 中5（v0.1.27）：大 M3U 解析移 blocking 线程，
-        // 不占 async worker（解析器已有频道/字段上限）。
-        let outcome = tokio::task::spawn_blocking(move || parse_m3u(&text))
-            .await
-            .map_err(|e| anyhow::anyhow!("m3u parse task failed: {e}"))?;
+        // C-M4：blocking 并发信号量+解析 deadline；C-L4：
+        // 订阅 gzip 魔数解压（旧版整包乱码解析 0 台）。
+        let permit = tokio::time::timeout(
+            StdDuration::from_secs(120),
+            parse_blocking_semaphore().clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("m3u parse busy"))?
+        .map_err(|_| anyhow::anyhow!("m3u parse semaphore closed"))?;
+        let deadline = std::time::Instant::now() + StdDuration::from_secs(120);
+        let outcome = tokio::time::timeout(
+            StdDuration::from_secs(130),
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let bytes = maybe_gunzip_capped(&bytes, EPG_GUNZIP_MAX_BYTES, Some(deadline))?;
+                let text = String::from_utf8_lossy(&bytes);
+                parse_m3u_with_deadline(&text, Some(deadline))
+                    .ok_or_else(|| anyhow::anyhow!("m3u parse deadline exceeded"))
+            }),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("m3u parse timed out"))?
+        .map_err(|e| anyhow::anyhow!("m3u parse task failed: {e}"))??;
         // 低32：解析 errors 不再静默丢弃——记计数+首条样本；
         // x-tvg-url 记录可见（自动建 EPG 源属产品决策，不在此
         // 擅自落库）。
@@ -1154,9 +1224,18 @@ impl Worker {
         if let Some(reason) = source_sync_rejection(existing, outcome.channels.len() as i64) {
             anyhow::bail!("{reason}");
         }
+        // C-M5：解析截断跳过 missing 判定，尾部频道不被
+        // 误判消失停用/删除；截断记 warn 可见。
+        if outcome.dropped_channels > 0 {
+            tracing::warn!(
+                "source {} m3u truncated: {} channels dropped, missing check skipped",
+                source.id,
+                outcome.dropped_channels
+            );
+        }
         let sync = self
             .store
-            .upsert_channels(source.id, outcome.channels)
+            .upsert_channels_with_options(source.id, outcome.channels, outcome.dropped_channels > 0)
             .await?;
         // v0.1.17：每批 upsert 完成时条件心跳续租（upsert 是单次
         // store 调用，批内无法续租；心跳只在距上次满 5 分钟时真调库）。
@@ -1567,9 +1646,27 @@ async fn import_epg_source<E: EpgRepository>(
     // blocking 任务本身不被杀（跑完自弃），Worker 继续。
     let deadline = std::time::Instant::now() + EPG_MATCH_BUDGET;
     let raw = fetched.bytes;
+    // C-M4：blocking 信号量（僵尸占许可）+ gunzip/解析
+    // 循环内查 deadline 主动退出。
+    let permit = match tokio::time::timeout(
+        EPG_MATCH_BUDGET,
+        parse_blocking_semaphore().clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        _ => {
+            tracing::warn!(
+                "epg {} parse busy, marking failed",
+                redact_url_for_log(&source.url)
+            );
+            return Ok(false);
+        }
+    };
     let parse_task = tokio::task::spawn_blocking(move || {
-        let bytes = maybe_gunzip(&raw, "", None)?;
-        parse_xmltv(&bytes).map_err(anyhow::Error::from)
+        let _permit = permit;
+        let bytes = maybe_gunzip_capped(&raw, EPG_GUNZIP_MAX_BYTES, Some(deadline))?;
+        parse_xmltv_with_deadline(&bytes, Some(deadline)).map_err(anyhow::Error::from)
     });
     let data = match tokio::time::timeout(EPG_MATCH_BUDGET, parse_task).await {
         Ok(Ok(Ok(d))) => d,
@@ -1675,6 +1772,7 @@ async fn import_epg_source<E: EpgRepository>(
         return Ok(false);
     }
     claim.maybe_heartbeat().await?;
+    let dropped = data.dropped;
     let mut total: u64 = 0;
     // 中6：into_iter 分块，避免 drain(..500) 反复搬移尾部。
     let mut iter = inputs.into_iter();
@@ -1691,6 +1789,15 @@ async fn import_epg_source<E: EpgRepository>(
         redact_url_for_log(&source.url),
         total
     );
+    // C-M5：解析截断（dropped>0）数据照常入库，但记
+    // failed 走 1 小时退避重试，不再假 ok 静默缺节目。
+    if dropped > 0 {
+        tracing::warn!(
+            "epg {} truncated: {dropped} entries dropped, marking failed",
+            redact_url_for_log(&source.url)
+        );
+        return Ok(false);
+    }
     Ok(true)
 }
 
@@ -1702,7 +1809,13 @@ pub const EPG_MATCH_BUDGET: StdDuration = StdDuration::from_secs(120);
 /// 64MB 封顶防炸弹）。
 pub const EPG_GUNZIP_MAX_BYTES: usize = 64 * 1024 * 1024;
 
-fn maybe_gunzip(bytes: &[u8], _url: &str, _content_type: Option<&str>) -> anyhow::Result<Vec<u8>> {
+/// C-M4/C-L4：gzip 魔数解压带上限+deadline（EPG 与订阅
+/// 共用；解压循环查时限主动退出）。
+fn maybe_gunzip_capped(
+    bytes: &[u8],
+    cap: usize,
+    deadline: Option<std::time::Instant>,
+) -> anyhow::Result<Vec<u8>> {
     // 低7（v0.1.27）：只认 gzip 魔数——.gz 后缀/Content-Type
     // 误标的明文 XML 不再必失败；多成员 gzip 用
     // MultiGzDecoder 全读（旧 GzDecoder 只读首成员截断）。
@@ -1714,12 +1827,15 @@ fn maybe_gunzip(bytes: &[u8], _url: &str, _content_type: Option<&str>) -> anyhow
     let mut out = Vec::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
+        if deadline.is_some_and(|d| std::time::Instant::now() > d) {
+            anyhow::bail!("gunzip deadline exceeded");
+        }
         let n = decoder.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        if out.len() + n > EPG_GUNZIP_MAX_BYTES {
-            anyhow::bail!("gunzipped epg too large (max {EPG_GUNZIP_MAX_BYTES} bytes)");
+        if out.len() + n > cap {
+            anyhow::bail!("gunzipped payload too large (max {cap} bytes)");
         }
         out.extend_from_slice(&buf[..n]);
     }

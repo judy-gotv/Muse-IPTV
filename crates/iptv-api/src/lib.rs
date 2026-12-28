@@ -124,6 +124,13 @@ impl ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
+        // A-M3：活跃播放实例上限（store 事务内判定）映射
+        // 429，清单/start 共用。
+        if e.to_string()
+            .contains(iptv_store::PLAYBACK_INSTANCE_LIMIT_MARKER)
+        {
+            return ApiError::new(ErrorCode::RateLimited, "too many active playback instances");
+        }
         // M10：store 层唯一约束冲突（重名）不再是 500，映射为 40900。
         if iptv_store::is_unique_violation_error(&e) {
             return Self::new(ErrorCode::Conflict, "resource already exists");
@@ -302,8 +309,12 @@ pub fn reset_login_limit(state: &AppState, key: &str) {
 
 /// 账号失败桶 key（标识维度）：未知标识记此桶，与真实账号
 /// 同口径渐进延迟，不留存在性预言机（中1，v0.1.27）。
+/// A-M1（v0.1.31 审计）：标识键与 id 键加不可碰撞域前缀
+/// （ident:/id:）——旧版以标识 `id:1` 登录失败记的桶与
+/// id=1 账号失败桶同钥匙，刷满后可时序映射管理员用户名
+/// 到 admin id、定向污染任一账号失败桶。
 pub fn account_fail_key(kind: &str, identifier: &str) -> String {
-    format!("{kind}-acct-fail:{identifier}")
+    format!("{kind}-acct-fail:ident:{identifier}")
 }
 
 /// 账号失败桶 key（账号维度）：账号已解析时按 id 记——同一
@@ -312,21 +323,66 @@ pub fn account_fail_id_key(kind: &str, id: i64) -> String {
     format!("{kind}-acct-fail:id:{id}")
 }
 
-/// 中1（v0.1.27）：记一笔登录失败并渐进延迟（失败超 5 次后
-/// 每次响应前多等 200ms×超出数，上限 2 秒）。与 v0.1.26 的
-/// 区别：① 未知标识/无密码账号同样记账同延迟——旧版只记
-/// 「账号存在且密码错」且达 60 次硬 429，未知标识永远 401，
-/// 形成确定性存在性预言机；② 不再硬拦截——正确密码永远
-/// 能登录（旧版分布式刷满 60 次可锁死受害者乃至超管 10
-/// 分钟），分布式猜测成本由渐进延迟 + IP/复合桶承担；
-/// 成功登录后由调用方 `reset_account_fail` 清桶。
-pub async fn record_account_failure(state: &AppState, key: &str) {
-    state.account_fail_limiter.record_failure(key);
+/// TOTP 失败桶 key（A-M2：与密码失败分开计，延迟更陡）。
+pub fn totp_fail_id_key(id: i64) -> String {
+    format!("admin-totp-fail:id:{id}")
+}
+
+/// 失败桶渐进延迟量（失败超 5 次后 200ms×超出数，上限
+/// 2 秒；正确密码也等，不锁死账号）。
+fn account_fail_delay(count: u32) -> std::time::Duration {
+    if count > 5 {
+        std::time::Duration::from_millis(((count - 5) as u64 * 200).min(2000))
+    } else {
+        std::time::Duration::ZERO
+    }
+}
+
+/// A-M2（v0.1.31 审计）：验密前置——先取同账号串行许可
+/// （在途验密上限 1），再按失败桶计数渐进延迟，然后才
+/// 验密。旧版延迟在验密后 sleep 且许可已释放，分布式
+/// 并行连接可完全绕过、持续刷错占满 Argon2 许可致合法
+/// 登录 503。许可持有到调用方完成验密（含 TOTP）为止；
+/// 排队超 10 秒返回 None（调用方回 429，未知/已知标识
+/// 同口径）。
+pub async fn begin_account_attempt(
+    state: &AppState,
+    key: &str,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let sem = AppState::keyed_semaphore(&state.account_verify_semaphores, key);
+    let permit = tokio::time::timeout(std::time::Duration::from_secs(10), sem.acquire_owned())
+        .await
+        .ok()?
+        .ok()?;
+    let delay = account_fail_delay(state.account_fail_limiter.failure_count(key));
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    Some(permit)
+}
+
+/// A-M2：TOTP 验码前置延迟（密码已验过才到这里，攻击者
+/// 已有密码时 TOTP 猜测速率须更低）：失败超 5 次后指数
+/// 延迟 1/2/4/…上限 30 秒，合法管理员等一次即清桶。
+pub async fn totp_fail_predelay(state: &AppState, key: &str) {
     let count = state.account_fail_limiter.failure_count(key);
     if count > 5 {
-        let delay_ms = ((count - 5) as u64 * 200).min(2000);
-        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        let secs = (1u64 << (count - 6).min(5)).min(30);
+        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
     }
+}
+
+/// 记一笔登录失败（延迟已前置到 begin_account_attempt，
+/// 这里只记账）。
+pub async fn record_account_failure(state: &AppState, key: &str) {
+    state.account_fail_limiter.record_failure(key);
+}
+
+/// A-L3（v0.1.31 审计）：设密码长度口径统一——字符数
+/// 8..=1024 且字节数 ≤1024（登录侧按字节 >1024 拒绝，
+/// 旧版多字节密码设得进登不进）。
+pub fn password_length_ok(password: &str) -> bool {
+    (8..=1024).contains(&password.chars().count()) && password.len() <= 1024
 }
 
 pub fn reset_account_fail(state: &AppState, key: &str) {
@@ -779,10 +835,15 @@ impl FromRequestParts<Arc<AppState>> for PortalAuth {
             .num_seconds()
             >= 60
         {
-            let _ = state
+            // A-L8：续期 touch 失败记日志（旧版静默吞，会话
+            // 提前过期无痕可查）；不否决本次请求。
+            if let Err(e) = state
                 .store
                 .touch_portal_session(session.id, now, new_exp)
-                .await;
+                .await
+            {
+                tracing::warn!("touch portal session {} failed: {e:#}", session.id);
+            }
         }
         Ok(Self {
             user_id: user.id,

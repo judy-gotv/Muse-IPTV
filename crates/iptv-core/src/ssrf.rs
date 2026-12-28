@@ -200,29 +200,82 @@ pub fn test_allow_private_upstreams() -> bool {
     std::env::var("IPTV_TEST_ALLOW_PRIVATE_UPSTREAMS").is_ok_and(|v| v == "1")
 }
 
+/// C-M3（v0.1.31 审计）：敏感非 HTTP 端口封堵下沉到 SSRF
+/// 统一入口——旧版只装在分片路径，清单切备/Worker 拉取/
+/// 台标下载仍可打任意公网敏感端口（盲打 SSRF）。合法
+/// IPTV 源不会跑在 SSH/DB/缓存端口上。
+pub const BLOCKED_PORTS: &[u16] = &[
+    22, 23, 25, 53, 110, 143, 389, 445, 587, 993, 995, 1433, 2375, 2376, 3306, 3389, 5432, 5900,
+    6379, 9200, 9300, 11211, 27017,
+];
+
+pub fn port_is_blocked(url: &url::Url) -> bool {
+    url.port().is_some_and(|p| BLOCKED_PORTS.contains(&p))
+}
+
 /// 中1（v0.1.27）：本机自有地址集——分片 host 放宽到任意公网
 /// 后，上游清单可把分片指向服务器自身公网 IP 上的本机服务
 /// （网关/API 绑 0.0.0.0 时经公网 IP 回连不命中私网段）。
-/// 地址来源：① UDP connect 探测的出口接口地址（v4/v6，不发
-/// 包）；② 本机 hostname 解析；③ 环境变量
-/// `IPTV_SELF_PUBLIC_ADDRESSES`（逗号分隔的 IP 或域名，NAT
-/// 后公网 IP/域名靠它声明，解析结果一并进黑名单）。
-/// 60 秒缓存刷新，解析失败只丢该项不放行整表。
+/// 地址来源：① 全部接口地址（Linux /proc 枚举，含多网卡/
+/// 次要 IP/IPv6 稳定地址，C-M1）；② UDP connect 出口探测；
+/// ③ 本机 hostname 解析；④ 环境变量
+/// `IPTV_SELF_PUBLIC_ADDRESSES`（逗号分隔 IP/域名，NAT 后
+/// 公网地址靠它声明）。60 秒缓存 + singleflight 刷新
+/// （C-M2：过期瞬间并发只刷新一次，失败保留旧表并缩短
+/// 重试间隔，不缓存残缺表满 60 秒）。
 async fn self_addresses() -> Vec<IpAddr> {
     use std::sync::Mutex;
     use std::time::Instant;
     static CACHE: Mutex<Option<(Instant, Vec<IpAddr>)>> = Mutex::new(None);
+    static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let fresh = |cache: &Option<(Instant, Vec<IpAddr>)>| -> Option<Vec<IpAddr>> {
+        cache.as_ref().and_then(|(at, addrs)| {
+            (at.elapsed() < StdDuration::from_secs(60)).then(|| addrs.clone())
+        })
+    };
     {
         let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, addrs)) = &*cache {
-            if at.elapsed() < StdDuration::from_secs(60) {
-                return addrs.clone();
-            }
+        if let Some(addrs) = fresh(&cache) {
+            return addrs;
         }
     }
+    // singleflight：只有一个任务刷新，其余等它刷完读缓存。
+    let _guard = REFRESH.lock().await;
+    let old = {
+        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(addrs) = fresh(&cache) {
+            return addrs;
+        }
+        cache.as_ref().map(|(_, a)| a.clone())
+    };
+    let (mut addrs, partial_failure) = collect_self_addresses().await;
+    if partial_failure {
+        if let Some(old) = &old {
+            // 刷新部分失败（DNS 瞬断）：旧表并入，不让黑
+            // 名单在残缺表上失效 60 秒；缓存时刻回拨使
+            // 10 秒后重试刷新。
+            addrs.extend(old.iter().copied());
+            addrs.sort();
+            addrs.dedup();
+            let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let at = Instant::now()
+                .checked_sub(StdDuration::from_secs(50))
+                .unwrap_or_else(Instant::now);
+            *cache = Some((at, addrs.clone()));
+            return addrs;
+        }
+    }
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *cache = Some((Instant::now(), addrs.clone()));
+    addrs
+}
+
+/// 收集自有地址；返回 (地址集, 是否有解析失败)。
+async fn collect_self_addresses() -> (Vec<IpAddr>, bool) {
     let mut addrs: Vec<IpAddr> = Vec::new();
-    // ① 出口接口地址：UDP connect 只定路由不发包，local_addr
-    // 即本机在该方向的源地址（直连公网时就是公网 IP 本身）。
+    // ① 全部接口地址（Linux）。
+    addrs.extend(interface_addresses());
+    // ② 出口接口地址：UDP connect 只定路由不发包。
     for (bind, peer) in [
         ("0.0.0.0:0", "8.8.8.8:80"),
         ("[::]:0", "[2001:4860:4860::8888]:80"),
@@ -235,7 +288,7 @@ async fn self_addresses() -> Vec<IpAddr> {
             }
         }
     }
-    // ② hostname 解析（容器/主机名常解析到本机地址）。
+    // ③ hostname 解析。
     let mut names: Vec<String> = Vec::new();
     if let Ok(h) = std::fs::read_to_string("/etc/hostname") {
         let h = h.trim().to_string();
@@ -248,48 +301,184 @@ async fn self_addresses() -> Vec<IpAddr> {
             names.push(h.trim().to_string());
         }
     }
-    // ③ 配置的公网 IP/域名。
+    // ④ 配置的公网 IP/域名（C-L10：容忍 [ipv6]、host:port
+    // 形态，无效条目打 warn 不静默失效；条数上限 32 防单次
+    // 刷新条数×5 秒串行解析，C-M2）。
     if let Ok(list) = std::env::var("IPTV_SELF_PUBLIC_ADDRESSES") {
-        for item in list.split(',').map(str::trim).filter(|v| !v.is_empty()) {
-            if let Ok(ip) = item.parse::<IpAddr>() {
-                addrs.push(ip);
-            } else {
-                names.push(item.to_string());
+        let items: Vec<&str> = list
+            .split(',')
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .collect();
+        if items.len() > 32 {
+            tracing::warn!(
+                "IPTV_SELF_PUBLIC_ADDRESSES has {} entries, only first 32 used",
+                items.len()
+            );
+        }
+        for item in items.into_iter().take(32) {
+            match parse_self_address_item(item) {
+                Some(Ok(ip)) => addrs.push(ip),
+                Some(Err(name)) => names.push(name),
+                None => {
+                    tracing::warn!("IPTV_SELF_PUBLIC_ADDRESSES entry {item:?} ignored (invalid)")
+                }
             }
         }
     }
     names.sort();
     names.dedup();
+    // 并发解析全部名字，单次刷新总耗时约一个 DNS 超时。
+    let mut set = tokio::task::JoinSet::new();
     for name in names {
-        if let Ok(ips) = resolve_host_ips(&name, 80).await {
-            addrs.extend(ips);
+        set.spawn(async move { resolve_host_ips(&name, 80).await });
+    }
+    let mut partial_failure = false;
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(ips)) => addrs.extend(ips),
+            _ => partial_failure = true,
         }
     }
     addrs.sort();
     addrs.dedup();
-    // 未指定地址不是自有地址（无出口时 local_addr 可能为 0.0.0.0，
-    // 该段本就被 ip_is_blocked 拦，不必入表）。
     addrs.retain(|ip| !ip.is_unspecified());
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    *cache = Some((Instant::now(), addrs.clone()));
-    addrs
+    (addrs, partial_failure)
 }
 
-/// 目标 IP 是否命中本机自有地址（中1）。字面私网/回环已由
-/// `ip_is_blocked` 拦，这里补公网自有地址这一面。
-async fn is_self_address(ip: IpAddr) -> bool {
-    // IPv4 映射形态归一后比对（::ffff:a.b.c.d 与 a.b.c.d 同址）。
-    let norm = match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-        v4 => v4,
+/// 解析 env 条目：IP 返回 Ok(ip)，域名返回 Err(name)，
+/// 无效返回 None。容忍 `[ipv6]`、`ipv4:port`、`host:port`。
+fn parse_self_address_item(item: &str) -> Option<Result<IpAddr, String>> {
+    let item = item.trim();
+    if item.is_empty() || item.contains(char::is_whitespace) || item.contains('/') {
+        return None;
+    }
+    if let Ok(ip) = strip_ip_brackets(item).parse::<IpAddr>() {
+        return Some(Ok(ip));
+    }
+    // host:port（单冒号且端口为数字）剥端口。
+    let host = match item.rsplit_once(':') {
+        Some((h, port))
+            if !h.contains(':') && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            h
+        }
+        _ => item,
     };
-    self_addresses().await.iter().any(|a| {
-        let a = match a {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(*a),
-            v4 => *v4,
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(Ok(ip));
+    }
+    // 域名基本形态校验（标签字符集），明显无效的不进解析。
+    if host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+        && host
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+    {
+        return Some(Err(host.to_ascii_lowercase()));
+    }
+    None
+}
+
+/// 全部接口地址（Linux /proc 枚举，C-M1）：IPv4 走
+/// fib_trie 的 host LOCAL 行，IPv6 走 if_inet6。非 Linux
+/// 返回空（靠 UDP 探测+hostname+env 兜底）。
+fn interface_addresses() -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    if let Ok(trie) = std::fs::read_to_string("/proc/net/fib_trie") {
+        out.extend(parse_fib_trie(&trie));
+    }
+    if let Ok(if6) = std::fs::read_to_string("/proc/net/if_inet6") {
+        out.extend(parse_if_inet6(&if6));
+    }
+    out
+}
+
+fn parse_fib_trie(text: &str) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    let mut pending: Option<Ipv4Addr> = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("|-- ") {
+            pending = rest.trim().parse::<Ipv4Addr>().ok();
+        } else if t.contains("host LOCAL") {
+            if let Some(ip) = pending.take() {
+                out.push(IpAddr::V4(ip));
+            }
+        } else if t.starts_with('/') {
+            pending = None;
+        }
+    }
+    out
+}
+
+fn parse_if_inet6(text: &str) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some(hex) = line.split_whitespace().next() else {
+            continue;
         };
-        a == norm
-    })
+        if hex.len() != 32 {
+            continue;
+        }
+        let mut octets = [0u8; 16];
+        let mut ok = true;
+        for i in 0..16 {
+            match u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16) {
+                Ok(v) => octets[i] = v,
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            out.push(IpAddr::V6(std::net::Ipv6Addr::from(octets)));
+        }
+    }
+    out
+}
+
+/// 地址的全部等价形态（C-M1）：原样 + IPv4 映射/兼容/
+/// 过渡前缀/ISATAP 内嵌 IPv4。自有比对时任一形态命中
+/// 即算自有——过渡地址内嵌自有公网 IP 不再绕过。
+fn address_forms(ip: IpAddr) -> Vec<IpAddr> {
+    let mut forms = vec![ip];
+    if let IpAddr::V6(v6) = ip {
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            forms.push(IpAddr::V4(v4));
+        }
+        let seg = v6.segments();
+        // IPv4 兼容 ::a.b.c.d（排除 :: 与 ::1）。
+        if seg[..5] == [0, 0, 0, 0, 0] && seg[5] == 0 && !(seg[6] == 0 && seg[7] <= 1) {
+            let o = v6.octets();
+            forms.push(IpAddr::V4(Ipv4Addr::new(o[12], o[13], o[14], o[15])));
+        }
+        if let Some(v4) = transition_embedded_ipv4(v6) {
+            forms.push(IpAddr::V4(v4));
+        }
+        // ISATAP 0000:5efe:a.b.c.d。
+        if seg[4] == 0 && seg[5] == 0x5efe {
+            let o = v6.octets();
+            forms.push(IpAddr::V4(Ipv4Addr::new(o[12], o[13], o[14], o[15])));
+        }
+    }
+    forms
+}
+
+fn is_self_in(ip: IpAddr, self_addrs: &[IpAddr]) -> bool {
+    let forms = address_forms(ip);
+    self_addrs
+        .iter()
+        .any(|a| address_forms(*a).iter().any(|af| forms.contains(af)))
+}
+
+/// 目标 IP 是否命中本机自有地址（中1/C-M1）。
+async fn is_self_address(ip: IpAddr) -> bool {
+    is_self_in(ip, &self_addresses().await)
 }
 
 /// SSRF 校验（M3）：仅 http/https；把 host 解析成 IP 后逐一校验，
@@ -300,6 +489,11 @@ pub async fn check_url_allowed(url: &str) -> anyhow::Result<()> {
     let parsed = url::Url::parse(url)?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         anyhow::bail!("only http/https urls allowed");
+    }
+    // C-M3：敏感端口封堵所有路径统一（测试开关也不放行，
+    // 与旧分片路径无条件封堵口径一致）。
+    if port_is_blocked(&parsed) {
+        anyhow::bail!("url port is blocked");
     }
     if test_allow_private_upstreams() {
         return Ok(());
@@ -325,8 +519,10 @@ pub async fn check_url_allowed(url: &str) -> anyhow::Result<()> {
         if ips.is_empty() {
             anyhow::bail!("url resolves to no address");
         }
+        // C-M2：批量判定一次取自有表，不逐 IP 重查缓存。
+        let self_addrs = self_addresses().await;
         for ip in ips {
-            if ip_is_blocked(ip) || is_self_address(ip).await {
+            if ip_is_blocked(ip) || is_self_in(ip, &self_addrs) {
                 anyhow::bail!("url resolves to private address {ip}");
             }
         }
@@ -347,6 +543,9 @@ pub async fn resolve_checked_ip(url: &str) -> anyhow::Result<IpAddr> {
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         anyhow::bail!("only http/https urls allowed");
     }
+    if port_is_blocked(&parsed) {
+        anyhow::bail!("url port is blocked");
+    }
     let Some(host) = parsed.host_str() else {
         anyhow::bail!("url has no host");
     };
@@ -364,8 +563,10 @@ pub async fn resolve_checked_ip(url: &str) -> anyhow::Result<IpAddr> {
         }
         // 中1（v0.1.27）：解析到本机自有公网地址同样拒绝，
         // 分片/清单/源拉取共用此入口，一处封堵全路径。
+        // C-M2：一次取表批量判定。
+        let self_addrs = self_addresses().await;
         for ip in &ips {
-            if is_self_address(*ip).await {
+            if is_self_in(*ip, &self_addrs) {
                 anyhow::bail!("url resolves to a self address {ip}");
             }
         }
@@ -697,6 +898,53 @@ mod tests {
             ))
         );
     }
+    #[test]
+    fn self_address_forms_and_env_parse() {
+        // C-M1：过渡/映射/ISATAP 内嵌自有 IP 命中。
+        let self_addrs: Vec<IpAddr> = vec!["203.0.113.7".parse().unwrap()];
+        for ip in [
+            "203.0.113.7",
+            "::ffff:203.0.113.7",
+            "2002:cb00:7107::",   // 6to4 内嵌
+            "64:ff9b::cb00:7107", // NAT64 内嵌
+            "2001:db8::5efe:cb00:7107",
+        ] {
+            assert!(is_self_in(ip.parse().unwrap(), &self_addrs), "{ip}");
+        }
+        assert!(!is_self_in("203.0.113.8".parse().unwrap(), &self_addrs));
+        // C-L10：env 条目形态容忍与无效判定。
+        assert_eq!(
+            parse_self_address_item("[2001:4860:4860::8888]"),
+            Some(Ok("2001:4860:4860::8888".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_self_address_item("203.0.113.7:8081"),
+            Some(Ok("203.0.113.7".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_self_address_item("Example.COM:443"),
+            Some(Err("example.com".to_string()))
+        );
+        assert_eq!(parse_self_address_item("not a host!"), None);
+        assert_eq!(parse_self_address_item("http://x.example"), None);
+        // 接口枚举解析（fib_trie / if_inet6 样本）。
+        let trie = "  +-- 203.0.113.0/24 2 0 2\n     |-- 203.0.113.7\n        /32 host LOCAL\n     |-- 203.0.113.255\n        /32 link BROADCAST\n";
+        assert_eq!(
+            parse_fib_trie(trie),
+            vec!["203.0.113.7".parse::<IpAddr>().unwrap()]
+        );
+        let if6 = "20010486486000000000000000008888 02 40 00 80 eth0\n";
+        assert_eq!(parse_if_inet6(if6).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn blocked_port_url_check() {
+        // C-M3：敏感端口在统一入口封堵（清单/Worker/台标同享）。
+        assert!(check_url_allowed("http://8.8.8.8:6379/x").await.is_err());
+        assert!(resolve_checked_ip("http://8.8.8.8:22/x").await.is_err());
+        assert!(check_url_allowed("http://8.8.8.8:8080/x").await.is_ok());
+    }
+
     #[test]
     fn redirect_credential_rules() {
         let https = url::Url::parse("https://example.com/a").unwrap();

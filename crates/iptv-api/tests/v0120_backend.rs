@@ -529,6 +529,7 @@ async fn change_password_verify_is_rate_limited() {
         let err = me::change_password(
             State(state.clone()),
             auth(),
+            ConnectInfo("192.0.2.1:1234".parse().unwrap()),
             headers_ip("192.0.2.55"),
             Json(ChangePasswordRequest {
                 current_password: Some(format!("wrong-{i}")),
@@ -542,6 +543,7 @@ async fn change_password_verify_is_rate_limited() {
     let err = me::change_password(
         State(state.clone()),
         auth(),
+        ConnectInfo("192.0.2.1:1234".parse().unwrap()),
         headers_ip("192.0.2.55"),
         Json(ChangePasswordRequest {
             current_password: Some("password-123".to_string()),

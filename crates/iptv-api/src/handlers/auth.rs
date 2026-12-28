@@ -124,6 +124,10 @@ pub async fn login(
     // 中4/中7：超长 identifier/密码不进 DB/Argon2，dummy 后同
     // 401（不区分格式问题与密码错误）。
     if identifier.len() > 254 || req.password.len() > 1024 {
+        // A-M2：串行+前置延迟（排队超时 429 同口径）。
+        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key).await else {
+            return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+        };
         verify_dummy_password_async(&req.password).await;
         crate::record_account_failure(&state, &acct_key).await;
         return Err(ApiError::with_key(
@@ -147,6 +151,10 @@ pub async fn login(
             .map_err(ApiError::from)?
     };
     let Some(account) = account else {
+        // A-M2：未知标识同样串行+前置延迟。
+        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key).await else {
+            return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+        };
         // 中5（v0.1.26）：Argon2 过载时未知账号与真实账号同回
         // 503，不留存在性预言机。
         if iptv_auth::argon2_is_overloaded() {
@@ -166,6 +174,11 @@ pub async fn login(
     };
     // 中1：账号已解析，失败按 user_id 记桶（用户名/邮箱共用）。
     let acct_id_key = crate::account_fail_id_key("user", account.user.id);
+    // A-M2：验密前取同账号串行许可+渐进延迟，持有到
+    // 本请求结束（成功/失败都释放）。
+    let Some(_attempt_permit) = crate::begin_account_attempt(&state, &acct_id_key).await else {
+        return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+    };
     let Some(password_hash) = account.password_hash.as_deref() else {
         if iptv_auth::argon2_is_overloaded() {
             return Err(crate::argon2_overloaded());
@@ -289,7 +302,7 @@ pub async fn register(
             vec![],
         ));
     }
-    if !(8..=1024).contains(&req.password.chars().count()) {
+    if !crate::password_length_ok(&req.password) {
         return Err(ApiError::with_key(
             ErrorCode::UnprocessableEntity,
             "errors.password-too-short",

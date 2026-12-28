@@ -42,6 +42,7 @@ async fn main() {
     // 访问覆盖页的 server fn 里惰性装入，重启后失效。读库失败只记警告，
     // 不阻塞启动；无覆盖时 FTL 兜底）。
     load_i18n_overrides().await;
+    sweep_stale_temp_uploads();
     let conf = leptos::config::get_configuration(None).expect("leptos config");
     let leptos_options = conf.leptos_options;
     // 单端口部署时用专属变量定内部监听地址（.env 里门户/后台各写一行）；
@@ -216,28 +217,53 @@ async fn design_css() -> ([(header::HeaderName, &'static str); 1], &'static str)
     ([(header::CONTENT_TYPE, "text/css")], design_tokens_css())
 }
 
+/// 进程级复用客户端（连接池）；构建失败直接退出，不静默降级
+/// 为默认客户端丢禁重定向+超时（登录 303 被吃、Set-Cookie
+/// 丢，与网关同口径）。
 fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        // 与门户 http_client 同理：绝不能跟随重定向，否则 API 返回的 302
-        // 会被跟到不存在的路径、Set-Cookie 也丢了。
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            match reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                // 与门户 http_client 同理：绝不能跟随重定向，否则 API 返回的 302
+                // 会被跟到不存在的路径、Set-Cookie 也丢了。
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("admin: refusing to start: cannot build HTTP client: {e}");
+                    std::process::exit(1);
+                }
+            }
+        })
+        .clone()
 }
 
 /// N-G3：M3U 上传转发专用客户端——不设总超时（大文件慢上行时
 /// 30 秒总超时会把转发截断，与“本地 M3U 上传不限大小”相悖），
 /// 只设连接超时；重定向同样不跟随。
 fn upload_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        // N2-G1：读空闲超时（每次读之间 60 秒无数据即断），
-        // 不设总超时，大文件转发不受影响、上游挂死不无限等。
-        .read_timeout(UPLOAD_IDLE_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            match reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                // N2-G1：读空闲超时（每次读之间 60 秒无数据即断），
+                // 不设总超时，大文件转发不受影响、上游挂死不无限等。
+                .read_timeout(UPLOAD_IDLE_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("admin: refusing to start: cannot build upload HTTP client: {e}");
+                    std::process::exit(1);
+                }
+            }
+        })
+        .clone()
 }
 
 /// 上传空闲超时（N2-G1）：读 multipart 时每个 chunk 之间、
@@ -272,9 +298,114 @@ fn new_csrf_token() -> String {
     s
 }
 
+/// Origin/Host 比对归一：小写、去尾点域名、去默认端口
+/// （`Example.COM.:443` 与 `example.com` 同源不再误 403）。
+fn normalize_host_for_origin(host: &str, scheme: &str) -> String {
+    let host = host.trim().trim_end_matches('/').to_ascii_lowercase();
+    let (name, port) = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once("]:") {
+            Some((name, port)) => (format!("[{name}]"), Some(port.to_string())),
+            None => (host.clone(), None),
+        }
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => {
+                (name.to_string(), Some(port.to_string()))
+            }
+            _ => (host.clone(), None),
+        }
+    };
+    let name = name.trim_end_matches('.').to_string();
+    let is_default_port = matches!(
+        (scheme, port.as_deref()),
+        ("http", Some("80")) | ("https", Some("443"))
+    );
+    match port {
+        Some(p) if !is_default_port => format!("{name}:{p}"),
+        _ => name,
+    }
+}
+
+/// 无双提交头时的 CSRF 判定（纯函数）：返回 true 表示拒绝。
+/// - Sec-Fetch-Site cross-site / same-site 一律拒（含无会话的
+///   登录/注册/语言端点，防同站子域 login CSRF；本站页面为
+///   same-origin 不受影响）；
+/// - Origin: null（不透明源）一律拒；
+/// - Origin 与 Host/X-Forwarded-Host 归一后必须一致；网关
+///   声明 https（X-Forwarded-Proto）时 Origin 为 http 的
+///   降级请求拒；
+/// - 带会话且 Origin 与 Sec-Fetch-Site 两头皆无拒（老 WebView/
+///   剥头环境下 same-site 子域表单的 fail-open 边角）；无会话
+///   两头皆无仍放行（老浏览器登录表单）。
+fn csrf_origin_rejected(headers: &HeaderMap, has_session: bool) -> bool {
+    let sec_fetch = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_ascii_lowercase());
+    if sec_fetch
+        .as_deref()
+        .is_some_and(|v| v == "cross-site" || v == "same-site")
+    {
+        return true;
+    }
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_string());
+    match origin {
+        Some(origin) => {
+            if origin.eq_ignore_ascii_case("null") {
+                return true;
+            }
+            let Some((scheme, origin_host)) = origin.split_once("://") else {
+                return true;
+            };
+            let scheme = scheme.to_ascii_lowercase();
+            let origin_host = origin_host.split('/').next().unwrap_or("");
+            if origin_host.is_empty() {
+                return true;
+            }
+            // 降级：入口是 https 而 Origin 是 http，不是本站
+            // https 页面发出的请求。
+            if scheme == "http"
+                && headers
+                    .get("x-forwarded-proto")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|p| {
+                        p.rsplit(',')
+                            .next()
+                            .is_some_and(|last| last.trim().eq_ignore_ascii_case("https"))
+                    })
+            {
+                return true;
+            }
+            let host = headers
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+                .or_else(|| {
+                    headers
+                        .get(header::HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string())
+                });
+            match host {
+                Some(host) => {
+                    normalize_host_for_origin(origin_host, &scheme)
+                        != normalize_host_for_origin(&host, &scheme)
+                }
+                None => true,
+            }
+        }
+        None => has_session && sec_fetch.is_none(),
+    }
+}
+
 /// m14 双提交 Cookie（§13）：与门户 `main.rs` 的 `csrf_middleware` 同款，
-/// 差别只在会话 Cookie 名（`iptv_admin_sid`）与有效期（12h，跟管理员会话
-/// 的 43200s 一致）。浏览器→SSR 的纯 Axum POST 表单（全部后台 CRUD）发不
+/// 差别只在会话 Cookie 名（`iptv_admin_sid`）；`iptv_csrf` 与门户共用
+/// 同名同有效期（90 天，API 双提交契约），一端登出清掉后另一端
+/// 下次响应自动补发。浏览器→SSR 的纯 Axum POST 表单（全部后台 CRUD）发不
 /// 出自定义头，故走 Origin 比对 + `Sec-Fetch-Site: cross-site` 直接拒；
 /// 带 `X-CSRF-Token` 头的请求走双提交比对；响应时给有会话无 token 的
 /// 浏览器补发 token（旧会话无需重新登录）。退出时 `logout` 清掉该 Cookie。
@@ -300,42 +431,8 @@ async fn csrf_middleware(req: Request, next: Next) -> Response {
             }
         } else {
             let has_session = admin_sid(&headers).is_some_and(|v| !v.trim().is_empty());
-            if headers
-                .get("sec-fetch-site")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| {
-                    let v = v.trim();
-                    v.eq_ignore_ascii_case("cross-site")
-                        // G-M1：同站子域表单 POST 带会话直接拒
-                        //（本站页面为 same-origin）。
-                        || (has_session && v.eq_ignore_ascii_case("same-site"))
-                })
-            {
+            if csrf_origin_rejected(&headers, has_session) {
                 return (StatusCode::FORBIDDEN, "cross-site write rejected").into_response();
-            }
-            if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-                // G-M1：与 API 中8 同步——带会话 + Origin: null
-                // + 无双提交头直接拒；本站已改 referrer=
-                // same-origin，同源表单发真实 Origin 不受影响。
-                if origin.trim().eq_ignore_ascii_case("null") && has_session {
-                    return (StatusCode::FORBIDDEN, "cross-site write rejected").into_response();
-                }
-                let origin_host = origin.split("://").nth(1).unwrap_or("");
-                if !origin_host.is_empty() {
-                    let host_ok = headers
-                        .get("x-forwarded-host")
-                        .and_then(|v| v.to_str().ok())
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| s.trim())
-                        .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()))
-                        .is_some_and(|host| {
-                            origin_host.trim_end_matches('/') == host.trim_end_matches('/')
-                        });
-                    if !host_ok {
-                        return (StatusCode::FORBIDDEN, "cross-site write rejected")
-                            .into_response();
-                    }
-                }
             }
         }
     }
@@ -349,7 +446,7 @@ async fn csrf_middleware(req: Request, next: Next) -> Response {
     if had_session && !had_csrf {
         let token = new_csrf_token();
         if let Ok(v) = header::HeaderValue::from_str(&format!(
-            "iptv_csrf={token}; Path=/; SameSite=Lax; Max-Age=43200"
+            "iptv_csrf={token}; Path=/; SameSite=Lax; Max-Age=7776000"
         )) {
             resp.headers_mut().append(header::SET_COOKIE, v);
         }
@@ -740,8 +837,14 @@ fn error_page(
     back_fallback: &str,
 ) -> Html<String> {
     let back = t_or(locale, back_key, back_fallback);
+    // 全部字段转义：msg 含后端 detail（文件名/源 URL 回显），
+    // 未转义直拼是管理员同源会话下的反射 XSS。
     Html(format!(
-        "<!DOCTYPE html><html lang=\"{locale}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><link rel=\"stylesheet\" href=\"/design.css\"></head><body><div class=\"page\"><div class=\"card\"><p>{msg}</p><p><a class=\"btn btn-filled\" href=\"{back_href}\">{back}</a></p></div></div></body></html>"
+        "<!DOCTYPE html><html lang=\"{}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><link rel=\"stylesheet\" href=\"/design.css\"></head><body><div class=\"page\"><div class=\"card\"><p>{}</p><p><a class=\"btn btn-filled\" href=\"{}\">{}</a></p></div></div></body></html>",
+        html_escape(locale),
+        html_escape(msg),
+        html_escape(back_href),
+        html_escape(&back),
     ))
 }
 
@@ -762,22 +865,32 @@ fn onetime_page(
         "This secret is shown only once. Save it now.",
     );
     let qr_alt = t_or(locale, "admin.onetime-qr-code", "QR code");
+    // 全部字段转义（username/totp_uri/qr src 等）：与
+    // subscription_token_page 同口径，防存储/属性破出 XSS。
+    let title = html_escape(title);
     let mut body = format!(
-        "<!DOCTYPE html><html lang=\"{locale}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><link rel=\"stylesheet\" href=\"/design.css\"><title>{title}</title></head><body><div class=\"page\"><div class=\"card\"><h1>{title}</h1><p style=\"color:var(--c-destructive)\">{warning}</p>"
+        "<!DOCTYPE html><html lang=\"{}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><link rel=\"stylesheet\" href=\"/design.css\"><title>{title}</title></head><body><div class=\"page\"><div class=\"card\"><h1>{title}</h1><p style=\"color:var(--c-destructive)\">{}</p>",
+        html_escape(locale),
+        html_escape(&warning),
     );
     for (k, v) in rows {
         body.push_str(&format!(
-            "<p><strong>{k}:</strong> <span class=\"mono\">{v}</span></p>"
+            "<p><strong>{}:</strong> <span class=\"mono\">{}</span></p>",
+            html_escape(k),
+            html_escape(v)
         ));
     }
     if let Some(qr) = qr_png {
         body.push_str(&format!(
-            "<p><img class=\"qr-img\" src=\"{qr}\" alt=\"{qr_alt}\"></p>"
+            "<p><img class=\"qr-img\" src=\"{}\" alt=\"{}\"></p>",
+            html_escape(qr),
+            html_escape(&qr_alt)
         ));
     }
     body.push_str(&format!(
         "<p><a class=\"btn btn-filled\" href=\"{}\">{}</a></p></div></div></body></html>",
-        back.0, back.1
+        html_escape(back.0),
+        html_escape(back.1)
     ));
     Html(body)
 }
@@ -787,6 +900,16 @@ fn html_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// JSON 串安全嵌入 `<script>`：serde_json 不转义 `/`，文案含
+/// `</script>` 会破出 script 块（i18n override 存储 XSS）；
+/// `<`/`>`/`&` 转 unicode 转义，JS 解析结果不变。
+fn json_for_script(json: &str) -> String {
+    json.replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
 }
 
 /// 有权限管理员查看用户订阅 Token/地址的专用页；不写日志、不进 URL。
@@ -895,6 +1018,22 @@ async fn logout() -> (HeaderMap, Redirect) {
     )
 }
 
+fn safe_redirect(to: &str, fallback: &str) -> String {
+    // 只允许站内路径：`//evil.com`、`\/evil.com`（反斜杠形态
+    // 浏览器按 WHATWG 解析为协议相对地址）、含反斜杠/空白/
+    // 控制字符（如 `/\t/evil.com` 剥 tab 后同理、换行会让
+    // Redirect::to 构造非法 HeaderValue panic）一律回落默认页。
+    let ok = to.starts_with('/')
+        && !to.starts_with("//")
+        && !to.starts_with("/\\")
+        && !to.chars().any(|c| c == '\\' || c.is_control() || c == ' ');
+    if ok {
+        to.to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
 #[derive(Deserialize)]
 struct LocaleForm {
     locale: String,
@@ -907,12 +1046,7 @@ async fn set_locale(Form(form): Form<LocaleForm>) -> (HeaderMap, Redirect) {
     } else {
         iptv_i18n::DEFAULT_LOCALE.to_string()
     };
-    let to = form.redirect_to.unwrap_or_else(|| "/admin".to_string());
-    let to = if to.starts_with('/') && !to.starts_with("//") {
-        to
-    } else {
-        "/admin".to_string()
-    };
+    let to = safe_redirect(form.redirect_to.as_deref().unwrap_or("/admin"), "/admin");
     redirect_with_cookies(
         &to,
         &[format!(
@@ -1594,10 +1728,18 @@ async fn verify_admin_session(headers: &HeaderMap) -> Result<(), Html<String>> {
 async fn read_upload_field(
     field: &mut axum::extract::multipart::Field<'_>,
     mut buf: Option<&mut Vec<u8>>,
+    max_len: usize,
 ) -> Result<(), String> {
+    // 边读边截断：超限立即失败，不先全量缓冲进内存再判
+    //（name 字段此前可任意大）。丢弃模式同样计数设上限。
+    let mut seen = 0usize;
     loop {
         match tokio::time::timeout(UPLOAD_IDLE_TIMEOUT, field.chunk()).await {
             Ok(Ok(Some(chunk))) => {
+                seen += chunk.len();
+                if seen > max_len {
+                    return Err("upload field too large".to_string());
+                }
                 if let Some(buf) = buf.as_deref_mut() {
                     buf.extend_from_slice(&chunk);
                 }
@@ -1617,9 +1759,13 @@ async fn spool_upload_field(
     path: &std::path::Path,
 ) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
-    let mut file = tokio::fs::File::create(path)
-        .await
-        .map_err(|e| e.to_string())?;
+    // create_new + 0600：M3U 内含源凭据，多用户机上不让同机
+    // 他人读；文件名含随机 token，create_new 防预置符号链接。
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(path).await.map_err(|e| e.to_string())?;
     loop {
         match tokio::time::timeout(UPLOAD_IDLE_TIMEOUT, field.chunk()).await {
             Ok(Ok(Some(chunk))) => {
@@ -1631,6 +1777,29 @@ async fn spool_upload_field(
             }
             Ok(Err(e)) => return Err(e.to_string()),
             Err(_) => return Err("upload idle timeout".to_string()),
+        }
+    }
+}
+
+/// 启动时清扫崩溃残留的上传临时文件（>6 小时，上传总上限
+/// 同量级，不误删其他实例正在写的）。
+fn sweep_stale_temp_uploads() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("iptv-admin-upload-") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(6 * 60 * 60));
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
 }
@@ -1686,7 +1855,7 @@ async fn upload_m3u(headers: HeaderMap, mut multipart: Multipart) -> Html<String
         let fname = field.name().unwrap_or("").to_string();
         if fname == "name" {
             let mut buf = Vec::new();
-            match read_upload_field(&mut field, Some(&mut buf)).await {
+            match read_upload_field(&mut field, Some(&mut buf), 64 * 1024).await {
                 Ok(()) if buf.len() <= 64 * 1024 => {
                     name = String::from_utf8_lossy(&buf).into_owned()
                 }
@@ -1722,7 +1891,7 @@ async fn upload_m3u(headers: HeaderMap, mut multipart: Multipart) -> Html<String
             }
         } else {
             // 未知字段排空丢弃（不缓冲）并显式报错截断信号。
-            if let Err(e) = read_upload_field(&mut field, None).await {
+            if let Err(e) = read_upload_field(&mut field, None, 1024 * 1024).await {
                 tracing::warn!("admin upload: field {fname} read failed: {e}");
                 remove_temp_upload(&file_path);
                 return read_failed(&headers);
@@ -1857,7 +2026,11 @@ fn m3u_report_page(headers: &HeaderMap, env: &serde_json::Value) -> Html<String>
     );
     let back = t_or(&locale, "admin.onetime-back-sources", "Back to Sources");
     Html(format!(
-        "<!DOCTYPE html><html lang=\"{locale}\"><head><link rel=\"stylesheet\" href=\"/design.css\"></head><body><div class=\"page\"><div class=\"card\"><h1>{title}</h1><p>{report}</p><p><a class=\"btn btn-filled\" href=\"/admin/sources\">{back}</a></p></div></div></body></html>"
+        "<!DOCTYPE html><html lang=\"{}\"><head><link rel=\"stylesheet\" href=\"/design.css\"></head><body><div class=\"page\"><div class=\"card\"><h1>{}</h1><p>{}</p><p><a class=\"btn btn-filled\" href=\"/admin/sources\">{}</a></p></div></div></body></html>",
+        html_escape(&locale),
+        html_escape(&title),
+        html_escape(&report),
+        html_escape(&back),
     ))
 }
 
@@ -1926,15 +2099,15 @@ fn upload_progress_page(headers: &HeaderMap, task_id: &str) -> Html<String> {
     const PROGRESS_PAGE: &str = r##"<!DOCTYPE html><html lang="__LOCALE__"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/design.css"><title>__TITLE__</title></head><body><div class="page"><div class="card"><h1>__TITLE__</h1><div role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="border:1px solid #888;border-radius:6px;overflow:hidden"><div id="upload-bar" style="width:5%;height:12px;background:#2f7cf6"></div></div><p id="upload-status">__QUEUED__</p><p><a class="btn btn-filled" href="/admin/sources">__BACK__</a></p></div></div><script>const TASK_ID = __TASK_ID_JSON__; const L = __LABELS_JSON__; const bar = document.getElementById('upload-bar'); const statusEl = document.getElementById('upload-status'); function fmt(p) { return p.total_lines + ' ' + L.lines + ' · ' + p.channels_parsed + ' ' + L.channels + ' · ' + p.channels_imported + ' ' + L.imported + ' · ' + p.error_count + ' ' + L.errors; } async function poll() { let res; try { res = await fetch('/admin/upload-tasks/' + encodeURIComponent(TASK_ID)); } catch (e) { return; } let env; try { env = await res.json(); } catch (e) { return; } const p = env && env.data; if (!p) { statusEl.textContent = L.failed + ': ' + (env && env.message ? env.message : ''); clearInterval(timer); return; } if (p.status === 'done') { bar.style.width = '100%'; statusEl.textContent = L.done + ' — ' + fmt(p); clearInterval(timer); } else if (p.status === 'failed') { bar.style.width = '100%'; statusEl.textContent = L.failed + ': ' + (p.error || ''); clearInterval(timer); } else if (p.status === 'running') { bar.style.width = Math.min(90, 10 + Math.floor(p.total_lines / 2000)) + '%'; statusEl.textContent = L.running + ' ' + fmt(p); } else { bar.style.width = '5%'; statusEl.textContent = L.queued; } } const timer = setInterval(poll, 1000); poll();</script></body></html>"##;
     Html(
         PROGRESS_PAGE
-            .replace("__LOCALE__", &locale)
-            .replace("__TITLE__", &title)
-            .replace("__QUEUED__", &labels[0].1)
-            .replace("__BACK__", &back)
+            .replace("__LOCALE__", &html_escape(&locale))
+            .replace("__TITLE__", &html_escape(&title))
+            .replace("__QUEUED__", &html_escape(&labels[0].1))
+            .replace("__BACK__", &html_escape(&back))
             .replace(
                 "__TASK_ID_JSON__",
-                &serde_json::to_string(task_id).unwrap_or_default(),
+                &json_for_script(&serde_json::to_string(task_id).unwrap_or_default()),
             )
-            .replace("__LABELS_JSON__", &labels_json),
+            .replace("__LABELS_JSON__", &json_for_script(&labels_json)),
     )
 }
 
@@ -1948,6 +2121,16 @@ fn upload_progress_page(headers: &HeaderMap, task_id: &str) -> Html<String> {
 /// 渲染信封 message。
 async fn upload_task_status(headers: HeaderMap, Path(id): Path<String>) -> Json<serde_json::Value> {
     let locale = locale_from_headers(&headers);
+    // id 白名单：直拼上游 URL 时 `../` 可穿越打其他 GET 端点。
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        let msg = t_or(&locale, "errors.e40401", "Not found");
+        return Json(serde_json::json!({ "code": 40401, "message": msg, "data": null }));
+    }
     let url = format!("{}/api/v1/admin/upload-tasks/{id}", api_base());
     let mut req = client().get(&url);
     let mut cookie = String::new();
@@ -2815,5 +2998,38 @@ mod tests {
             localize_backend_error("zh-Hans-CN", "read source failed: boom"),
             "读取订阅源失败：\u{2068}boom\u{2069}"
         );
+    }
+    #[test]
+    fn safe_redirect_rejects_backslash_and_controls() {
+        assert_eq!(safe_redirect("/me?page=2", "/me"), "/me?page=2");
+        assert_eq!(safe_redirect("//evil.com", "/me"), "/me");
+        assert_eq!(safe_redirect("/\\evil.com", "/me"), "/me");
+        assert_eq!(safe_redirect("/\t/evil.com", "/me"), "/me");
+        assert_eq!(safe_redirect("/me\nSet-Cookie: x", "/me"), "/me");
+        assert_eq!(safe_redirect("https://evil.com", "/me"), "/me");
+    }
+
+    #[test]
+    fn csrf_origin_rules() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "example.com".parse().unwrap());
+        // 带会话两头皆无拒；无会话放行（老浏览器登录）。
+        assert!(csrf_origin_rejected(&h, true));
+        assert!(!csrf_origin_rejected(&h, false));
+        // same-site / Origin:null 无会话也拒（login CSRF）。
+        let mut h2 = h.clone();
+        h2.insert("sec-fetch-site", "same-site".parse().unwrap());
+        assert!(csrf_origin_rejected(&h2, false));
+        let mut h3 = h.clone();
+        h3.insert(header::ORIGIN, "null".parse().unwrap());
+        assert!(csrf_origin_rejected(&h3, false));
+        // 同源归一：大小写/尾点/默认端口不误拒。
+        let mut h4 = h.clone();
+        h4.insert(header::ORIGIN, "https://Example.COM.:443".parse().unwrap());
+        assert!(!csrf_origin_rejected(&h4, true));
+        // 跨源拒。
+        let mut h5 = h.clone();
+        h5.insert(header::ORIGIN, "https://evil.com".parse().unwrap());
+        assert!(csrf_origin_rejected(&h5, true));
     }
 }

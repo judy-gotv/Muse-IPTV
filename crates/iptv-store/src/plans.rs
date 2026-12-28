@@ -109,6 +109,31 @@ impl Store {
     }
 
     pub async fn create_group(&self, req: &CreateGroupRequest) -> anyhow::Result<ChannelGroup> {
+        // B-L2：设默认与改名共用串行锁；跨进程/锁外竞态撞
+        // 默认唯一索引时整事务有界重试，不再 500。
+        let _guard = if req.is_default.unwrap_or(false) {
+            Some(self.group_rename_lock.lock().await)
+        } else {
+            None
+        };
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match self.create_group_once(req).await {
+                Ok(g) => return Ok(g),
+                Err(e)
+                    if attempt < 2 && (is_unique_violation_error(&e) || is_deadlock_error(&e)) =>
+                {
+                    last_err = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)))
+                        .await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("create_group retry exhausted")))
+    }
+
+    async fn create_group_once(&self, req: &CreateGroupRequest) -> anyhow::Result<ChannelGroup> {
         // 低24/中22：is_default 全局唯一——新建默认分组时同
         // 事务清掉其他分组的 is_default，不再多默认并存。
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
@@ -293,11 +318,23 @@ impl Store {
     }
 
     /// M19e：只更新请求里提供的字段（动态 SET）。
+    /// B-M4（v0.1.31 审计）：改名级联可续跑——组名更新与
+    /// pending 记录（system_setting 内部键）同事务落库，
+    /// 级联中途失败/进程被杀后，下次 update_group 或启动
+    /// migrate 后自动续跑；同名重试（rename=None）也会先
+    /// 续跑 pending，不再永久脱钩。改名全程持串行锁，
+    /// 并发 A→B、B→C 不再留 B 频道。级联进度以选出的 id
+    /// 批为准 + BINARY 比较（MySQL ci 下仅大小写改名
+    /// rows_affected 只计真变化、旧版首批 n<1000 即 break
+    /// 剩余不搬）。
     pub async fn update_group(
         &self,
         id: i64,
         req: &UpdateGroupRequest,
     ) -> anyhow::Result<Option<ChannelGroup>> {
+        let _guard = self.group_rename_lock.lock().await;
+        // 先续跑历史 pending（本组或他组），再处理本次更新。
+        self.resume_pending_group_renames_locked().await?;
         if self.get_group(id).await?.is_none() {
             return Ok(None);
         }
@@ -317,102 +354,308 @@ impl Store {
         if sets.is_empty() {
             return self.get_group(id).await;
         }
-        let sql = format!("UPDATE channel_group SET {} WHERE id = ?", sets.join(", "));
-        let sql = ph(&sql, self.dialect);
-        let mut q = sqlx::query(&sql);
-        if let Some(v) = &req.name {
-            q = q.bind(v.clone());
-        }
-        if let Some(v) = req.sort_weight {
-            q = q.bind(i64::from(v));
-        }
-        if let Some(v) = &req.icon {
-            q = q.bind(v.clone());
-        }
-        if let Some(v) = req.is_default {
-            q = q.bind(i64::from(v));
-        }
-        // N3-F6（v0.1.26）：改名级联频道 group_title（频道靠
-        // 字符串挂组）。中3/低5（v0.1.27）：旧名在事务内
-        // FOR UPDATE 重读（事务外读的 old_group 并发改名时
-        // 级联命中 0、频道与组名脱钩）；组行更新先行提交，
-        // 级联按 id 分批 1000 逐批短事务（旧版无界单 UPDATE
-        // 长持写锁：SQLite 阻塞全部写、PG 撞 statement_timeout
-        // 永远改不了名）。语义为最终一致：级联期间频道新旧
-        // 组名短暂并存，批次间隙放锁。
         let want_rename = req.name.is_some();
-        if req.is_default == Some(true) || want_rename {
-            let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
-            let result = async {
-                // 事务内重读当前组名（行锁串行化并发改名）。
-                let current_name: Option<String> = sqlx::query_scalar(&ph(
-                    &format!(
-                        "SELECT name FROM channel_group WHERE id = ?{}",
-                        for_update(self.dialect)
-                    ),
+        if req.is_default != Some(true) && !want_rename {
+            let sql = format!("UPDATE channel_group SET {} WHERE id = ?", sets.join(", "));
+            let sql = ph(&sql, self.dialect);
+            let mut q = sqlx::query(&sql);
+            if let Some(v) = &req.name {
+                q = q.bind(v.clone());
+            }
+            if let Some(v) = req.sort_weight {
+                q = q.bind(i64::from(v));
+            }
+            if let Some(v) = &req.icon {
+                q = q.bind(v.clone());
+            }
+            if let Some(v) = req.is_default {
+                q = q.bind(i64::from(v));
+            }
+            q.bind(id).execute(&self.pool).await?;
+            return self.get_group(id).await;
+        }
+        // 改名/设默认：事务内重读旧名 + 更新组行 + 写 pending，
+        // 提交后分批级联。B-L2：撞默认唯一/死锁整事务重试。
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match self.update_group_tx(id, req, &sets).await {
+                Ok(rename) => {
+                    if let Some((old_name, new_name)) = rename {
+                        self.run_group_rename_cascade(id, &old_name, &new_name)
+                            .await?;
+                        self.clear_group_rename_pending(id).await?;
+                    }
+                    return self.get_group(id).await;
+                }
+                Err(e)
+                    if attempt < 2 && (is_unique_violation_error(&e) || is_deadlock_error(&e)) =>
+                {
+                    last_err = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)))
+                        .await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("update_group retry exhausted")))
+    }
+
+    async fn update_group_tx(
+        &self,
+        id: i64,
+        req: &UpdateGroupRequest,
+        sets: &[&str],
+    ) -> anyhow::Result<Option<(String, String)>> {
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            let current_name: Option<String> = sqlx::query_scalar(&ph(
+                &format!(
+                    "SELECT name FROM channel_group WHERE id = ?{}",
+                    for_update(self.dialect)
+                ),
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(current_name) = current_name else {
+                return Ok::<Option<(String, String)>, anyhow::Error>(None);
+            };
+            if req.is_default == Some(true) {
+                sqlx::query(&ph(
+                    "UPDATE channel_group SET is_default = 0 WHERE is_default <> 0 AND id <> ?",
                     self.dialect,
                 ))
                 .bind(id)
-                .fetch_optional(&mut *tx)
+                .execute(&mut *tx)
                 .await?;
-                let Some(current_name) = current_name else {
-                    return Ok::<Option<(String, String)>, anyhow::Error>(None);
-                };
-                if req.is_default == Some(true) {
-                    sqlx::query(&ph(
-                        "UPDATE channel_group SET is_default = 0 WHERE is_default <> 0 AND id <> ?",
-                        self.dialect,
-                    ))
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                q.bind(id).execute(&mut *tx).await?;
-                let rename = req
-                    .name
-                    .as_ref()
-                    .filter(|n| *n != &current_name)
-                    .map(|n| (current_name, n.clone()));
-                Ok(rename)
             }
-            .await;
-            let rename = match result {
-                Ok(r) => {
-                    tx.commit().await?;
-                    r
+            let sql = format!("UPDATE channel_group SET {} WHERE id = ?", sets.join(", "));
+            let sql = ph(&sql, self.dialect);
+            let mut q = sqlx::query(&sql);
+            if let Some(v) = &req.name {
+                q = q.bind(v.clone());
+            }
+            if let Some(v) = req.sort_weight {
+                q = q.bind(i64::from(v));
+            }
+            if let Some(v) = &req.icon {
+                q = q.bind(v.clone());
+            }
+            if let Some(v) = req.is_default {
+                q = q.bind(i64::from(v));
+            }
+            q.bind(id).execute(&mut *tx).await?;
+            let rename = req
+                .name
+                .as_ref()
+                .filter(|n| *n != &current_name)
+                .map(|n| (current_name, n.clone()));
+            if let Some((old_name, new_name)) = &rename {
+                // pending 与组名同事务：提交后崩溃也能续跑。
+                self.write_group_rename_pending_tx(&mut tx, id, old_name, new_name)
+                    .await?;
+            }
+            Ok(rename)
+        }
+        .await;
+        match result {
+            Ok(r) => {
+                tx.commit().await?;
+                Ok(r)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
+    fn group_rename_pending_key(group_id: i64) -> String {
+        format!("__group_rename_pending__:{group_id}")
+    }
+
+    async fn write_group_rename_pending_tx(
+        &self,
+        tx: &mut WriteTx,
+        group_id: i64,
+        old_name: &str,
+        new_name: &str,
+    ) -> anyhow::Result<()> {
+        let key = Self::group_rename_pending_key(group_id);
+        let value = serde_json::json!({ "old": old_name, "new": new_name }).to_string();
+        let now = epoch(Utc::now());
+        match self.dialect {
+            Dialect::MySql => {
+                sqlx::query(&ph(
+                    "INSERT INTO system_setting (setting_key, setting_value, updated_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), updated_at = VALUES(updated_at)",
+                    self.dialect,
+                ))
+                .bind(&key)
+                .bind(&value)
+                .bind(now)
+                .execute(&mut **tx)
+                .await?;
+            }
+            _ => {
+                sqlx::query(&ph(
+                    "INSERT INTO system_setting (setting_key, setting_value, updated_at) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = excluded.updated_at",
+                    self.dialect,
+                ))
+                .bind(&key)
+                .bind(&value)
+                .bind(now)
+                .execute(&mut **tx)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn clear_group_rename_pending(&self, group_id: i64) -> anyhow::Result<()> {
+        sqlx::query(&ph(
+            "DELETE FROM system_setting WHERE setting_key = ?",
+            self.dialect,
+        ))
+        .bind(Self::group_rename_pending_key(group_id))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 分批级联频道 group_title：每批先选 id（BINARY 精确
+    /// 匹配旧名、排除已等于新名），再按 id 更新；进度以
+    /// 选出 id 为准，不看 rows_affected（MySQL ci 大小写
+    /// 改名同值更新计 0）。批间放锁，死锁整批重试。
+    async fn run_group_rename_cascade(
+        &self,
+        group_id: i64,
+        old_name: &str,
+        new_name: &str,
+    ) -> anyhow::Result<()> {
+        let _ = group_id;
+        if old_name == new_name {
+            return Ok(());
+        }
+        // MySQL ci 排序下 = 不分大小写，须 BINARY 比较；
+        // PG/SQLite 默认即大小写敏感。
+        let (old_cmp, new_cmp) = if self.dialect == Dialect::MySql {
+            (
+                "BINARY group_title = BINARY ?",
+                "BINARY group_title <> BINARY ?",
+            )
+        } else {
+            ("group_title = ?", "group_title <> ?")
+        };
+        loop {
+            let ids: Vec<i64> = sqlx::query_scalar(&ph(
+                &format!(
+                    "SELECT id FROM channel WHERE {old_cmp} AND {new_cmp} ORDER BY id ASC LIMIT 1000"
+                ),
+                self.dialect,
+            ))
+            .bind(old_name)
+            .bind(new_name)
+            .fetch_all(&self.pool)
+            .await?;
+            if ids.is_empty() {
+                return Ok(());
+            }
+            let marks = vec!["?"; ids.len()].join(",");
+            let mut attempt = 0;
+            loop {
+                let raw = format!(
+                    "UPDATE channel SET group_title = ? WHERE id IN ({marks}) AND {old_cmp}"
+                );
+                let sql = ph(&raw, self.dialect);
+                let mut q = sqlx::query(&sql).bind(new_name);
+                for cid in &ids {
+                    q = q.bind(cid);
                 }
-                Err(e) => {
-                    let _ = tx.rollback().await;
-                    return Err(e);
-                }
-            };
-            if let Some((old_name, new_name)) = rename {
-                // 分批级联：每批 id IN (派生表 LIMIT 1000)，
-                // 与批删同款三方言通用形态；批间释放写锁。
-                loop {
-                    let n = sqlx::query(&ph(
-                        "UPDATE channel SET group_title = ? WHERE id IN (SELECT id FROM (SELECT id FROM channel WHERE group_title = ? LIMIT 1000) AS batch_ids)",
-                        self.dialect,
-                    ))
-                    .bind(&new_name)
-                    .bind(&old_name)
-                    .execute(&self.pool)
-                    .await?
-                    .rows_affected();
-                    if n < 1000 {
-                        break;
+                match q.bind(old_name).execute(&self.pool).await {
+                    Ok(_) => break,
+                    Err(e) => {
+                        let e = anyhow::Error::from(e);
+                        if is_deadlock_error(&e) && attempt < 3 {
+                            attempt += 1;
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                50 * attempt as u64,
+                            ))
+                            .await;
+                        } else {
+                            return Err(e);
+                        }
                     }
                 }
             }
-        } else {
-            q.bind(id).execute(&self.pool).await?;
         }
-        self.get_group(id).await
+    }
+
+    /// 续跑全部 pending 改名级联（调用方须已持串行锁，或
+    /// 启动期单线程调用）。目标名以组当前名为准（崩溃后
+    /// 又被改名时链式搬到现名）；组已删则按 pending 新名
+    /// 搬完后清记录。
+    async fn resume_pending_group_renames_locked(&self) -> anyhow::Result<()> {
+        // system_setting 可能尚不存在（极早期半装库）：无表
+        // 即无 pending，跳过不报错。
+        let rows = sqlx::query(
+            "SELECT setting_key, setting_value FROM system_setting WHERE substr(setting_key, 1, 25) = '__group_rename_pending__:' LIMIT 100",
+        )
+        .fetch_all(&self.pool)
+        .await;
+        let rows = match rows {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("read group rename pending failed: {e}");
+                return Ok(());
+            }
+        };
+        for row in &rows {
+            let key = r_string(row, "setting_key")?;
+            let Some(group_id) = key
+                .strip_prefix("__group_rename_pending__:")
+                .and_then(|v| v.parse::<i64>().ok())
+            else {
+                continue;
+            };
+            let value = r_string(row, "setting_value")?;
+            let parsed: serde_json::Value =
+                serde_json::from_str(&value).unwrap_or(serde_json::Value::Null);
+            let (Some(old_name), Some(new_name)) = (
+                parsed.get("old").and_then(|v| v.as_str()),
+                parsed.get("new").and_then(|v| v.as_str()),
+            ) else {
+                tracing::warn!("group rename pending {key} malformed, clearing");
+                self.clear_group_rename_pending(group_id).await?;
+                continue;
+            };
+            let target = match self.get_group(group_id).await? {
+                Some(g) => g.name,
+                None => new_name.to_string(),
+            };
+            tracing::info!(
+                "resuming group rename cascade group={group_id} {old_name:?} -> {target:?}"
+            );
+            self.run_group_rename_cascade(group_id, old_name, &target)
+                .await?;
+            self.clear_group_rename_pending(group_id).await?;
+        }
+        Ok(())
+    }
+
+    /// 启动期续跑 pending 改名（migrate 完成后调用）。
+    pub async fn resume_pending_group_renames(&self) -> anyhow::Result<()> {
+        let _guard = self.group_rename_lock.lock().await;
+        self.resume_pending_group_renames_locked().await
     }
 
     /// M19e：删分组——先清 `channel_group_map` 里的映射（频道本身保留，
     /// 只是不再属于该分组），再删分组行。中22：两步同事务。
     pub async fn delete_group(&self, id: i64) -> anyhow::Result<bool> {
+        // B-M4：与改名串行；先续跑 pending 再删，pending
+        // 记录随删组同事务清除，不留孤儿续跑。
+        let _guard = self.group_rename_lock.lock().await;
+        self.resume_pending_group_renames_locked().await?;
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
             sqlx::query(&ph(
@@ -420,6 +663,13 @@ impl Store {
                 self.dialect,
             ))
             .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(&ph(
+                "DELETE FROM system_setting WHERE setting_key = ?",
+                self.dialect,
+            ))
+            .bind(Self::group_rename_pending_key(id))
             .execute(&mut *tx)
             .await?;
             let n = sqlx::query(&ph("DELETE FROM channel_group WHERE id = ?", self.dialect))

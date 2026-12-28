@@ -18,6 +18,8 @@ pub enum EpgError {
     Xml(String),
     #[error("bad programme time: {0}")]
     BadTime(String),
+    #[error("xmltv parse deadline exceeded")]
+    DeadlineExceeded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +63,16 @@ const MAX_PROGRAMME_DURATION_HOURS: i64 = 24 * 7;
 
 /// 流式解析 XMLTV 文档。单个 programme 解析失败不中断整批（记入错误返回）。
 pub fn parse_xmltv(input: &[u8]) -> Result<XmltvData, EpgError> {
+    parse_xmltv_with_deadline(input, None)
+}
+
+/// C-M4（v0.1.31 审计）：带 deadline 的解析——循环内定期
+/// 查时限，超时主动退出，不靠外层 timeout 弃 blocking
+/// 任务留僵尸占线程+内存。
+pub fn parse_xmltv_with_deadline(
+    input: &[u8],
+    deadline: Option<std::time::Instant>,
+) -> Result<XmltvData, EpgError> {
     let mut reader = Reader::from_reader(input);
     reader.config_mut().trim_text(true);
     let mut data = XmltvData::default();
@@ -73,16 +85,29 @@ pub fn parse_xmltv(input: &[u8]) -> Result<XmltvData, EpgError> {
     let mut cur_desc: Option<String> = None;
     let mut cur_cat: Option<String> = None;
     let mut cur_text_for: Option<&'static str> = None;
+    // C-M4：各文本槽已累积字符数计数器——旧版每段全量
+    // 数累积串，64MB 小段 CDATA 二次方。
+    let mut text_chars: [usize; 4] = [0; 4];
+    let mut events_seen: usize = 0;
     // 低7：文本元素嵌套深度——子元素 End 不再清掉外层
     // 文本收集（旧版嵌套子元素使后段文本丢失）。
     let mut text_depth: usize = 0;
 
     loop {
+        events_seen += 1;
+        if events_seen % 4096 == 0 {
+            if let Some(d) = deadline {
+                if std::time::Instant::now() > d {
+                    return Err(EpgError::DeadlineExceeded);
+                }
+            }
+        }
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.name().as_ref() {
                 b"channel" => {
                     cur_channel_id = attr(&e, b"id");
                     cur_display = None;
+                    text_chars[0] = 0;
                 }
                 b"programme" => {
                     cur_prog = Some((
@@ -93,6 +118,9 @@ pub fn parse_xmltv(input: &[u8]) -> Result<XmltvData, EpgError> {
                     cur_title = None;
                     cur_desc = None;
                     cur_cat = None;
+                    text_chars[1] = 0;
+                    text_chars[2] = 0;
+                    text_chars[3] = 0;
                 }
                 b"display-name" | b"title" | b"desc" | b"category" => {
                     if cur_text_for.is_none() {
@@ -115,18 +143,22 @@ pub fn parse_xmltv(input: &[u8]) -> Result<XmltvData, EpgError> {
             },
             Ok(Event::Text(e)) => {
                 if let Some(kind) = cur_text_for {
-                    let text = e
-                        .xml10_content()
-                        .map_err(|e| EpgError::Xml(e.to_string()))?
-                        .to_string();
-                    append_text(
-                        kind,
-                        &text,
-                        &mut cur_display,
-                        &mut cur_title,
-                        &mut cur_desc,
-                        &mut cur_cat,
-                    );
+                    // C-L7：先判槽是否已满再解码分配；未满也
+                    // 只借用 Cow 不 to_string 全量复制。
+                    if !text_slot_full(kind, &text_chars) {
+                        let text = e
+                            .xml10_content()
+                            .map_err(|e| EpgError::Xml(e.to_string()))?;
+                        append_text(
+                            kind,
+                            &text,
+                            &mut cur_display,
+                            &mut cur_title,
+                            &mut cur_desc,
+                            &mut cur_cat,
+                            &mut text_chars,
+                        );
+                    }
                 }
             }
             // 中28：CDATA 标题/简介不再整段丢弃（不少 XMLTV
@@ -134,15 +166,18 @@ pub fn parse_xmltv(input: &[u8]) -> Result<XmltvData, EpgError> {
             // （混合文本+CDATA 时累积而非覆盖）。
             Ok(Event::CData(e)) => {
                 if let Some(kind) = cur_text_for {
-                    let text = String::from_utf8_lossy(&e).into_owned();
-                    append_text(
-                        kind,
-                        &text,
-                        &mut cur_display,
-                        &mut cur_title,
-                        &mut cur_desc,
-                        &mut cur_cat,
-                    );
+                    if !text_slot_full(kind, &text_chars) {
+                        let text = String::from_utf8_lossy(&e);
+                        append_text(
+                            kind,
+                            &text,
+                            &mut cur_display,
+                            &mut cur_title,
+                            &mut cur_desc,
+                            &mut cur_cat,
+                            &mut text_chars,
+                        );
+                    }
                 }
             }
             Ok(Event::End(e)) => {
@@ -236,6 +271,21 @@ pub fn parse_xmltv(input: &[u8]) -> Result<XmltvData, EpgError> {
 
 /// 文本累积（Text 与 CData 共用）：同一元素内多段文本拼接
 /// 而非后段覆盖前段；首段为空白时不引入前导空格。
+fn text_slot_index(kind: &str) -> Option<(usize, usize)> {
+    // (计数器下标, 字符上限)
+    match kind {
+        "display-name" => Some((0, MAX_DISPLAY_CHARS)),
+        "title" => Some((1, MAX_TITLE_CHARS)),
+        "desc" => Some((2, MAX_DESC_CHARS)),
+        "category" => Some((3, MAX_CATEGORY_CHARS)),
+        _ => None,
+    }
+}
+
+fn text_slot_full(kind: &str, text_chars: &[usize; 4]) -> bool {
+    text_slot_index(kind).is_some_and(|(i, max)| text_chars[i] >= max)
+}
+
 fn append_text(
     kind: &str,
     text: &str,
@@ -243,27 +293,28 @@ fn append_text(
     title: &mut Option<String>,
     desc: &mut Option<String>,
     cat: &mut Option<String>,
+    text_chars: &mut [usize; 4],
 ) {
+    let Some((idx, max)) = text_slot_index(kind) else {
+        return;
+    };
     let slot = match kind {
         "display-name" => display,
         "title" => title,
         "desc" => desc,
-        "category" => cat,
-        _ => return,
+        _ => cat,
     };
-    // 中6：字段长度钳制——单字段可达 MB 级文本节点。
-    let max = match kind {
-        "display-name" => MAX_DISPLAY_CHARS,
-        "title" => MAX_TITLE_CHARS,
-        "desc" => MAX_DESC_CHARS,
-        _ => MAX_CATEGORY_CHARS,
-    };
+    // C-M4：room 由计数器算，不再全量数累积串；只取
+    // room 个字符，多余段直接丢弃不扫描全段计数。
+    let room = max.saturating_sub(text_chars[idx]);
+    if room == 0 {
+        return;
+    }
+    let take: String = text.chars().take(room).collect();
+    text_chars[idx] += take.chars().count();
     match slot {
-        Some(existing) => {
-            let room = max.saturating_sub(existing.chars().count());
-            existing.extend(text.chars().take(room));
-        }
-        None => *slot = Some(text.chars().take(max).collect()),
+        Some(existing) => existing.push_str(&take),
+        None => *slot = Some(take),
     }
 }
 
@@ -271,6 +322,16 @@ fn attr(e: &quick_xml::events::BytesStart, key: &[u8]) -> Option<String> {
     e.attributes().find_map(|a| {
         a.ok().and_then(|a| {
             if a.key.as_ref() == key {
+                // C-L7：超长属性先截断再解实体——id/channel/
+                // 时间字段合法长度远小于 1KB，截断后超长 id
+                // 仍会被 MAX_ID_CHARS 丢弃、时间解析失败跳过。
+                if a.value.len() > 1024 {
+                    let mut end = 1024;
+                    while end > 0 && std::str::from_utf8(&a.value[..end]).is_err() {
+                        end -= 1;
+                    }
+                    return Some(String::from_utf8_lossy(&a.value[..end]).into_owned());
+                }
                 // v0.1.20：属性值解 XML 实体（&amp; 等），与文本
                 // 内容同口径；解码失败回退原文有损转换。
                 Some(

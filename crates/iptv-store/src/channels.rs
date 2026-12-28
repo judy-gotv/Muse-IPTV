@@ -339,7 +339,8 @@ fn batch_filter_sql(
         for id in ids {
             binds.push(BatchBind::I(*id));
         }
-        return (sql, binds);
+        // B-L6：ids 与过滤器同时给出时两者都生效（更新时
+        // 复核选择器，物化后已改组的频道不再被搬）。
     }
     if let Some(g) = group.as_ref().filter(|g| !g.trim().is_empty()) {
         sql.push_str(" AND group_title = ?");
@@ -584,6 +585,124 @@ impl Store {
         self.get_channel(id).await
     }
 
+    /// A-L8（v0.1.31 审计）：频道字段 + 端点替换同事务——
+    /// 旧版 API 先 update_channel 再 replace endpoints，
+    /// 第二步失败留半更新。endpoints=None 只改字段。
+    pub async fn update_channel_with_endpoints(
+        &self,
+        id: i64,
+        req: &UpdateChannelRequest,
+        endpoints: Option<(&str, Option<&str>)>,
+    ) -> anyhow::Result<Option<Channel>> {
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            let exists: Option<i64> = sqlx::query_scalar(&ph(
+                &format!(
+                    "SELECT id FROM channel WHERE id = ?{}",
+                    for_update(self.dialect)
+                ),
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if exists.is_none() {
+                return Ok::<bool, anyhow::Error>(false);
+            }
+            let now = Utc::now();
+            let mut sets: Vec<&str> = Vec::new();
+            if req.tvg_id.is_some() {
+                sets.push("tvg_id = ?");
+            }
+            if req.name.is_some() {
+                sets.push("name = ?");
+            }
+            if req.display_name.is_some() {
+                sets.push("display_name = ?");
+            }
+            if req.logo_url.is_some() {
+                sets.push("logo_url = ?");
+            }
+            if req.group_title.is_some() {
+                sets.push("group_title = ?");
+            }
+            if req.status.is_some() {
+                sets.push("status = ?");
+            }
+            if req.visibility.is_some() {
+                sets.push("visibility = ?");
+            }
+            if req.sort_weight.is_some() {
+                sets.push("sort_weight = ?");
+            }
+            if !sets.is_empty() {
+                sets.push("updated_at = ?");
+                let sql = format!("UPDATE channel SET {} WHERE id = ?", sets.join(", "));
+                let sql = ph(&sql, self.dialect);
+                let mut q = sqlx::query(&sql);
+                if let Some(v) = &req.tvg_id {
+                    q = q.bind(v.clone());
+                }
+                if let Some(v) = &req.name {
+                    q = q.bind(v.clone());
+                }
+                if let Some(v) = &req.display_name {
+                    q = q.bind(v.clone());
+                }
+                if let Some(v) = &req.logo_url {
+                    q = q.bind(v.clone());
+                }
+                if let Some(v) = &req.group_title {
+                    q = q.bind(v.clone());
+                }
+                if let Some(v) = &req.status {
+                    q = q.bind(channel_status_str(v));
+                }
+                if let Some(v) = &req.visibility {
+                    q = q.bind(v.clone());
+                }
+                if let Some(v) = req.sort_weight {
+                    q = q.bind(i64::from(v));
+                }
+                q.bind(epoch(now)).bind(id).execute(&mut *tx).await?;
+            }
+            if let Some((play_url, backup_url)) = endpoints {
+                sqlx::query(&ph(
+                    "DELETE FROM channel_endpoint WHERE channel_id = ?",
+                    self.dialect,
+                ))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+                let proto = protocol_for(play_url, None);
+                insert_endpoint_tx(&mut tx, self.dialect, id, play_url, &proto, true, 0).await?;
+                if let Some(backup) = backup_url.filter(|b| !b.trim().is_empty()) {
+                    if backup != play_url {
+                        let bproto = protocol_for(backup, None);
+                        insert_endpoint_tx(&mut tx, self.dialect, id, backup, &bproto, false, 1)
+                            .await?;
+                    }
+                }
+            }
+            Ok::<bool, anyhow::Error>(true)
+        }
+        .await;
+        match result {
+            Ok(true) => {
+                tx.commit().await?;
+                self.get_channel(id).await
+            }
+            Ok(false) => {
+                let _ = tx.rollback().await;
+                Ok(None)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
     pub async fn delete_channel(&self, id: i64) -> anyhow::Result<bool> {
         // 中22：端点 + 频道同事务。
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
@@ -659,76 +778,90 @@ impl Store {
                 "channel_ids exceeds limit {MAX_BATCH_CHANNEL_IDS}; use group/source/keyword selector"
             );
         }
-        // 低10（v0.1.27）：过滤器选择器先物化目标 id 集
-        // （max_id 封顶、游标分页，同 batch_delete），再按
-        // 500 一块更新——旧版单条无界 UPDATE 长持写锁，且
-        // COUNT 与 UPDATE 间并发插入使报告数与实际不符。
-        let target_ids: Vec<i64> = if !req.channel_ids.is_empty() {
-            req.channel_ids.clone()
-        } else {
-            let max_id: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM channel")
-                .fetch_one(&self.pool)
-                .await?;
-            let (where_sql, binds) =
-                batch_filter_sql(self.dialect, &[], &req.group_title, &req.source_id, &req.q);
-            let mut ids: Vec<i64> = Vec::new();
-            let mut after: i64 = 0;
-            loop {
-                let raw = format!(
-                    "SELECT id FROM channel WHERE {where_sql} AND id > ? AND id <= ? ORDER BY id ASC LIMIT 5000"
-                );
-                let sql = ph(&raw, self.dialect);
-                let mut q = sqlx::query_scalar::<_, i64>(&sql);
-                q = bind_batch_filter_scalar(q, binds.clone());
-                let page: Vec<i64> = q.bind(after).bind(max_id).fetch_all(&self.pool).await?;
-                if page.is_empty() {
-                    break;
-                }
-                after = *page.last().unwrap();
-                let n = page.len();
-                ids.extend(page);
-                if n < 5000 {
-                    break;
-                }
-            }
-            ids
-        };
+        // B-L6（v0.1.31 审计）：过滤器选择器按页流式处理
+        // （旧版全量物化 id 集，495k 台一份大 Vec；且选择器
+        // 陈旧——物化后频道改组仍被搬、计数虚报）。现在每页
+        // 5000 id 立即分块更新，更新 WHERE 带原过滤器复核，
+        // 计数以事务内复核命中为准。max_id 封顶防执行期间
+        // 新建频道被卷入。
         let mut affected: u64 = 0;
-        for ids in target_ids.chunks(BATCH_ID_CHUNK) {
-            let (where_sql, binds) = batch_filter_sql(self.dialect, ids, &None, &None, &None);
-            // 中25：MySQL 同组同值更新 rows_affected=0 会少报
-            // 移动数——事务内先 COUNT 命中行再 UPDATE，计数以
-            // 命中为准（与 PG/SQLite 语义一致）。
-            let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
-            let result = async {
-                let count_raw = format!("SELECT COUNT(*) FROM channel WHERE {where_sql}");
-                let count_sql = ph(&count_raw, self.dialect);
-                let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
-                cq = bind_batch_filter_scalar(cq, binds.clone());
-                let matched: i64 = cq.fetch_one(&mut *tx).await?;
-                let raw =
-                    format!("UPDATE channel SET group_title = ?, updated_at = ? WHERE {where_sql}");
-                let sql = ph(&raw, self.dialect);
-                let mut q = sqlx::query(&sql)
-                    .bind(req.target_group.clone())
-                    .bind(epoch(Utc::now()));
-                q = bind_batch_filter(q, binds);
-                q.execute(&mut *tx).await?;
-                Ok::<u64, anyhow::Error>(clamp_u64(matched))
+        if !req.channel_ids.is_empty() {
+            for ids in req.channel_ids.chunks(BATCH_ID_CHUNK) {
+                affected += self.batch_move_chunk(req, ids, &None, &None, &None).await?;
             }
-            .await;
-            match result {
-                Ok(n) => {
-                    tx.commit().await?;
-                    affected += n;
-                }
-                Err(e) => {
-                    let _ = tx.rollback().await;
-                    return Err(e);
-                }
+            return Ok(affected);
+        }
+        let max_id: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM channel")
+            .fetch_one(&self.pool)
+            .await?;
+        let (where_sql, binds) =
+            batch_filter_sql(self.dialect, &[], &req.group_title, &req.source_id, &req.q);
+        let mut after: i64 = 0;
+        loop {
+            let raw = format!(
+                "SELECT id FROM channel WHERE {where_sql} AND id > ? AND id <= ? ORDER BY id ASC LIMIT 5000"
+            );
+            let sql = ph(&raw, self.dialect);
+            let mut q = sqlx::query_scalar::<_, i64>(&sql);
+            q = bind_batch_filter_scalar(q, binds.clone());
+            let page: Vec<i64> = q.bind(after).bind(max_id).fetch_all(&self.pool).await?;
+            if page.is_empty() {
+                break;
+            }
+            after = *page.last().unwrap();
+            let page_len = page.len();
+            for ids in page.chunks(BATCH_ID_CHUNK) {
+                affected += self
+                    .batch_move_chunk(req, ids, &req.group_title, &req.source_id, &req.q)
+                    .await?;
+            }
+            if page_len < 5000 {
+                break;
             }
         }
         Ok(affected)
+    }
+
+    /// batch_move 单块：事务内 COUNT 复核命中（带过滤器）
+    /// 后 UPDATE，计数以命中为准（MySQL 同值更新计 0 的
+    /// 少报由此避免，中25）。
+    async fn batch_move_chunk(
+        &self,
+        req: &BatchMoveChannelsRequest,
+        ids: &[i64],
+        group_title: &Option<String>,
+        source_id: &Option<i64>,
+        q: &Option<String>,
+    ) -> anyhow::Result<u64> {
+        let (where_sql, binds) = batch_filter_sql(self.dialect, ids, group_title, source_id, q);
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            let count_raw = format!("SELECT COUNT(*) FROM channel WHERE {where_sql}");
+            let count_sql = ph(&count_raw, self.dialect);
+            let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
+            cq = bind_batch_filter_scalar(cq, binds.clone());
+            let matched: i64 = cq.fetch_one(&mut *tx).await?;
+            let raw =
+                format!("UPDATE channel SET group_title = ?, updated_at = ? WHERE {where_sql}");
+            let sql = ph(&raw, self.dialect);
+            let mut uq = sqlx::query(&sql)
+                .bind(req.target_group.clone())
+                .bind(epoch(Utc::now()));
+            uq = bind_batch_filter(uq, binds);
+            uq.execute(&mut *tx).await?;
+            Ok::<u64, anyhow::Error>(clamp_u64(matched))
+        }
+        .await;
+        match result {
+            Ok(n) => {
+                tx.commit().await?;
+                Ok(n)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     /// v0.1.10（问题 5）：批量删除频道（与批量划分组同款选择器）。
@@ -1110,19 +1243,21 @@ impl Store {
         &self,
         channel_ids: &[i64],
     ) -> anyhow::Result<std::collections::HashSet<i64>> {
-        if channel_ids.is_empty() {
-            return Ok(std::collections::HashSet::new());
+        // B-L7：IN 列表分块 500，store 层自带上限不靠调用方。
+        let mut out = std::collections::HashSet::new();
+        for chunk in channel_ids.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(",");
+            let raw = format!(
+                "SELECT id FROM channel WHERE id IN ({marks}) AND status = 'active' AND visibility = 'public'"
+            );
+            let sql = ph(&raw, self.dialect);
+            let mut q = sqlx::query_scalar::<_, i64>(&sql);
+            for id in chunk {
+                q = q.bind(id);
+            }
+            out.extend(q.fetch_all(&self.pool).await?);
         }
-        let marks = vec!["?"; channel_ids.len()].join(",");
-        let raw = format!(
-            "SELECT id FROM channel WHERE id IN ({marks}) AND status = 'active' AND visibility = 'public'"
-        );
-        let sql = ph(&raw, self.dialect);
-        let mut q = sqlx::query_scalar::<_, i64>(&sql);
-        for id in channel_ids {
-            q = q.bind(id);
-        }
-        Ok(q.fetch_all(&self.pool).await?.into_iter().collect())
+        Ok(out)
     }
 
     /// 同步 upsert（§7.3）：tvg_id 优先匹配，无则按规范化 URL 匹配；
@@ -1160,6 +1295,19 @@ impl Store {
         source_id: i64,
         items: Vec<NormalizedChannel>,
     ) -> anyhow::Result<SyncOutcome> {
+        self.upsert_channels_with_options(source_id, items, false)
+            .await
+    }
+
+    /// C-M5（v0.1.31 审计）：`skip_missing=true` 时只 upsert
+    /// 不做缺失判定——解析截断（频道数超上限被丢弃）时尾部
+    /// 频道不在 items 里，照常 missing 会把它们停用/删除。
+    pub async fn upsert_channels_with_options(
+        &self,
+        source_id: i64,
+        items: Vec<NormalizedChannel>,
+        skip_missing: bool,
+    ) -> anyhow::Result<SyncOutcome> {
         let source = self
             .get_source(source_id)
             .await?
@@ -1194,8 +1342,12 @@ impl Store {
             }
         }
         // ③ 缺失处理（每 500 id 一块、每块一个短事务）；失败同样保留已
-        // 提交内容，错误里注明已入库数。
-        if let Err(e) = self
+        // 提交内容，错误里注明已入库数。截断解析跳过缺失判定。
+        if skip_missing {
+            tracing::warn!(
+                "upsert source={source_id}: parse truncated, skipping missing-channel handling"
+            );
+        } else if let Err(e) = self
             .apply_missing(&source, &snap, &seen_keys, now, &mut outcome)
             .await
         {

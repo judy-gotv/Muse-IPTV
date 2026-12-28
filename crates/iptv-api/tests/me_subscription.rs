@@ -305,6 +305,7 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
     let updated = me::update_subscription_token(
         State(state.clone()),
         portal_auth(user.id),
+        ConnectInfo("192.0.2.1:1234".parse().unwrap()),
         headers_with_host(),
         Json(me::UpdateSubscriptionTokenBody {
             token: "my-custom-token_1".to_string(),
@@ -363,6 +364,7 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
     let err = me::update_subscription_token(
         State(state.clone()),
         portal_auth(other.id),
+        ConnectInfo("192.0.2.1:1234".parse().unwrap()),
         headers_with_host(),
         Json(me::UpdateSubscriptionTokenBody {
             token: "my-custom-token_1".to_string(),
@@ -375,6 +377,7 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
     let err = me::update_subscription_token(
         State(state.clone()),
         portal_auth(other.id),
+        ConnectInfo("192.0.2.1:1234".parse().unwrap()),
         headers_with_host(),
         Json(me::UpdateSubscriptionTokenBody {
             token: "bad token!".to_string(),
@@ -386,7 +389,8 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
     assert_eq!(err.code, ErrorCode::UnprocessableEntity);
     assert_eq!(err.code.http_status(), 422);
 
-    // suspended 用户订阅本身被拒。
+    // suspended 用户订阅本身被拒（A-L1：与查无此 Token
+    // 同回 NotFound，不成有效 Token 预言机）。
     state
         .store
         .update_user(
@@ -421,5 +425,5 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
     )
     .await
     .unwrap_err();
-    assert_eq!(err.code, ErrorCode::AccountDisabledOrExpired);
+    assert_eq!(err.code, ErrorCode::NotFound);
 }

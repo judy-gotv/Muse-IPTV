@@ -204,7 +204,7 @@ pub fn Sidebar(
                 }
             }).collect_view()}
             {on_toggle.map(|cb| view! {
-                <button class="btn btn-plain" type="button" on:click=move |_| cb.run(()) aria-label=toggle_label.clone().unwrap_or_else(|| "toggle sidebar".to_string())>
+                <button class="btn btn-plain" type="button" on:click=move |_| cb.run(()) aria-label=toggle_label.clone().unwrap_or_else(|| "Toggle sidebar".to_string())>
                     {move || if collapsed.get() { "»" } else { "«" }}
                 </button>
             })}
@@ -223,7 +223,7 @@ pub fn TabBar(
     view! {
         <>
             <div class="tabbar-spacer" aria-hidden="true"></div>
-            <nav class="tabbar glass" aria-label=aria_label.unwrap_or_else(|| "tab bar".to_string())>
+            <nav class="tabbar glass" aria-label=aria_label.unwrap_or_else(|| "Navigation".to_string())>
                 {items.into_iter().map(|item| {
                     let cls = if item.active { "nav-link active" } else { "nav-link" };
                     view! {
@@ -251,7 +251,7 @@ pub fn Toolbar(
     view! {
         <header class="toolbar glass">
             {(!back_href.is_empty()).then(|| view! {
-                <a class="toolbar-back" href=back_href aria-label=back_label.clone().unwrap_or_else(|| "back".to_string())>"‹"</a>
+                <a class="toolbar-back" href=back_href aria-label=back_label.clone().unwrap_or_else(|| "Back".to_string())>"‹"</a>
             })}
             <div class="toolbar-title">{title}</div>
             <div class="toolbar-actions">{children()}</div>

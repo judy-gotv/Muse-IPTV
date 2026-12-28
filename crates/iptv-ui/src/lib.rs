@@ -292,6 +292,11 @@ pub fn EpgSidebar(
 pub fn LanguageSwitcher(
     #[prop(optional, into)] action: Option<String>,
     #[prop(optional, into)] redirect_to: Option<String>,
+    /// 提交时现读浏览器 location 覆盖 redirect_to（布局里挂载
+    /// 时的 URL 快照在同页翻页/筛选后已过期，切语言会跳回旧
+    /// query）。登录/注册页的固定 redirect_to 不开此项。
+    #[prop(optional)]
+    live_redirect: bool,
     /// select 的 id（同页有另一语言下拉时传不同值，避免重复 id
     /// 使 label 指向错控件，N3-F10/F19）。
     #[prop(optional, into)]
@@ -303,8 +308,39 @@ pub fn LanguageSwitcher(
     let label = t_or("common.language", "Language");
     let aria = label.clone();
     let locales = I18n::supported_locales();
+    let on_submit = move |ev: web_sys::SubmitEvent| {
+        if !live_redirect {
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            use wasm_bindgen::JsCast;
+            let Some(window) = web_sys::window() else {
+                return;
+            };
+            let Ok(location) = window.location().pathname() else {
+                return;
+            };
+            let search = window.location().search().unwrap_or_default();
+            let current = strip_flash_params(&format!("{location}{search}"));
+            if let Some(input) = ev
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::HtmlFormElement>().ok())
+                .and_then(|form| {
+                    form.query_selector("input[name=\"redirect_to\"]")
+                        .ok()
+                        .flatten()
+                })
+                .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
+            {
+                input.set_value(&current);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = ev;
+    };
     view! {
-        <form method="post" action=action class="inline-form" aria-label=aria>
+        <form method="post" action=action class="inline-form" aria-label=aria on:submit=on_submit>
             <label for=select_id.clone() style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{label}</label>
             <select id=select_id name="locale" style="min-height:44px;border-radius:var(--radius-m);border:1px solid var(--c-separator);background:var(--c-surface)">
                 {locales.into_iter().map(|l| {
@@ -392,8 +428,8 @@ pub fn confirm_submit(message: String) -> impl Fn(web_sys::SubmitEvent) {
 /// GET 搜索表单不受影响。恢复路径三条（N2-F3）：pageshow
 /// （bfcache 返回）、60 秒超时自动恢复（提交后按 Esc/停止加载、
 /// 慢上行中断时导航未发生、pageshow 不触发，按钮不能永久禁用；
-/// 大文件上传超过 60 秒时按钮会恢复，属可接受取舍——服务端仍
-/// 按正常请求处理）。恢复时只重新启用 guard 自己禁用的按钮
+/// 含文件输入的上传表单延长到 30 分钟，大文件慢上行期间不
+/// 恢复按钮防重复提交）。恢复时只重新启用 guard 自己禁用的按钮
 /// （带 data-guard-disabled 标记），原本就禁用的不动。
 /// 无 hydrate 时不生效（诚实边界：服务端幂等未做）。
 pub fn install_submit_guard() {
@@ -460,6 +496,13 @@ pub fn install_submit_guard() {
                 }
             }
             // N2-F3：超时自动恢复——导航被取消/中断时不永久禁用。
+            // 含文件输入的上传表单延长到 30 分钟：大文件慢上行
+            // 超过 60 秒时按钮恢复会允许重复提交同一上传。
+            let has_file = form
+                .query_selector("input[type=\"file\"]")
+                .ok()
+                .flatten()
+                .is_some();
             let form_clone = form.clone();
             set_timeout(
                 move || {
@@ -467,7 +510,7 @@ pub fn install_submit_guard() {
                         restore_form(&form_clone);
                     }
                 },
-                Duration::from_secs(60),
+                Duration::from_secs(if has_file { 1800 } else { 60 }),
             );
         })
             as Box<dyn FnMut(web_sys::Event)>);
@@ -1128,20 +1171,24 @@ pub fn Player(
                 timed_out_refresh.set(awaiting);
                 if refresh_for_retry.get_untracked() {
                     reload_current();
-                } else {
-                    // F-M1：再给迟到结果 20 秒（到达时按 dispatch
-                    // 时刻扣 TTL 接收）；仍无结果判定挂死，先
-                    // abort 旧请求再重武装——旧签此后永不落地，
-                    // 不会与新签竞态。经 rearm_trigger 信号触发
-                    //（闭包不能递归引用自身，见下方 Effect）。
-                    player_timer(gen, Duration::from_secs(20), move || {
-                        if timed_out_refresh.get_untracked() == awaiting {
-                            abort_pending_refresh();
-                            timed_out_refresh.set(0);
-                            rearm_trigger.update(|v| *v += 1);
-                        }
-                    });
                 }
+                // F-M1：再给迟到结果 20 秒（到达时按 dispatch
+                // 时刻扣 TTL 接收）；仍无结果判定挂死，先
+                // abort 旧请求再重武装——旧签此后永不落地，
+                // 不会与新签竞态。经 rearm_trigger 信号触发
+                //（闭包不能递归引用自身，见下方 Effect）。
+                // 重试分支同样设看门狗：此前重试超时只 reload、
+                // timed_out_refresh 残留非零，此后所有主动续签
+                // 都在 dispatch_refresh 入口被挡下且无新定时器，
+                // 续签链永久死亡（长播旧签到期只能靠 stall/
+                // error 恢复）。
+                player_timer(gen, Duration::from_secs(20), move || {
+                    if timed_out_refresh.get_untracked() == awaiting {
+                        abort_pending_refresh();
+                        timed_out_refresh.set(0);
+                        rearm_trigger.update(|v| *v += 1);
+                    }
+                });
             }
         });
     };
@@ -1291,13 +1338,22 @@ pub fn Player(
         stall_active.set(true);
         let tok = stall_token.get_untracked() + 1;
         stall_token.set(tok);
-        player_timer(gen, Duration::from_secs(8), move || {
-            if stall_token.get_untracked() == tok
-                && stall_active.get_untracked()
-                && !paused.get_untracked()
-                && !failed.get_untracked()
-            {
-                stall_active.set(false);
+        // 弱网正常缓冲不误判：只有已有待应用新签、或旧签临期/
+        // 过期时 stall 才大概率是旧签 403，8 秒判定换签；其余
+        // 情况给 15 秒缓冲窗口，避免正常缓冲被全量重载打断并
+        // 累计 attempts 至 failed。
+        let urgent =
+            pending_url.get_untracked() || now_ms() > loaded_deadline_ms.get_untracked() - 15_000.0;
+        let delay = if urgent { 8 } else { 15 };
+        player_timer(gen, Duration::from_secs(delay), move || {
+            if stall_token.get_untracked() != tok || !stall_active.get_untracked() {
+                return;
+            }
+            // 暂停/已失败时跳过判定，但必须清 active——此前不清，
+            // 恢复播放后 on_stall 因 active 残留永久不武装，
+            // 旧签过期只 stall 不 error 时无人换签（F-M2 残余）。
+            stall_active.set(false);
+            if !paused.get_untracked() && !failed.get_untracked() {
                 // F-L2：stall 判定后解锁 Retry，用户可手动重试。
                 retrying.set(false);
                 schedule_retry();
@@ -1383,6 +1439,11 @@ pub fn Player(
                     on:play=move |_| {
                         let was_paused = paused.get_untracked();
                         paused.set(false);
+                        // 恢复播放重置 stall 看门狗状态：暂停期间
+                        // 武装的看门狗若残留 active，恢复后 stall
+                        // 永不再武装（与回调清 active 双保险）。
+                        stall_active.set(false);
+                        stall_token.update(|v| *v += 1);
                         // 恢复播放且有待应用新签、旧签已临期/过期
                         // 时换新签重载；旧签仍有效则无缝继续。
                         if was_paused

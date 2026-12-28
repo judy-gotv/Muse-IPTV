@@ -607,13 +607,18 @@ pub fn App() -> impl IntoView {
         }
     });
     // 挂载即刷一次（Effect 只在浏览器端跑，SSR 不发请求）。
+    // 在飞守卫：后端慢时不叠加请求，旧结果迟到不覆盖新角色。
     Effect::new(move |_| {
-        role_action.dispatch(());
+        if !role_action.pending().get_untracked() {
+            role_action.dispatch(());
+        }
     });
     poll_every(
         60,
         move || {
-            role_action.dispatch(());
+            if !role_action.pending().get_untracked() {
+                role_action.dispatch(());
+            }
         },
         || false,
     );
@@ -681,8 +686,12 @@ fn editing_in_progress() -> bool {
         let Some(document) = web_sys::window().and_then(|w| w.document()) else {
             return false;
         };
+        // 只认含表单控件的展开 details（行内编辑）：只读查看类
+        // details 展开不再长期冻结轮询数据。焦点同理只认表单
+        // 控件——此前焦点停在表格任意按钮/链接也跳过轮询，
+        // dashboard/sources/sessions 可长期不刷新且无提示。
         if document
-            .query_selector("details[open]")
+            .query_selector("details[open] input, details[open] textarea, details[open] select")
             .ok()
             .flatten()
             .is_some()
@@ -694,13 +703,6 @@ fn editing_in_progress() -> bool {
             if matches!(tag.as_str(), "INPUT" | "TEXTAREA" | "SELECT") {
                 let _ = active.dyn_into::<web_sys::HtmlElement>();
                 return true;
-            }
-            // F-M7：焦点在表格内（按钮/链接）时轮询重建会把
-            // 焦点打回 body、行移位误踢——同样跳过本轮。
-            if let Ok(el) = active.dyn_into::<web_sys::Element>() {
-                if el.closest(".admin-table").ok().flatten().is_some() {
-                    return true;
-                }
             }
         }
         false
@@ -819,7 +821,7 @@ fn AdminLayout(
             }
             let listener =
                 window_event_listener(leptos::ev::keydown, move |ev: leptos::ev::KeyboardEvent| {
-                    if ev.key() == "Escape" && mobile_open.get() {
+                    if ev.key() == "Escape" && mobile_open.get_untracked() {
                         mobile_open.set(false);
                         // 焦点回汉堡按钮（键盘用户不丢焦点位置）。
                         if let Some(btn) = nav_toggle.get() {
@@ -832,6 +834,24 @@ fn AdminLayout(
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = open;
+        }
+    });
+    // 手机开抽屉后拉宽过 768px 断点自动关闭：桌面端 overlay
+    // 隐藏、主内容 inert 若残留将无从关闭（点导航除外）。
+    Effect::new(move |_| {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let listener = window_event_listener(leptos::ev::resize, move |_| {
+                if mobile_open.get_untracked()
+                    && web_sys::window()
+                        .and_then(|w| w.inner_width().ok())
+                        .and_then(|v| v.as_f64())
+                        .is_some_and(|w| w > 768.0)
+                {
+                    mobile_open.set(false);
+                }
+            });
+            on_cleanup(move || listener.remove());
         }
     });
     let items = vec![
@@ -926,8 +946,7 @@ fn AdminLayout(
             let active = document.active_element();
             let active_node = active
                 .as_ref()
-                .map(|el| el.clone().dyn_into::<web_sys::Node>().ok())
-                .flatten();
+                .and_then(|el| el.clone().dyn_into::<web_sys::Node>().ok());
             let at_first = active_node.is_some() && active_node == first;
             let at_last = active_node.is_some() && active_node == last;
             let outside = match (
@@ -957,12 +976,12 @@ fn AdminLayout(
     view! {
         <div class="app-shell" on:keydown=on_shell_keydown>
             {move || mobile_open.get().then(|| view! {
-                <button class="sidebar-overlay" type="button" aria-label=t_or("common.close-navigation", "关闭导航菜单") on:click=move |_| mobile_open.set(false)></button>
+                <button class="sidebar-overlay" type="button" aria-label=t_or("common.close-navigation", "Close navigation menu") on:click=move |_| mobile_open.set(false)></button>
             })}
             <Sidebar title=t_or("common.app-name", "IPTV Platform") items=items collapsed=collapsed mobile_open=mobile_open on_toggle=toggle on_navigate=close_mobile toggle_label=t_or("common.toggle-sidebar", "Toggle sidebar")/>
             <div class="app-main" inert=move || mobile_open.get()>
                 <Toolbar title=title>
-                    <button class="btn btn-plain mobile-nav-toggle" type="button" node_ref=nav_toggle aria-label=t_or("common.open-navigation", "打开导航菜单") aria-expanded=move || mobile_open.get().to_string() aria-controls="admin-sidebar" on:click=move |_| mobile_open.update(|v| *v = !*v)>"☰"</button>
+                    <button class="btn btn-plain mobile-nav-toggle" type="button" node_ref=nav_toggle aria-label=t_or("common.open-navigation", "Open navigation menu") aria-expanded=move || mobile_open.get().to_string() aria-controls="admin-sidebar" on:click=move |_| mobile_open.update(|v| *v = !*v)>"☰"</button>
                     {move || {
                         let role_text = role_ctx
                             .and_then(|c| c.0.get())
@@ -971,7 +990,7 @@ fn AdminLayout(
                         (!role_text.is_empty())
                             .then(|| view! { <Badge text=role_text tone=BadgeTone::Muted/> })
                     }}
-                    <LanguageSwitcher action="/admin/locale" redirect_to={
+                    <LanguageSwitcher action="/admin/locale" live_redirect=true redirect_to={
                         let loc = use_location();
                         strip_flash_params(&format!("{}{}", loc.pathname.get_untracked(), loc.search.get_untracked()))
                     }/>
@@ -1126,6 +1145,33 @@ fn LoginPage() -> impl IntoView {
     }
 }
 
+/// 后端告警串本地化重组。后端目前只给中文串「订阅源 {name}
+/// 同步失败」（无结构化 code，属后端面）；这里兼容中英文几种
+/// 形态，后端改文案时不至于整串直出。未知形态原样保留信息。
+fn localize_alert(a: &str) -> String {
+    let name = a
+        .strip_prefix("订阅源 ")
+        .and_then(|rest| rest.strip_suffix(" 同步失败"))
+        .or_else(|| {
+            a.strip_prefix("Source ")
+                .and_then(|rest| rest.strip_suffix(" failed to sync"))
+        })
+        .or_else(|| {
+            a.strip_prefix("Source ")
+                .and_then(|rest| rest.strip_suffix(" sync failed"))
+        })
+        .or_else(|| a.strip_suffix(" 同步失败").map(|rest| rest.trim()))
+        .filter(|name| !name.is_empty());
+    match name {
+        Some(name) => t_args_or(
+            "admin.alert-source-sync-failed",
+            &[("name", name.to_string())],
+            format!("Source {name} failed to sync"),
+        ),
+        None => a.to_string(),
+    }
+}
+
 /// `/admin` 仪表盘：在线用户、活跃会话、频道热度、同步状态、告警。
 #[component]
 fn DashboardPage() -> impl IntoView {
@@ -1166,13 +1212,7 @@ fn DashboardPage() -> impl IntoView {
                                     view! {
                                         <ul class="list">
                                             {s.alerts.into_iter().map(|a| {
-                                                // F-L15：后端告警串「订阅源 {name} 同步失败」
-                                                // 在前端按当前语言重组，不直出原始串。
-                                                let text = a
-                                                    .strip_prefix("订阅源 ")
-                                                    .and_then(|rest| rest.strip_suffix(" 同步失败"))
-                                                    .map(|name| t_args_or("admin.alert-source-sync-failed", &[("name", name.to_string())], format!("Source {name} failed to sync")))
-                                                    .unwrap_or(a);
+                                                let text = localize_alert(&a);
                                                 view! { <li class="row"><span>{text}</span></li> }
                                             }).collect_view()}
                                         </ul>
@@ -1425,7 +1465,7 @@ fn ChannelEditForm(
     ch_name: String,
     ch_group: String,
     ch_status: ChannelStatus,
-    groups_list: Vec<ChannelGroup>,
+    groups: Resource<Result<Option<Vec<ChannelGroup>>, ServerFnError>>,
 ) -> impl IntoView {
     let eps = Resource::new_blocking(
         move || cid,
@@ -1452,7 +1492,7 @@ fn ChannelEditForm(
                         <form method="post" action=format!("/admin/channels/{cid}/update")>
                             <div class="form-grid">
                                 <div class="field"><label for=format!("ch-name-{cid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("ch-name-{cid}") name="name" value=ch_name.clone()/></div>
-                                <GroupSelect groups=groups_list.clone() id=format!("group-select-{cid}") current=ch_group.clone()/>
+                                {let ch_group = ch_group.clone(); move || view! { <GroupSelect groups=groups.get().and_then(|r| r.ok()).flatten().unwrap_or_default() id=format!("group-select-{cid}") current=ch_group.clone()/> }}
                                 <div class="field"><label for=format!("ch-play-{cid}")>{t_or("common.play-url", "Play URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("ch-play-{cid}") name="play_url" value=play/></div>
                                 <div class="field"><label for=format!("ch-backup-{cid}")>{t_or("common.backup-url", "Backup URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("ch-backup-{cid}") name="backup_url" value=backup/></div>
                                 <div class="field"><label for=format!("ch-status-{cid}")>{t_or("common.status", "Status")}</label>
@@ -1674,7 +1714,6 @@ fn UsersPage() -> impl IntoView {
                                                 let status = u.status.clone();
                                                 // v0.1.11：积分余额（编辑表单里改绝对值，保存即落库）。
                                                 let points_balance = u.points_balance;
-                                                let plans_list = plans.get_untracked().and_then(|r| r.ok()).flatten().unwrap_or_default();
                                                 // N-F2：删用户/重置密码确认，文案带用户名。
                                                 let user_label = if username.is_empty() { display_name.clone() } else { username.clone() };
                                                 let delete_user_msg = t_args_or("admin.confirm-delete-user", &[("name", user_label.clone())], format!("Delete user {user_label}? This cannot be undone."));
@@ -1692,19 +1731,19 @@ fn UsersPage() -> impl IntoView {
                                                         <td>{iptv_i18n::locale_display_name(&u.locale)}</td>
                                                         <td>{u.expires_at.map(fmt_dt).unwrap_or_default()}</td>
                                                         <td>
-                                                            {can_write.get().then(|| view! {
+                                                            {move || can_write.get().then(|| view! {
                                                                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
                                                                     <details>
                                                                         <summary>{t_or("admin.edit-user", "Edit user")}</summary>
                                                                         <form method="post" action=format!("/admin/users/{uid}/update") on:submit=expires_submit_handler>
                                                                             <div class="form-grid">
-                                                                                <div class="field"><label for=format!("user-username-{uid}")>{t_or("portal.username-label", "Username")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-username-{uid}") name="username" value=username/></div>
-                                                                                <div class="field"><label for=format!("user-display-{uid}")>{t_or("portal.display-name", "Display name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-display-{uid}") name="display_name" value=display_name/></div>
-                                                                                <div class="field"><label for=format!("user-email-{uid}")>{t_or("common.email", "Email")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-email-{uid}") type="email" name="email" value=email/></div>
-                                                                                <div class="field"><label for=format!("user-phone-{uid}")>{t_or("common.phone", "Phone")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-phone-{uid}") name="phone" value=phone/></div>
-                                                                                <div class="field"><label for=format!("user-remark-{uid}")>{t_or("common.remark", "Remark")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-remark-{uid}") name="remark" value=remark/></div>
+                                                                                <div class="field"><label for=format!("user-username-{uid}")>{t_or("portal.username-label", "Username")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-username-{uid}") name="username" value=username.clone()/></div>
+                                                                                <div class="field"><label for=format!("user-display-{uid}")>{t_or("portal.display-name", "Display name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-display-{uid}") name="display_name" value=display_name.clone()/></div>
+                                                                                <div class="field"><label for=format!("user-email-{uid}")>{t_or("common.email", "Email")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-email-{uid}") type="email" name="email" value=email.clone()/></div>
+                                                                                <div class="field"><label for=format!("user-phone-{uid}")>{t_or("common.phone", "Phone")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-phone-{uid}") name="phone" value=phone.clone()/></div>
+                                                                                <div class="field"><label for=format!("user-remark-{uid}")>{t_or("common.remark", "Remark")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-remark-{uid}") name="remark" value=remark.clone()/></div>
                                                                                 <div class="field"><label for=format!("user-points-{uid}")>{t_or("admin.points-balance", "Points balance")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-points-{uid}") type="number" name="points_balance" value=points_balance.to_string()/></div>
-                                                                                <PlanSelect plans=plans_list current=plan_id id=format!("plan-select-{uid}")/>
+                                                                                {move || view! { <PlanSelect plans=plans.get().and_then(|r| r.ok()).flatten().unwrap_or_default() current=plan_id id=format!("plan-select-{uid}")/> }}
                                                                                 <div class="field"><label for=format!("user-status-{uid}")>{t_or("common.status", "Status")}</label><select id=format!("user-status-{uid}") name="status" class="textfield"><option value="active" selected=status == UserStatus::Active>{status_label("Active")}</option><option value="suspended" selected=status == UserStatus::Suspended>{status_label("Suspended")}</option><option value="expired" selected=status == UserStatus::Expired>{status_label("Expired")}</option></select></div>
                                                                                 <ExpiresAtField initial_rfc3339=expires_at.clone().unwrap_or_default() id=format!("expires-at-{uid}")/>
                                                                             </div>
@@ -1713,7 +1752,7 @@ fn UsersPage() -> impl IntoView {
                                                                     </details>
                                                                     <details>
                                                                         <summary>{t_or("admin.reset-user-password", "Reset password")}</summary>
-                                                                        <form method="post" action=format!("/admin/users/{uid}/password/reset") on:submit=confirm_submit(reset_pw_msg)>
+                                                                        <form method="post" action=format!("/admin/users/{uid}/password/reset") on:submit=confirm_submit(reset_pw_msg.clone())>
                                                                             <div class="field"><label for=format!("user-new-password-{uid}")>{t_or("portal.new-password", "New password")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-new-password-{uid}") type="password" name="password" required=true autocomplete="new-password"/></div>
                                                                             <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
                                                                         </form>
@@ -1724,7 +1763,7 @@ fn UsersPage() -> impl IntoView {
                                                                     <form method="post" action=format!("/admin/users/{uid}/subscription-token/reset") style="display:inline" on:submit=on_token_reset_submit>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("portal.subscription-token-reset", "Reset subscription token randomly")}</button>
                                                                     </form>
-                                                                    <form method="post" action=format!("/admin/users/{uid}/delete") style="display:inline" on:submit=confirm_submit(delete_user_msg)>
+                                                                    <form method="post" action=format!("/admin/users/{uid}/delete") style="display:inline" on:submit=confirm_submit(delete_user_msg.clone())>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                     </form>
                                                                 </div>
@@ -1979,7 +2018,6 @@ fn ChannelsPage() -> impl IntoView {
                                                             if glist.is_empty() {
                                                                 view! { <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("admin.no-source-groups", "This source has no groups.")}</p> }.into_any()
                                                             } else {
-                                                                let groups_list = groups.get_untracked().and_then(|r| r.ok()).flatten().unwrap_or_default();
                                                                 view! {
                                                                     <form method="post" action="/admin/channels/import-groups" on:submit=confirm_submit(t_or("admin.confirm-import-groups", "Import the selected groups? Existing channels in target groups may be updated."))>
                                                                         <input autocapitalize="off" spellcheck="false" type="hidden" name="source_id" value=sid.to_string()/>
@@ -1994,7 +2032,7 @@ fn ChannelsPage() -> impl IntoView {
                                                                                                 <td><label class="check-cell"><input autocapitalize="off" spellcheck="false" type="checkbox" name="group_indexes" value=i.to_string() aria-label=t_args_or("admin.select-group", &[("name", gname.clone())], format!("Select group {}", gname))/></label></td>
                                                                                                 <td>{g.group_title.clone()}<input autocapitalize="off" spellcheck="false" type="hidden" name="all_groups" value=gname/></td>
                                                                                                 <td>{g.count}</td>
-                                                                                                <td><GroupSelect groups=groups_list.clone() id=format!("import-target-{i}") current=g.group_title.clone() field_name="targets".to_string() hide_label=true/></td>
+                                                                                                <td>{move || view! { <GroupSelect groups=groups.get().and_then(|r| r.ok()).flatten().unwrap_or_default() id=format!("import-target-{i}") current=g.group_title.clone() field_name="targets".to_string() hide_label=true/> }}</td>
                                                                                             </tr>
                                                                                         }
                                                                                     }).collect_view()}
@@ -2034,9 +2072,6 @@ fn ChannelsPage() -> impl IntoView {
                         let total = paged.total;
                         let cur_page = paged.page;
                         let page_size = paged.page_size;
-                        // 问题 5：编辑表单的分组下拉用同一列表；未就绪时先按空列表
-                        // 渲染（现值仍保留为可选项，见 GroupSelect）。
-                        let groups_list = groups.get_untracked().and_then(|r| r.ok()).flatten().unwrap_or_default();
                         let page_ids: Vec<i64> = paged.items.iter().map(|c| c.id).collect();
                         if paged.items.is_empty() && total == 0 {
                             view! { <EmptyState title=t_or("admin.no-channels", "No channels") icon="▤">{view! { <></> }}</EmptyState> }.into_any()
@@ -2122,7 +2157,7 @@ fn ChannelsPage() -> impl IntoView {
                                 let _ = ev;
                             };
                             view! {
-                                {can_write.get().then(|| view! {
+                                {move || can_write.get().then(|| view! {
                                     <form id="batch-form" method="post" action="/admin/channels/batch-move" on:submit=on_batch_submit style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-bottom:12px">
                                         <Suspense fallback=LoadingSkeleton>
                                             {move || groups.get().map(|res| match res {
@@ -2144,7 +2179,7 @@ fn ChannelsPage() -> impl IntoView {
                                         // 字段随表单提交（本页勾选走复选框本身，
                                         // 不重复）。
                                         <span role="status">{move || t_args_or("admin.selected-count", &[("count", selected_ids.get().len().to_string())], format!("{} selected", selected_ids.get().len()))}</span>
-                                        {move || selected_ids.get().into_iter().filter(|id| !page_ids.contains(id)).map(|id| view! {
+                                        {let page_ids = page_ids.clone(); move || selected_ids.get().into_iter().filter(|id| !page_ids.contains(id)).map(|id| view! {
                                             <input autocapitalize="off" spellcheck="false" type="hidden" name="channel_ids" value=id.to_string()/>
                                         }).collect_view()}
                                         <button class="btn btn-filled" type="submit">{t_or("admin.batch-move", "Move to group")}</button>
@@ -2153,22 +2188,21 @@ fn ChannelsPage() -> impl IntoView {
                                 })}
                                 <div class="table-wrap">
                                     <table class="admin-table sticky-actions">
-                                        <thead><tr>{can_write.get().then(|| view! { <th><label class="check-cell"><input autocapitalize="off" spellcheck="false" type="checkbox" class="select-all-check" on:change=toggle_all aria-label=t_or("admin.select-all", "Select all")/></label></th> })}<th>{t_or("common.id", "ID")}</th><th>{t_or("common.tvg-id", "tvg-id")}</th><th>{t_or("common.name", "Name")}</th><th>{t_or("common.group", "Group")}</th><th>{t_or("common.status", "Status")}</th><th>{t_or("common.available", "Available")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
+                                        <thead><tr>{move || can_write.get().then(|| view! { <th><label class="check-cell"><input autocapitalize="off" spellcheck="false" type="checkbox" class="select-all-check" on:change=toggle_all aria-label=t_or("admin.select-all", "Select all")/></label></th> })}<th>{t_or("common.id", "ID")}</th><th>{t_or("common.tvg-id", "tvg-id")}</th><th>{t_or("common.name", "Name")}</th><th>{t_or("common.group", "Group")}</th><th>{t_or("common.status", "Status")}</th><th>{t_or("common.available", "Available")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
                                         <tbody>
                                             {paged.items.into_iter().map(|c| {
                                                 let cid = c.id;
                                                 let ch_name = c.name.clone();
                                                 let ch_group = c.group_title.clone().unwrap_or_default();
                                                 let ch_status = c.status.clone();
-                                                let groups_list = groups_list.clone();
                                                 let opened = RwSignal::new(false);
                                                 let delete_channel_msg = t_args_or("admin.confirm-delete-channel", &[("name", ch_name.clone())], format!("Delete channel {}? This cannot be undone.", ch_name.clone()));
                                                 // noscript 兜底表单的预克隆（opened 闭包会 move 原值）。
-                                                let (ch_name_ns, ch_group_ns, ch_status_ns, groups_list_ns) =
-                                                    (ch_name.clone(), ch_group.clone(), ch_status.clone(), groups_list.clone());
+                                                let (ch_name_ns, ch_group_ns, ch_status_ns) =
+                                                    (ch_name.clone(), ch_group.clone(), ch_status.clone());
                                                 view! {
                                                     <tr>
-                                                        {can_write.get().then(|| view! {
+                                                        {let ch_name = ch_name.clone(); move || can_write.get().then(|| view! {
                                                             <td><label class="check-cell"><input
                                                                 type="checkbox"
                                                                 form="batch-form"
@@ -2213,12 +2247,12 @@ fn ChannelsPage() -> impl IntoView {
                                                             view! { <span role="img" aria-label=label.clone() title=label>{if b { "●" } else { "○" }}</span> }
                                                         })}</td>
                                                         <td>
-                                                            {can_write.get().then(|| view! {
+                                                            {move || can_write.get().then(|| view! {
                                                                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
                                                                     <details>
                                                                         <summary on:click=move |_| opened.set(true)>{t_or("admin.edit-channel", "Edit channel")}</summary>
-                                                                        {move || opened.get().then(|| view! {
-                                                                            <ChannelEditForm cid=cid ch_name=ch_name.clone() ch_group=ch_group.clone() ch_status=ch_status.clone() groups_list=groups_list.clone()/>
+                                                                        {let (ch_name, ch_group, ch_status) = (ch_name.clone(), ch_group.clone(), ch_status.clone()); move || opened.get().then(|| view! {
+                                                                            <ChannelEditForm cid=cid ch_name=ch_name.clone() ch_group=ch_group.clone() ch_status=ch_status.clone() groups=groups/>
                                                                         })}
                                                                         // N-F6：无 JS 时 opened 永不置位、
                                                                         // 编辑表单不渲染——noscript 兜底
@@ -2227,15 +2261,15 @@ fn ChannelsPage() -> impl IntoView {
                                                                         <noscript>
                                                                             <form method="post" action=format!("/admin/channels/{cid}/update")>
                                                                                 <div class="form-grid">
-                                                                                    <div class="field"><label for=format!("ch-name-noscript-{cid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("ch-name-noscript-{cid}") name="name" value=ch_name_ns/></div>
-                                                                                    <GroupSelect groups=groups_list_ns id=format!("group-select-noscript-{cid}") current=ch_group_ns/>
-                                                                                    <div class="field"><label for=format!("ch-status-noscript-{cid}")>{t_or("common.status", "Status")}</label><select id=format!("ch-status-noscript-{cid}") name="status" class="textfield"><option value="active" selected=ch_status_ns == ChannelStatus::Active>{t_or("common.status-active", "Active")}</option><option value="disabled" selected=ch_status_ns != ChannelStatus::Active>{t_or("common.status-disabled", "Disabled")}</option></select></div>
+                                                                                    <div class="field"><label for=format!("ch-name-noscript-{cid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("ch-name-noscript-{cid}") name="name" value=ch_name_ns.clone()/></div>
+                                                                                    {let ch_group_ns = ch_group_ns.clone(); move || view! { <GroupSelect groups=groups.get().and_then(|r| r.ok()).flatten().unwrap_or_default() id=format!("group-select-noscript-{cid}") current=ch_group_ns.clone()/> }}
+                                                                                    <div class="field"><label for=format!("ch-status-noscript-{cid}")>{t_or("common.status", "Status")}</label><select id=format!("ch-status-noscript-{cid}") name="status" class="textfield"><option value="active" selected=ch_status_ns.clone() == ChannelStatus::Active>{t_or("common.status-active", "Active")}</option><option value="disabled" selected=ch_status_ns.clone() != ChannelStatus::Active>{t_or("common.status-disabled", "Disabled")}</option></select></div>
                                                                                 </div>
                                                                                 <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
                                                                             </form>
                                                                         </noscript>
                                                                     </details>
-                                                                    <form method="post" action=format!("/admin/channels/{cid}/delete") style="display:inline" on:submit=confirm_submit(delete_channel_msg)>
+                                                                    <form method="post" action=format!("/admin/channels/{cid}/delete") style="display:inline" on:submit=confirm_submit(delete_channel_msg.clone())>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                     </form>
                                                                 </div>
@@ -2380,28 +2414,28 @@ fn SourcesPage() -> impl IntoView {
                                                         <td>
                                                             <a class="btn btn-tinted" href=format!("/admin/sources?source={sid}")>{t_or("admin.diff-logs", "diff / logs")}</a>
                                                             " "
-                                                            {can_write.get().then(|| view! {
+                                                            {let src_name = src_name.clone(); move || can_write.get().then(|| view! {
                                                                 <form method="post" action=format!("/admin/sources/{sid}/sync") style="display:inline" on:submit=confirm_submit(t_args_or("admin.confirm-sync-source", &[("name", src_name.clone())], format!("Sync source {} now?", src_name.clone())))>
                                                                     <button class="btn btn-filled" type="submit">{t_or("admin.sync-now", "Sync now")}</button>
                                                                 </form>
                                                             })}
-                                                            {can_write.get().then(|| view! {
+                                                            {move || can_write.get().then(|| view! {
                                                                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
                                                                     <details>
                                                                         <summary>{t_or("admin.edit-source", "Edit source")}</summary>
                                                                         <form method="post" action=format!("/admin/sources/{sid}/update")>
                                                                             <div class="form-grid">
-                                                                                <div class="field"><label for=format!("src-name-{sid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("src-name-{sid}") name="name" value=src_name/></div>
-                                                                                <div class="field"><label for=format!("src-url-{sid}")>{t_or("common.url", "URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("src-url-{sid}") name="url" value=src_url/></div>
+                                                                                <div class="field"><label for=format!("src-name-{sid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("src-name-{sid}") name="name" value=src_name.clone()/></div>
+                                                                                <div class="field"><label for=format!("src-url-{sid}")>{t_or("common.url", "URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("src-url-{sid}") name="url" value=src_url.clone()/></div>
                                                                                 <div class="field"><label for=format!("src-interval-{sid}")>{t_or("common.sync-interval", "Sync interval (sec, min 300)")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("src-interval-{sid}") name="sync_interval_sec" type="number" value=s.sync_interval_sec.to_string()/></div>
-                                                                                <div class="field"><label for=format!("src-epg-{sid}")>{t_or("common.epg-url", "EPG URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("src-epg-{sid}") name="epg_url" value=src_epg_url/></div>
+                                                                                <div class="field"><label for=format!("src-epg-{sid}")>{t_or("common.epg-url", "EPG URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("src-epg-{sid}") name="epg_url" value=src_epg_url.clone()/></div>
                                                                                 <div class="field"><label for=format!("src-on-missing-{sid}")>{t_or("common.on-missing", "On missing")}</label><select id=format!("src-on-missing-{sid}") name="on_missing" class="textfield"><option value="disable" selected=format!("{:?}", src_on_missing) == "Disable">{t_or("common.disable", "Disable")}</option><option value="delete" selected=format!("{:?}", src_on_missing) == "Delete">{t_or("common.delete", "Delete")}</option></select></div>
                                                                             </div>
                                                                             <Toggle label=t_or("common.enabled", "Enabled") name="enabled" checked=src_enabled/>
                                                                             <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
                                                                         </form>
                                                                     </details>
-                                                                    <form method="post" action=format!("/admin/sources/{sid}/delete") style="display:inline" on:submit=confirm_submit(delete_source_msg)>
+                                                                    <form method="post" action=format!("/admin/sources/{sid}/delete") style="display:inline" on:submit=confirm_submit(delete_source_msg.clone())>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                     </form>
                                                                 </div>
@@ -2521,13 +2555,9 @@ fn GroupsPage() -> impl IntoView {
                     </form>
                 </div>
             })}
-            // F-M8：台数加载失败给重试入口（不挡主表）。
-            <Suspense fallback=LoadingSkeleton>
-                {move || counts.get().map(|res| match res {
-                    Err(e) => view! { <ErrorNotice message=error_text(&e) on_retry=Callback::new(move |_| counts.refetch())/> }.into_any(),
-                    _ => view! { "" }.into_any(),
-                })}
-            </Suspense>
+            // 台数仅用于改名确认文案，加载失败静默降级为不带
+            // 台数文案（确认时现读 counts，失败即 None），不在
+            // 页顶常驻整页错误条。
             <Suspense fallback=LoadingSkeleton>
                 {move || {
                     // F-M8：台数只用于改名确认文案，不 gate 主表；
@@ -2554,7 +2584,7 @@ fn GroupsPage() -> impl IntoView {
                                                 // 先让管理员知情再提交）。
                                                 let rename_old = grp_name.clone();
                                                 let counts_for_rename = counts;
-                                                let on_group_update = move |ev: web_sys::SubmitEvent| {
+                                                let on_group_update = Callback::new(move |ev: web_sys::SubmitEvent| {
                                                     #[cfg(not(feature = "ssr"))]
                                                     {
                                                         use wasm_bindgen::JsCast;
@@ -2597,7 +2627,7 @@ fn GroupsPage() -> impl IntoView {
                                                     }
                                                     #[cfg(feature = "ssr")]
                                                     let _ = (ev, &rename_old, counts_for_rename);
-                                                };
+                                                });
                                                 view! {
                                                     <tr>
                                                         <td>{g.id}</td>
@@ -2606,21 +2636,21 @@ fn GroupsPage() -> impl IntoView {
                                                         <td>{g.icon.unwrap_or_default()}</td>
                                                         <td>{if g.is_default { "✓" } else { "" }}</td>
                                                         <td>
-                                                            {can_write.get().then(|| view! {
+                                                            {move || can_write.get().then(|| view! {
                                                                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
                                                                     <details>
                                                                         <summary>{t_or("admin.edit-group", "Edit group")}</summary>
-                                                                        <form method="post" action=format!("/admin/groups/{gid}/update") on:submit=on_group_update>
+                                                                        <form method="post" action=format!("/admin/groups/{gid}/update") on:submit=move |ev| on_group_update.run(ev)>
                                                                             <div class="form-grid">
-                                                                                <div class="field"><label for=format!("grp-name-{gid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("grp-name-{gid}") name="name" value=grp_name/></div>
+                                                                                <div class="field"><label for=format!("grp-name-{gid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("grp-name-{gid}") name="name" value=grp_name.clone()/></div>
                                                                                 <div class="field"><label for=format!("grp-sort-{gid}")>{t_or("common.sort-weight", "Sort weight")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("grp-sort-{gid}") name="sort_weight" type="number" value=g.sort_weight.to_string()/></div>
-                                                                                <div class="field"><label for=format!("grp-icon-{gid}")>{t_or("common.icon", "Icon")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("grp-icon-{gid}") name="icon" value=grp_icon/></div>
+                                                                                <div class="field"><label for=format!("grp-icon-{gid}")>{t_or("common.icon", "Icon")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("grp-icon-{gid}") name="icon" value=grp_icon.clone()/></div>
                                                                             </div>
                                                                             <Toggle label=t_or("common.default", "Default") name="is_default" checked=grp_default/>
                                                                             <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
                                                                         </form>
                                                                     </details>
-                                                                    <form method="post" action=format!("/admin/groups/{gid}/delete") style="display:inline" on:submit=confirm_submit(delete_group_msg)>
+                                                                    <form method="post" action=format!("/admin/groups/{gid}/delete") style="display:inline" on:submit=confirm_submit(delete_group_msg.clone())>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                     </form>
                                                                 </div>
@@ -2714,8 +2744,8 @@ fn EpgPage() -> impl IntoView {
                                                         <td class="mono">{m.tvg_id.unwrap_or_default()}</td>
                                                         <td>{m.channel_id.map(|c| c.to_string()).unwrap_or_default()}</td>
                                                         <td>
-                                                            {can_write.get().then(|| view! {
-                                                                <form method="post" action=format!("/admin/epg/maps/{mid}/delete") style="display:inline" on:submit=confirm_submit(delete_map_msg)>
+                                                            {move || can_write.get().then(|| view! {
+                                                                <form method="post" action=format!("/admin/epg/maps/{mid}/delete") style="display:inline" on:submit=confirm_submit(delete_map_msg.clone())>
                                                                     <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                 </form>
                                                             })}
@@ -2790,19 +2820,19 @@ fn EpgPage() -> impl IntoView {
                                                         <td>{s.last_sync_at.map(fmt_dt).unwrap_or_default()}</td>
                                                         <td>{status_label(s.last_status.as_deref().unwrap_or_default())}</td>
                                                         <td>
-                                                            {can_write.get().then(|| view! {
+                                                            {move || can_write.get().then(|| view! {
                                                                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
                                                                     <details>
                                                                         <summary>{t_or("admin.edit-epg-source", "Edit EPG source")}</summary>
                                                                         <form method="post" action=format!("/admin/epg/sources/{eid}/update")>
                                                                             <div class="form-grid">
-                                                                                <div class="field"><label for=format!("epg-name-{eid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("epg-name-{eid}") name="name" value=epg_name/></div>
-                                                                                <div class="field"><label for=format!("epg-url-{eid}")>{t_or("common.url", "URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("epg-url-{eid}") name="url" value=epg_url/></div>
+                                                                                <div class="field"><label for=format!("epg-name-{eid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("epg-name-{eid}") name="name" value=epg_name.clone()/></div>
+                                                                                <div class="field"><label for=format!("epg-url-{eid}")>{t_or("common.url", "URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("epg-url-{eid}") name="url" value=epg_url.clone()/></div>
                                                                             </div>
                                                                             <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
                                                                         </form>
                                                                     </details>
-                                                                    <form method="post" action=format!("/admin/epg/sources/{eid}/delete") style="display:inline" on:submit=confirm_submit(delete_epg_source_msg)>
+                                                                    <form method="post" action=format!("/admin/epg/sources/{eid}/delete") style="display:inline" on:submit=confirm_submit(delete_epg_source_msg.clone())>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                     </form>
                                                                 </div>
@@ -2875,8 +2905,8 @@ fn SessionsPage() -> impl IntoView {
                                                         <td>{fmt_dt(s.last_heartbeat_at)}</td>
                                                         <td><StatusDot label=status_label(&s.status) kind=if s.status == "active" { StatusKind::Online } else { StatusKind::Offline }/></td>
                                                         <td>
-                                                            {can_kick.get().then(|| view! {
-                                                                <form method="post" action=format!("/admin/sessions/{sid}/kick") style="display:inline" on:submit=confirm_submit(kick_msg)>
+                                                            {move || can_kick.get().then(|| view! {
+                                                                <form method="post" action=format!("/admin/sessions/{sid}/kick") style="display:inline" on:submit=confirm_submit(kick_msg.clone())>
                                                                     <button class="btn btn-destructive" type="submit">{t_or("common.kick", "Kick")}</button>
                                                                 </form>
                                                             })}
@@ -2944,21 +2974,21 @@ fn PlansPage() -> impl IntoView {
                                                         <td>{p.duration_days}</td>
                                                         <td>{format!("{} {:.2}", p.currency, p.price_cents as f64 / 100.0)}</td>
                                                         <td>
-                                                            {can_write.get().then(|| view! {
+                                                            {move || can_write.get().then(|| view! {
                                                                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
                                                                     <details>
                                                                         <summary>{t_or("admin.edit-plan", "Edit plan")}</summary>
                                                                         <form method="post" action=format!("/admin/plans/{pid}/update")>
                                                                             <div class="form-grid">
-                                                                                <div class="field"><label for=format!("plan-name-{pid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("plan-name-{pid}") name="name" value=plan_name/></div>
+                                                                                <div class="field"><label for=format!("plan-name-{pid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("plan-name-{pid}") name="name" value=plan_name.clone()/></div>
                                                                                 <div class="field"><label for=format!("plan-duration-{pid}")>{t_or("common.duration-days", "Duration (days)")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("plan-duration-{pid}") name="duration_days" type="number" value=p.duration_days.to_string()/></div>
                                                                                 <div class="field"><label for=format!("plan-price-{pid}")>{t_or("common.price-cents", "Price (cents)")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("plan-price-{pid}") name="price_cents" type="number" value=p.price_cents.to_string()/></div>
-                                                                                <div class="field"><label for=format!("plan-currency-{pid}")>{t_or("common.currency", "Currency")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("plan-currency-{pid}") name="currency" value=plan_currency/></div>
+                                                                                <div class="field"><label for=format!("plan-currency-{pid}")>{t_or("common.currency", "Currency")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("plan-currency-{pid}") name="currency" value=plan_currency.clone()/></div>
                                                                             </div>
                                                                             <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
                                                                         </form>
                                                                     </details>
-                                                                    <form method="post" action=format!("/admin/plans/{pid}/delete") style="display:inline" on:submit=confirm_submit(delete_plan_msg)>
+                                                                    <form method="post" action=format!("/admin/plans/{pid}/delete") style="display:inline" on:submit=confirm_submit(delete_plan_msg.clone())>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                     </form>
                                                                 </div>
@@ -3341,8 +3371,8 @@ fn SettingsPage() -> impl IntoView {
                                                             <td class="mono">{o.value.clone()}</td>
                                                             <td>{if o.updated_at.timestamp() == 0 { "—".to_string() } else { fmt_dt(o.updated_at) }}</td>
                                                             <td>
-                                                                {can_write.get().then(|| view! {
-                                                                    <form method="post" action=delete_action style="display:inline" on:submit=confirm_submit(delete_override_msg)>
+                                                                {move || can_write.get().then(|| view! {
+                                                                    <form method="post" action=delete_action.clone() style="display:inline" on:submit=confirm_submit(delete_override_msg.clone())>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                     </form>
                                                                 })}

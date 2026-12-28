@@ -219,6 +219,7 @@ async fn change_password_ends_playback_leases() {
     let _ = me::change_password(
         State(fx.state.clone()),
         portal_auth(user.id),
+        ConnectInfo("192.0.2.1:1234".parse().unwrap()),
         headers(),
         Json(ChangePasswordRequest {
             current_password: Some("old-pass-123".to_string()),

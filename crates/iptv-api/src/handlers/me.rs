@@ -254,7 +254,7 @@ pub async fn setup_account(
             vec![],
         ));
     }
-    if !(8..=1024).contains(&req.password.chars().count()) {
+    if !crate::password_length_ok(&req.password) {
         return Err(ApiError::with_key(
             ErrorCode::UnprocessableEntity,
             "errors.password-too-short",
@@ -290,16 +290,28 @@ pub async fn setup_account(
 pub async fn change_password(
     State(state): State<Arc<AppState>>,
     auth: PortalAuth,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<ChangePasswordRequest>,
 ) -> ApiResult<serde_json::Value> {
     let account = load_account(&state, auth.user_id).await?;
+    // A-L4：无密码账号只能走补设入口（写 account_setup
+    // 审计供 Token 冷却判定），不再经改密绕过。
+    if account.password_hash.is_none() {
+        return Err(ApiError::with_key(
+            ErrorCode::Forbidden,
+            "errors.password-setup-required",
+            "set up your account first",
+            vec![],
+        ));
+    }
     if let Some(current_hash) = account.password_hash.as_deref() {
         // v0.1.20（改密验密限流）：验当前密码前先查失败桶（按
         // user 与按 IP 双 key，任一达上限即 429，不进 Argon2）；
         // 验密失败记一笔，成功重置 user key。窃会话者换 IP 也
         // 受 user 桶约束，不能不限速猜当前密码。
-        let ip = crate::client_ip(&headers, None).unwrap_or_else(|| "unknown".to_string());
+        // A-L6：无网关时用真实 peer，不再全站共享 unknown 桶。
+        let ip = crate::client_ip(&headers, Some(peer)).unwrap_or_else(|| "unknown".to_string());
         let user_key = format!("change-pw-user:{}", auth.user_id);
         let ip_key = format!("change-pw-ip:{ip}");
         if state.password_verify_limiter.is_limited(&user_key)
@@ -326,7 +338,7 @@ pub async fn change_password(
             Argon2Outcome::Overloaded => return Err(crate::argon2_overloaded()),
         }
     }
-    if !(8..=1024).contains(&req.new_password.chars().count()) {
+    if !crate::password_length_ok(&req.new_password) {
         return Err(ApiError::with_key(
             ErrorCode::UnprocessableEntity,
             "errors.password-too-short",
@@ -372,10 +384,12 @@ pub struct ResetSubscriptionTokenBody {
 async fn guard_token_change(
     state: &Arc<AppState>,
     auth: &PortalAuth,
+    peer: std::net::SocketAddr,
     headers: &HeaderMap,
     current_password: Option<&str>,
 ) -> Result<(), ApiError> {
-    let ip = crate::client_ip(headers, None).unwrap_or_else(|| "unknown".to_string());
+    // A-L6：真实 peer IP 参与桶键。
+    let ip = crate::client_ip(headers, Some(peer)).unwrap_or_else(|| "unknown".to_string());
     let user_key = format!("token-change-user:{}", auth.user_id);
     let ip_key = format!("token-change-ip:{ip}");
     if !state.token_change_limiter.check(&user_key) || !state.token_change_limiter.check(&ip_key) {
@@ -384,6 +398,19 @@ async fn guard_token_change(
     let account = load_account(state, auth.user_id).await?;
     // 低5（v0.1.27）：无密码存量账号补设完成前禁止改/重置
     // 订阅 Token——旧版无密码可验，窃会话即可劫持订阅。
+    // A-L4：无密码存量账号补设密码后 24 小时内禁止改
+    // Token——窃会话者先自设密码再改 Token 的两步绕过被
+    // 冷却期挡住，给账号主人留发现/找回窗口（补设写审计）。
+    if let Ok(Some(setup_at)) = state.store.latest_account_setup_at(auth.user_id).await {
+        if Utc::now().timestamp() - setup_at < 24 * 3600 {
+            return Err(ApiError::with_key(
+                ErrorCode::Forbidden,
+                "errors.password-setup-required",
+                "subscription token cannot be changed within 24 hours of setting a password",
+                vec![],
+            ));
+        }
+    }
     let Some(password_hash) = account.password_hash.as_deref() else {
         return Err(ApiError::with_key(
             ErrorCode::Forbidden,
@@ -425,12 +452,20 @@ async fn guard_token_change(
 pub async fn update_subscription_token(
     State(state): State<Arc<AppState>>,
     auth: PortalAuth,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<UpdateSubscriptionTokenBody>,
 ) -> ApiResult<SubscriptionTokenResponse> {
     // H-1：先限流+再认证，再验格式/占用——未过再认证者连占用
     // 与否都探不到；冲突失败同样消耗尝试桶（失败计数）。
-    guard_token_change(&state, &auth, &headers, req.current_password.as_deref()).await?;
+    guard_token_change(
+        &state,
+        &auth,
+        peer,
+        &headers,
+        req.current_password.as_deref(),
+    )
+    .await?;
     let token = req.token.trim();
     if !iptv_core::validate_subscription_token(token) {
         return Err(ApiError::with_key(
@@ -472,11 +507,12 @@ pub async fn update_subscription_token(
 pub async fn reset_subscription_token(
     State(state): State<Arc<AppState>>,
     auth: PortalAuth,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     body: Option<Json<ResetSubscriptionTokenBody>>,
 ) -> ApiResult<SubscriptionTokenResponse> {
     let current_password = body.and_then(|Json(b)| b.current_password);
-    guard_token_change(&state, &auth, &headers, current_password.as_deref()).await?;
+    guard_token_change(&state, &auth, peer, &headers, current_password.as_deref()).await?;
     let account = state
         .store
         .reset_subscription_token(auth.user_id)
@@ -522,16 +558,50 @@ pub async fn subscription_m3u(
     if token.contains('/') || !iptv_core::validate_subscription_token(token) {
         return Err(not_found(&state));
     }
+    // A-L1：失败桶已满时，近期验证成功过的 Token（hash
+    // 缓存命中）才继续查 DB，随机猜测直接 429 不打 DB；
+    // 缓存只绕桶门不绕鉴权，撤销/停用仍即时生效。
+    let token_hash = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(token.as_bytes()))
+    };
+    if state.preauth_fail_limiter.is_limited(&fail_key) {
+        let known_good = state
+            .sub_token_good_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&token_hash)
+            .is_some_and(|exp| *exp > std::time::Instant::now());
+        if !known_good {
+            return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+        }
+    }
     let account = match state.store.find_user_by_subscription_token(token).await {
         Ok(Some(account)) => account,
         Ok(None) => return Err(not_found(&state)),
         Err(e) => return Err(ApiError::from(e)),
     };
-    if let Err(e) = iptv_core::ensure_user_can_play(&account.user, Utc::now()) {
-        // Token 命中但账号停用/过期：与查无此 Token 同属失败尝试，
-        // 记失败桶防借此枚举有效 Token；错误本身保持原语义。
-        state.preauth_fail_limiter.record_failure(&fail_key);
-        return Err(ApiError::from_core(e));
+    if iptv_core::ensure_user_can_play(&account.user, Utc::now()).is_err() {
+        // A-L1：停用/过期与查无此 Token 同回 404，不再以
+        // 不同错误码成有效 Token 预言机。
+        return Err(not_found(&state));
+    }
+    {
+        let mut cache = state
+            .sub_token_good_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 10_000 {
+            let now = std::time::Instant::now();
+            cache.retain(|_, exp| *exp > now);
+            if cache.len() >= 10_000 {
+                cache.clear();
+            }
+        }
+        cache.insert(
+            token_hash,
+            std::time::Instant::now() + std::time::Duration::from_secs(3600),
+        );
     }
     // v0.1.17：订阅限流（IP+Token，60/分钟）——鉴权之后、拉频道之前；
     // 超限返回 42903。

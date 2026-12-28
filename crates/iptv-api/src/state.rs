@@ -47,8 +47,24 @@ pub fn parse_cors_origins(raw: &str) -> Vec<String> {
 impl Config {
     /// N3 纵深防御：空字符串视同未设（`std::env::var` 对“已设但为空”
     /// 返回 `Ok("")`，直接收下会让空串成为 HMAC 密钥）。
+    /// A-L9（v0.1.31 审计）：另验熵——长度 <32 字节的弱
+    /// 密钥可离线爆破伪造超管会话/播放签名，视同未配置
+    /// 拒绝启动（entrypoint/install 生成的均为 64 位 hex，
+    /// 不受影响；手工弱密钥须换强密钥后重启）。
     fn secret_from_env(name: &str) -> Option<String> {
-        std::env::var(name).ok().filter(|s| !s.is_empty())
+        std::env::var(name).ok().filter(|s| {
+            if s.len() < 32 {
+                if !s.is_empty() {
+                    eprintln!(
+                        "{name} 过短（{} 字节，要求至少 32 字节随机密钥），拒绝以弱密钥启动",
+                        s.len()
+                    );
+                }
+                false
+            } else {
+                true
+            }
+        })
     }
 
     pub fn from_env() -> Self {
@@ -166,6 +182,24 @@ pub struct AppState {
     /// 放 AppState 而非全局 static：生产单实例语义不变，
     /// 测试多实例互不串扰。
     pub upload_semaphore: Arc<tokio::sync::Semaphore>,
+    /// A-M2（v0.1.31 审计）：同账号在途验密串行信号量表
+    /// （key=账号失败桶 key，Weak 引用可回收）——渐进延迟
+    /// 前置+串行后，分布式并行猜测对单账号吞吐被钳到
+    /// 约 1/(延迟+Argon2)，不再只占当前连接可并行绕过。
+    pub account_verify_semaphores: std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>,
+    >,
+    /// A-L2：扣费审计补写 per-instance 串行锁表，防并发
+    /// AlreadyCharged 双查双写重复审计行。
+    pub charge_audit_semaphores: std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>,
+    >,
+    /// A-L1：订阅 Token 近期验证成功缓存（sha256(token) →
+    /// 过期时刻）。失败桶满时只有缓存命中的合法 Token 才
+    /// 继续查 DB，其余直接 429 不打 DB；缓存只绕过失败桶
+    /// 门、仍查 DB 鉴权，Token 撤销即时生效。
+    pub sub_token_good_cache:
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
 /// v0.1.26（H-4）：播放代理全局并发上限（清单+分片在途请求）。
@@ -191,6 +225,25 @@ impl AppState {
         }
         let sem = Arc::new(tokio::sync::Semaphore::new(PROXY_USER_MAX_CONCURRENT));
         map.insert(user_id, Arc::downgrade(&sem));
+        sem
+    }
+
+    /// 取 key 对应的串行信号量（Weak 表，表过大清死条目）。
+    pub fn keyed_semaphore(
+        map: &std::sync::Mutex<
+            std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>,
+        >,
+        key: &str,
+    ) -> Arc<tokio::sync::Semaphore> {
+        let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sem) = map.get(key).and_then(|w| w.upgrade()) {
+            return sem;
+        }
+        if map.len() >= 10_000 {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        map.insert(key.to_string(), Arc::downgrade(&sem));
         sem
     }
 
@@ -232,6 +285,9 @@ impl AppState {
             proxy_user_semaphores: std::sync::Mutex::new(std::collections::HashMap::new()),
             upload_tasks: crate::upload_tasks::UploadTaskRegistry::new(store.clone()),
             upload_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+            account_verify_semaphores: std::sync::Mutex::new(std::collections::HashMap::new()),
+            charge_audit_semaphores: std::sync::Mutex::new(std::collections::HashMap::new()),
+            sub_token_good_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 }
@@ -256,10 +312,14 @@ mod tests {
     #[test]
     fn nonempty_secret_is_accepted() {
         let _guard = ENV_LOCK.lock().unwrap();
+        // A-L9：弱密钥（<32 字节）视同未配置拒绝。
         std::env::set_var("PLAY_SECRET", "test-dummy-secret");
+        assert_eq!(Config::secret_from_env("PLAY_SECRET"), None);
+        let strong = "0123456789abcdef0123456789abcdef";
+        std::env::set_var("PLAY_SECRET", strong);
         assert_eq!(
             Config::secret_from_env("PLAY_SECRET").as_deref(),
-            Some("test-dummy-secret")
+            Some(strong)
         );
         std::env::remove_var("PLAY_SECRET");
     }

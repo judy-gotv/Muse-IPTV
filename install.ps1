@@ -5,19 +5,22 @@
 #   # 或：powershell -ExecutionPolicy Bypass -File install.ps1 -Version vX.Y.Z
 # 参数：
 #   -Version vX.Y.Z      指定版本（默认查最新 Release）
-#   -InstallDir DIR      安装目录（默认 $env:LOCALAPPDATA\Muse-IPTV）
+#   -InstallDir DIR      安装目录（默认 %ProgramFiles%\Muse-IPTV；
+#                        检测到旧版 %LOCALAPPDATA% 安装时沿用旧目录）
 #   -Port N              对外端口（首次安装时用；已安装时=只改端口并自动重启，不下载）
 #   -AdminUser NAME      管理员账号（只在首次安装时生效，默认 admin）
 #   -AdminPassword PASS  管理员密码（只在首次安装时生效；不给则交互式问，留空随机生成）
 #   -Reinstall           已是最新版也强制重新下载安装
 #   -NoService           不装计划任务，只装二进制并打印手动启动命令
 #                        （未做健康检查前不写版本号，手动验证后按提示写）
-#   -AllowDowngrade      允许降级到旧版本（默认拒绝，DB 迁移不可逆）
+#   -AllowDowngrade      允许降级到旧版本（默认拒绝，DB 迁移不可逆；
+#                        已装版本未知时也须加此参数确认）
 #   -ExistingDb MODE     首装发现旧数据库时：backup=改名备份全新装 /
 #                        keep=保留旧库（默认 keep，非交互不静默改名）
 #   -SkipAttestation     跳过 gh 构建溯源校验（默认 gh 已登录时校验）
 #   -Uninstall           卸载二进制/site/计划任务（保留 .env 与数据）
-#   -Purge               与 -Uninstall 同用：连 .env 与数据一并删除
+#   -Purge               必须与 -Uninstall 同用：连 .env 与数据一并删除
+#                        （单独使用直接报错，不会误当安装/升级跑）
 #
 # 行为：
 #   全新安装：交互式问端口 / 账号 / 密码（明文显示，核对后确认），再下载安装。
@@ -28,7 +31,7 @@
 # /healthz 全走它；API :8080 与门户/后台 :18081/:18082 只绑本机。
 param(
   [string]$Version = "",
-  [string]$InstallDir = "$env:LOCALAPPDATA\Muse-IPTV",
+  [string]$InstallDir = "",
   [string]$Port = "",
   [string]$AdminUser = "",
   [string]$AdminPassword = "",
@@ -45,6 +48,38 @@ $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $script:DbKeep = $false
 $script:DbBackupPath = ""
+$script:VersionExplicit = [bool]$Version
+# L1: -Purge alone used to be silently ignored and the script
+# went on to install/upgrade production; refuse instead.
+if ($Purge -and -not $Uninstall) {
+  throw "错误：-Purge 必须与 -Uninstall 同用（单独使用不会删除任何东西，已中止，未做修改）。"
+}
+# M8: scheduled tasks run as SYSTEM, so the default install dir
+# must not be writable by a standard-token user (the old
+# %LOCALAPPDATA% default let the user swap the exe/.env and get
+# SYSTEM execution at next boot, bypassing UAC). New installs go
+# to %ProgramFiles%; an existing legacy install keeps its dir
+# (data continuity) and gets its ACL tightened instead
+# (Protect-InstallDirAcl, applied whenever tasks are registered).
+if (-not $InstallDir) {
+  $pf = $env:ProgramW6432
+  if (-not $pf) { $pf = $env:ProgramFiles }
+  $programFilesDir = Join-Path $pf "Muse-IPTV"
+  $legacyDir = Join-Path $env:LOCALAPPDATA "Muse-IPTV"
+  if ((Test-Path (Join-Path $programFilesDir ".env")) -and (Test-Path (Join-Path $legacyDir ".env"))) {
+    Write-Host "警告：%ProgramFiles% 与旧目录 $legacyDir 都有安装配置，本次使用 %ProgramFiles% 下的；旧目录未动，如需清理请手动确认后删除。"
+    $InstallDir = $programFilesDir
+  } elseif (Test-Path (Join-Path $programFilesDir ".env")) {
+    $InstallDir = $programFilesDir
+  } elseif ((Test-Path (Join-Path $legacyDir ".env")) -or
+            ((Test-Path (Join-Path $legacyDir "iptv-gateway.exe")) -and
+             -not (Test-Path (Join-Path $programFilesDir "iptv-gateway.exe")))) {
+    $InstallDir = $legacyDir
+    Write-Host "注意：检测到旧版安装目录 $legacyDir，沿用该目录（计划任务注册前会收紧其 ACL，普通用户将不能再改写其中的 exe/.env）。"
+  } else {
+    $InstallDir = $programFilesDir
+  }
+}
 
 # 计划任务以 SYSTEM 身份开机自启，注册需要管理员权限；用法本就要求管理员 PowerShell。
 $__isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -80,11 +115,56 @@ function Set-EnvValue($File, $Key, $Value) {
   Write-Utf8NoBom $File $lines
 }
 function Test-ValidVersion($V) {
-  return ($V -match '^v\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$')
+  # L6: strict vX.Y.Z with optional prerelease suffix (aligned
+  # with install.sh valid_version).
+  return ($V -match '^v\d+\.\d+\.\d+([.-][0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$')
 }
 function Test-ValidCredential($V) {
-  # B-L6: newline/CR/# would inject into .env.
-  return ($V -notmatch "[\r\n#]")
+  # L4: .env is parsed by dotenvy and may be sourced by sh in
+  # manual-start flows; space/#/$/quotes/shell metacharacters
+  # parse differently or execute, so only a conservative
+  # charset is accepted (aligned with install.sh).
+  return ($V -match '^[A-Za-z0-9._@%+=:,/-]+$')
+}
+function Split-Version($V) {
+  $s = $V -replace '^v', ''
+  $pre = ""
+  if ($s.Contains('-')) {
+    $idx = $s.IndexOf('-')
+    $pre = $s.Substring($idx + 1)
+    $s = $s.Substring(0, $idx)
+  }
+  $nums = @($s -split '\.')
+  if ($nums.Count -gt 3) {
+    $pre = ($nums[3..($nums.Count - 1)] -join '.')
+    $nums = $nums[0..2]
+  }
+  return @{ Nums = @($nums | ForEach-Object { [int]$_ }); Pre = $pre }
+}
+function Test-VersionLess($A, $B) {
+  # L6: prerelease of the same triple sorts below the release.
+  $a = Split-Version $A
+  $b = Split-Version $B
+  for ($i = 0; $i -lt 3; $i++) {
+    if ($a.Nums[$i] -ne $b.Nums[$i]) { return ($a.Nums[$i] -lt $b.Nums[$i]) }
+  }
+  if ($a.Pre -and -not $b.Pre) { return $true }
+  if (-not $a.Pre -and $b.Pre) { return $false }
+  if ($a.Pre -and $b.Pre) { return ($a.Pre -lt $b.Pre) }
+  return $false
+}
+function Get-RandomHex($Bytes) {
+  # M7: Get-Random is a PRNG explicitly not suited to passwords
+  # or keys; use the OS CSPRNG (same entropy as install.sh
+  # /dev/urandom).
+  $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+  try {
+    $buf = New-Object byte[] $Bytes
+    $rng.GetBytes($buf)
+  } finally {
+    $rng.Dispose()
+  }
+  return (-join ($buf | ForEach-Object { "{0:x2}" -f $_ }))
 }
 function Read-YesNoDefaultNo($Prompt) {
   # Destructive choices default to No, also when non-interactive.
@@ -208,13 +288,26 @@ function Test-Health($Port, $ExpectedVersion = "") {
       $pb = (Invoke-WebRequest "http://127.0.0.1:$portalPort/healthz" -TimeoutSec 3 -UseBasicParsing).Content.Trim()
       $ab = (Invoke-WebRequest "http://127.0.0.1:$adminPort/healthz" -TimeoutSec 3 -UseBasicParsing).Content.Trim()
       if ($pb -ne "ok" -or $ab -ne "ok") { throw "portal/admin health not ok" }
-      Write-Host "健康检查通过：网关 :$Port$(if ($expect) { "（版本 $expect）" }) + 门户 :$portalPort + 后台 :$adminPort"
+      # M10: worker has no HTTP port and was invisible here; a
+      # cleanly-exited worker passed install health with all
+      # background jobs dead. Require its task/process alive
+      # (skipped for -NoService manual installs).
+      if (-not $NoService) {
+        $workerTask = Get-ScheduledTask -TaskName "Muse-IPTV Worker" -ErrorAction SilentlyContinue
+        if ($null -ne $workerTask -and $workerTask.State -ne "Running") {
+          throw "worker task state $($workerTask.State)"
+        }
+        if (-not (Get-Process -Name "iptv-worker" -ErrorAction SilentlyContinue)) {
+          throw "worker process not running"
+        }
+      }
+      Write-Host "健康检查通过：网关 :$Port$(if ($expect) { "（版本 $expect）" }) + 门户 :$portalPort + 后台 :$adminPort + worker 运行中"
       return $true
     } catch {
       Start-Sleep -Seconds 1
     }
   }
-  Write-Host "健康检查未通过（端口 $Port$(if ($expect) { "，期望版本 $expect" })，门户/后台直连也须通过），请检查计划任务 Muse-IPTV Gateway"
+  Write-Host "健康检查未通过（端口 $Port$(if ($expect) { "，期望版本 $expect" })，门户/后台直连与 worker 也须通过），请检查计划任务 Muse-IPTV Gateway / Muse-IPTV Worker"
   return $false
 }
 function Restart-Tasks {
@@ -229,6 +322,13 @@ function Set-PortWithRollback($NewPort) {
   # restart and health-check; on failure write the old values
   # back and restart on the old port instead of leaving .env
   # pointing at a dead port.
+  # L3: a throw from Restart-Tasks (Stop-TasksAndWait timing
+  # out) used to skip the write-back entirely, leaving .env on
+  # the new port with every task stopped. Any failure in the
+  # restart/health phase now falls through to the write-back,
+  # and the write-back/restart itself is guarded so its own
+  # failure reports the exact manual recovery instead of
+  # masking the state.
   $oldPort = $currentPort
   $oldBase = Get-EnvValue $EnvFile "PORTAL_BASE_URL"
   Set-EnvValue $EnvFile "GATEWAY_BIND_ADDR" "0.0.0.0:$NewPort"
@@ -240,20 +340,205 @@ function Set-PortWithRollback($NewPort) {
     Write-Host "已跳过服务操作，请手动重启任务生效。"
     return
   }
-  Restart-Tasks
-  if (Test-Health $NewPort $installedVersion) {
-    Update-FirewallRule $NewPort
-    return
+  $changeError = $null
+  try {
+    Restart-Tasks
+    if (Test-Health $NewPort $installedVersion) {
+      Update-FirewallRule $NewPort
+      return
+    }
+    $changeError = "新端口健康检查未通过"
+  } catch {
+    $changeError = $_.Exception.Message
   }
-  Write-Host "警告：新端口健康检查未通过，正在写回旧端口 $oldPort 并重启…"
-  Set-EnvValue $EnvFile "GATEWAY_BIND_ADDR" "0.0.0.0:$oldPort"
-  if ($oldBase) { Set-EnvValue $EnvFile "PORTAL_BASE_URL" $oldBase }
-  Restart-Tasks
+  Write-Host "警告：改端口失败（$changeError），正在写回旧端口 $oldPort 并重启…"
+  try {
+    Set-EnvValue $EnvFile "GATEWAY_BIND_ADDR" "0.0.0.0:$oldPort"
+    if ($oldBase) { Set-EnvValue $EnvFile "PORTAL_BASE_URL" $oldBase }
+  } catch {
+    throw "改端口失败且写回旧端口失败，.env 可能仍指向 $NewPort。请手动把 $EnvFile 的 GATEWAY_BIND_ADDR 改回 0.0.0.0:$oldPort 后重启五个 Muse-IPTV 计划任务。原始错误：$changeError"
+  }
+  try {
+    Restart-Tasks
+  } catch {
+    throw "已写回旧端口 $oldPort，但重启任务失败，服务可能处于停止状态。请手动启动五个 Muse-IPTV 计划任务。原始错误：$changeError"
+  }
   if (Test-Health $oldPort $installedVersion) {
     Update-FirewallRule $oldPort
-    throw "改端口失败，已恢复旧端口 $oldPort 且服务正常。"
+    throw "改端口失败（$changeError），已恢复旧端口 $oldPort 且服务正常。"
   }
-  throw "改端口失败，旧端口 $oldPort 重启也未通过健康检查，请检查计划任务 Muse-IPTV Gateway。"
+  throw "改端口失败（$changeError），旧端口 $oldPort 重启也未通过健康检查，请检查计划任务 Muse-IPTV Gateway。"
+}
+# --- M1/M9: upgrade backup, DB snapshot, rollback ---
+# The upgrade path used to stop the tasks and overwrite the five
+# exe/site in place with no copy of the old version anywhere: any
+# mid-copy failure (locked file, full disk) or a health failure
+# after migration left a half-new install with no way back, and
+# first-install cleanup only ran on the health-check path. Now
+# the main install segment runs in try/catch (see below): an
+# upgrade first backs up exe+site+.env into $InstallDir\.bak-*,
+# snapshots the DB after stopping the tasks, and any failure
+# restores the backup and restarts the old version; a first
+# install failure on any path runs Invoke-FirstInstallCleanup.
+$script:BackupDir = ""
+$script:BackupComplete = $false
+$script:DbSnapshotDir = ""
+$script:DbSnapshotDb = ""
+$script:OverwriteStarted = $false
+function Get-DbPath {
+  $url = Get-EnvValue $EnvFile "DATABASE_URL"
+  if ($url -like "sqlite://*") { $db = $url.Substring(9) }
+  elseif ($url -like "sqlite:*") { $db = $url.Substring(7) }
+  else { return "" }
+  $db = ($db -split '\?')[0].Replace('/', '\')
+  if (-not [System.IO.Path]::IsPathRooted($db)) {
+    $db = Join-Path (Join-Path $InstallDir "data") $db.TrimStart('.', '\')
+  }
+  return $db
+}
+function Backup-UpgradeInstall {
+  $stamp = $installedVersion
+  if (-not $stamp) { $stamp = Get-Date -Format "yyyyMMddHHmmss" }
+  $dir = Join-Path $InstallDir ".bak-$stamp"
+  if (Test-Path $dir) {
+    $dir = "$dir-$(Get-Date -Format 'yyyyMMddHHmmss')-$([guid]::NewGuid().ToString('N').Substring(0,8))"
+  }
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  foreach ($b in @("iptv-api.exe", "iptv-worker.exe", "iptv-portal.exe", "iptv-admin.exe", "iptv-gateway.exe")) {
+    $src = Join-Path $InstallDir $b
+    if (Test-Path $src) { Copy-Item $src (Join-Path $dir $b) -Force }
+  }
+  $siteSrc = Join-Path $InstallDir "site"
+  if (Test-Path $siteSrc) { Copy-Item $siteSrc $dir -Recurse -Force }
+  if (Test-Path $EnvFile) { Copy-Item $EnvFile (Join-Path $dir "env.bak") -Force }
+  $script:BackupDir = $dir
+  $script:BackupComplete = $true
+  Write-Host "升级备份：旧 exe + site + .env 已备份到 $dir"
+}
+function Snapshot-Db($DestDir, $DbPathOverride = "") {
+  # M9: trio copy with the tasks stopped (upgrade path), so the
+  # copy is consistent; non-SQLite databases are the operator's
+  # own backup responsibility and are called out, not silently
+  # skipped.
+  # First-install-keep passes the path explicitly: .env does
+  # not exist yet at snapshot time, so Get-DbPath would see no
+  # DATABASE_URL and skip the snapshot entirely.
+  $db = $DbPathOverride
+  if (-not $db) { $db = Get-DbPath }
+  if (-not $db) {
+    Write-Host "注意：DATABASE_URL 不是 SQLite，未做升级前 DB 快照；请自行备份数据库后再升级/降级。"
+    return
+  }
+  if (-not (Test-Path $db)) {
+    Write-Host "注意：数据库文件 $db 不存在，跳过 DB 快照。"
+    return
+  }
+  New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
+  Copy-Item $db (Join-Path $DestDir "iptv.db") -Force
+  foreach ($sfx in @("-wal", "-shm")) {
+    if (Test-Path "$db$sfx") { Copy-Item "$db$sfx" (Join-Path $DestDir "iptv.db$sfx") -Force }
+  }
+  $script:DbSnapshotDir = $DestDir
+  $script:DbSnapshotDb = $db
+  Write-Host "升级前 DB 快照：$db -> $(Join-Path $DestDir 'iptv.db')"
+}
+function Restore-DbSnapshot {
+  if (-not $script:DbSnapshotDir -or -not $script:DbSnapshotDb) { return $false }
+  $snap = Join-Path $script:DbSnapshotDir "iptv.db"
+  if (-not (Test-Path $snap)) { return $false }
+  $db = $script:DbSnapshotDb
+  Remove-Item $db, "$db-wal", "$db-shm" -Force -ErrorAction SilentlyContinue
+  Copy-Item $snap $db -Force
+  foreach ($sfx in @("-wal", "-shm")) {
+    if (Test-Path "$snap$sfx") { Copy-Item "$snap$sfx" "$db$sfx" -Force }
+  }
+  return $true
+}
+function Restore-UpgradeBackup {
+  # Best-effort restore; every step is guarded so one failure
+  # does not mask the rest or the original install error.
+  Write-Host "正在还原升级前备份 $($script:BackupDir) 并重启旧版本…"
+  try { Stop-TasksAndWait } catch { Write-Host "警告：回滚前停任务失败：$($_.Exception.Message)" }
+  foreach ($b in @("iptv-api.exe", "iptv-worker.exe", "iptv-portal.exe", "iptv-admin.exe", "iptv-gateway.exe")) {
+    $src = Join-Path $script:BackupDir $b
+    if (Test-Path $src) {
+      try { Copy-Item $src (Join-Path $InstallDir $b) -Force }
+      catch { Write-Host "警告：还原 $b 失败，请手动从 $($script:BackupDir) 恢复。" }
+    }
+  }
+  $siteBak = Join-Path $script:BackupDir "site"
+  if (Test-Path $siteBak) {
+    try {
+      $siteDst = Join-Path $InstallDir "site"
+      if (Test-Path $siteDst) { Remove-Item $siteDst -Recurse -Force }
+      Copy-Item $siteBak $InstallDir -Recurse -Force
+    } catch { Write-Host "警告：还原 site 失败，请手动从 $($script:BackupDir) 恢复。" }
+  }
+  $envBak = Join-Path $script:BackupDir "env.bak"
+  if (Test-Path $envBak) {
+    try { Copy-Item $envBak $EnvFile -Force }
+    catch { Write-Host "警告：还原 .env 失败，请手动从 $envBak 恢复。" }
+  }
+  if ($script:OverwriteStarted -and $script:DbSnapshotDir) {
+    Write-Host "正在恢复升级前 DB 快照（新版运行期间写入的数据随回滚一并撤销，快照副本保留）…"
+    try {
+      if (Restore-DbSnapshot) { Write-Host "数据库已恢复到升级前快照。" }
+      else { Write-Host "警告：DB 快照不存在或恢复失败，请手动从 $($script:DbSnapshotDir) 恢复。" }
+    } catch { Write-Host "警告：DB 快照恢复失败：$($_.Exception.Message)，请手动从 $($script:DbSnapshotDir) 恢复。" }
+  }
+  if ($NoService) {
+    Write-Host "已还原旧版本文件（-NoService，未重启任务，请手动启动验证）。"
+    return
+  }
+  try {
+    Restart-Tasks
+    if (Test-Health $currentPort $installedVersion) {
+      Write-Host "回滚后健康检查通过，旧版本已恢复运行。"
+    } else {
+      Write-Host "警告：回滚后健康检查仍未通过，备份保留在 $($script:BackupDir)，请检查计划任务后手动处理。"
+    }
+  } catch {
+    Write-Host "警告：回滚后重启任务失败：$($_.Exception.Message)，请手动启动五个 Muse-IPTV 计划任务。"
+  }
+}
+function Prune-Backups {
+  # Keep the newest 2 upgrade backups (each holds env.bak
+  # secrets + a DB snapshot; do not accumulate them forever).
+  try {
+    $dirs = @(Get-ChildItem -Path $InstallDir -Directory -Filter ".bak-*" -ErrorAction SilentlyContinue |
+      Sort-Object LastWriteTime -Descending)
+    if ($dirs.Count -gt 2) {
+      foreach ($d in $dirs[2..($dirs.Count - 1)]) {
+        Write-Host "清理旧备份：$($d.FullName)"
+        Remove-Item $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
+      }
+    }
+  } catch {
+    Write-Host "警告：旧备份清理未完成，请手动清理 $InstallDir\.bak-*"
+  }
+}
+function Protect-InstallDirAcl {
+  # M8: tasks run as SYSTEM, so a standard-token user must not
+  # be able to write anything SYSTEM will execute or read as
+  # config. Install dir: SYSTEM + Administrators full, Users
+  # read/execute only. .env, data and .bak-* (secrets + DB
+  # snapshots): SYSTEM + Administrators only, no Users at all.
+  # SIDs, not localized group names. Fails closed: if the ACL
+  # cannot be set, do not register SYSTEM tasks over a
+  # user-writable directory.
+  $full = @("*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F")
+  & icacls $InstallDir /inheritance:r /grant:r $full[0] $full[1] "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "收紧安装目录 ACL 失败（$InstallDir），已中止，未注册 SYSTEM 计划任务。" }
+  $restricted = @()
+  if (Test-Path $EnvFile) { $restricted += $EnvFile }
+  $dataDir = Join-Path $InstallDir "data"
+  if (Test-Path $dataDir) { $restricted += $dataDir }
+  $restricted += @(Get-ChildItem -Path $InstallDir -Directory -Filter ".bak-*" -ErrorAction SilentlyContinue |
+    ForEach-Object { $_.FullName })
+  foreach ($target in $restricted) {
+    & icacls $target /inheritance:r /grant:r $full[0] $full[1] /T /C | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "收紧 $target ACL 失败，已中止，未注册 SYSTEM 计划任务。" }
+  }
 }
 function Invoke-FirstInstallCleanup {
   # B-M2: a failed first install must not solidify as "installed"
@@ -285,6 +570,18 @@ function Invoke-FirstInstallCleanup {
     } catch {
       Write-Host "警告：旧数据库自动恢复失败，请手动执行：Remove-Item $db,$db-wal,$db-shm -Force; Move-Item $($script:DbBackupPath) $db（-wal/-shm 同名后缀一并改回）"
     }
+  } elseif ($script:DbSnapshotDir -and (Test-Path (Join-Path $script:DbSnapshotDir "iptv.db"))) {
+    # M9: first install over a kept old DB the new version may
+    # already have migrated before failing.
+    try {
+      if (Restore-DbSnapshot) {
+        Write-Host "旧数据库已恢复到安装前状态（快照副本保留在 $($script:DbSnapshotDir)）。"
+      } else {
+        Write-Host "警告：DB 快照恢复失败，请手动从 $($script:DbSnapshotDir) 恢复。"
+      }
+    } catch {
+      Write-Host "警告：DB 快照恢复失败：$($_.Exception.Message)，请手动从 $($script:DbSnapshotDir) 恢复。"
+    }
   } else {
     Write-Host "注意：数据目录 $(Join-Path $InstallDir 'data') 未删除（可能含已建数据库）。"
   }
@@ -311,8 +608,8 @@ if (-not $installed -and (Test-Path $VersionFile) -and (Test-Path (Join-Path $In
 # 输入早校验（B-L6）：版本拼进 URL/路径，账号密码拼进 .env。
 if ($Port -and -not (Test-ValidPort $Port)) { throw "端口无效：$Port（须为 1-65535）" }
 if ($Version -and -not (Test-ValidVersion $Version)) { throw "版本无效：$Version（须形如 vX.Y.Z）" }
-if ($AdminUser -and -not (Test-ValidCredential $AdminUser)) { throw "管理员账号不能含换行或 #" }
-if ($AdminPassword -and -not (Test-ValidCredential $AdminPassword)) { throw "管理员密码不能含换行或 #（会破坏 .env），请换一个密码" }
+if ($AdminUser -and -not (Test-ValidCredential $AdminUser)) { throw "管理员账号只能含字母数字与 -_.@%+=:,/（空格与 shell 元字符会破坏 .env）" }
+if ($AdminPassword -and -not (Test-ValidCredential $AdminPassword)) { throw "管理员密码只能含字母数字与 -_.@%+=:,/（空格与 shell 元字符会破坏 .env），请换一个密码" }
 if ($InstallDir -match "[\r\n]") { throw "安装目录不能含换行" }
 
 # B-L16: uninstall (keep .env/data unless -Purge).
@@ -329,15 +626,22 @@ if ($Uninstall) {
   Remove-Item $VersionFile -Force -ErrorAction SilentlyContinue
   Get-NetFirewallRule -DisplayName "Muse-IPTV Gateway*" -ErrorAction SilentlyContinue |
     Remove-NetFirewallRule -ErrorAction SilentlyContinue
+  # L2: .bak-* upgrade backups hold env.bak secrets + DB
+  # snapshots. Purge removes the whole dir including them;
+  # a plain uninstall must say they remain on disk.
+  $backupDirs = @(Get-ChildItem -Path $InstallDir -Directory -Filter ".bak-*" -ErrorAction SilentlyContinue |
+    ForEach-Object { $_.FullName })
   if ($Purge) {
     if (Read-YesNoDefaultNo "确认连配置与数据 $InstallDir 一并删除（不可恢复）？") {
       Remove-Item $InstallDir -Recurse -Force
-      Write-Host "已卸载 Muse-IPTV（配置与数据已删除）。"
+      Write-Host "已卸载 Muse-IPTV（配置、数据与旧备份已删除）。"
     } else {
       Write-Host "已取消 purge；二进制/site/计划任务已卸载，配置与数据保留在 $InstallDir。"
+      if ($backupDirs.Count -gt 0) { Write-Host "注意：旧备份仍在磁盘（含旧 .env 密钥与 DB 快照）：$($backupDirs -join ', ')" }
     }
   } else {
-    Write-Host "已卸载 Muse-IPTV 二进制/site/计划任务；配置与数据保留在 $InstallDir（彻底删除加 -Purge）。"
+    Write-Host "已卸载 Muse-IPTV 二进制/site/计划任务；配置与数据保留在 $InstallDir（彻底删除加 -Uninstall -Purge）。"
+    if ($backupDirs.Count -gt 0) { Write-Host "注意：旧备份仍在磁盘（含旧 .env 密钥与 DB 快照）：$($backupDirs -join ', ')" }
   }
   exit 0
 }
@@ -404,11 +708,19 @@ if ($installed -and $Version -eq $installedVersion -and -not $Reinstall) {
 }
 
 # B-M9: refuse downgrade by default (DB migrations are one-way).
-if ($installed -and $installedVersion -and -not $AllowDowngrade -and (Test-ValidVersion $installedVersion)) {
-  $targetVer = [version](($Version -replace '^v', '') -split '-')[0]
-  $currentVer = [version](($installedVersion -replace '^v', '') -split '-')[0]
-  if ($targetVer -lt $currentVer) {
-    throw "目标版本 $Version 低于已装版本 $installedVersion，默认拒绝降级（数据库迁移不可逆）。确认要降级时加 -AllowDowngrade，并先备份数据库。"
+# M3: a missing/invalid version file (-NoService manual install
+# never wrote one, or it was deleted/corrupted) used to skip
+# this check entirely. Unknown installed version now refuses
+# when a version was explicitly requested, or when binaries are
+# actually present; a bare .env with no binaries (post-uninstall
+# reinstall of the latest) is still allowed.
+if ($installed -and -not $AllowDowngrade) {
+  if (-not $installedVersion -or -not (Test-ValidVersion $installedVersion)) {
+    if ($script:VersionExplicit -or (Test-Path (Join-Path $InstallDir "iptv-gateway.exe"))) {
+      throw "已装版本未知（$VersionFile 缺失或无效），无法判断 $Version 是否为降级，默认拒绝安装（数据库迁移不可逆）。手动验证过当前版本时先记录它：Set-Content $VersionFile vX.Y.Z 再重跑；确认要装 $Version 时加 -AllowDowngrade（升级前会自动做 DB 快照）。"
+    }
+  } elseif (Test-VersionLess $Version $installedVersion) {
+    throw "目标版本 $Version 低于已装版本 $installedVersion，默认拒绝降级（数据库迁移不可逆）。确认要降级时加 -AllowDowngrade（升级前会自动做 DB 快照，见 .bak-* 备份目录）。"
   }
 }
 
@@ -450,13 +762,13 @@ if ($installed) {
   else {
     $adminPassFinal = Read-WithDefault "管理员密码（明文输入，留空随机生成）" ""
     if ([string]::IsNullOrWhiteSpace($adminPassFinal)) {
-      $adminPassFinal = -join ((1..12) | ForEach-Object { "{0:x2}" -f (Get-Random -Maximum 256) })
+      $adminPassFinal = Get-RandomHex 12
     }
   }
   Write-Host ""
   Write-Host "---------- 安装信息确认（明文显示，请核对） ----------"
-  if (-not (Test-ValidCredential $adminUserFinal)) { throw "管理员账号不能含换行或 #" }
-  if (-not (Test-ValidCredential $adminPassFinal)) { throw "管理员密码不能含换行或 #（会破坏 .env），请重新运行换一个密码" }
+  if (-not (Test-ValidCredential $adminUserFinal)) { throw "管理员账号只能含字母数字与 -_.@%+=:,/（空格与 shell 元字符会破坏 .env）" }
+  if (-not (Test-ValidCredential $adminPassFinal)) { throw "管理员密码只能含字母数字与 -_.@%+=:,/（空格与 shell 元字符会破坏 .env），请重新运行换一个密码" }
   Write-Host "端口：$Port"
   Write-Host "管理员账号：$adminUserFinal"
   if ($script:DbKeep) {
@@ -502,10 +814,32 @@ if ($SkipAttestation) {
 } elseif (Get-Command gh -ErrorAction SilentlyContinue) {
   cmd /c "gh auth status >nul 2>&1"
   if ($LASTEXITCODE -eq 0) {
-    Write-Host "校验构建溯源（gh attestation verify）…"
-    & gh attestation verify (Join-Path $Tmp $File) --repo $Repo | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "构建溯源校验失败，包来源不可信，已中止（未做任何修改）。" }
-    Write-Host "构建溯源校验通过。"
+    cmd /c "gh attestation --help >nul 2>&1"
+    if ($LASTEXITCODE -ne 0) {
+      # M4: old gh without the attestation subcommand is a
+      # tooling gap, not evidence of tampering.
+      Write-Host "警告：本机 gh 版本不支持 attestation 子命令，跳过构建溯源校验（SHA-256 已校验）。升级 gh 后可手动校验：gh attestation verify <包文件> --repo $Repo"
+    } else {
+      Write-Host "校验构建溯源（gh attestation verify）…"
+      $attLog = Join-Path $Tmp "attestation.log"
+      cmd /c "gh attestation verify `"$(Join-Path $Tmp $File)`" --repo $Repo > `"$attLog`" 2>&1"
+      if ($LASTEXITCODE -eq 0) {
+        Write-Host "构建溯源校验通过。"
+      } else {
+        # M4: "no attestation / cannot check" (pre-attestation
+        # releases, offline, rate-limited) warns and continues
+        # on the SHA-256 check; only an actual verification
+        # mismatch is fatal. Both name the explicit opt-out.
+        $attOut = ""
+        if (Test-Path $attLog) { $attOut = (Get-Content $attLog -Raw -Encoding UTF8) }
+        if ($attOut -match '(?i)no attestation|not found|unknown command|unknown flag|connection|timeout|timed out|dial|dns|network|rate limit|403|404|eof') {
+          Write-Host "警告：无法完成构建溯源校验（该版本可能没有 attestation，或当前离线/gh 受限），已按 SHA-256 校验继续。gh 输出：$attOut"
+          Write-Host "如需严格校验，请联网并升级 gh 后手动运行：gh attestation verify <包文件> --repo $Repo"
+        } else {
+          throw "构建溯源校验不通过，包来源不可信，已中止（未做任何修改）。gh 输出：$attOut 确认包来自官方 Release 且要跳过此校验时，加 -SkipAttestation 重跑。"
+        }
+      }
+    }
   } else {
     Write-Host "提示：gh 未登录，跳过构建溯源校验。可手动校验：gh attestation verify <包文件> --repo $Repo"
   }
@@ -530,10 +864,27 @@ foreach ($f in @("iptv-portal.js", "iptv-portal.wasm", "iptv-admin.js", "iptv-ad
     throw "错误：Release 包 $File 里缺少前端产物 site\pkg\$f，包不完整，未做任何修改。"
   }
 }
+# M1: the whole overwrite/config/task segment runs in
+# try/catch. Upgrade: back up first, stop tasks, snapshot the
+# DB, then overwrite; any failure restores the backup and
+# restarts the old version. First install: any failure (not
+# just health) runs the cleanup so a half-install cannot
+# solidify as "installed" on rerun.
+try {
+if ($installed) { Backup-UpgradeInstall }
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "data") | Out-Null
+# M8: tighten ACL before any SYSTEM task can run from here
+# (again before Register-ScheduledTask, once .env exists).
+if (-not $NoService) { Protect-InstallDirAcl }
 # 升级时先停任务并等进程退出，否则运行中的 exe 占着文件。
-if ($installed) { Stop-TasksAndWait }
+if ($installed) {
+  Stop-TasksAndWait
+  Snapshot-Db (Join-Path $script:BackupDir "db-snapshot")
+} elseif ($script:ExistingDbAction -eq "keep" -and (Test-Path (Join-Path $InstallDir "data\iptv.db"))) {
+  Snapshot-Db (Join-Path $InstallDir "data\.pre-install-db-snapshot-$(Get-Date -Format 'yyyyMMddHHmmss')") (Join-Path $InstallDir "data\iptv.db")
+}
+$script:OverwriteStarted = $true
 foreach ($b in @("iptv-api.exe", "iptv-worker.exe", "iptv-portal.exe", "iptv-admin.exe", "iptv-gateway.exe")) {
   Copy-Item (Join-Path $PkgDir $b) (Join-Path $InstallDir $b) -Force
 }
@@ -554,8 +905,8 @@ foreach ($f in @("iptv-portal.js", "iptv-portal.wasm", "iptv-admin.js", "iptv-ad
 }
 # 配置（不存在才生成，密钥只打印一次）
 if (-not (Test-Path $EnvFile)) {
-  $play = -join ((1..32) | ForEach-Object { "{0:x2}" -f (Get-Random -Maximum 256) })
-  $adminSecret = -join ((1..32) | ForEach-Object { "{0:x2}" -f (Get-Random -Maximum 256) })
+  $play = Get-RandomHex 32
+  $adminSecret = Get-RandomHex 32
   $envText = @"
 DATABASE_URL=sqlite://$($InstallDir.Replace('\','/'))/data/iptv.db
 PLAY_SECRET=$play
@@ -633,6 +984,7 @@ if ($userPath -notlike "*$InstallDir*") {
   Write-Host "已把 $InstallDir 加入用户 PATH（新开终端生效）"
 }
 if (-not $NoService) {
+  Protect-InstallDirAcl
   $api = Join-Path $InstallDir "iptv-api.exe"
   $worker = Join-Path $InstallDir "iptv-worker.exe"
   $portal = Join-Path $InstallDir "iptv-portal.exe"
@@ -663,11 +1015,9 @@ if (-not $NoService) {
   }
   Start-Sleep -Seconds 2
   if (-not (Test-Health $Port $Version)) {
-    # B-M2: first-install failure cleans up (no solidified
-    # half-install, old DB restored); upgrade failure keeps the
-    # new binaries and old version file for diagnosis/rerun.
-    if (-not $installed) { Invoke-FirstInstallCleanup }
-    Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
+    # M1: handled by the catch below -- first install cleans
+    # up, upgrade restores the backup + DB snapshot and
+    # restarts the old version. Version file is not written.
     throw "健康检查未通过，未写入版本号 $Version，请检查计划任务后重跑脚本。"
   }
   Write-VersionFile $Version
@@ -678,6 +1028,25 @@ if (-not $NoService) {
   Write-Host "  iptv-worker.exe / iptv-api.exe / iptv-portal.exe / iptv-admin.exe / iptv-gateway.exe"
   Write-Host "  健康检查：Invoke-RestMethod http://127.0.0.1:$Port/healthz（status ok 且 version 为 $($Version -replace '^v','')）"
   Write-Host "  验证通过后记录版本：Set-Content $VersionFile $Version"
+}
+if ($installed) {
+  Prune-Backups
+} elseif ($script:DbSnapshotDir) {
+  Remove-Item $script:DbSnapshotDir -Recurse -Force -ErrorAction SilentlyContinue
+  $script:DbSnapshotDir = ""
+}
+} catch {
+  $installError = $_
+  if (-not $installed) {
+    try { Invoke-FirstInstallCleanup }
+    catch { Write-Host "警告：首次安装清理未完成：$($_.Exception.Message)，请手动检查 $InstallDir。" }
+  } elseif ($script:BackupComplete) {
+    Restore-UpgradeBackup
+  } elseif ($script:OverwriteStarted) {
+    Write-Host "警告：没有完整的升级前备份，无法自动回滚；已装文件保留在 $InstallDir，请手动处理后重跑脚本。"
+  }
+  Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
+  throw $installError
 }
 Show-Summary $Port
 if ($installed) { Write-Host "升级完成：Muse-IPTV $Version" } else { Write-Host "安装完成：Muse-IPTV $Version" }

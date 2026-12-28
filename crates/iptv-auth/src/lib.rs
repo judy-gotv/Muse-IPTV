@@ -325,11 +325,23 @@ impl Totp {
     /// 多实例部署时各实例独立记账（单端口单 API 进程为默认形态，
     /// 跨实例重放窗口仍受 90 秒有效期约束）。
     pub fn verify_once(&self, code: &str, now_unix: u64) -> bool {
+        self.verify_once_for("", code, now_unix)
+    }
+
+    /// A-L10（v0.1.31 审计）：重放记账按账号+secret——旧版
+    /// 只按 secret，共用同一 secret 的两个管理员互相封堵
+    /// （一人登录后另一人同码被判重放）。account_key 传
+    /// 管理员 id 等稳定标识。
+    pub fn verify_once_for(&self, account_key: &str, code: &str, now_unix: u64) -> bool {
         let Some(counter) = self.verify_counter(code, now_unix) else {
             return false;
         };
         use sha2::{Digest, Sha256};
-        let key = hex::encode(Sha256::digest(&self.secret));
+        let mut hasher = Sha256::new();
+        hasher.update(account_key.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(&self.secret);
+        let key = hex::encode(hasher.finalize());
         static ACCEPTED: std::sync::OnceLock<Mutex<HashMap<String, u64>>> =
             std::sync::OnceLock::new();
         let table = ACCEPTED.get_or_init(|| Mutex::new(HashMap::new()));
@@ -441,7 +453,7 @@ impl RateLimiter {
     /// 不做任何扫描。
     pub fn check(&self, key: &str) -> bool {
         let key = &Self::bucket_key(key);
-        let mut inner = self.buckets.lock().unwrap();
+        let mut inner = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         inner.checks = inner.checks.wrapping_add(1);
         // ① 周期性全表清理（至多每窗口一次，摊薄到高频路径可忽略）。
@@ -510,7 +522,7 @@ impl RateLimiter {
     /// `is_limited` 拦截，失败后 `record_failure` 记一笔，成功不
     /// 占桶（合法流量不被失败预算误伤，猜测流量在查库前被挡）。
     pub fn is_limited(&self, key: &str) -> bool {
-        let inner = self.buckets.lock().unwrap();
+        let inner = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         match inner.buckets.get(&Self::bucket_key(key)) {
             Some((count, started)) => {
                 Instant::now().duration_since(*started) <= self.window && *count >= self.limit
@@ -527,14 +539,14 @@ impl RateLimiter {
 
     /// m25：清掉某 key 的计数（成功登录后调用，成功不占限流桶）。
     pub fn reset(&self, key: &str) {
-        let mut inner = self.buckets.lock().unwrap();
+        let mut inner = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         inner.buckets.remove(&Self::bucket_key(key));
     }
 
     /// v0.1.26（中7 账号失败桶渐进延迟）：当前窗口内该 key 的
     /// 计数（过期/不存在为 0），只读不计数。
     pub fn failure_count(&self, key: &str) -> u32 {
-        let inner = self.buckets.lock().unwrap();
+        let inner = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         match inner.buckets.get(&Self::bucket_key(key)) {
             Some((count, started)) if Instant::now().duration_since(*started) <= self.window => {
                 *count
@@ -546,7 +558,11 @@ impl RateLimiter {
     /// 仅测试用：当前桶数。
     #[cfg(test)]
     pub(crate) fn bucket_count(&self) -> usize {
-        self.buckets.lock().unwrap().buckets.len()
+        self.buckets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .buckets
+            .len()
     }
 }
 

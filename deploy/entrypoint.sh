@@ -23,23 +23,51 @@ SECRETS_FILE=/app/data/.secrets
 # ~10s so boot cannot hang forever. Lock removed on every exit path
 # of this section.
 SECRETS_LOCK=/app/data/.secrets.lock.d
+# M6: lock ownership token. Breaking a stale lock must never let a
+# waiter enter the critical section without holding the lock (the
+# old `mkdir || break` did exactly that, and the original holder's
+# unconditional `rm -rf` could delete a new holder's lock, forking
+# the secrets across containers). Stale break = atomic rename of
+# the lock dir aside (only one breaker wins the rename), then loop
+# back and win a fresh mkdir before touching the secrets file.
+# The lock is only removed by its owner (token match).
+LOCK_TOKEN="$$-$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+release_secrets_lock() {
+  if [ -f "$SECRETS_LOCK/owner" ] && [ "$(cat "$SECRETS_LOCK/owner" 2>/dev/null)" = "$LOCK_TOKEN" ]; then
+    rm -rf "$SECRETS_LOCK"
+  fi
+}
 _lock_i=0
 while ! mkdir "$SECRETS_LOCK" 2>/dev/null; do
   _lock_i=$((_lock_i + 1))
-  if [ "$_lock_i" -ge 10 ]; then
-    echo "warning: stale secrets lock, breaking it"
-    rm -rf "$SECRETS_LOCK"
-    mkdir "$SECRETS_LOCK" 2>/dev/null || break
-    break
+  if [ "$_lock_i" -ge 120 ]; then
+    echo "error: secrets lock $SECRETS_LOCK held for over 120s, refusing to start unlocked" >&2
+    exit 1
+  fi
+  if [ "$_lock_i" -ge 2 ]; then
+    # Holder may be slow, not dead: only break a lock whose mtime
+    # is at least 30s old (checked from the second wait, so an
+    # already-stale lock does not add a needless 30s boot delay),
+    # via atomic rename so exactly one waiter breaks it; everyone
+    # (breaker included) must still win mkdir.
+    _lock_mtime="$(stat -c %Y "$SECRETS_LOCK" 2>/dev/null || stat -f %m "$SECRETS_LOCK" 2>/dev/null || echo 0)"
+    _now="$(date +%s)"
+    if [ "$_lock_mtime" != "0" ] && [ $((_now - _lock_mtime)) -ge 30 ]; then
+      echo "warning: stale secrets lock (age $((_now - _lock_mtime))s), breaking it"
+      mv "$SECRETS_LOCK" "$SECRETS_LOCK.stale.$$" 2>/dev/null || true
+      rm -rf "$SECRETS_LOCK.stale.$$" 2>/dev/null || true
+      _lock_i=0
+    fi
   fi
   sleep 1
 done
+printf '%s\n' "$LOCK_TOKEN" > "$SECRETS_LOCK/owner"
 ensure_secret() {
   _key="$1"
   case "$_key" in
     PLAY_SECRET) _val="${PLAY_SECRET:-}" ;;
     ADMIN_SECRET) _val="${ADMIN_SECRET:-}" ;;
-    *) echo "unknown secret key: $_key"; rm -rf "$SECRETS_LOCK"; exit 1 ;;
+    *) echo "unknown secret key: $_key"; release_secrets_lock; exit 1 ;;
   esac
   if [ -n "$_val" ]; then return 0; fi
   if [ -f "$SECRETS_FILE" ]; then
@@ -66,7 +94,7 @@ ensure_secret() {
 }
 ensure_secret PLAY_SECRET
 ensure_secret ADMIN_SECRET
-rm -rf "$SECRETS_LOCK"
+release_secrets_lock
 case "${MODE:-all}" in
   api) exec /usr/local/bin/iptv-api ;;
   worker) exec /usr/local/bin/iptv-worker ;;
@@ -90,16 +118,47 @@ case "${MODE:-all}" in
     stop_children() {
       for _pid in $CHILD_PIDS; do kill -TERM "$_pid" 2>/dev/null || true; done
     }
-    trap 'stop_children; wait 2>/dev/null; exit 143' TERM
-    trap 'stop_children; wait 2>/dev/null; exit 130' INT
+    # L9: TERM, wait up to 10s, then KILL survivors (a child
+    # ignoring SIGTERM previously hung `wait` until Docker's own
+    # grace period force-killed the whole container).
+    pid_alive() {
+      # A zombie still answers kill -0 until reaped; treat it as dead
+      # so a clean shutdown does not burn the full 10s grace period.
+      kill -0 "$1" 2>/dev/null || return 1
+      if [ -r "/proc/$1/status" ] && grep -q '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null; then
+        return 1
+      fi
+      return 0
+    }
+    stop_children_and_wait() {
+      stop_children
+      _wait_i=0
+      while [ "$_wait_i" -lt 10 ]; do
+        _alive=0
+        for _pid in $CHILD_PIDS; do
+          pid_alive "$_pid" && _alive=1
+        done
+        [ "$_alive" = "0" ] && break
+        _wait_i=$((_wait_i + 1))
+        sleep 1
+      done
+      for _pid in $CHILD_PIDS; do
+        if pid_alive "$_pid"; then
+          echo "child process $_pid ignored SIGTERM for 10s, sending SIGKILL"
+          kill -KILL "$_pid" 2>/dev/null || true
+        fi
+      done
+      wait 2>/dev/null || true
+    }
+    trap 'stop_children_and_wait; exit 143' TERM
+    trap 'stop_children_and_wait; exit 130' INT
     while :; do
       for _pid in $CHILD_PIDS; do
         if ! kill -0 "$_pid" 2>/dev/null; then
           _code=0
           wait "$_pid" 2>/dev/null || _code=$?
           echo "child process $_pid exited (status $_code); stopping container"
-          stop_children
-          wait 2>/dev/null || true
+          stop_children_and_wait
           [ "$_code" = "0" ] && _code=1
           exit "$_code"
         fi

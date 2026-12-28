@@ -37,6 +37,10 @@ pub struct ParseOutcome {
     pub x_tvg_url: Option<String>,
     /// 解析过的总行数（含空行与注释行）。
     pub total_lines: usize,
+    /// C-M5（v0.1.31 审计）：频道数超上限被丢弃的条数。
+    /// 大于 0 表示解析被截断，调用方不得做 missing
+    /// 判定（尾部频道会被误判消失停用/删除）。
+    pub dropped_channels: usize,
 }
 
 /// 逐行喂入的状态机：`parse_m3u`（整串）与 `parse_m3u_reader`（流式）
@@ -164,7 +168,8 @@ impl M3uParser {
         if line.starts_with("#EXTM3U") {
             if let Some(url) = parse_attr(line, "x-tvg-url").or_else(|| parse_attr(line, "url-tvg"))
             {
-                self.out.x_tvg_url = Some(url);
+                // C-L6：订阅级 EPG 地址同样截断落库口径。
+                self.out.x_tvg_url = Some(truncate_chars(&url, MAX_LOGO_CHARS));
             }
             return;
         }
@@ -172,6 +177,9 @@ impl M3uParser {
             // 中31：引号感知切分——group-title="新闻,综合" 里的
             // 逗号不再把标题切坏（取引号外的第一个逗号）。
             let Some(comma) = find_unquoted_comma(rest) else {
+                // C-L6：畸形 EXTINF 清 pending——后续 URL 行
+                // 不再错挂到上一频道。
+                self.pending = None;
                 self.push_error(line_no, "EXTINF 缺少逗号后的频道标题".into());
                 return;
             };
@@ -260,8 +268,12 @@ impl M3uParser {
             group: parse_attr(&pending.attrs, "group-title")
                 .map(|v| truncate_chars(&v, MAX_GROUP_CHARS)),
             url: line.to_string(),
-            catchup: parse_attr(&pending.attrs, "catchup"),
-            catchup_source: parse_attr(&pending.attrs, "catchup-source"),
+            // C-L6：catchup 字段补截断（此前只有 name/logo/
+            // group/tvg 截断，catchup 可达 64KiB 落库）。
+            catchup: parse_attr(&pending.attrs, "catchup")
+                .map(|v| truncate_chars(&v, MAX_GROUP_CHARS)),
+            catchup_source: parse_attr(&pending.attrs, "catchup-source")
+                .map(|v| truncate_chars(&v, MAX_LOGO_CHARS)),
             vlc_opts: pending.vlc_opts,
             kodi_props: pending.kodi_props,
         });
@@ -273,6 +285,7 @@ impl M3uParser {
             let line_no = pending.line_no;
             self.push_error(line_no, "最后一个 #EXTINF 没有对应的播放地址".into());
         }
+        self.out.dropped_channels = self.dropped_channels;
         if self.dropped_channels > 0 {
             self.out.errors.push(M3uLineError {
                 line: 0,
@@ -297,6 +310,15 @@ impl M3uParser {
 
 /// 解析 M3U 文本。`#EXTINF:-1 <attrs>,<标题>` 后下一行非 `#` 即播放地址。
 pub fn parse_m3u(input: &str) -> ParseOutcome {
+    parse_m3u_with_deadline(input, None).expect("no deadline")
+}
+
+/// C-M4：带 deadline 的解析，超时返回 None——blocking
+/// 任务主动退出，不留僵尸。
+pub fn parse_m3u_with_deadline(
+    input: &str,
+    deadline: Option<std::time::Instant>,
+) -> Option<ParseOutcome> {
     // §7.2：BOM 必须剥离，否则首行 `#EXTM3U` 认不出来（同类教训：BOM 致 0 频道）。
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut p = M3uParser::new();
@@ -304,14 +326,20 @@ pub fn parse_m3u(input: &str) -> ParseOutcome {
     // 此前被当一行解析出 0 频道；无 LF 时按 CR 切行。
     if !input.contains('\n') && input.contains('\r') {
         for (idx, raw_line) in input.split('\r').enumerate() {
+            if idx % 8192 == 8191 && deadline.is_some_and(|d| std::time::Instant::now() > d) {
+                return None;
+            }
             p.feed_line(idx + 1, raw_line);
         }
     } else {
         for (idx, raw_line) in input.lines().enumerate() {
+            if idx % 8192 == 8191 && deadline.is_some_and(|d| std::time::Instant::now() > d) {
+                return None;
+            }
             p.feed_line(idx + 1, raw_line);
         }
     }
-    p.finish()
+    Some(p.finish())
 }
 
 /// 流式解析 M3U：逐行读，不把整包攒进内存（上传不限大小后的安全兜底）。
@@ -342,10 +370,13 @@ pub fn parse_m3u_reader_progress<R: std::io::BufRead, F: FnMut(usize, usize, usi
             if chunk.is_empty() {
                 break;
             }
-            let (take, done) = match chunk.iter().position(|b| *b == b'\n') {
-                Some(pos) => (pos + 1, true),
-                None => (chunk.len(), false),
-            };
+            // C-L6：纯 CR 换行同样断行（旧版 reader 只认
+            // LF，老 Mac 换行文件整包当一行）；CRLF 算一次。
+            let (take, done, cr_terminated) =
+                match chunk.iter().position(|b| *b == b'\n' || *b == b'\r') {
+                    Some(pos) => (pos + 1, true, chunk[pos] == b'\r'),
+                    None => (chunk.len(), false, false),
+                };
             if !oversized {
                 let room = (MAX_LINE_BYTES + 1).saturating_sub(buf.len());
                 if take > room {
@@ -357,6 +388,13 @@ pub fn parse_m3u_reader_progress<R: std::io::BufRead, F: FnMut(usize, usize, usi
             }
             reader.consume(take);
             if done {
+                if cr_terminated {
+                    // CRLF 的 LF 一并吃掉，不多记空行。
+                    let next = reader.fill_buf()?;
+                    if next.first() == Some(&b'\n') {
+                        reader.consume(1);
+                    }
+                }
                 break;
             }
         }
@@ -404,7 +442,8 @@ fn parse_kv(rest: &str) -> Option<(String, String)> {
     if key.is_empty() || key.len() > 128 {
         return None;
     }
-    Some((key, v.trim().to_string()))
+    // C-L6：opts 值截断，单条不再 64KiB。
+    Some((key, truncate_chars(v.trim(), MAX_LOGO_CHARS)))
 }
 
 fn is_playable_url(u: &str) -> bool {
@@ -433,6 +472,7 @@ fn parse_attr(attrs: &str, key: &str) -> Option<String> {
     // 候选位置全量数前缀引号，64KiB 畸形 attrs 约 108ms、
     // 20MB 订阅约 36 秒单线程 CPU（二次方）。语义不变：
     // 词边界（行首或前一字符空白）+ 不在双引号内才命中。
+    // C-L6：属性名大小写不敏感（TVG-ID= 等变体不再漏）。
     let needle = format!("{key}=");
     let bytes = attrs.as_bytes();
     let mut in_quotes = false;
@@ -445,7 +485,12 @@ fn parse_attr(attrs: &str, key: &str) -> Option<String> {
             }
             _ => {
                 let boundary_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
-                if boundary_ok && !in_quotes && attrs[i..].starts_with(&needle) {
+                if boundary_ok
+                    && !in_quotes
+                    && attrs[i..]
+                        .get(..needle.len())
+                        .is_some_and(|h| h.eq_ignore_ascii_case(&needle))
+                {
                     let rest = &attrs[i + needle.len()..];
                     let value = if let Some(stripped) = rest.strip_prefix('"') {
                         stripped.split('"').next().unwrap_or("").to_string()
