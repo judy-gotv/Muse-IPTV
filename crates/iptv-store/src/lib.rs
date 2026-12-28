@@ -454,9 +454,10 @@ impl Store {
                     let _ = sqlx::query("SET SESSION max_execution_time = 0")
                         .execute(&mut **conn)
                         .await;
-                    let db_name: Option<String> = sqlx::query_scalar("SELECT DATABASE()")
-                        .fetch_one(&mut **conn)
-                        .await?;
+                    let db_name: Option<String> =
+                        sqlx::query_scalar("SELECT CAST(DATABASE() AS CHAR)")
+                            .fetch_one(&mut **conn)
+                            .await?;
                     let hash = iptv_core::logo_store::sha256_hex(
                         db_name.as_deref().unwrap_or("").as_bytes(),
                     );
@@ -1055,6 +1056,9 @@ impl Store {
     }
 
     /// 列的 information_schema data_type（小写，如 `bigint` /
+    /// MySQL information_schema 列带 binary 排序规则，sqlx Any
+    /// 按 BLOB 上报、String 解码直接失败（v0.1.27 CI 实测），
+    /// 故 CAST AS CHAR/TEXT 强制文本类型再解码。
     /// `text` / `varchar`）；SQLite 无此视图，返回 None。
     /// `table`/`column` 是内部常量，非用户输入。
     async fn column_data_type(
@@ -1065,10 +1069,10 @@ impl Store {
     ) -> anyhow::Result<Option<String>> {
         let sql = match self.dialect {
             Dialect::Postgres => {
-                "SELECT data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?"
+                "SELECT CAST(data_type AS TEXT) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?"
             }
             Dialect::MySql => {
-                "SELECT data_type FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?"
+                "SELECT CAST(data_type AS CHAR) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?"
             }
             Dialect::Sqlite => return Ok(None),
         };
