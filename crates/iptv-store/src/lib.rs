@@ -454,15 +454,16 @@ impl Store {
                     let _ = sqlx::query("SET SESSION max_execution_time = 0")
                         .execute(&mut **conn)
                         .await;
-                    // DATABASE() 带 binary 排序规则，sqlx Any 按
-                    // BLOB 上报；CAST AS CHAR 仍是 binary 字符集
-                    // （v0.1.28 CI 实测 String 解码仍失败），故按
-                    // 字节读再转 UTF-8，与 r_string 兜底同法。
-                    let db_name: Option<String> =
-                        sqlx::query_scalar::<_, Option<Vec<u8>>>("SELECT DATABASE()")
-                            .fetch_one(&mut **conn)
-                            .await?
-                            .map(|b| String::from_utf8_lossy(&b).into_owned());
+                    // DATABASE() 在 sqlx Any 下按 TEXT 上报、
+                    // Vec<u8> 解码不兼容（v0.1.29 CI 实测），
+                    // 而 information_schema 列按 BLOB 上报、
+                    // String 解码不兼容；两处统一走 r_opt_string
+                    // 双路兜底（先 String、后 Vec<u8>），不再
+                    // 猜单一类型。
+                    let db_row = sqlx::query("SELECT DATABASE() AS db_name")
+                        .fetch_one(&mut **conn)
+                        .await?;
+                    let db_name: Option<String> = r_opt_string(&db_row, "db_name")?;
                     let hash = iptv_core::logo_store::sha256_hex(
                         db_name.as_deref().unwrap_or("").as_bytes(),
                     );
@@ -1064,8 +1065,10 @@ impl Store {
     /// `text` / `varchar`）；SQLite 无此视图，返回 None。
     /// MySQL information_schema 列带 binary 排序规则，sqlx Any
     /// 按 BLOB 上报、String 解码直接失败，CAST AS CHAR 仍是
-    /// binary 字符集（v0.1.27/v0.1.28 CI 两轮实测），故 MySQL
-    /// 按字节读再转 UTF-8；PG 的 data_type 是普通文本列。
+    /// binary 字符集（v0.1.27/v0.1.28 CI 两轮实测）；而
+    /// DATABASE() 按 TEXT 上报、Vec<u8> 解码不兼容
+    /// （v0.1.29 CI 实测）。故 MySQL 走 r_opt_string 双路
+    /// 兜底；PG 的 data_type 是普通文本列。
     /// `table`/`column` 是内部常量，非用户输入。
     async fn column_data_type(
         &self,
@@ -1084,16 +1087,20 @@ impl Store {
                 .fetch_optional(&mut **conn)
                 .await?
             }
-            Dialect::MySql => sqlx::query_scalar::<_, Option<Vec<u8>>>(&ph(
-                "SELECT data_type FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?",
-                self.dialect,
-            ))
-            .bind(table)
-            .bind(column)
-            .fetch_optional(&mut **conn)
-            .await?
-            .flatten()
-            .map(|b| String::from_utf8_lossy(&b).into_owned()),
+            Dialect::MySql => {
+                let row = sqlx::query(&ph(
+                    "SELECT data_type AS data_type FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?",
+                    self.dialect,
+                ))
+                .bind(table)
+                .bind(column)
+                .fetch_optional(&mut **conn)
+                .await?;
+                match row {
+                    Some(r) => r_opt_string(&r, "data_type")?,
+                    None => None,
+                }
+            }
             Dialect::Sqlite => return Ok(None),
         };
         Ok(v.map(|t| t.to_ascii_lowercase()))
