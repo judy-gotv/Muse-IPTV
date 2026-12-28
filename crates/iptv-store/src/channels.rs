@@ -73,39 +73,97 @@ const UPSERT_BATCH_SIZE: usize = 1000;
 /// 写锁毫秒级。真实总数记在 `SyncDiff` 的 `*_total` 字段里。
 const SYNC_DIFF_LIST_CAP: usize = 1000;
 
+/// 中6（v0.1.27）：快照瘦身行——判定只需 id/tvg/logo/
+/// source/content_hash/status，旧版存整 Channel（含全部
+/// 字符串字段）495k 台数百 MB 驻留。outcome 样本需要全量
+/// Channel 时按 id 回查（样本上限 1000，见 apply 分支）。
+#[derive(Clone)]
+struct SnapChannel {
+    id: i64,
+    tvg_id: Option<String>,
+    logo_url: Option<String>,
+    source_id: Option<i64>,
+    content_hash: Option<String>,
+    status: ChannelStatus,
+}
+
+const SNAP_COLS: &str = "id, tvg_id, logo_url, source_id, content_hash, status";
+
+fn row_to_snap(row: &AnyRow) -> anyhow::Result<SnapChannel> {
+    Ok(SnapChannel {
+        id: r_i64(row, "id")?,
+        tvg_id: r_opt_string(row, "tvg_id")?,
+        logo_url: r_opt_string(row, "logo_url")?,
+        source_id: r_opt_i64(row, "source_id")?,
+        content_hash: r_opt_string(row, "content_hash")?,
+        status: match r_string(row, "status")?.as_str() {
+            "active" => ChannelStatus::Active,
+            _ => ChannelStatus::Disabled,
+        },
+    })
+}
+
+/// 中6：端点快照只留判定所需——主端点 id/url + 首端点 url
+/// （旧版每频道全量端点 Vec<ChannelEndpoint>）。
+#[derive(Default, Clone)]
+struct SnapEndpoint {
+    primary_id: Option<i64>,
+    primary_url: Option<String>,
+    first_url: Option<String>,
+}
+
 /// `upsert_channels` 的快照读结果：在事务外一次读出（WAL 下读不阻塞
 /// 写），各批次共享；批次写入时随新行补登 `by_key` / `endpoints`。
 struct UpsertSnapshot {
     /// 频道 arena：前 `existing_len` 条是本源现有频道，其后是
     /// 全局 tvg 匹配的他源/手工频道，批次新插入行追加在尾部。
-    /// 中26：`by_key` 只存 arena 下标——旧版 existing 与 by_key
-    /// 各存一份全量 Channel clone，495k 台快照内存翻倍。
-    channels: Vec<Channel>,
+    /// 中26：`by_key` 只存 arena 下标；中6：arena 存瘦身行、
+    /// existing_keys 与 by_key 共用一份 Rc 键串。
+    channels: Vec<SnapChannel>,
     existing_len: usize,
-    /// 本源现有频道导入前的去重键（与 arena 前段平行）：
-    /// 缺失判定以导入前键为准，不受批次内 URL 更新影响。
-    existing_keys: Vec<String>,
-    by_key: HashMap<String, usize>,
-    endpoints: HashMap<i64, Vec<ChannelEndpoint>>,
+    existing_keys: Vec<std::sync::Arc<str>>,
+    by_key: HashMap<std::sync::Arc<str>, usize>,
+    endpoints: HashMap<i64, SnapEndpoint>,
 }
 
 /// 按 tvg_id（优先）或规范化主地址给频道定去重键（M16：原为闭包、
 /// 借住 `endpoints` 导致循环内无法补登新插入行的端点，改成独立函数，
 /// 供 `load_upsert_snapshot` 与 `apply_missing` 共用）。
-fn key_of_existing(ch: &Channel, endpoints: &HashMap<i64, Vec<ChannelEndpoint>>) -> String {
+fn key_of_existing(
+    ch: &SnapChannel,
+    endpoints: &HashMap<i64, SnapEndpoint>,
+) -> std::sync::Arc<str> {
     if let Some(t) = &ch.tvg_id {
         if !t.trim().is_empty() {
-            return format!("tvg:{t}");
+            return std::sync::Arc::from(format!("tvg:{t}").as_str());
         }
     }
-    let eps = endpoints.get(&ch.id);
-    let primary = eps.and_then(|v| v.iter().find(|e| e.is_primary).or_else(|| v.first()));
-    format!(
-        "url:{}",
-        primary
-            .map(|e| normalize_play_url(&e.url))
-            .unwrap_or_default()
+    let primary = endpoints
+        .get(&ch.id)
+        .and_then(|e| e.primary_url.as_deref().or(e.first_url.as_deref()));
+    std::sync::Arc::from(
+        format!(
+            "url:{}",
+            primary.map(normalize_play_url).unwrap_or_default()
+        )
+        .as_str(),
     )
+}
+
+/// outcome 样本回查全量 Channel（事务内，样本未满时才调）。
+async fn fetch_channel_tx(
+    conn: &mut AnyConn,
+    dialect: Dialect,
+    id: i64,
+) -> anyhow::Result<Option<Channel>> {
+    let row = sqlx::query(&ph(
+        &format!("SELECT {CHANNEL_COLS} FROM channel WHERE id = ?"),
+        dialect,
+    ))
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.map(|r| row_to_channel(&r)).transpose()
 }
 
 /// 协议判定（补充契约）：`.m3u8`→hls、`.mpd`→dash、`rtmp://`→rtmp、
@@ -304,14 +362,6 @@ fn batch_filter_sql(
 
 /// v0.1.20：批量 ID 分块——空列表返回一块空切片（走过滤器
 /// 选择器单语句），非空按 `BATCH_ID_CHUNK` 切分逐块执行。
-fn batch_id_chunks(ids: &[i64]) -> Vec<&[i64]> {
-    if ids.is_empty() {
-        vec![ids]
-    } else {
-        ids.chunks(BATCH_ID_CHUNK).collect()
-    }
-}
-
 impl Store {
     pub async fn create_channel(&self, req: &CreateChannelRequest) -> anyhow::Result<Channel> {
         let now = Utc::now();
@@ -609,10 +659,43 @@ impl Store {
                 "channel_ids exceeds limit {MAX_BATCH_CHANNEL_IDS}; use group/source/keyword selector"
             );
         }
-        let mut affected: u64 = 0;
-        for ids in batch_id_chunks(&req.channel_ids) {
+        // 低10（v0.1.27）：过滤器选择器先物化目标 id 集
+        // （max_id 封顶、游标分页，同 batch_delete），再按
+        // 500 一块更新——旧版单条无界 UPDATE 长持写锁，且
+        // COUNT 与 UPDATE 间并发插入使报告数与实际不符。
+        let target_ids: Vec<i64> = if !req.channel_ids.is_empty() {
+            req.channel_ids.clone()
+        } else {
+            let max_id: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM channel")
+                .fetch_one(&self.pool)
+                .await?;
             let (where_sql, binds) =
-                batch_filter_sql(self.dialect, ids, &req.group_title, &req.source_id, &req.q);
+                batch_filter_sql(self.dialect, &[], &req.group_title, &req.source_id, &req.q);
+            let mut ids: Vec<i64> = Vec::new();
+            let mut after: i64 = 0;
+            loop {
+                let raw = format!(
+                    "SELECT id FROM channel WHERE {where_sql} AND id > ? AND id <= ? ORDER BY id ASC LIMIT 5000"
+                );
+                let sql = ph(&raw, self.dialect);
+                let mut q = sqlx::query_scalar::<_, i64>(&sql);
+                q = bind_batch_filter_scalar(q, binds.clone());
+                let page: Vec<i64> = q.bind(after).bind(max_id).fetch_all(&self.pool).await?;
+                if page.is_empty() {
+                    break;
+                }
+                after = *page.last().unwrap();
+                let n = page.len();
+                ids.extend(page);
+                if n < 5000 {
+                    break;
+                }
+            }
+            ids
+        };
+        let mut affected: u64 = 0;
+        for ids in target_ids.chunks(BATCH_ID_CHUNK) {
+            let (where_sql, binds) = batch_filter_sql(self.dialect, ids, &None, &None, &None);
             // 中25：MySQL 同组同值更新 rows_affected=0 会少报
             // 移动数——事务内先 COUNT 命中行再 UPDATE，计数以
             // 命中为准（与 PG/SQLite 语义一致）。
@@ -1022,6 +1105,26 @@ impl Store {
         row.map(|r| row_to_channel(&r)).transpose()
     }
 
+    /// 低4（v0.1.27）：批量公开频道 id 集合（epg_now 用）。
+    pub async fn public_channel_ids(
+        &self,
+        channel_ids: &[i64],
+    ) -> anyhow::Result<std::collections::HashSet<i64>> {
+        if channel_ids.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let marks = vec!["?"; channel_ids.len()].join(",");
+        let raw = format!(
+            "SELECT id FROM channel WHERE id IN ({marks}) AND status = 'active' AND visibility = 'public'"
+        );
+        let sql = ph(&raw, self.dialect);
+        let mut q = sqlx::query_scalar::<_, i64>(&sql);
+        for id in channel_ids {
+            q = q.bind(id);
+        }
+        Ok(q.fetch_all(&self.pool).await?.into_iter().collect())
+    }
+
     /// 同步 upsert（§7.3）：tvg_id 优先匹配，无则按规范化 URL 匹配；
     /// `content_hash` 比对分新增 / 元数据变更 / URL 变更；订阅里消失的
     /// 按源的 `on_missing`（disable 默认 / delete）处理；
@@ -1184,7 +1287,7 @@ impl Store {
         loop {
             let rows = sqlx::query(&ph(
                 &format!(
-                    "SELECT {CHANNEL_COLS} FROM channel WHERE source_id = ? AND id > ? ORDER BY id ASC LIMIT 5000"
+                    "SELECT {SNAP_COLS} FROM channel WHERE source_id = ? AND id > ? ORDER BY id ASC LIMIT 5000"
                 ),
                 self.dialect,
             ))
@@ -1196,7 +1299,7 @@ impl Store {
                 break;
             }
             for r in &rows {
-                let ch = row_to_channel(r)?;
+                let ch = row_to_snap(r)?;
                 after = ch.id;
                 existing.push(ch);
             }
@@ -1218,9 +1321,9 @@ impl Store {
             }
         }
         let tvg_ids: Vec<&str> = tvg_ids.into_iter().collect();
-        let mut global_matches: Vec<Channel> = Vec::new();
+        let mut global_matches: Vec<SnapChannel> = Vec::new();
         for chunk in tvg_ids.chunks(500) {
-            let mut sql = format!("SELECT {CHANNEL_COLS} FROM channel WHERE tvg_id IN (");
+            let mut sql = format!("SELECT {SNAP_COLS} FROM channel WHERE tvg_id IN (");
             push_in_list(&mut sql, "", chunk.len());
             let sql = ph(&sql, self.dialect);
             let mut q = sqlx::query(&sql);
@@ -1228,7 +1331,7 @@ impl Store {
                 q = q.bind(*t);
             }
             for r in q.fetch_all(&mut *conn).await? {
-                global_matches.push(row_to_channel(&r)?);
+                global_matches.push(row_to_snap(&r)?);
             }
         }
         // 端点按本源频道 + 全局匹配频道的并集加载（UPDATE 分支要靠它判断
@@ -1249,12 +1352,13 @@ impl Store {
             ep_ids.insert(ch.id);
         }
         let ep_ids: Vec<i64> = ep_ids.into_iter().collect();
-        let mut endpoints: HashMap<i64, Vec<ChannelEndpoint>> = HashMap::new();
+        let mut endpoints: HashMap<i64, SnapEndpoint> = HashMap::new();
         // 同上：端点 IN 列表按 500 一批（重导入 82 万条时 ep_ids 同样超限）。
         for chunk in ep_ids.chunks(500) {
             // 不用 sqlx::QueryBuilder（见 lib.rs `ph`）：手拼 IN 列表。
-            let mut sql =
-                format!("SELECT {ENDPOINT_COLS} FROM channel_endpoint WHERE channel_id IN (");
+            let mut sql = String::from(
+                "SELECT id, channel_id, url, is_primary FROM channel_endpoint WHERE channel_id IN (",
+            );
             push_in_list(&mut sql, "", chunk.len());
             sql.push_str(" ORDER BY priority ASC");
             let sql = ph(&sql, self.dialect);
@@ -1263,18 +1367,26 @@ impl Store {
                 q = q.bind(*id);
             }
             for r in q.fetch_all(&mut *conn).await? {
-                let e = row_to_endpoint(&r)?;
-                endpoints.entry(e.channel_id).or_default().push(e);
+                let channel_id = r_i64(&r, "channel_id")?;
+                let url = r_string(&r, "url")?;
+                let entry = endpoints.entry(channel_id).or_default();
+                if entry.first_url.is_none() {
+                    entry.first_url = Some(url.clone());
+                }
+                if r_bool(&r, "is_primary")? && entry.primary_id.is_none() {
+                    entry.primary_id = Some(r_i64(&r, "id")?);
+                    entry.primary_url = Some(url);
+                }
             }
         }
         // 中26 arena：by_key 存下标，频道只存一份。
         let existing_len = existing.len();
-        let existing_keys: Vec<String> = existing
+        let existing_keys: Vec<std::sync::Arc<str>> = existing
             .iter()
             .map(|ch| key_of_existing(ch, &endpoints))
             .collect();
         let mut channels = existing;
-        let mut by_key: HashMap<String, usize> = HashMap::new();
+        let mut by_key: HashMap<std::sync::Arc<str>, usize> = HashMap::new();
         for (idx, key) in existing_keys.iter().enumerate() {
             by_key.insert(key.clone(), idx);
         }
@@ -1386,7 +1498,7 @@ impl Store {
             };
             seen_keys.insert(key.clone());
             let hash = content_hash(tvg.as_deref().unwrap_or(""), &item.url, &item.name, &group);
-            match snap.by_key.get(&key).copied() {
+            match snap.by_key.get(key.as_str()).copied() {
                 Some(idx) => {
                     let cur = snap.channels[idx].clone();
                     // 中21：全局 tvg_id 唯一索引下，另一源同步
@@ -1433,16 +1545,19 @@ impl Store {
                             reenabled = n > 0;
                         }
                         if logo_changed || reenabled {
-                            let mut updated = cur.clone();
-                            updated.logo_url = item.logo.clone();
-                            if reenabled {
-                                updated.status = ChannelStatus::Active;
-                            }
-                            updated.updated_at = now;
                             // 中23：回写快照，同批后续同键条目以
                             // 最新值为准（A→B→A 后者胜出）。
-                            snap.channels[idx] = updated.clone();
-                            push_outcome_sample(&mut outcome.metadata_changed, updated);
+                            snap.channels[idx].logo_url = item.logo.clone();
+                            if reenabled {
+                                snap.channels[idx].status = ChannelStatus::Active;
+                            }
+                            if outcome.metadata_changed.len() < OUTCOME_SAMPLE_CAP {
+                                if let Some(full) =
+                                    fetch_channel_tx(conn, self.dialect, cur.id).await?
+                                {
+                                    push_outcome_sample(&mut outcome.metadata_changed, full);
+                                }
+                            }
                             outcome.metadata_changed_count += 1;
                             outcome.updated += 1;
                         }
@@ -1451,8 +1566,8 @@ impl Store {
                     let old_url = snap
                         .endpoints
                         .get(&cur.id)
-                        .and_then(|v| v.iter().find(|e| e.is_primary).or_else(|| v.first()))
-                        .map(|e| normalize_play_url(&e.url));
+                        .and_then(|e| e.primary_url.as_deref().or(e.first_url.as_deref()))
+                        .map(normalize_play_url);
                     let url_changed =
                         old_url.as_deref() != Some(normalize_play_url(&item.url).as_str());
                     sqlx::query(
@@ -1481,11 +1596,7 @@ impl Store {
                     }
                     if url_changed {
                         let proto = protocol_for(&item.url, None);
-                        let primary_ep_id = snap
-                            .endpoints
-                            .get(&cur.id)
-                            .and_then(|v| v.iter().find(|e| e.is_primary))
-                            .map(|e| e.id);
+                        let primary_ep_id = snap.endpoints.get(&cur.id).and_then(|e| e.primary_id);
                         if let Some(ep_id) = primary_ep_id {
                             sqlx::query(&ph(
                                 "UPDATE channel_endpoint SET url = ?, protocol = ? WHERE id = ?",
@@ -1497,12 +1608,10 @@ impl Store {
                             .execute(&mut *conn)
                             .await?;
                             // 中23：端点快照同步回写。
-                            if let Some(eps) = snap.endpoints.get_mut(&cur.id) {
-                                if let Some(ep) = eps.iter_mut().find(|e| e.id == ep_id) {
-                                    ep.url = item.url.clone();
-                                    ep.protocol = proto;
-                                }
+                            if let Some(ep) = snap.endpoints.get_mut(&cur.id) {
+                                ep.primary_url = Some(item.url.clone());
                             }
+                            let _ = proto;
                         } else {
                             let ep_id = insert_endpoint_tx(
                                 &mut *conn,
@@ -1514,39 +1623,34 @@ impl Store {
                                 0,
                             )
                             .await?;
-                            snap.endpoints
-                                .entry(cur.id)
-                                .or_default()
-                                .push(ChannelEndpoint {
-                                    id: ep_id,
-                                    channel_id: cur.id,
-                                    url: item.url.clone(),
-                                    protocol: proto,
-                                    quality: None,
-                                    is_primary: true,
-                                    priority: 0,
-                                });
+                            let ep = snap.endpoints.entry(cur.id).or_default();
+                            ep.primary_id = Some(ep_id);
+                            ep.primary_url = Some(item.url.clone());
+                            if ep.first_url.is_none() {
+                                ep.first_url = Some(item.url.clone());
+                            }
                         }
                     }
-                    let mut updated = cur.clone();
-                    updated.name = item.name.clone();
-                    updated.logo_url = item.logo.clone();
-                    updated.group_title = item.group.clone();
-                    updated.content_hash = Some(hash.clone());
-                    updated.status = if reenabled {
-                        ChannelStatus::Active
-                    } else {
-                        cur.status.clone()
-                    };
-                    updated.updated_at = now;
                     // 中23：回写快照（旧版不回写，同批 A→B→A
                     // 第三条被陈旧快照判无变化、留 B）。
-                    snap.channels[idx] = updated.clone();
+                    snap.channels[idx].logo_url = item.logo.clone();
+                    snap.channels[idx].content_hash = Some(hash.clone());
+                    if reenabled {
+                        snap.channels[idx].status = ChannelStatus::Active;
+                    }
+                    let sample_list = if url_changed {
+                        &mut outcome.url_changed
+                    } else {
+                        &mut outcome.metadata_changed
+                    };
+                    if sample_list.len() < OUTCOME_SAMPLE_CAP {
+                        if let Some(full) = fetch_channel_tx(conn, self.dialect, cur.id).await? {
+                            push_outcome_sample(sample_list, full);
+                        }
+                    }
                     if url_changed {
-                        push_outcome_sample(&mut outcome.url_changed, updated);
                         outcome.url_changed_count += 1;
                     } else {
-                        push_outcome_sample(&mut outcome.metadata_changed, updated);
                         outcome.metadata_changed_count += 1;
                     }
                     outcome.updated += 1;
@@ -1557,7 +1661,20 @@ impl Store {
                     } else {
                         "disabled"
                     };
-                    let id = insert_id_tx!(
+                    // 中2（v0.1.27）：快照后他源并发插入同
+                    // tvg_id 时 INSERT 撞全局唯一键——旧版整批
+                    // 1000 台回滚。PG 事务内错误会 abort 整
+                    // 事务，先 SAVEPOINT；撞键后回滚到保存点、
+                    // 回查该行补登快照并按跨源跳过续跑。
+                    // SQLite/MySQL 单语句失败不 abort 事务，
+                    // 直接回查跳过。事务语句走 Executor 文本
+                    // 协议（同 BEGIN/COMMIT 口径）。
+                    use sqlx::Executor as _;
+                    let use_savepoint = self.dialect == Dialect::Postgres && tvg.is_some();
+                    if use_savepoint {
+                        (&mut *conn).execute("SAVEPOINT upsert_insert").await?;
+                    }
+                    let insert_result = insert_id_tx!(
                         conn,
                         self.dialect,
                         "INSERT INTO channel (tvg_id, name, display_name, logo_url, group_title, language, country, source_id, content_hash, status, visibility, sort_weight, last_checked_at, last_available, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1577,7 +1694,52 @@ impl Store {
                         None::<i64>,
                         epoch(now),
                         epoch(now)
-                    )?;
+                    );
+                    let id = match insert_result {
+                        Ok(id) => {
+                            if use_savepoint {
+                                (&mut *conn)
+                                    .execute("RELEASE SAVEPOINT upsert_insert")
+                                    .await?;
+                            }
+                            id
+                        }
+                        Err(e) => {
+                            if use_savepoint {
+                                (&mut *conn)
+                                    .execute("ROLLBACK TO SAVEPOINT upsert_insert")
+                                    .await?;
+                                (&mut *conn)
+                                    .execute("RELEASE SAVEPOINT upsert_insert")
+                                    .await?;
+                            }
+                            if is_unique_violation_error(&e) {
+                                if let Some(t) = &tvg {
+                                    let row = sqlx::query(&ph(
+                                        &format!(
+                                            "SELECT {SNAP_COLS} FROM channel WHERE tvg_id = ?"
+                                        ),
+                                        self.dialect,
+                                    ))
+                                    .bind(t.clone())
+                                    .fetch_optional(&mut *conn)
+                                    .await?;
+                                    if let Some(row) = row {
+                                        let existing = row_to_snap(&row)?;
+                                        let idx = snap.channels.len();
+                                        snap.channels.push(existing);
+                                        snap.by_key.insert(std::sync::Arc::from(key.as_str()), idx);
+                                        skipped_cross_source += 1;
+                                        if skipped_sample.is_none() {
+                                            skipped_sample = Some(key.clone());
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            return Err(e);
+                        }
+                    };
                     let proto = protocol_for(&item.url, None);
                     let ep_id = insert_endpoint_tx(
                         &mut *conn,
@@ -1591,7 +1753,7 @@ impl Store {
                     .await?;
                     let ch = Channel {
                         id,
-                        tvg_id: tvg,
+                        tvg_id: tvg.clone(),
                         name: item.name.clone(),
                         display_name: None,
                         logo_url: item.logo.clone(),
@@ -1599,7 +1761,7 @@ impl Store {
                         language: None,
                         country: None,
                         source_id: Some(source_id),
-                        content_hash: Some(hash),
+                        content_hash: Some(hash.clone()),
                         status: if status == "active" {
                             ChannelStatus::Active
                         } else {
@@ -1615,17 +1777,24 @@ impl Store {
                     // M16：新行补登 by_key/endpoints，同批同键
                     // 后续条目走更新分支（后者胜出）。
                     let idx = snap.channels.len();
-                    snap.channels.push(ch.clone());
-                    snap.by_key.insert(key.clone(), idx);
-                    snap.endpoints.entry(id).or_default().push(ChannelEndpoint {
-                        id: ep_id,
-                        channel_id: id,
-                        url: item.url.clone(),
-                        protocol: proto,
-                        quality: None,
-                        is_primary: true,
-                        priority: 0,
+                    snap.channels.push(SnapChannel {
+                        id,
+                        tvg_id: tvg,
+                        logo_url: item.logo.clone(),
+                        source_id: Some(source_id),
+                        content_hash: Some(hash),
+                        status: ch.status.clone(),
                     });
+                    snap.by_key.insert(std::sync::Arc::from(key.as_str()), idx);
+                    snap.endpoints.insert(
+                        id,
+                        SnapEndpoint {
+                            primary_id: Some(ep_id),
+                            primary_url: Some(item.url.clone()),
+                            first_url: Some(item.url.clone()),
+                        },
+                    );
+                    let _ = proto;
                     push_outcome_sample(&mut outcome.added_channels, ch);
                     outcome.added += 1;
                 }
@@ -1657,13 +1826,38 @@ impl Store {
     ) -> anyhow::Result<()> {
         let mut missing_ids: Vec<i64> = Vec::new();
         for idx in 0..snap.existing_len {
-            if seen_keys.contains(&snap.existing_keys[idx]) {
+            if seen_keys.contains(&*snap.existing_keys[idx]) {
                 continue;
             }
-            let cur = &snap.channels[idx];
-            missing_ids.push(cur.id);
-            push_outcome_sample(&mut outcome.missing, cur.clone());
+            missing_ids.push(snap.channels[idx].id);
             outcome.removed += 1;
+        }
+        // 中6：missing 样本按 id 批量回查全量行（≤1000）。
+        if outcome.missing.len() < OUTCOME_SAMPLE_CAP && !missing_ids.is_empty() {
+            let want: Vec<i64> = missing_ids
+                .iter()
+                .take(OUTCOME_SAMPLE_CAP - outcome.missing.len())
+                .copied()
+                .collect();
+            let mut by_id: HashMap<i64, Channel> = HashMap::new();
+            for chunk in want.chunks(500) {
+                let mut sql = format!("SELECT {CHANNEL_COLS} FROM channel WHERE id IN (");
+                push_in_list(&mut sql, "", chunk.len());
+                let sql = ph(&sql, self.dialect);
+                let mut q = sqlx::query(&sql);
+                for id in chunk {
+                    q = q.bind(*id);
+                }
+                for r in q.fetch_all(&self.pool).await? {
+                    let ch = row_to_channel(&r)?;
+                    by_id.insert(ch.id, ch);
+                }
+            }
+            for id in want {
+                if let Some(ch) = by_id.remove(&id) {
+                    push_outcome_sample(&mut outcome.missing, ch);
+                }
+            }
         }
         if missing_ids.is_empty() {
             return Ok(());

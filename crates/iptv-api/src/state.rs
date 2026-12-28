@@ -114,9 +114,9 @@ pub struct AppState {
     pub user_login_ip_limiter: Arc<iptv_auth::RateLimiter>,
     pub register_ip_limiter: Arc<iptv_auth::RateLimiter>,
     pub admin_login_ip_limiter: Arc<iptv_auth::RateLimiter>,
-    /// v0.1.26（中7）：账号维度失败桶（60 次/10 分钟）——分布式
-    /// IP 对同一账号猜密码此前只受单 IP 桶约束、总量不限。只记
-    /// 「账号存在且密码错」，失败超 5 次起渐进延迟，达上限 429。
+    /// v0.1.26（中7）/中1（v0.1.27）：账号维度失败桶——
+    /// 分布式 IP 对同一账号猜密码的渐进延迟依据。未知标识
+    /// 同记同延迟、无硬 429（存在性预言机/锁死超管已除）。
     pub account_fail_limiter: Arc<iptv_auth::RateLimiter>,
     /// v0.1.17：订阅/播放限流（§13，三只桶分开计，互不挤占）：
     /// - `sub_limiter`：`/sub/{token}.m3u` 按 IP+Token，60 次/分钟；
@@ -135,6 +135,14 @@ pub struct AppState {
     /// （按 user 与按 IP 双 key，10 次/分钟）；窃会话者不能不限速
     /// 猜当前密码。成功改密后重置 user key。
     pub password_verify_limiter: Arc<iptv_auth::RateLimiter>,
+    /// 低6（v0.1.27）：Token 修改验密独立失败桶——旧版与改密
+    /// 共用 password_verify_limiter，窃会话刷 Token 验密失败
+    /// 可锁死合法用户改密（反之亦然）。
+    pub token_verify_limiter: Arc<iptv_auth::RateLimiter>,
+    /// 低2（v0.1.27）：本进程已确认写过 points.charge 审计的
+    /// 播放实例集——AlreadyCharged 时免查库补审计判定；
+    /// 有界（满时清空，清空后至多多查一次库）。
+    pub audited_charge_instances: std::sync::Mutex<std::collections::HashSet<String>>,
     /// v0.1.26（H-1）：订阅 Token 修改/重置尝试桶（按 user 与按
     /// IP 双 key，10 次/分钟）——占用 oracle 不再不限速。
     pub token_change_limiter: Arc<iptv_auth::RateLimiter>,
@@ -154,6 +162,10 @@ pub struct AppState {
     /// V8 迁移）；`UploadTaskRegistry` 只持 `Arc<Store>`，自身无内存任务表，
     /// 重启后进度仍可查，过期任务由 API 进程后台任务定期清理。
     pub upload_tasks: crate::upload_tasks::UploadTaskRegistry,
+    /// 低9（v0.1.27）：上传/paste 共用并发信号量（最多 2）。
+    /// 放 AppState 而非全局 static：生产单实例语义不变，
+    /// 测试多实例互不串扰。
+    pub upload_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 /// v0.1.26（H-4）：播放代理全局并发上限（清单+分片在途请求）。
@@ -166,7 +178,11 @@ impl AppState {
     /// v0.1.26（H-4）：取某用户的代理并发信号量（Weak 引用表，
     /// 无在途请求时条目可回收；表过大时顺手清死条目）。
     pub fn proxy_user_semaphore(&self, user_id: i64) -> Arc<tokio::sync::Semaphore> {
-        let mut map = self.proxy_user_semaphores.lock().unwrap();
+        // 低4 同款：锁中毒不 panic（信号量表可安全继续用）。
+        let mut map = self
+            .proxy_user_semaphores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(sem) = map.get(&user_id).and_then(|w| w.upgrade()) {
             return sem;
         }
@@ -204,6 +220,8 @@ impl AppState {
             segment_limiter: Arc::new(iptv_auth::RateLimiter::new(1800, 60)),
             preauth_fail_limiter: Arc::new(iptv_auth::RateLimiter::new(30, 60)),
             password_verify_limiter: Arc::new(iptv_auth::RateLimiter::new(10, 60)),
+            token_verify_limiter: Arc::new(iptv_auth::RateLimiter::new(10, 60)),
+            audited_charge_instances: std::sync::Mutex::new(std::collections::HashSet::new()),
             token_change_limiter: Arc::new(iptv_auth::RateLimiter::new(10, 60)),
             playback_limiter: Arc::new(iptv_auth::RateLimiter::new(60, 60)),
             heartbeat_limiter: Arc::new(iptv_auth::RateLimiter::new(240, 60)),
@@ -213,6 +231,7 @@ impl AppState {
             )),
             proxy_user_semaphores: std::sync::Mutex::new(std::collections::HashMap::new()),
             upload_tasks: crate::upload_tasks::UploadTaskRegistry::new(store.clone()),
+            upload_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
         })
     }
 }

@@ -137,7 +137,12 @@ async fn start_stub() -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     addr
 }
@@ -188,6 +193,7 @@ async fn manifest_segment(
         .unwrap();
     let resp = me::subscription_m3u(
         State(state.clone()),
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
         Path(format!("{}.m3u", account.subscription_token)),
         headers(),
     )
@@ -210,6 +216,7 @@ async fn manifest_segment(
         play_url.query_pairs().into_owned().collect();
     let manifest = proxy::proxy_manifest(
         State(state.clone()),
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
         Path(format!("{}.m3u8", channel.id)),
         headers(),
         Query(proxy::PlayQuery {
@@ -362,9 +369,14 @@ async fn segment_insufficient_upstream_failure_and_concurrent_charge() {
     let user = make_user(&state, Some("segment-user"), 1).await;
     let seg = manifest_segment(&state, &user, &ok_channel).await;
     set_points(&state, user.id, 0).await;
-    let err = proxy::proxy_segment(State(state.clone()), headers(), Query(clone_seg(&seg)))
-        .await
-        .unwrap_err();
+    let err = proxy::proxy_segment(
+        State(state.clone()),
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
+        headers(),
+        Query(clone_seg(&seg)),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err.code, ErrorCode::InsufficientPoints);
     assert_eq!(err.code.http_status(), 402);
     assert!(state
@@ -376,9 +388,14 @@ async fn segment_insufficient_upstream_failure_and_concurrent_charge() {
         .charged_at
         .is_none());
     set_points(&state, user.id, 1).await;
-    let resp = proxy::proxy_segment(State(state.clone()), headers(), Query(clone_seg(&seg)))
-        .await
-        .unwrap();
+    let resp = proxy::proxy_segment(
+        State(state.clone()),
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
+        headers(),
+        Query(clone_seg(&seg)),
+    )
+    .await
+    .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
         &to_bytes(resp.into_body(), usize::MAX).await.unwrap()[..],
@@ -398,9 +415,14 @@ async fn segment_insufficient_upstream_failure_and_concurrent_charge() {
     // 上游分片非 2xx：透传状态且不扣费。
     let fail_user = make_user(&state, Some("fail-user"), 1).await;
     let fail_seg = manifest_segment(&state, &fail_user, &fail_channel).await;
-    let resp = proxy::proxy_segment(State(state.clone()), headers(), Query(clone_seg(&fail_seg)))
-        .await
-        .unwrap();
+    let resp = proxy::proxy_segment(
+        State(state.clone()),
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
+        headers(),
+        Query(clone_seg(&fail_seg)),
+    )
+    .await
+    .unwrap();
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(
         state
@@ -429,7 +451,13 @@ async fn segment_insufficient_upstream_failure_and_concurrent_charge() {
         let s = state.clone();
         let q = clone_seg(&concurrent_seg);
         handles.push(tokio::spawn(async move {
-            let resp = proxy::proxy_segment(State(s), headers(), Query(q)).await?;
+            let resp = proxy::proxy_segment(
+                State(s),
+                ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
+                headers(),
+                Query(q),
+            )
+            .await?;
             let status = resp.status();
             let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
             Ok::<_, iptv_api::ApiError>((status, bytes.to_vec()))

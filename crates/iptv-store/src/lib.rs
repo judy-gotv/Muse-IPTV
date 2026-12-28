@@ -75,6 +75,9 @@ impl std::fmt::Display for Dialect {
     }
 }
 
+/// 系统设置缓存内容：(代次, 读出时刻, 整表键值)。
+type SettingsCache = Option<(u64, std::time::Instant, HashMap<String, serde_json::Value>)>;
+
 /// 存储入口。`Arc<Store>` 由 `iptv-api::AppState` 持有。
 pub struct Store {
     pool: AnyPool,
@@ -84,8 +87,7 @@ pub struct Store {
     // `get_sync_diff` 直接读库；重启/多实例下仍可查，失败的导入不留差异。
     /// 系统设置缓存（M1）：整表一次读出，60 秒 TTL；`set_setting` 清空。
     /// 跨进程（API 与 Worker 各自）最多 stale 60 秒，设置类读操作可接受。
-    settings_cache:
-        std::sync::RwLock<Option<(std::time::Instant, HashMap<String, serde_json::Value>)>>,
+    settings_cache: std::sync::RwLock<SettingsCache>,
 }
 
 impl Store {
@@ -195,7 +197,7 @@ impl Store {
     }
 
     /// 版本化迁移（v0.1.17）：按 `schema_migrations` 记录逐版执行
-    /// V1–V15（`migrations/{dialect}/`），每版成功后记一行；已记录的
+    /// V1–V16（`migrations/{dialect}/`），每版成功后记一行；已记录的
     /// 版本跳过，不再全量重跑。
     ///
     /// - 老库引导：`schema_migrations` 不存在且 `app_user` 已存在时，
@@ -203,7 +205,7 @@ impl Store {
     ///   只执行 V13 与 V14 并记 13、14。例外：`app_user.subscription_token` 列
     ///   缺失说明是 V11 半迁移库，此时补跑 V12 脚本 + 收尾再记版本
     ///   （见 `migrate_locked`），否则列与数据会对不上。
-    /// - 全新库：顺序执行 V1–V15，V12 后跑 `finish_v12_migration()`。
+    /// - 全新库：顺序执行 V1–V16，V12 后跑 `finish_v12_migration()`。
     /// - H2（v0.1.18）：MySQL 的 DDL 隐式提交，V13 中途被杀会留半迁移
     ///   库；V13 本身用 `apply_v13` 重跑（先幂等补齐 4 列 + 3 索引，
     ///   再容忍重复列/重复键错误重跑脚本），V14 用 `repair_v14`
@@ -276,6 +278,10 @@ impl Store {
                     15,
                     include_str!("../../../migrations/postgres/V15__points_bigint.sql"),
                 ),
+                (
+                    16,
+                    include_str!("../../../migrations/postgres/V16__cleanup_indexes.sql"),
+                ),
             ],
             Dialect::MySql => &[
                 (1, include_str!("../../../migrations/mysql/V1__init.sql")),
@@ -333,6 +339,10 @@ impl Store {
                 (
                     15,
                     include_str!("../../../migrations/mysql/V15__points_bigint.sql"),
+                ),
+                (
+                    16,
+                    include_str!("../../../migrations/mysql/V16__cleanup_indexes.sql"),
                 ),
             ],
             Dialect::Sqlite => &[
@@ -394,6 +404,10 @@ impl Store {
                     15,
                     include_str!("../../../migrations/sqlite/V15__points_bigint.sql"),
                 ),
+                (
+                    16,
+                    include_str!("../../../migrations/sqlite/V16__cleanup_indexes.sql"),
+                ),
             ],
         };
         // H-A（v0.1.19）：迁移连接全程由 guard 持有——任何失败/取消/
@@ -429,6 +443,12 @@ impl Store {
                     sqlx::query("SET SESSION innodb_lock_wait_timeout = 600")
                         .execute(&mut **conn)
                         .await?;
+                    // 低13（v0.1.27）：ALTER 等元数据锁由
+                    // lock_wait_timeout 管（默认近乎无限），
+                    // 旧进程长事务可让启动无限挂在迁移。
+                    let _ = sqlx::query("SET SESSION lock_wait_timeout = 600")
+                        .execute(&mut **conn)
+                        .await;
                     // MariaDB 无此变量，失败忽略（其默认
                     // max_statement_time=0 即不限）。
                     let _ = sqlx::query("SET SESSION max_execution_time = 0")
@@ -466,7 +486,7 @@ impl Store {
         let result = match lock_result {
             Ok(()) => {
                 let r = self.migrate_locked(conn, files).await;
-                // 低18：迁移后校验版本记录连续 1..=15——记录残缺
+                // 低18：迁移后校验版本记录连续 1..=16——记录残缺
                 // （缺版/跳版）当场报错回滚，不带病启动；未来版本
                 // 在 migrate_locked 入口已拒绝（旧二进制跑未来 schema）。
                 if r.is_ok() {
@@ -477,9 +497,15 @@ impl Store {
                     .await
                     .map_err(anyhow::Error::from);
                     match recorded {
-                        Ok(v) if v == (1..=15).collect::<Vec<i64>>() => r,
+                        Ok(v) if v == (1..=16).collect::<Vec<i64>>() => {
+                            // 低1：记录连续后再断言实际 schema 标记。
+                            match self.verify_schema_markers(conn).await {
+                                Ok(()) => r,
+                                Err(e) => Err(e),
+                            }
+                        }
                         Ok(v) => Err(anyhow::anyhow!(
-                            "迁移后版本记录不连续（期望 1..=15，实际 {v:?}）"
+                            "迁移后版本记录不连续（期望 1..=16，实际 {v:?}）"
                         )),
                         Err(e) => Err(e),
                     }
@@ -528,6 +554,9 @@ impl Store {
                     }
                 }
                 // 恢复日常会话超时再回池（迁移期放宽过）。
+                let _ = sqlx::query("SET SESSION lock_wait_timeout = 31536000")
+                    .execute(&mut **conn)
+                    .await;
                 if let Err(e) = sqlx::query("SET SESSION innodb_lock_wait_timeout = 15")
                     .execute(&mut **conn)
                     .await
@@ -564,6 +593,50 @@ impl Store {
         }
     }
 
+    /// 低1（v0.1.27）：迁移后廉价断言关键表/列/唯一索引/
+    /// 积分列类型——记录齐全但 schema 被手工改坏/半恢复时
+    /// 此前永不复查、带病运行（如积分列仍 INT 静默溢出）。
+    /// 缺失当场报错不启动，错误信息点名缺项供人工修复。
+    async fn verify_schema_markers(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+    ) -> anyhow::Result<()> {
+        let mut missing: Vec<String> = Vec::new();
+        if !self.table_exists(conn, "playback_lease").await? {
+            missing.push("table playback_lease".to_string());
+        }
+        for (table, column) in [
+            ("app_user", "subscription_token"),
+            ("app_user", "play_credential_version"),
+            ("playlist_source", "sync_claim_token"),
+            ("epg_source", "sync_claim_token"),
+        ] {
+            if !self.column_exists(conn, table, column).await? {
+                missing.push(format!("column {table}.{column}"));
+            }
+        }
+        for index in ["uq_app_user_username", "uq_app_user_subscription_token"] {
+            if !self.index_exists(conn, index, Some("app_user")).await? {
+                missing.push(format!("index {index}"));
+            }
+        }
+        if self.dialect != Dialect::Sqlite {
+            for (table, column) in [("app_user", "points_balance"), ("point_charge", "amount")] {
+                if self.column_data_type(conn, table, column).await?.as_deref() != Some("bigint") {
+                    missing.push(format!("bigint column {table}.{column}"));
+                }
+            }
+        }
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            anyhow::bail!(
+                "schema 标记缺失（迁移记录与实际 schema 不一致，请人工修复后重启）: {}",
+                missing.join(", ")
+            )
+        }
+    }
+
     /// 持锁后在同一连接上执行版本化迁移（见 `migrate()`）。
     async fn migrate_locked(
         &self,
@@ -583,12 +656,12 @@ impl Store {
         } else {
             Vec::new()
         };
-        // 低18：记录里出现本二进制不认识的未来版本（>15）说明
+        // 低18：记录里出现本二进制不认识的未来版本（>16）说明
         // 库已被新版迁移过，旧二进制继续跑会踩未知 schema——
         // 直接拒绝启动；重复版本同理（主键本应挡住，防手工改表）。
         if let Some(v) = recorded.iter().max() {
-            if *v > 15 {
-                anyhow::bail!("数据库迁移版本 {v} 高于本程序支持的 15，请升级程序后再启动");
+            if *v > 16 {
+                anyhow::bail!("数据库迁移版本 {v} 高于本程序支持的 16，请升级程序后再启动");
             }
         }
         {
@@ -600,7 +673,7 @@ impl Store {
             }
         }
         if !self.table_exists(conn, "app_user").await? {
-            // 全新库：顺序执行未记录版本（正常即 V1–V15），V12 后跑收尾。
+            // 全新库：顺序执行未记录版本（正常即 V1–V16），V12 后跑收尾。
             for (version, sql) in files {
                 if recorded.contains(version) {
                     continue;
@@ -619,12 +692,12 @@ impl Store {
         // 永久缺失。改按 schema 标记判别：标记齐全（已跑到 V10/V11
         // 的老库）才走引导补记；标记不全（半装/极老库）逐版容忍
         // 重复补跑全部版本、补记缺失记录，缺什么补什么。
-        // 记录 1–12 齐全时信任记录走正常升级（只跑 13/14/15），
+        // 记录 1–12 齐全时信任记录走正常升级（只跑 13–16），
         // 不因标记缺失重跑全部版本；标记判别只用于记录残缺时
         // 区分老库引导与半装补跑。
         if (1..=12).all(|v| recorded.contains(&v)) || self.legacy_schema_complete(conn).await? {
             // H-B（v0.1.19）：老库引导——记录残缺时补记缺失 ≤12
-            // 版本不重跑脚本；记录齐全时只跑未记录的 13/14/15。
+            // 版本不重跑脚本；记录齐全时只跑未记录的 13–16。
             if (1..=12).any(|v| !recorded.contains(&v)) {
                 return self.bootstrap_legacy_versions(conn, files, &recorded).await;
             }
@@ -706,6 +779,7 @@ impl Store {
             13 => self.apply_v13(conn, sql).await,
             14 => self.apply_v14(conn, sql).await,
             15 => self.apply_v15(conn, sql).await,
+            16 => self.apply_v16(conn).await,
             _ => self.exec_script_tolerant_filtered(conn, sql, false).await,
         }
     }
@@ -781,7 +855,7 @@ impl Store {
 
     /// 老库引导（H-B）：`app_user` 已存在 ⇒ 1–12 已由旧版全量迁移
     /// 跑过，只补记 `recorded` 里缺失的 ≤12 版本、不重跑脚本；
-    /// 13/14/15 未记录时幂等应用并记版本。`recorded` 为空即首次引导。
+    /// 13–16 未记录时幂等应用并记版本。`recorded` 为空即首次引导。
     /// 例外：V12 是否已应用以 `app_user.subscription_token` 列为准
     /// ——只有 V11 半迁移库缺该列，此时补跑 V12 脚本 + 收尾再记
     /// 版本，否则数据会丢列（12 已记录但列缺失的极端残缺同样补跑，
@@ -806,7 +880,7 @@ impl Store {
                 self.record_version(conn, version).await?;
             }
         }
-        for version in [13, 14, 15] {
+        for version in [13, 14, 15, 16] {
             if recorded.contains(&version) {
                 continue;
             }
@@ -832,6 +906,7 @@ impl Store {
             13 => self.apply_v13(conn, sql).await,
             14 => self.apply_v14(conn, sql).await,
             15 => self.apply_v15(conn, sql).await,
+            16 => self.apply_v16(conn).await,
             _ => self.exec_script_strict(conn, sql).await,
         }
     }
@@ -905,6 +980,76 @@ impl Store {
                 continue;
             }
             sqlx::query(stmt).execute(&mut **conn).await?;
+        }
+        Ok(())
+    }
+
+    /// 中4/低6（v0.1.27）：V16 清理批删索引 + 默认分组唯一。
+    /// 逐索引存在性检测后建（MySQL 无 IF NOT EXISTS、半迁移
+    /// 重跑不重复建）；默认唯一建索引前先把存量多默认收敛
+    /// 为最小 id 一行（否则建索引直接失败、服务起不来）。
+    /// MySQL 无部分索引：生成列 is_default_key（非默认行
+    /// NULL、默认行 1）+ 唯一索引等价实现。
+    async fn apply_v16(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+    ) -> anyhow::Result<()> {
+        // 半装库可能尚无 channel_group：整段默认唯一跳过，
+        // 下轮迁移（表已建）再补。
+        let has_group = self.table_exists(conn, "channel_group").await?;
+        if has_group {
+            sqlx::query(
+                "UPDATE channel_group SET is_default = 0 WHERE is_default <> 0 AND id NOT IN (SELECT MIN(id) FROM (SELECT id FROM channel_group WHERE is_default <> 0) AS d)",
+            )
+            .execute(&mut **conn)
+            .await?;
+        }
+        const INDEXES: &[(&str, &str)] = &[
+            ("idx_epg_program_stop", "epg_program(stop_at)"),
+            ("idx_portal_session_expires", "portal_session(expires_at)"),
+            ("idx_portal_session_revoked", "portal_session(revoked_at)"),
+            ("idx_playback_event_created", "playback_event(created_at)"),
+            (
+                "idx_playback_session_status_ended",
+                "playback_session(status, ended_at)",
+            ),
+        ];
+        for (name, def) in INDEXES {
+            self.create_index_if_missing(conn, name, def).await?;
+        }
+        if !has_group {
+            return Ok(());
+        }
+        match self.dialect {
+            Dialect::MySql => {
+                if !self
+                    .column_exists(conn, "channel_group", "is_default_key")
+                    .await?
+                {
+                    sqlx::query(
+                        "ALTER TABLE channel_group ADD COLUMN is_default_key BIGINT GENERATED ALWAYS AS (CASE WHEN is_default <> 0 THEN 1 ELSE NULL END) STORED",
+                    )
+                    .execute(&mut **conn)
+                    .await?;
+                }
+                if !self
+                    .index_exists(conn, "uq_channel_group_default", Some("channel_group"))
+                    .await?
+                {
+                    sqlx::query(
+                        "CREATE UNIQUE INDEX uq_channel_group_default ON channel_group(is_default_key)",
+                    )
+                    .execute(&mut **conn)
+                    .await?;
+                }
+            }
+            _ => {
+                sqlx::query(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_channel_group_default ON channel_group(is_default) WHERE is_default <> 0",
+                )
+                .execute(&mut **conn)
+                .await?;
+            }
         }
         Ok(())
     }
@@ -1036,6 +1181,28 @@ impl Store {
             .split('(')
             .next()
             .map(|t| t.trim().trim_matches('"').trim_matches('`'));
+        // 半装/半迁移库可能缺表（V16 首跑实测）：缺表跳过，
+        // 表由其所属版本脚本建好后下轮迁移再补索引。
+        if let Some(t) = table {
+            if !self.table_exists(conn, t).await? {
+                return Ok(());
+            }
+            // 半装库表在但列未齐（fixture 最小表实测）：索引列
+            // 任一缺失同样跳过，列补齐后下轮迁移再建。
+            if let Some(cols) = def.split('(').nth(1) {
+                for col in cols.trim_end_matches(')').split(',') {
+                    let col = col
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .trim_matches('"')
+                        .trim_matches('`');
+                    if !col.is_empty() && !self.column_exists(conn, t, col).await? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
         if !self.index_exists(conn, name, table).await? {
             sqlx::query(&format!("CREATE INDEX {name} ON {def}"))
                 .execute(&mut **conn)
@@ -1065,11 +1232,16 @@ impl Store {
                 .await?
             }
             Dialect::Postgres => {
+                // 低13（v0.1.27）：带表名校验（join pg_index
+                // 的 indrelid）——旧版忽略 table 参数，别表
+                // 同名索引误判存在跳过建索引。
                 sqlx::query_scalar(&ph(
-                    "SELECT COUNT(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'i' AND c.relname = ? AND n.nspname = current_schema()",
+                    "SELECT COUNT(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.oid LEFT JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid WHERE c.relkind = 'i' AND c.relname = ? AND n.nspname = current_schema() AND (? IS NULL OR t.relname = ?)",
                     self.dialect,
                 ))
                 .bind(name)
+                .bind(table)
+                .bind(table)
                 .fetch_one(&mut **conn)
                 .await?
             }
@@ -1583,12 +1755,12 @@ impl Drop for ConnGuard {
 /// MySQL 预处理协议不支持 BEGIN/COMMIT/ROLLBACK（1295 HY000），
 /// 而 sqlx::query(...) 即使无绑定参数也走预处理。不得改回
 /// sqlx::query。
-pub(crate) struct WriteTx {
+pub struct WriteTx {
     guard: ConnGuard,
 }
 
 impl WriteTx {
-    pub(crate) async fn begin(pool: &AnyPool, dialect: Dialect) -> anyhow::Result<Self> {
+    pub async fn begin(pool: &AnyPool, dialect: Dialect) -> anyhow::Result<Self> {
         let sql = if dialect == Dialect::Sqlite {
             "BEGIN IMMEDIATE"
         } else {
@@ -1598,20 +1770,73 @@ impl WriteTx {
         // 持写锁超 busy_timeout 时所有多步写都受益，不只扣费/
         // 租约两条已重试路径）。每次尝试换新连接，失败连接
         // guard armed 关掉不回池。
+        // 中5（v0.1.27）：重试设总预算——旧版 4 次 × busy_timeout
+        // 15 秒，单个写请求最长约 60 秒占池连接等锁，5 个并发
+        // 写者占满全池、读请求 acquire 超时。SQLite 尝试前把
+        // 本连接 busy_timeout 临时调到 2 秒、退避递增，总等待
+        // ≤20 秒；BEGIN 成功后恢复 15 秒再回池语义不变
+        // （事务内语句仍享 15 秒）。PG/MySQL BEGIN 不等锁，
+        // 保持原 4 次口径。
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut last_err = None;
-        for attempt in 0..4 {
-            let mut guard = ConnGuard::new(pool.acquire().await?);
+        let mut attempt: u32 = 0;
+        loop {
+            let mut guard = if dialect == Dialect::Sqlite {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, pool.acquire()).await {
+                    Ok(Ok(conn)) => ConnGuard::new(conn),
+                    Ok(Err(e)) => return Err(anyhow::Error::from(e)),
+                    Err(_) => break,
+                }
+            } else {
+                ConnGuard::new(pool.acquire().await?)
+            };
+            if dialect == Dialect::Sqlite {
+                // 临时调小 busy_timeout；设置失败按 BEGIN 失败处理。
+                if let Err(e) = sqlx::query("PRAGMA busy_timeout = 2000")
+                    .execute(&mut **guard)
+                    .await
+                {
+                    drop(guard);
+                    return Err(anyhow::Error::from(e));
+                }
+            }
             match (&mut **guard).execute(sql).await {
-                Ok(_) => return Ok(Self { guard }),
+                Ok(_) => {
+                    if dialect == Dialect::Sqlite {
+                        // 恢复连接级 busy_timeout（事务内可设）；
+                        // 恢复失败连接状态不可信，关掉报错。
+                        if let Err(e) = sqlx::query("PRAGMA busy_timeout = 15000")
+                            .execute(&mut **guard)
+                            .await
+                        {
+                            drop(guard);
+                            return Err(anyhow::Error::from(e));
+                        }
+                    }
+                    return Ok(Self { guard });
+                }
                 Err(e) => {
                     let e = anyhow::Error::from(e);
                     drop(guard);
-                    if is_deadlock_error(&e) && attempt < 3 {
+                    let budget_left = dialect != Dialect::Sqlite && attempt < 3
+                        || dialect == Dialect::Sqlite && tokio::time::Instant::now() < deadline;
+                    if is_deadlock_error(&e) && budget_left {
                         last_err = Some(e);
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            50 * (attempt as u64 + 1),
-                        ))
-                        .await;
+                        attempt += 1;
+                        let backoff =
+                            std::time::Duration::from_millis((100u64 << attempt.min(4)).min(1000));
+                        let backoff = if dialect == Dialect::Sqlite {
+                            backoff.min(
+                                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                            )
+                        } else {
+                            backoff
+                        };
+                        tokio::time::sleep(backoff).await;
                         continue;
                     }
                     return Err(e);
@@ -1621,13 +1846,13 @@ impl WriteTx {
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("BEGIN retry exhausted")))
     }
 
-    pub(crate) async fn commit(mut self) -> anyhow::Result<()> {
+    pub async fn commit(mut self) -> anyhow::Result<()> {
         (&mut **self.guard).execute("COMMIT").await?;
         self.guard.disarm();
         Ok(())
     }
 
-    pub(crate) async fn rollback(mut self) -> anyhow::Result<()> {
+    pub async fn rollback(mut self) -> anyhow::Result<()> {
         (&mut **self.guard).execute("ROLLBACK").await?;
         self.guard.disarm();
         Ok(())

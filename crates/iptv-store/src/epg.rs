@@ -225,6 +225,54 @@ impl Store {
 
     /// m19：按 (epg_source_id, tvg_id) 查一条映射（Worker 匹配与
     /// upsert 后回读共用）。
+    /// 低9（v0.1.27）：映射列表限量版（handler 用）——
+    /// 无过滤时不再全表物化，单查询 LIMIT 封顶。
+    pub async fn list_epg_channel_maps_limited(
+        &self,
+        epg_source_id: Option<i64>,
+        channel_id: Option<i64>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<EpgChannelMap>> {
+        let mut sql = format!("SELECT {EPG_CHANNEL_MAP_COLS} FROM epg_channel_map");
+        let mut conds: Vec<&str> = Vec::new();
+        if epg_source_id.is_some() {
+            conds.push("epg_source_id = ?");
+        }
+        if channel_id.is_some() {
+            conds.push("channel_id = ?");
+        }
+        if !conds.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&conds.join(" AND "));
+        }
+        sql.push_str(" ORDER BY id ASC LIMIT ?");
+        let sql = ph(&sql, self.dialect);
+        let mut q = sqlx::query(&sql);
+        if let Some(v) = epg_source_id {
+            q = q.bind(v);
+        }
+        if let Some(v) = channel_id {
+            q = q.bind(v);
+        }
+        let rows = q.bind(limit).fetch_all(&self.pool).await?;
+        rows.iter().map(row_to_epg_channel_map).collect()
+    }
+
+    /// 低9：按 id 查单条映射（删除前审计快照，不再全表扫）。
+    pub async fn get_epg_channel_map_by_id(
+        &self,
+        id: i64,
+    ) -> anyhow::Result<Option<EpgChannelMap>> {
+        let row = sqlx::query(&ph(
+            &format!("SELECT {EPG_CHANNEL_MAP_COLS} FROM epg_channel_map WHERE id = ?"),
+            self.dialect,
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| row_to_epg_channel_map(&r)).transpose()
+    }
+
     pub async fn get_epg_channel_map(
         &self,
         epg_source_id: i64,
@@ -386,38 +434,45 @@ impl Store {
         Ok(matches!(owner, Some(Some(t)) if t == token))
     }
 
-    /// 按 (channel_id, start_at) 去重后写入：先删同键旧节目再插新节目。
-    /// 每 500 条一个短事务分批提交，避免大 XMLTV 长事务持写锁。
-    /// 返回实际写入条数。
+    /// 按 (channel_id, start_at) 去重后写入（低12，v0.1.27）：
+    /// 块内先去重（后者胜），再原生 upsert 单语句——旧版每
+    /// 节目删+插 2 条语句、双源并发写同唯一键整块 500 回滚。
+    /// 每 500 条一个短事务分批提交。返回实际写入条数。
     pub async fn upsert_epg_programs(&self, items: Vec<EpgProgramInput>) -> anyhow::Result<u64> {
         let now = Utc::now();
         let mut n: u64 = 0;
-        for chunk in items.chunks(500) {
+        // 块内去重：同 (channel_id, start_at) 后者胜。
+        let mut seen: std::collections::HashMap<(i64, i64), usize> =
+            std::collections::HashMap::new();
+        let mut deduped: Vec<EpgProgramInput> = Vec::with_capacity(items.len());
+        for item in items {
+            let key = (item.channel_id, epoch(item.start_at));
+            if let Some(&idx) = seen.get(&key) {
+                deduped[idx] = item;
+            } else {
+                seen.insert(key, deduped.len());
+                deduped.push(item);
+            }
+        }
+        let sql = match self.dialect {
+            Dialect::MySql => "INSERT INTO epg_program (channel_id, tvg_id, title, description, category, start_at, stop_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE tvg_id = VALUES(tvg_id), title = VALUES(title), description = VALUES(description), category = VALUES(category), stop_at = VALUES(stop_at)",
+            _ => "INSERT INTO epg_program (channel_id, tvg_id, title, description, category, start_at, stop_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(channel_id, start_at) DO UPDATE SET tvg_id = excluded.tvg_id, title = excluded.title, description = excluded.description, category = excluded.category, stop_at = excluded.stop_at",
+        };
+        for chunk in deduped.chunks(500) {
             let mut conn = WriteTx::begin(&self.pool, self.dialect).await?;
             let result: anyhow::Result<()> = async {
                 for item in chunk {
-                    sqlx::query(&ph(
-                        "DELETE FROM epg_program WHERE channel_id = ? AND start_at = ?",
-                        self.dialect,
-                    ))
-                    .bind(item.channel_id)
-                    .bind(epoch(item.start_at))
-                    .execute(&mut *conn)
-                    .await?;
-                    sqlx::query(&ph(
-                        "INSERT INTO epg_program (channel_id, tvg_id, title, description, category, start_at, stop_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        self.dialect,
-                    ))
-                    .bind(item.channel_id)
-                    .bind(item.tvg_id.clone())
-                    .bind(&item.title)
-                    .bind(item.description.clone())
-                    .bind(item.category.clone())
-                    .bind(epoch(item.start_at))
-                    .bind(epoch(item.stop_at))
-                    .bind(epoch(now))
-                    .execute(&mut *conn)
-                    .await?;
+                    sqlx::query(&ph(sql, self.dialect))
+                        .bind(item.channel_id)
+                        .bind(item.tvg_id.clone())
+                        .bind(&item.title)
+                        .bind(item.description.clone())
+                        .bind(item.category.clone())
+                        .bind(epoch(item.start_at))
+                        .bind(epoch(item.stop_at))
+                        .bind(epoch(now))
+                        .execute(&mut *conn)
+                        .await?;
                 }
                 Ok(())
             }
@@ -456,6 +511,39 @@ impl Store {
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
             out.push(row_to_program(r)?);
+        }
+        Ok(out)
+    }
+
+    /// 低4（v0.1.27）：批量当前节目——epg_now 100 频道
+    /// 此前 200 次单查。返回 channel_id → 当前节目（同频道
+    /// 多条命中取 start_at 最大，与 current_program 一致）。
+    pub async fn current_programs(
+        &self,
+        channel_ids: &[i64],
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<std::collections::HashMap<i64, EpgProgram>> {
+        let mut out = std::collections::HashMap::new();
+        if channel_ids.is_empty() {
+            return Ok(out);
+        }
+        let marks = vec!["?"; channel_ids.len()].join(",");
+        let raw = format!(
+            "SELECT {PROGRAM_COLS} FROM epg_program WHERE channel_id IN ({marks}) AND start_at <= ? AND stop_at > ? ORDER BY channel_id ASC, start_at DESC"
+        );
+        let sql = ph(&raw, self.dialect);
+        let mut q = sqlx::query(&sql);
+        for id in channel_ids {
+            q = q.bind(id);
+        }
+        let rows = q
+            .bind(epoch(now))
+            .bind(epoch(now))
+            .fetch_all(&self.pool)
+            .await?;
+        for r in &rows {
+            let program = row_to_program(r)?;
+            out.entry(program.channel_id).or_insert(program);
         }
         Ok(out)
     }

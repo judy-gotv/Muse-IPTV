@@ -1,6 +1,21 @@
-# Muse-IPTV Docker 构建上下文忽略列表（v0.1.17）
+# Muse-IPTV Docker build context ignore list
 # 作者: Passwd Word
+# B-L10: Dockerfile COPYs only Cargo files, crates/, xtask/,
+# locales/, migrations/ and deploy/entrypoint.sh; everything else
+# stays out of the context (faster, no local secrets/artifacts).
 .git
+.github/
 target/
+docs/
+deploy/tauri-shell/
 *.log
+*.tar.gz
+*.zip
 .env
+.env.*
+!.env.example
+install.sh
+install.ps1
+README.md
+.DS_Store
+node_modules/

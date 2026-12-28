@@ -15,23 +15,29 @@ on:
     branches: [main]
     tags: ["v*"]
 
+# B-M6: top level read-only; packages:write only on jobs that push.
 permissions:
   contents: read
-  packages: write
 
 # v0.1.17：同一 ref 的新推送取消进行中的旧构建，避免双架构腿互相撞 manifest。
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # B-L12: never cancel a tag (release) build; branch builds may cancel.
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   build-amd64:
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-22.04
     timeout-minutes: 360
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       # N-B5：tag 事件时断言 tag 与 Cargo workspace 版本一致
       #（main 推送不查）；不一致直接失败，不产错标镜像。
       - name: assert tag matches Cargo version
@@ -47,8 +53,8 @@ jobs:
             exit 1
           fi
           echo "tag $REF_NAME matches Cargo version $version"
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -58,7 +64,7 @@ jobs:
         run: |
           echo "version=$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)" >> "$GITHUB_OUTPUT"
           echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         id: build
         with:
           context: .
@@ -69,18 +75,27 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
             org.opencontainers.image.created=${{ steps.meta.outputs.created }}
+          # B-M5 honest note: tag builds DO restore the main-written
+          # cache (scope shared); only write-back is main-only, so a
+          # tag build cannot poison the cache, but main cache content
+          # can enter a tag image. True isolation would need a
+          # tag-only scope (cold rebuild); accepted for build time,
+          # cargo layer hashes still verify inputs.
           cache-from: type=gha,scope=amd64
-          # N3-B6：只有 main 回写缓存，tag 构建只读不写，main
-          # 污染的中间产物不能经可写缓存进入 tag 镜像。
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=amd64' || '' }}
 
   build-arm64:
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 360
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       # N-B5：tag 事件时断言 tag 与 Cargo workspace 版本一致
       #（main 推送不查）；不一致直接失败，不产错标镜像。
       - name: assert tag matches Cargo version
@@ -96,8 +111,8 @@ jobs:
             exit 1
           fi
           echo "tag $REF_NAME matches Cargo version $version"
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -107,7 +122,7 @@ jobs:
         run: |
           echo "version=$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)" >> "$GITHUB_OUTPUT"
           echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         id: build
         with:
           context: .
@@ -118,22 +133,24 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
             org.opencontainers.image.created=${{ steps.meta.outputs.created }}
+          # B-M5: same as amd64 leg (restore shared, write main-only).
           cache-from: type=gha,scope=arm64
-          # N3-B6：同 amd64 腿，tag 只读缓存不回写。
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=arm64' || '' }}
 
   manifest:
+    permissions:
+      packages: write
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     needs: [build-amd64, build-arm64]
     steps:
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/metadata-action@v5
+      - uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         id: meta
         with:
           images: ghcr.io/judy-gotv/muse-iptv
@@ -141,6 +158,7 @@ jobs:
             type=ref,event=branch
             type=ref,event=tag
             type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-
       - name: Create multi-arch manifest
         # N3-B11：digest 经 env 传入、标签逐个引号拼数组，不再
         # 未引号命令替换拼命令行（与 ref_name 经 env 规范一致）。

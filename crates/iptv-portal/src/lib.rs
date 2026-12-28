@@ -23,8 +23,8 @@ use iptv_dto::{
 use iptv_dto::Envelope;
 use iptv_ui::dpad::TvRemoteHint;
 use iptv_ui::{
-    confirm_submit, error_text, fmt_dt, t_args_or, t_or, ChannelCard, DeviceRow, EpgSidebar,
-    LanguageSwitcher, LocaleCtx, Pager, Player,
+    confirm_submit, error_text, fmt_dt, strip_flash_params, t_args_or, t_or, ChannelCard,
+    DeviceRow, EpgSidebar, LanguageSwitcher, LocaleCtx, Pager, Player,
 };
 use leptos::prelude::*;
 use leptos_meta::{provide_meta_context, MetaTags, Title};
@@ -473,13 +473,17 @@ pub async fn api_watch_data(
 
 /// 播放页 EPG（次要数据，N3-F5）：失败由页面降级为空侧栏。
 #[server(prefix = "/api/p")]
-pub async fn api_watch_epg(channel_id: i64) -> Result<Option<Vec<EpgProgram>>, ServerFnError> {
+pub async fn api_watch_epg(
+    channel_id: i64,
+) -> Result<Option<(Vec<EpgProgram>, chrono::DateTime<chrono::Utc>)>, ServerFnError> {
+    // F-L7：now 由服务端定死随资源下发，SSR 与 hydrate 用同一
+    // 时刻划分当前/下一节目，不再两端各取 Utc::now() 闪变。
     api_get::<Vec<EpgProgram>>(
         &format!("/api/v1/epg/channels/{channel_id}/programs"),
         portal_sid().as_deref(),
     )
     .await
-    .map(|(d, _)| d)
+    .map(|(d, _)| d.map(|list| (list, chrono::Utc::now())))
     .map_err(ServerFnError::new)
 }
 
@@ -587,7 +591,7 @@ pub fn shell(props: leptos::config::LeptosOptions) -> impl IntoView {
             <head>
                 <meta charset="utf-8"/>
                 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
-                <meta name="referrer" content="no-referrer"/>
+                <meta name="referrer" content="same-origin"/>
                 <AutoReload options=props.clone()/>
                 <HydrationScripts options=props.clone()/>
                 <MetaTags/>
@@ -684,7 +688,7 @@ fn PortalLayout(
         <Toolbar title=title back_href=back_href.unwrap_or_default() back_label=t_or("common.back", "Back")>
             <LanguageSwitcher redirect_to={
                 let loc = use_location();
-                format!("{}{}", loc.pathname.get_untracked(), loc.search.get_untracked())
+                strip_flash_params(&format!("{}{}", loc.pathname.get_untracked(), loc.search.get_untracked()))
             }/>
             <form method="post" action="/logout" style="display:inline">
                 <button class="btn btn-plain" type="submit">{t_or("common.logout", "Sign out")}</button>
@@ -813,6 +817,7 @@ fn RegisterPage() -> impl IntoView {
                             <form method="post" action="/register">
                                 <TextField label=t_or("portal.username-label", "Username") name="username" required=true autocomplete="username"/>
                                 <TextField label=t_or("portal.password-label", "Password") name="password" input_type="password" required=true autocomplete="new-password"/>
+                                <TextField id="register-confirm-password" label=t_or("portal.confirm-password", "Confirm password") name="confirm_password" input_type="password" required=true autocomplete="new-password"/>
                                 <TextField label=t_or("portal.display-name", "Display name") name="display_name"/>
                                 <TextField label=t_or("common.email", "Email") name="email" input_type="email" autocomplete="email"/>
                                 <TextField label=t_or("common.phone", "Phone") name="phone" autocomplete="tel"/>
@@ -847,22 +852,36 @@ fn mark_copied(copied: RwSignal<bool>, seq: RwSignal<u32>) {
     );
 }
 
-/// `execCommand("copy")` 兜底（v0.1.18，F5）：明文 HTTP 非安全上下文
-/// 下 `navigator.clipboard` 不可用；选中调用方给的可见输入框
-///（订阅地址只读框 / Token 输入框）后复制，失败则置 `copy_failed`，
-/// 由调用方显示本地化错误提示。
+/// `execCommand("copy")` 兜底（v0.1.18，F5；F-M4 改临时
+/// textarea）：明文 HTTP 非安全上下文下 `navigator.clipboard`
+/// 不可用。把要复制的文本放进临时只读 textarea 选中复制——
+/// 此前选中可见输入框，Clipboard API 异步 reject 后兜底执行时
+/// 输入框已被还原成未保存编辑值，复制到的是不存在的 Token
+/// 却显示「已复制」。临时框与可见输入框完全解耦。
 #[cfg(not(feature = "ssr"))]
 fn copy_via_exec_command(
-    fallback_input: Option<web_sys::HtmlInputElement>,
+    text: &str,
     copied: RwSignal<bool>,
     seq: RwSignal<u32>,
     copy_failed: RwSignal<bool>,
 ) {
     use wasm_bindgen::JsCast;
-    let ok = fallback_input
-        .and_then(|input| {
-            input.select();
-            let document = web_sys::window()?.document()?;
+    let ok = (|| {
+        let document = web_sys::window()?.document()?;
+        let textarea = document
+            .create_element("textarea")
+            .ok()?
+            .dyn_into::<web_sys::HtmlTextAreaElement>()
+            .ok()?;
+        textarea.set_value(text);
+        textarea.set_read_only(true);
+        let _ = textarea.set_attribute(
+            "style",
+            "position:fixed;top:0;left:0;opacity:0;pointer-events:none",
+        );
+        document.body()?.append_child(&textarea).ok()?;
+        textarea.select();
+        let result =
             js_sys::Reflect::get(&document, &wasm_bindgen::JsValue::from_str("execCommand"))
                 .ok()
                 .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
@@ -871,8 +890,11 @@ fn copy_via_exec_command(
                         .ok()
                 })
                 .and_then(|v| v.as_bool())
-        })
-        .unwrap_or(false);
+                .unwrap_or(false);
+        textarea.remove();
+        Some(result)
+    })()
+    .unwrap_or(false);
     if ok {
         mark_copied(copied, seq);
     } else {
@@ -906,7 +928,6 @@ fn copy_text(
     copied: RwSignal<bool>,
     seq: RwSignal<u32>,
     copy_failed: RwSignal<bool>,
-    fallback_input: Option<web_sys::HtmlInputElement>,
 ) {
     copy_failed.set(false);
     if let Some(clipboard) = navigator_clipboard() {
@@ -914,12 +935,12 @@ fn copy_text(
         leptos::task::spawn_local(async move {
             match wasm_bindgen_futures::JsFuture::from(promise).await {
                 Ok(_) => mark_copied(copied, seq),
-                Err(_) => copy_via_exec_command(fallback_input, copied, seq, copy_failed),
+                Err(_) => copy_via_exec_command(&text, copied, seq, copy_failed),
             }
         });
         return;
     }
-    copy_via_exec_command(fallback_input, copied, seq, copy_failed);
+    copy_via_exec_command(&text, copied, seq, copy_failed);
 }
 
 /// `/me`：账号、积分、订阅地址/Token、补设账号与改密码。
@@ -945,6 +966,8 @@ fn MePage() -> impl IntoView {
     // 的 arm 内定义（每轮渲染 clone 一份文案后挂 on:submit，取消
     // 即 prevent_default，不提交；无 JS 时表单原样提交）。
     let reset_msg = t_or("portal.subscription-token-reset-confirm", "Resetting the subscription token immediately invalidates the old subscription URL and issued playback URLs. Continue?");
+    // 旧 F6：保存自定义 Token 同样使旧订阅立即失效，提交前确认。
+    let save_token_msg = t_or("portal.subscription-token-save-confirm", "Saving a new subscription token immediately invalidates the old subscription URL and issued playback URLs. Continue?");
     view! {
         <PortalLayout title=t_or("common.nav-me", "My Profile") active="me">
             {move || {
@@ -966,6 +989,7 @@ fn MePage() -> impl IntoView {
                         };
                         // N3-F11：/me 分组入口不预选第一个分组（此前恒标
                         // 第一个选中，误导当前筛选）；加「全部」并选中它。
+                        let has_groups = !m.channel_groups.is_empty();
                         let mut groups: Vec<(String, String)> = vec![("".to_string(), t_or("common.all", "All"))];
                         groups.extend(m.channel_groups.iter().map(|g| (g.clone(), g.clone())));
                         let subscription_url = m.subscription_url.clone();
@@ -998,13 +1022,7 @@ fn MePage() -> impl IntoView {
                                     .map(|i| i.value())
                                     .filter(|v| !v.is_empty())
                                     .unwrap_or_else(|| url_value.clone());
-                                copy_text(
-                                    text,
-                                    copied_url,
-                                    seq_url,
-                                    copy_failed_url,
-                                    input,
-                                );
+                                copy_text(text, copied_url, seq_url, copy_failed_url);
                             }
                             #[cfg(feature = "ssr")]
                             let _ = (url_value.clone(), copied_url, seq_url, copy_failed_url);
@@ -1013,38 +1031,23 @@ fn MePage() -> impl IntoView {
                         let on_copy_token = move |_| {
                             #[cfg(not(feature = "ssr"))]
                             {
-                                use wasm_bindgen::JsCast;
-                                let input = web_sys::window()
-                                    .and_then(|w| w.document())
-                                    .and_then(|d| d.get_element_by_id("subscription_token"))
-                                    .and_then(|el| {
-                                        el.dyn_into::<web_sys::HtmlInputElement>().ok()
-                                    });
-                                // N3-F14：复制已保存的 Token，不复制输入框
-                                // 里改了未保存的值（那串 Token 并不存在）。
-                                // execCommand 兜底靠选中输入框复制，故
-                                // 临时把输入框值换成已保存值、复制后还原
-                                // 用户未保存的编辑。
-                                let edited = input.as_ref().map(|i| i.value());
-                                if let Some(i) = &input {
-                                    i.set_value(&token_value);
-                                }
+                                // N3-F14/F-M4：复制已保存的 Token，不
+                                // 复制输入框里改了未保存的值；兜底走
+                                // 临时 textarea，不再临时改输入框值。
                                 copy_text(
                                     token_value.clone(),
                                     copied_token,
                                     seq_token,
                                     copy_failed_token,
-                                    input.clone(),
                                 );
-                                if let (Some(i), Some(v)) = (&input, edited) {
-                                    i.set_value(&v);
-                                }
                             }
                             #[cfg(feature = "ssr")]
                             let _ = (token_value.clone(), copied_token, seq_token, copy_failed_token);
                         };
                         // 重置确认（v0.1.18，F6）：每轮渲染 clone 一份文案。
                         let reset_msg = reset_msg.clone();
+                        let save_token_msg = save_token_msg.clone();
+                        let on_save_token_submit = confirm_submit(save_token_msg);
                         let on_reset_submit = move |ev: web_sys::SubmitEvent| {
                             #[cfg(not(feature = "ssr"))]
                             {
@@ -1077,6 +1080,7 @@ fn MePage() -> impl IntoView {
                                     <form method="post" action="/me/account/setup">
                                         <TextField label=t_or("portal.username-label", "Username") name="username" value=username.clone() required=true autocomplete="username"/>
                                         <TextField label=t_or("portal.password-label", "Password") name="password" input_type="password" required=true autocomplete="new-password"/>
+                                        <TextField id="setup-confirm-password" label=t_or("portal.confirm-password", "Confirm password") name="confirm_password" input_type="password" required=true autocomplete="new-password"/>
                                         <button class="btn btn-filled" type="submit" style="width:100%">{t_or("common.save", "Save")}</button>
                                     </form>
                                 </div>
@@ -1091,9 +1095,9 @@ fn MePage() -> impl IntoView {
                                 {move || copy_failed_url.get().then(|| view! {
                                     <div class="notice notice-error" role="alert" style="margin-top:8px">{t_or("portal.copy-failed", "Copy failed. Please select the text and copy it manually.")}</div>
                                 })}
-                                <form method="post" action="/me/subscription-token" style="margin-top:16px">
-                                    <TextField label=t_or("portal.subscription-token-label", "Subscription token") name="subscription_token" value=m.subscription_token.clone() required=true autocomplete="off"/>
-                                    <TextField label=t_or("portal.current-password", "Current password") name="current_password" input_type="password" autocomplete="current-password"/>
+                                <form method="post" action="/me/subscription-token" style="margin-top:16px" on:submit=on_save_token_submit>
+                                    <TextField label=t_or("portal.subscription-token-label", "Subscription token") name="subscription_token" value=m.subscription_token.clone() required=true autocomplete="off" pattern="[A-Za-z0-9_-]{8,64}"/>
+                                    <TextField id="current-password-token-save" label=t_or("portal.current-password", "Current password") name="current_password" input_type="password" autocomplete="current-password"/>
                                     <div style="display:flex;gap:8px;flex-wrap:wrap">
                                         <button class="btn btn-tinted" type="button" on:click=on_copy_token>{move || if copied_token.get() { t_or("portal.copied", "Copied") } else { t_or("portal.copy", "Copy") }}</button>
                                     </div>
@@ -1105,13 +1109,13 @@ fn MePage() -> impl IntoView {
                                     <button class="btn btn-filled" type="submit">{t_or("portal.subscription-token-save", "Save subscription token")}</button>
                                 </form>
                                 <form method="post" action="/me/subscription-token/reset" style="margin-top:12px" on:submit=on_reset_submit>
-                                    <TextField label=t_or("portal.current-password", "Current password") name="current_password" input_type="password" autocomplete="current-password"/>
+                                    <TextField id="current-password-token-reset" label=t_or("portal.current-password", "Current password") name="current_password" input_type="password" autocomplete="current-password"/>
                                     <button class="btn btn-destructive" type="submit">{t_or("portal.subscription-token-reset", "Reset subscription token randomly")}</button>
                                 </form>
                             </div>
                             <div class="card">
                                 <h3 style="margin-top:0">{t_or("portal.channel-groups", "Channel groups")}</h3>
-                                {if groups.is_empty() {
+                                {if !has_groups {
                                     view! { <EmptyState title=t_or("portal.no-groups-set", "No channel groups") icon="▤">{view! { <></> }}</EmptyState> }.into_any()
                                 } else {
                                     view! { <SegmentedControl options=groups selected="".to_string() link_base="/channels?group="/> }.into_any()
@@ -1122,9 +1126,10 @@ fn MePage() -> impl IntoView {
                                 <h3 style="margin-top:0">{t_or("portal.change-password", "Change password")}</h3>
                                 <form method="post" action="/me/password">
                                     {m.user.has_password.then(|| view! {
-                                        <TextField label=t_or("portal.current-password", "Current password") name="current_password" input_type="password" required=true autocomplete="current-password"/>
+                                        <TextField id="current-password-change" label=t_or("portal.current-password", "Current password") name="current_password" input_type="password" required=true autocomplete="current-password"/>
                                     })}
                                     <TextField label=t_or("portal.new-password", "New password") name="new_password" input_type="password" required=true autocomplete="new-password"/>
+                                    <TextField id="confirm-new-password" label=t_or("portal.confirm-password", "Confirm password") name="confirm_new_password" input_type="password" required=true autocomplete="new-password"/>
                                     <button class="btn btn-filled" type="submit">{t_or("portal.change-password", "Change password")}</button>
                                 </form>
                             </div>
@@ -1215,6 +1220,7 @@ fn ChannelsPage() -> impl IntoView {
                         } else {
                             let total = page.total;
                             let cur_page = page.page;
+                            let page_size = page.page_size;
                             // 翻页保留搜索/分组筛选。
                             let mut extra = String::new();
                             if let Some(qv) = query.get().get("q").filter(|v| !v.is_empty()) {
@@ -1233,7 +1239,7 @@ fn ChannelsPage() -> impl IntoView {
                                         }
                                     }).collect_view()}
                                 </div>
-                                <Pager page=cur_page total=total page_size=50 base="/channels".to_string() extra_query=extra/>
+                                <Pager page=cur_page total=total page_size=page_size base="/channels".to_string() extra_query=extra/>
                             }.into_any()
                         }
                     }
@@ -1263,7 +1269,9 @@ fn WatchPage() -> impl IntoView {
         |(id, q)| async move { api_watch_data(id, q).await },
     );
     // N3-F5：EPG 独立资源，播放器先渲染；EPG 失败降级空侧栏。
-    let epg = Resource::new_blocking(channel_id, |id| async move { api_watch_epg(id).await });
+    // F-L3：EPG 非 blocking 资源，SSR 不等它（播放器先出），
+    // Suspense fallback 占位，数据到后填侧栏。
+    let epg = Resource::new(channel_id, |id| async move { api_watch_epg(id).await });
     // 播放失败回调：真实调 POST /api/v1/playback/stop 释放会话（§4.6）。
     let stop_action = Action::new(|uid: &String| {
         let uid = uid.clone();
@@ -1297,11 +1305,14 @@ fn WatchPage() -> impl IntoView {
                                 <Player channel=channel initial=start on_failed=on_failed refresh_action=refresh_action initial_quality=current_quality.unwrap_or_default()/>
                                 <Suspense fallback=LoadingSkeleton>
                                     {move || epg.get().map(|res| {
-                                        let programs = match res {
-                                            Ok(Some(list)) => list,
-                                            _ => Vec::new(),
+                                        let (programs, now) = match res {
+                                            Ok(Some((list, now))) => (list, Some(now)),
+                                            _ => (Vec::new(), None),
                                         };
-                                        view! { <EpgSidebar programs=programs/> }
+                                        match now {
+                                            Some(now) => view! { <EpgSidebar programs=programs now=now/> }.into_any(),
+                                            None => view! { <EpgSidebar programs=programs/> }.into_any(),
+                                        }
                                     })}
                                 </Suspense>
                             </div>
@@ -1346,11 +1357,18 @@ fn HistoryPage() -> impl IntoView {
                         } else {
                             let total = page.total;
                             let cur_page = page.page;
+                            let page_size = page.page_size;
                             view! {
                                 <InsetGroupedList title=t_or("common.nav-history", "History")>
-                                    {page.items.into_iter().map(|e| view! {
+                                    {page.items.into_iter().map(|e| {
+                                        let event_label = match e.event_type.as_str() {
+                                            "start" => t_or("portal.history-event-start", "Playback started"),
+                                            "stop" => t_or("portal.history-event-stop", "Playback stopped"),
+                                            other => other.to_string(),
+                                        };
+                                        view! {
                                         <Row
-                                            title=format!("channel #{} · {}", e.channel_id, e.event_type)
+                                            title=t_args_or("portal.history-entry", &[("id", e.channel_id.to_string()), ("event", event_label.clone())], format!("Channel #{} · {}", e.channel_id, event_label))
                                             subtitle=fmt_dt(e.created_at)
                                             // N3-F17：完整 session_uid 撑宽手机行，
                                             // 只显示前 12 位。
@@ -1363,9 +1381,10 @@ fn HistoryPage() -> impl IntoView {
                                                 }
                                             }
                                         />
+                                        }
                                     }).collect_view()}
                                 </InsetGroupedList>
-                                <Pager page=cur_page total=total page_size=50 base="/history".to_string()/>
+                                <Pager page=cur_page total=total page_size=page_size base="/history".to_string()/>
                             }.into_any()
                         }
                     }

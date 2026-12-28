@@ -91,6 +91,13 @@ pub async fn paste_m3u(
     Json(req): Json<PasteM3uRequest>,
 ) -> ApiResult<UploadTaskCreated> {
     require(&admin, &[AdminRole::SuperAdmin], "paste sources")?;
+    // 低9（v0.1.27）：paste 与文件上传共用并发信号量，
+    // 后台解析期间持有，超限 429。
+    let permit = state
+        .upload_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::new(ErrorCode::RateLimited, "too many concurrent uploads"))?;
     if req.content.trim().is_empty() {
         return Err(ApiError::new(
             ErrorCode::ValidationFailed,
@@ -118,17 +125,22 @@ pub async fn paste_m3u(
         role: admin.role,
     };
     let bg_ip = ip_of(&headers);
-    tokio::spawn(run_upload_task(
-        bg_state,
-        task_id.clone(),
-        UploadTaskInput::Text(req.content),
-        filename,
-        req.source_id,
-        bg_admin,
-        bg_ip,
-        "source.paste",
-        req.force.unwrap_or(false),
-    ));
+    let bg_task_id = task_id.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        run_upload_task(
+            bg_state,
+            bg_task_id,
+            UploadTaskInput::Text(req.content),
+            filename,
+            req.source_id,
+            bg_admin,
+            bg_ip,
+            "source.paste",
+            req.force.unwrap_or(false),
+        )
+        .await;
+    });
     ok(UploadTaskCreated { task_id })
 }
 
@@ -159,9 +171,10 @@ pub async fn list_epg_channel_maps_for_source(
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "epg source not found"))?;
+    // 低9：handler 列表限量 5000，不全表物化。
     let maps = state
         .store
-        .list_epg_channel_maps(Some(epg_source_id), None)
+        .list_epg_channel_maps_limited(Some(epg_source_id), None, 5000)
         .await
         .map_err(ApiError::from)?;
     ok(maps)
@@ -180,7 +193,7 @@ pub async fn list_epg_channel_maps(
     }
     let maps = state
         .store
-        .list_epg_channel_maps(q.epg_source_id, q.channel_id)
+        .list_epg_channel_maps_limited(q.epg_source_id, q.channel_id, 5000)
         .await
         .map_err(ApiError::from)?;
     ok(maps)
@@ -251,13 +264,12 @@ pub async fn delete_epg_channel_map(
     Path(id): Path<i64>,
 ) -> ApiResult<serde_json::Value> {
     require(&admin, &[AdminRole::SuperAdmin], "delete epg channel maps")?;
+    // 低9：按 id 单查审计快照，不再全表扫描。
     let before = state
         .store
-        .list_epg_channel_maps(None, None)
+        .get_epg_channel_map_by_id(id)
         .await
-        .map_err(ApiError::from)?
-        .into_iter()
-        .find(|m| m.id == id);
+        .map_err(ApiError::from)?;
     let deleted = state
         .store
         .delete_epg_channel_map(id)

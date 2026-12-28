@@ -450,14 +450,20 @@ impl Store {
         .await?
         .rows_affected();
         if n > 0 {
-            sqlx::query(&ph(
+            // 低7（v0.1.27）：会话心跳更新失败只记日志不否决
+            // ——租约已续，已扣费分片不应被第二步失败拒绝；
+            // 心跳下轮 touch/expire 自愈。
+            if let Err(e) = sqlx::query(&ph(
                 "UPDATE playback_session SET last_heartbeat_at = ? WHERE session_uid = ? AND status = 'active'",
                 self.dialect,
             ))
             .bind(now_e)
             .bind(instance_uid)
             .execute(&self.pool)
-            .await?;
+            .await
+            {
+                tracing::warn!("touch playback_session heartbeat {instance_uid} failed: {e}");
+            }
             return Ok(true);
         }
         // 未命中：节流期内（last_activity 在 30 秒内）仍活着，
@@ -630,25 +636,40 @@ impl Store {
     /// Worker：超过空闲窗口的 active 实例标 expired。
     pub async fn expire_stale_sessions(&self, cutoff: DateTime<Utc>) -> anyhow::Result<u64> {
         let now = Utc::now();
-        let leases = sqlx::query(&ph(
-            "UPDATE playback_lease SET status = 'expired', ended_at = ?, updated_at = ? WHERE status = 'active' AND last_activity_at < ?",
-            self.dialect,
-        ))
-        .bind(epoch(cutoff))
-        .bind(epoch(now))
-        .bind(epoch(cutoff))
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        sqlx::query(&ph(
-            "UPDATE playback_session SET status = 'expired', ended_at = ? WHERE status = 'active' AND last_heartbeat_at < ?",
-            self.dialect,
-        ))
-        .bind(epoch(cutoff))
-        .bind(epoch(cutoff))
-        .execute(&self.pool)
-        .await?;
-        Ok(leases)
+        // 低7：租约+会话同事务，不留一半 expired。
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            let leases = sqlx::query(&ph(
+                "UPDATE playback_lease SET status = 'expired', ended_at = ?, updated_at = ? WHERE status = 'active' AND last_activity_at < ?",
+                self.dialect,
+            ))
+            .bind(epoch(cutoff))
+            .bind(epoch(now))
+            .bind(epoch(cutoff))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            sqlx::query(&ph(
+                "UPDATE playback_session SET status = 'expired', ended_at = ? WHERE status = 'active' AND last_heartbeat_at < ?",
+                self.dialect,
+            ))
+            .bind(epoch(cutoff))
+            .bind(epoch(cutoff))
+            .execute(&mut *tx)
+            .await?;
+            Ok::<u64, anyhow::Error>(leases)
+        }
+        .await;
+        match result {
+            Ok(v) => {
+                tx.commit().await?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     /// v0.1.17：改密 / 管理员重置 / logout-all 时同步结束该用户全部
@@ -656,25 +677,51 @@ impl Store {
     /// `ended_at` = now）。返回结束的租约数。
     pub async fn end_active_playback_leases(&self, user_id: i64) -> anyhow::Result<u64> {
         let now = Utc::now();
-        let leases = sqlx::query(&ph(
-            "UPDATE playback_lease SET status = 'expired', ended_at = ?, updated_at = ? WHERE user_id = ? AND status = 'active'",
-            self.dialect,
-        ))
-        .bind(epoch(now))
-        .bind(epoch(now))
-        .bind(user_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        sqlx::query(&ph(
-            "UPDATE playback_session SET status = 'expired', ended_at = ? WHERE user_id = ? AND status = 'active'",
-            self.dialect,
-        ))
-        .bind(epoch(now))
-        .bind(user_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(leases)
+        // 低7：租约+会话同事务。锁序用户行在前（与扣费一致，
+        // 防与 charge 反序死锁）：先锁 app_user 再改租约。
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            sqlx::query(&ph(
+                &format!(
+                    "SELECT id FROM app_user WHERE id = ?{}",
+                    for_update(self.dialect)
+                ),
+                self.dialect,
+            ))
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let leases = sqlx::query(&ph(
+                "UPDATE playback_lease SET status = 'expired', ended_at = ?, updated_at = ? WHERE user_id = ? AND status = 'active'",
+                self.dialect,
+            ))
+            .bind(epoch(now))
+            .bind(epoch(now))
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            sqlx::query(&ph(
+                "UPDATE playback_session SET status = 'expired', ended_at = ? WHERE user_id = ? AND status = 'active'",
+                self.dialect,
+            ))
+            .bind(epoch(now))
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+            Ok::<u64, anyhow::Error>(leases)
+        }
+        .await;
+        match result {
+            Ok(v) => {
+                tx.commit().await?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     pub async fn playback_history(
@@ -755,8 +802,10 @@ impl Store {
         let playback_sessions = self
             .delete_batched_where(
                 "playback_session",
-                "status <> 'active' AND COALESCE(ended_at, started_at) < ?",
-                &[cutoff],
+                // 中4（v0.1.27）：COALESCE 条件无索引可用，改
+                // 双分支走 (status, ended_at)/(status, started_at)。
+                "status <> 'active' AND (ended_at < ? OR (ended_at IS NULL AND started_at < ?))",
+                &[cutoff, cutoff],
             )
             .await?;
         let portal_sessions = self

@@ -110,23 +110,24 @@ pub async fn epg_now(
             "channel_ids must contain at most 100 ids",
         ));
     }
+    // 低4（v0.1.27）：两次批量 IN 查询代替逐频道 2N 单查；
+    // 非公开频道跳过，不泄露频道是否存在；顺序同请求。
+    let public_ids = state
+        .store
+        .public_channel_ids(&ids)
+        .await
+        .map_err(ApiError::from)?;
+    let mut programs = state
+        .store
+        .current_programs(&ids, now)
+        .await
+        .map_err(ApiError::from)?;
     let mut out = Vec::new();
     for id in ids {
-        // 非公开频道跳过，不泄露频道是否存在。
-        let Some(_) = state
-            .store
-            .get_public_channel(id)
-            .await
-            .map_err(ApiError::from)?
-        else {
+        if !public_ids.contains(&id) {
             continue;
-        };
-        if let Some(p) = state
-            .store
-            .current_program(id, now)
-            .await
-            .map_err(ApiError::from)?
-        {
+        }
+        if let Some(p) = programs.remove(&id) {
             out.push(p);
         }
     }

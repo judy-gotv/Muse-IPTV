@@ -333,7 +333,15 @@ impl Totp {
         static ACCEPTED: std::sync::OnceLock<Mutex<HashMap<String, u64>>> =
             std::sync::OnceLock::new();
         let table = ACCEPTED.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut guard = table.lock().unwrap();
+        // 低7（v0.1.27）：+1 步未来码接受但不记账——旧版
+        // 记下未来计数器后，合法用户当前步/下一步的码都
+        // <= 已记值被拒，截获未来码可封堵合法登录约 60 秒。
+        // 取舍：未来码在其步内被重放的窗口保留（≤30 秒且
+        // 需先截获），换合法登录不被封堵。
+        if counter > now_unix / self.step {
+            return true;
+        }
+        let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
         if guard.get(&key).is_some_and(|&last| counter <= last) {
             return false;
         }

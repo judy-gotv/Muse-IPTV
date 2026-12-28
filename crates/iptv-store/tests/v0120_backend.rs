@@ -122,7 +122,7 @@ async fn migrate_repairs_half_installed_fresh_db() {
     }
 
     s.migrate().await.expect("half-installed db must repair");
-    assert_eq!(versions(s).await, (1..=15).collect::<Vec<_>>());
+    assert_eq!(versions(s).await, (1..=16).collect::<Vec<_>>());
     for table in [
         "sync_diff",
         "upload_task",
@@ -151,7 +151,7 @@ async fn migrate_repairs_half_installed_fresh_db() {
     assert!(!account.subscription_token.is_empty());
     // 再跑一次 migrate 幂等（标记齐全走正常路径）。
     s.migrate().await.expect("second migrate idempotent");
-    assert_eq!(versions(s).await, (1..=15).collect::<Vec<_>>());
+    assert_eq!(versions(s).await, (1..=16).collect::<Vec<_>>());
 }
 
 /// H-6/L2：老库 V12 半迁移（username 已加、subscription_token
@@ -166,7 +166,7 @@ async fn migrate_repairs_partial_v12_columns() {
     exec(s, "ALTER TABLE app_user DROP COLUMN subscription_token").await;
 
     s.migrate().await.expect("partial v12 must repair");
-    assert_eq!(versions(s).await, (1..=15).collect::<Vec<_>>());
+    assert_eq!(versions(s).await, (1..=16).collect::<Vec<_>>());
     assert!(column_exists(s, "app_user", "subscription_token").await);
     let account = s.get_user_account(user.id).await.unwrap().unwrap();
     assert!(!account.subscription_token.is_empty());

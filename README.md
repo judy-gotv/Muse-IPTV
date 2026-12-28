@@ -1,4 +1,4 @@
-# Muse-IPTV — 全 Rust IPTV 播放平台（v0.1.26）
+# Muse-IPTV — 全 Rust IPTV 播放平台（v0.1.27）
 
 > 基础架构源自开发文档 v1.2（`~/workspace/user/files/IPTV____________Rust.md`）；
 > v0.1.14 的账号、订阅 Token 与积分播放语义以本文件及 `docs/` 为准，
@@ -73,7 +73,7 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_buffering off;          # /p/* 视频分片边下边播，不等整包
-        client_max_body_size 20m;     # 后台 M3U 上传上限
+        client_max_body_size 0;       # 后台 M3U 上传不限大小（0=不限制），与应用口径一致
     }
 }
 ```
@@ -86,8 +86,24 @@ tv.example.com {
 ```
 
 反代后把 `PORTAL_BASE_URL` 改成域名（`https://tv.example.com`），无可用
-Host 头时生成的订阅地址才会回退到该域名；改完重启容器生效。网关收到
-`X-Forwarded-For` 会追加直连 IP 再往后传，API 的限流与播放 IP 统计看到的仍是真实客户端 IP。
+Host 头时生成的订阅地址才会回退到该域名；改完重启容器生效。
+
+**反代部署必须同时设置信任变量**，否则网关不采信入站
+`X-Forwarded-For` / `X-Forwarded-Proto`（日志会打一条 warning）：
+真实客户端 IP 会被记成反代 IP（全站共用一个限流 IP），且 https
+下不追加 Cookie `Secure`、不下发 HSTS。在 `.env`（或容器环境变量）里加：
+
+```sh
+GATEWAY_TRUST_XFF=1
+GATEWAY_TRUSTED_PROXIES=127.0.0.1
+```
+
+`GATEWAY_TRUSTED_PROXIES` 写反代连到网关时用的源 IP（同机 nginx/Caddy
+通常是 `127.0.0.1`；反代在另一容器/主机时写它的实际源 IP，多个逗号分隔）。
+前提是反代会覆写/追加真实客户端 IP（如上例 `proxy_set_header
+X-Forwarded-For $proxy_add_x_forwarded_for` + `X-Forwarded-Proto $scheme`，
+Caddy `reverse_proxy` 默认即如此）；没有这层可信反代时不要开此开关，
+开等于放弃按 IP 限流。设置后 API 的限流与播放 IP 统计看到的是真实客户端 IP。
 
 ### Docker Compose
 

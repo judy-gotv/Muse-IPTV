@@ -197,9 +197,9 @@ pub fn Sidebar(
             {items.into_iter().map(|item| {
                 let cls = if item.active { "nav-link active" } else { "nav-link" };
                 view! {
-                    <a class=cls href=item.href aria-current=if item.active { Some("page") } else { None } on:click=move |_| { if let Some(cb) = on_navigate { cb.run(()); } }>
+                    <a class=cls href=item.href aria-label=item.label.clone() title=item.label.clone() aria-current=if item.active { Some("page") } else { None } on:click=move |_| { if let Some(cb) = on_navigate { cb.run(()); } }>
                         <span class="nav-icon" aria-hidden="true">{item.icon}</span>
-                        <span class="nav-label">{item.label}</span>
+                        <span class="nav-label">{item.label.clone()}</span>
                     </a>
                 }
             }).collect_view()}
@@ -344,7 +344,7 @@ pub fn SegmentedControl(
     #[prop(optional, into)] link_base: Option<String>,
 ) -> impl IntoView {
     view! {
-        <div class="segmented" role="tablist">
+        <div class="segmented" role="group">
             {options.into_iter().map(|(value, label)| {
                 let active = value == selected;
                 let cls = if active { "active" } else { "" };
@@ -352,17 +352,17 @@ pub fn SegmentedControl(
                     (Some(base), _) => {
                         // 分组名含 &/#/? 时不编码会截断筛选参数。
                         let href = format!("{base}{}", pct_encode(&value));
-                        view! { <a class=cls href=href role="tab" aria-selected=active>{label}</a> }.into_any()
+                        view! { <a class=cls href=href aria-current=if active { Some("true") } else { None }>{label}</a> }.into_any()
                     }
                     (None, Some(cb)) => {
                         let cb = *cb;
                         let v = value.clone();
                         view! {
-                            <button type="button" class=cls role="tab" aria-selected=active
+                            <button type="button" class=cls aria-pressed=active
                                 on:click=move |_| cb.run(v.clone())>{label}</button>
                         }.into_any()
                     }
-                    (None, None) => view! { <button type="button" class=cls role="tab" aria-selected=active>{label}</button> }.into_any(),
+                    (None, None) => view! { <button type="button" class=cls aria-pressed=active>{label}</button> }.into_any(),
                 }
             }).collect_view()}
         </div>
@@ -395,18 +395,27 @@ pub fn TextField(
     #[prop(default = "text")] input_type: &'static str,
     #[prop(default = false)] required: bool,
     #[prop(optional, into)] autocomplete: Option<String>,
+    /// 输入框 id（F-M3）：同页多个同名字段（如三处「当前密码」）
+    /// 必须传不同 id，否则 label/autofill 全指向第一个；缺省用 name。
+    #[prop(optional, into)]
+    id: Option<String>,
+    /// HTML pattern 校验（旧 F6：订阅 Token 格式前端先拦）。
+    #[prop(optional, into)]
+    pattern: Option<String>,
 ) -> impl IntoView {
+    let id = id.unwrap_or_else(|| name.clone());
     view! {
         <div class="field">
-            <label for=name.clone()>{label}</label>
+            <label for=id.clone()>{label}</label>
             <input
                 class="textfield"
-                id=name.clone()
+                id=id
                 name=name
                 type=input_type
                 value=value
                 placeholder=placeholder.unwrap_or_default()
                 required=required
+                pattern=pattern
                 autocomplete=autocomplete.unwrap_or_default()
                 autocapitalize="off"
 

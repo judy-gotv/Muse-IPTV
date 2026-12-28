@@ -116,3 +116,5 @@ common-navigation = Navigation
 common-toggle-sidebar = Toggle sidebar
 common-channel-available = Channel available
 common-channel-unavailable = Channel unavailable
+common-first-page = « First
+common-last-page = Last »

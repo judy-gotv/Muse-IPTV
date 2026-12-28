@@ -26,3 +26,4 @@ errors-current-password-invalid = 目前密碼不正確
 errors-subscription-token-invalid = 訂閱 Token 須為 8–64 位字母、數字、底線或連字號
 errors-subscription-token-taken = 該訂閱 Token 已被使用
 errors-request-failed = 請求失敗，請稍後再試
+errors-password-setup-required = 請先設定登入密碼後再修改訂閱 Token

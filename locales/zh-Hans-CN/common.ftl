@@ -116,3 +116,5 @@ common-navigation = 导航
 common-toggle-sidebar = 折叠或展开侧边栏
 common-channel-available = 频道可用
 common-channel-unavailable = 频道不可用
+common-first-page = « 首页
+common-last-page = 末页 »

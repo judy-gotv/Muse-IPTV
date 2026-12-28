@@ -116,3 +116,5 @@ common-navigation = 導覽
 common-toggle-sidebar = 摺疊或展開側邊欄
 common-channel-available = 頻道可用
 common-channel-unavailable = 頻道不可用
+common-first-page = « 首頁
+common-last-page = 末頁 »

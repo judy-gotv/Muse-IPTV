@@ -26,3 +26,4 @@ errors-current-password-invalid = 現在のパスワードが正しくありま�
 errors-subscription-token-invalid = 購読トークンは8〜64文字の英数字・アンダースコア・ハイフンにしてください
 errors-subscription-token-taken = この購読トークンは既に使われています
 errors-request-failed = リクエストに失敗しました。もう一度お試しください
+errors-password-setup-required = 購読トークンを変更する前にログインパスワードを設定してください

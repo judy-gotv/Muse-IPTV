@@ -82,18 +82,28 @@ pub async fn start(
         .get_setting_i64("points_cost_per_playback")
         .await
         .max(0);
+    // 低3（v0.1.27）：活跃播放实例上限 32（与每用户代理
+    // 并发对齐）——轮换指纹批量建租约此前只受 start 限流。
+    // 同频道已有新鲜活跃实例时放行（续接不新增）。
+    let active = state
+        .store
+        .active_sessions_for_user(auth.user_id)
+        .await
+        .map_err(ApiError::from)?;
+    let fresh: Vec<_> = active
+        .iter()
+        .filter(|sess| now.timestamp() - sess.last_heartbeat_at.timestamp() <= 120)
+        .collect();
+    if fresh.len() >= 32 && !fresh.iter().any(|sess| sess.channel_id == channel.id) {
+        return Err(ApiError::new(
+            ErrorCode::RateLimited,
+            "too many active playback instances",
+        ));
+    }
     if account.user.points_balance < cost {
-        let resumable = state
-            .store
-            .active_sessions_for_user(auth.user_id)
-            .await
-            .map_err(ApiError::from)?
+        let resumable = fresh
             .iter()
-            .any(|sess| {
-                sess.channel_id == channel.id
-                    && sess.charged_at.is_some()
-                    && now.timestamp() - sess.last_heartbeat_at.timestamp() <= 120
-            });
+            .any(|sess| sess.channel_id == channel.id && sess.charged_at.is_some());
         if !resumable {
             return Err(ApiError::new(
                 ErrorCode::InsufficientPoints,

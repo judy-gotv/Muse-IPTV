@@ -2,8 +2,8 @@
 //!
 //! 由 `iptv-worker` 与 `iptv-api`（`proxy.rs`）共用，校验逻辑只此一份，
 //! 避免两处各自手写后漂移。N2：仅靠请求前校验不够——解析与建连之间
-//! 存在 TOCTOU 窗口（DNS 重绑定）；调用方须走 `resolve_checked_ip` /
-//! `resolve_segment_ip` 解析一次并拿到校验过的 IP，再用 `pin_target`
+//! 存在 TOCTOU 窗口（DNS 重绑定）；调用方须走 `resolve_checked_ip`
+//! 解析一次并拿到校验过的 IP，再用 `pin_target`
 //! 的返回值经 `ClientBuilder::resolve` 把连接固定到该 IP（reqwest 的
 //! 覆盖只替换 DNS 解析，TLS SNI/Host 仍用原主机名）。重定向目标须由
 //! 调用方逐跳重新解析+校验+固定（M17①），不要只校验首跳。
@@ -36,7 +36,9 @@ pub fn ip_is_blocked(ip: IpAddr) -> bool {
                 // N18：`0.0.0.0/8`（如 0.1.2.3；`is_unspecified` 只拦 0.0.0.0
                 // 本身）与 `192.0.0.0/24`（含 192.0.0.170/171 NAT64 知名地址）。
                 || o[0] == 0 // 0.0.0.0/8
-                || (o[0] == 192 && o[1] == 0) // 192.0.0.0/24
+                // 低1（v0.1.27）：192.0.0.0/24 特殊段——旧条件
+                // (192, 0) 实际封了整个 192.0.0.0/16，误封公网。
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
         }
         IpAddr::V6(v6) => {
             // IPv4 映射/兼容地址解包后按 IPv4 段判定（::ffff:127.0.0.1 必须拦）。
@@ -61,6 +63,15 @@ pub fn ip_is_blocked(ip: IpAddr) -> bool {
             if let Some(v4) = transition_embedded_ipv4(v6) {
                 return ip_is_blocked(IpAddr::V4(v4));
             }
+            // 低1（v0.1.27）：ISATAP 接口标识 0000:5efe:a.b.c.d
+            // 内嵌 IPv4 落禁段同样拦（任意前缀下都可能出现）。
+            let seg = v6.segments();
+            if seg[4] == 0 && seg[5] == 0x5efe {
+                let o = v6.octets();
+                if ip_is_blocked(IpAddr::V4(Ipv4Addr::new(o[12], o[13], o[14], o[15]))) {
+                    return true;
+                }
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_unique_local()
@@ -68,7 +79,17 @@ pub fn ip_is_blocked(ip: IpAddr) -> bool {
                 || v6.is_multicast()
                 // N18：IPv6 文档段 2001:db8::/32（`is_documentation` 在
                 // v6 分支此前未调，手写段判断与 v4 分支保持一致）。
-                || (v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0db8)
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+                // 低1（v0.1.27）：特殊前缀补齐——site-local
+                // fec0::/10（已弃用）、discard 100::/64、基准
+                // 2001:2::/48、ORCHIDv2 2001:20::/28、SRv6 SID
+                // 5f00::/16、文档段 3fff::/20，均非公网单播。
+                || (seg[0] & 0xffc0) == 0xfec0
+                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
+                || (seg[0] == 0x2001 && seg[1] == 0x0002)
+                || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020)
+                || seg[0] == 0x5f00
+                || (seg[0] & 0xfff0) == 0x3ff0
         }
     }
 }
@@ -88,17 +109,23 @@ fn transition_embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<Ipv4Addr> {
     if seg[0] == 0x2001 && seg[1] == 0x0000 {
         return Some(Ipv4Addr::new(!o[12], !o[13], !o[14], !o[15]));
     }
-    // NAT64 知名段 `64:ff9b::/96` 与本地用段 `64:ff9b:1::/48`：
-    // 内嵌 IPv4 在最后 4 字节（前者要求前 96 位全为前缀，后者
-    // 第 3 段为 1 且第 4–6 段为 0）。
+    // NAT64 知名段 `64:ff9b::/96`：内嵌 IPv4 在最后 4 字节。
     if seg[0] == 0x0064
         && seg[1] == 0xff9b
-        && (seg[2] == 0x0000 || seg[2] == 0x0001)
+        && seg[2] == 0
         && seg[3] == 0
         && seg[4] == 0
         && seg[5] == 0
     {
         return Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+    }
+    // 低1（v0.1.27）：NAT64 本地用段 `64:ff9b:1::/48` 按
+    // RFC 6052 /48 规则编码——内嵌 IPv4 前 16 位在第 7–8
+    // 字节、u 字节（第 9 字节）为 0、后 16 位在第 10–11
+    // 字节。旧判定要求第 4–6 段全零，与真实编码错位
+    // （真编码漏拦、假形态误拦）。
+    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
+        return Some(Ipv4Addr::new(o[6], o[7], o[9], o[10]));
     }
     None
 }
@@ -173,6 +200,98 @@ pub fn test_allow_private_upstreams() -> bool {
     std::env::var("IPTV_TEST_ALLOW_PRIVATE_UPSTREAMS").is_ok_and(|v| v == "1")
 }
 
+/// 中1（v0.1.27）：本机自有地址集——分片 host 放宽到任意公网
+/// 后，上游清单可把分片指向服务器自身公网 IP 上的本机服务
+/// （网关/API 绑 0.0.0.0 时经公网 IP 回连不命中私网段）。
+/// 地址来源：① UDP connect 探测的出口接口地址（v4/v6，不发
+/// 包）；② 本机 hostname 解析；③ 环境变量
+/// `IPTV_SELF_PUBLIC_ADDRESSES`（逗号分隔的 IP 或域名，NAT
+/// 后公网 IP/域名靠它声明，解析结果一并进黑名单）。
+/// 60 秒缓存刷新，解析失败只丢该项不放行整表。
+async fn self_addresses() -> Vec<IpAddr> {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static CACHE: Mutex<Option<(Instant, Vec<IpAddr>)>> = Mutex::new(None);
+    {
+        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, addrs)) = &*cache {
+            if at.elapsed() < StdDuration::from_secs(60) {
+                return addrs.clone();
+            }
+        }
+    }
+    let mut addrs: Vec<IpAddr> = Vec::new();
+    // ① 出口接口地址：UDP connect 只定路由不发包，local_addr
+    // 即本机在该方向的源地址（直连公网时就是公网 IP 本身）。
+    for (bind, peer) in [
+        ("0.0.0.0:0", "8.8.8.8:80"),
+        ("[::]:0", "[2001:4860:4860::8888]:80"),
+    ] {
+        if let Ok(sock) = std::net::UdpSocket::bind(bind) {
+            if sock.connect(peer).is_ok() {
+                if let Ok(local) = sock.local_addr() {
+                    addrs.push(local.ip());
+                }
+            }
+        }
+    }
+    // ② hostname 解析（容器/主机名常解析到本机地址）。
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(h) = std::fs::read_to_string("/etc/hostname") {
+        let h = h.trim().to_string();
+        if !h.is_empty() {
+            names.push(h);
+        }
+    }
+    if let Ok(h) = std::env::var("HOSTNAME") {
+        if !h.trim().is_empty() {
+            names.push(h.trim().to_string());
+        }
+    }
+    // ③ 配置的公网 IP/域名。
+    if let Ok(list) = std::env::var("IPTV_SELF_PUBLIC_ADDRESSES") {
+        for item in list.split(',').map(str::trim).filter(|v| !v.is_empty()) {
+            if let Ok(ip) = item.parse::<IpAddr>() {
+                addrs.push(ip);
+            } else {
+                names.push(item.to_string());
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    for name in names {
+        if let Ok(ips) = resolve_host_ips(&name, 80).await {
+            addrs.extend(ips);
+        }
+    }
+    addrs.sort();
+    addrs.dedup();
+    // 未指定地址不是自有地址（无出口时 local_addr 可能为 0.0.0.0，
+    // 该段本就被 ip_is_blocked 拦，不必入表）。
+    addrs.retain(|ip| !ip.is_unspecified());
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *cache = Some((Instant::now(), addrs.clone()));
+    addrs
+}
+
+/// 目标 IP 是否命中本机自有地址（中1）。字面私网/回环已由
+/// `ip_is_blocked` 拦，这里补公网自有地址这一面。
+async fn is_self_address(ip: IpAddr) -> bool {
+    // IPv4 映射形态归一后比对（::ffff:a.b.c.d 与 a.b.c.d 同址）。
+    let norm = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    };
+    self_addresses().await.iter().any(|a| {
+        let a = match a {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(*a),
+            v4 => *v4,
+        };
+        a == norm
+    })
+}
+
 /// SSRF 校验（M3）：仅 http/https；把 host 解析成 IP 后逐一校验，
 /// 任一解析结果落在禁段即拒绝。
 ///
@@ -191,13 +310,23 @@ pub async fn check_url_allowed(url: &str) -> anyhow::Result<()> {
     if is_private_host(host) {
         anyhow::bail!("url host is private");
     }
+    if let Ok(ip) = strip_ip_brackets(host).parse::<IpAddr>() {
+        if is_self_address(ip).await {
+            anyhow::bail!("url host is a self address");
+        }
+    }
     if strip_ip_brackets(host).parse::<IpAddr>().is_err() {
         // v0.1.17：域名解析收敛到 `resolve_host_ips`（同一 5 秒超时、
         // 同一条解析路径，不再直接调 `lookup_host`）。
         let port = parsed.port_or_known_default().unwrap_or(443);
         let ips = resolve_host_ips(host, port).await?;
+        // 低10（v0.1.27）：空解析结果按拒绝处理（旧版循环
+        // 不执行直接 Ok，语义过期）。
+        if ips.is_empty() {
+            anyhow::bail!("url resolves to no address");
+        }
         for ip in ips {
-            if ip_is_blocked(ip) {
+            if ip_is_blocked(ip) || is_self_address(ip).await {
                 anyhow::bail!("url resolves to private address {ip}");
             }
         }
@@ -233,48 +362,15 @@ pub async fn resolve_checked_ip(url: &str) -> anyhow::Result<IpAddr> {
         if let Some(bad) = ips.iter().find(|ip| ip_is_blocked(**ip)) {
             anyhow::bail!("url resolves to private address {bad}");
         }
+        // 中1（v0.1.27）：解析到本机自有公网地址同样拒绝，
+        // 分片/清单/源拉取共用此入口，一处封堵全路径。
+        for ip in &ips {
+            if is_self_address(*ip).await {
+                anyhow::bail!("url resolves to a self address {ip}");
+            }
+        }
     }
     Ok(ips[0])
-}
-
-/// 分片目标解析+校验并返回固定用的 IP（N2；M17③ 的规则收进 core 一份，
-/// `proxy.rs::check_segment_target` 与 `fetch_segment_checked` 共用，
-/// 避免两处手写后漂移）：字符串层 host/scheme/端口须与频道主地址一致；
-/// 目标解析出的任一 IP 落禁段即拒绝（解析失败、空结果也按拒绝处理）；
-/// 两侧都只解析出一个 IP 时要求严格相等。多 IP 场景（CDN 轮询）只
-/// 执行“全部公网”规则，避免误杀正常轮询。开关打开时跳过 IP 层两条
-/// 规则（字符串层仍保留），仍须解析成功才能固定。
-pub async fn resolve_segment_ip(upstream: &url::Url, target: &url::Url) -> anyhow::Result<IpAddr> {
-    if target.host_str() != upstream.host_str()
-        || target.scheme() != upstream.scheme()
-        || target.port_or_known_default() != upstream.port_or_known_default()
-    {
-        anyhow::bail!("segment host not allowed");
-    }
-    let Some(target_host) = target.host_str() else {
-        anyhow::bail!("segment host not allowed");
-    };
-    let Some(upstream_host) = upstream.host_str() else {
-        anyhow::bail!("segment host not allowed");
-    };
-    let target_port = target.port_or_known_default().unwrap_or(443);
-    let target_ips = resolve_host_ips(target_host, target_port).await?;
-    if target_ips.is_empty() {
-        anyhow::bail!("segment host resolves to no address");
-    }
-    if test_allow_private_upstreams() {
-        return Ok(target_ips[0]);
-    }
-    if !all_ips_public(&target_ips) {
-        anyhow::bail!("segment host resolves to private address");
-    }
-    let upstream_port = upstream.port_or_known_default().unwrap_or(443);
-    let upstream_ips = resolve_host_ips(upstream_host, upstream_port).await?;
-    if target_ips.len() == 1 && upstream_ips.len() == 1 && !ips_overlap(&target_ips, &upstream_ips)
-    {
-        anyhow::bail!("segment host ip differs from upstream ip");
-    }
-    Ok(target_ips[0])
 }
 
 /// 中29：跨源重定向可保留的自定义头安全名单——名单外一律
@@ -429,21 +525,23 @@ mod tests {
             "2001::80ff:fffe", // ~127.0.0.1
             "2001::f5ff:ffff", // ~10.0.0.0
             "2001::5601:5601", // ~169.254.169.254（a9fe:a9fe 取反）
-            // NAT64 64:ff9b::/96 与 64:ff9b:1::/48：最后 4 字节即内嵌地址。
-            "64:ff9b::7f00:1",   // 127.0.0.1
-            "64:ff9b::a00:1",    // 10.0.0.1
-            "64:ff9b:1::7f00:1", // 127.0.0.1（/48 段）
-            "64:ff9b:1::c0a8:101",
+            // NAT64 64:ff9b::/96：最后 4 字节即内嵌地址；
+            // 64:ff9b:1::/48 按 RFC 6052 /48 编码（v4 前 16 位
+            // 在第 7-8 字节、u 字节为 0、后 16 位在第 10-11 字节）。
+            "64:ff9b::7f00:1",        // 127.0.0.1
+            "64:ff9b::a00:1",         // 10.0.0.1
+            "64:ff9b:1:7f00:0:100::", // 127.0.0.1（/48 段）
+            "64:ff9b:1:c0a8:1:100::", // 192.168.1.1（/48 段）
         ] {
             assert!(ip_is_blocked(ip.parse().unwrap()), "{ip} should be blocked");
         }
         for ip in [
-            "2002:808:808::",   // 6to4 内嵌 8.8.8.8
-            "2002:101:101::",   // 6to4 内嵌 1.1.1.1
-            "2001::f7f7:f7f7",  // Teredo 内嵌 8.8.8.8（取反后）
-            "2001::a9fe:a9fe",  // Teredo 内嵌 86.1.86.1（取反后）
-            "64:ff9b::808:808", // NAT64 内嵌 8.8.8.8
-            "64:ff9b:1::808:808",
+            "2002:808:808::",        // 6to4 内嵌 8.8.8.8
+            "2002:101:101::",        // 6to4 内嵌 1.1.1.1
+            "2001::f7f7:f7f7",       // Teredo 内嵌 8.8.8.8（取反后）
+            "2001::a9fe:a9fe",       // Teredo 内嵌 86.1.86.1（取反后）
+            "64:ff9b::808:808",      // NAT64 内嵌 8.8.8.8
+            "64:ff9b:1:808:8:800::", // NAT64 /48 内嵌 8.8.8.8
             "2001:4860:4860::8888",
         ] {
             assert!(
@@ -559,29 +657,6 @@ mod tests {
             "2001:4860:4860::8888".parse::<IpAddr>().unwrap()
         );
         assert!(resolve_checked_ip("http://[::1]/x").await.is_err());
-    }
-
-    #[tokio::test]
-    async fn resolve_segment_ip_literal() {
-        let upstream = url::Url::parse("http://8.8.8.8:8080/live.m3u8").unwrap();
-        let same = url::Url::parse("http://8.8.8.8:8080/seg0.ts").unwrap();
-        assert_eq!(
-            resolve_segment_ip(&upstream, &same).await.unwrap(),
-            "8.8.8.8".parse::<IpAddr>().unwrap()
-        );
-        // 单 IP 两侧不等即拒绝（M17③ 规则）。
-        let other = url::Url::parse("http://8.8.8.8:8080/seg0.ts").unwrap();
-        let upstream2 = url::Url::parse("http://1.1.1.1:8080/live.m3u8").unwrap();
-        assert!(resolve_segment_ip(&upstream2, &other).await.is_err());
-        // scheme / 端口 / host 任一不一致即拒绝。
-        let https = url::Url::parse("https://8.8.8.8:8080/seg0.ts").unwrap();
-        assert!(resolve_segment_ip(&upstream, &https).await.is_err());
-        let port = url::Url::parse("http://8.8.8.8:9090/seg0.ts").unwrap();
-        assert!(resolve_segment_ip(&upstream, &port).await.is_err());
-        // 目标解析到私网 IP 即拒绝。
-        let upstream3 = url::Url::parse("http://127.0.0.1:8080/live.m3u8").unwrap();
-        let target3 = url::Url::parse("http://127.0.0.1:8080/seg0.ts").unwrap();
-        assert!(resolve_segment_ip(&upstream3, &target3).await.is_err());
     }
 
     #[test]

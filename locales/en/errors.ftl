@@ -26,3 +26,4 @@ errors-current-password-invalid = Current password is incorrect
 errors-subscription-token-invalid = Subscription token must be 8–64 letters, numbers, underscores or hyphens
 errors-subscription-token-taken = This subscription token is already taken
 errors-request-failed = Request failed, please try again
+errors-password-setup-required = Set a login password before changing your subscription token

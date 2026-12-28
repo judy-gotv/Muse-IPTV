@@ -172,13 +172,23 @@ async fn sub_rate_limit_returns_429() {
         .expect("account");
     let rest = format!("{}.m3u", account.subscription_token);
     for i in 1..=60 {
-        let res =
-            me::subscription_m3u(State(fx.state.clone()), Path(rest.clone()), headers()).await;
+        let res = me::subscription_m3u(
+            State(fx.state.clone()),
+            ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
+            Path(rest.clone()),
+            headers(),
+        )
+        .await;
         assert!(res.is_ok(), "call {i} should pass: {res:?}");
     }
-    let err = me::subscription_m3u(State(fx.state.clone()), Path(rest), headers())
-        .await
-        .expect_err("61st call must be rate limited");
+    let err = me::subscription_m3u(
+        State(fx.state.clone()),
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
+        Path(rest),
+        headers(),
+    )
+    .await
+    .expect_err("61st call must be rate limited");
     assert_eq!(err.code, ErrorCode::RateLimited);
     assert_eq!(err.code.http_status(), 429);
 }

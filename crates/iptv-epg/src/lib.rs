@@ -40,7 +40,24 @@ pub struct XmltvProgramme {
 pub struct XmltvData {
     pub channels: Vec<XmltvChannel>,
     pub programmes: Vec<XmltvProgramme>,
+    /// 中6（v0.1.27）：超上限被丢弃的 channel/programme 条数。
+    pub dropped: usize,
 }
+
+/// 中6（v0.1.27）：条目数与字段长度上限——64MB XMLTV 可含
+/// 百万级 programme、多 String 分配放大数倍内存。真实 EPG
+/// 源频道数千级、节目数十万级，上限留足余量；超限条目
+/// 丢弃计数，不整批失败。
+pub const MAX_CHANNELS: usize = 200_000;
+pub const MAX_PROGRAMMES: usize = 1_000_000;
+const MAX_ID_CHARS: usize = 256;
+const MAX_DISPLAY_CHARS: usize = 512;
+const MAX_TITLE_CHARS: usize = 1024;
+const MAX_DESC_CHARS: usize = 8192;
+const MAX_CATEGORY_CHARS: usize = 256;
+/// 低7（v0.1.27）：单节目最长时长——1970→2100 的一条
+/// 节目可长期霸占 now 查询；真实节目单条不超数天。
+const MAX_PROGRAMME_DURATION_HOURS: i64 = 24 * 7;
 
 /// 流式解析 XMLTV 文档。单个 programme 解析失败不中断整批（记入错误返回）。
 pub fn parse_xmltv(input: &[u8]) -> Result<XmltvData, EpgError> {
@@ -56,6 +73,9 @@ pub fn parse_xmltv(input: &[u8]) -> Result<XmltvData, EpgError> {
     let mut cur_desc: Option<String> = None;
     let mut cur_cat: Option<String> = None;
     let mut cur_text_for: Option<&'static str> = None;
+    // 低7：文本元素嵌套深度——子元素 End 不再清掉外层
+    // 文本收集（旧版嵌套子元素使后段文本丢失）。
+    let mut text_depth: usize = 0;
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -74,11 +94,24 @@ pub fn parse_xmltv(input: &[u8]) -> Result<XmltvData, EpgError> {
                     cur_desc = None;
                     cur_cat = None;
                 }
-                b"display-name" => cur_text_for = Some("display-name"),
-                b"title" => cur_text_for = Some("title"),
-                b"desc" => cur_text_for = Some("desc"),
-                b"category" => cur_text_for = Some("category"),
-                _ => cur_text_for = None,
+                b"display-name" | b"title" | b"desc" | b"category" => {
+                    if cur_text_for.is_none() {
+                        cur_text_for = Some(match e.name().as_ref() {
+                            b"display-name" => "display-name",
+                            b"title" => "title",
+                            b"desc" => "desc",
+                            _ => "category",
+                        });
+                        text_depth = 1;
+                    } else {
+                        text_depth += 1;
+                    }
+                }
+                _ => {
+                    if cur_text_for.is_some() {
+                        text_depth += 1;
+                    }
+                }
             },
             Ok(Event::Text(e)) => {
                 if let Some(kind) = cur_text_for {
@@ -116,10 +149,17 @@ pub fn parse_xmltv(input: &[u8]) -> Result<XmltvData, EpgError> {
                 match e.name().as_ref() {
                     b"channel" => {
                         if let Some(id) = cur_channel_id.take() {
-                            data.channels.push(XmltvChannel {
-                                id,
-                                display_name: cur_display.take().unwrap_or_default(),
-                            });
+                            if id.chars().count() > MAX_ID_CHARS
+                                || data.channels.len() >= MAX_CHANNELS
+                            {
+                                data.dropped += 1;
+                                cur_display = None;
+                            } else {
+                                data.channels.push(XmltvChannel {
+                                    id,
+                                    display_name: cur_display.take().unwrap_or_default(),
+                                });
+                            }
                         }
                     }
                     b"programme" => {
@@ -143,17 +183,32 @@ pub fn parse_xmltv(input: &[u8]) -> Result<XmltvData, EpgError> {
                                     }
                                 })
                                 .ok()
-                                .filter(|(start, stop)| stop > start);
+                                .filter(|(start, stop)| {
+                                    stop > start
+                                        && (*stop - *start).num_hours()
+                                            <= MAX_PROGRAMME_DURATION_HOURS
+                                });
                             if let Some((start, stop)) = parsed {
-                                if !channel.trim().is_empty() {
-                                    data.programmes.push(XmltvProgramme {
-                                        channel,
-                                        start,
-                                        stop,
-                                        title: cur_title.take().unwrap_or_default(),
-                                        desc: cur_desc.take(),
-                                        category: cur_cat.take(),
-                                    });
+                                // 低7：无 title 节目不入库（空串
+                                // 标题只会污染节目单展示）。
+                                let has_title =
+                                    cur_title.as_deref().is_some_and(|t| !t.trim().is_empty());
+                                if !channel.trim().is_empty()
+                                    && channel.chars().count() <= MAX_ID_CHARS
+                                    && has_title
+                                {
+                                    if data.programmes.len() >= MAX_PROGRAMMES {
+                                        data.dropped += 1;
+                                    } else {
+                                        data.programmes.push(XmltvProgramme {
+                                            channel,
+                                            start,
+                                            stop,
+                                            title: cur_title.take().unwrap_or_default(),
+                                            desc: cur_desc.take(),
+                                            category: cur_cat.take(),
+                                        });
+                                    }
                                 }
                             }
                             cur_title = None;
@@ -163,7 +218,12 @@ pub fn parse_xmltv(input: &[u8]) -> Result<XmltvData, EpgError> {
                     }
                     _ => {}
                 }
-                cur_text_for = None;
+                if cur_text_for.is_some() {
+                    text_depth = text_depth.saturating_sub(1);
+                    if text_depth == 0 {
+                        cur_text_for = None;
+                    }
+                }
             }
             Ok(Event::Eof) => break,
             Err(e) => return Err(EpgError::Xml(e.to_string())),
@@ -191,9 +251,19 @@ fn append_text(
         "category" => cat,
         _ => return,
     };
+    // 中6：字段长度钳制——单字段可达 MB 级文本节点。
+    let max = match kind {
+        "display-name" => MAX_DISPLAY_CHARS,
+        "title" => MAX_TITLE_CHARS,
+        "desc" => MAX_DESC_CHARS,
+        _ => MAX_CATEGORY_CHARS,
+    };
     match slot {
-        Some(existing) => existing.push_str(text),
-        None => *slot = Some(text.to_string()),
+        Some(existing) => {
+            let room = max.saturating_sub(existing.chars().count());
+            existing.extend(text.chars().take(room));
+        }
+        None => *slot = Some(text.chars().take(max).collect()),
     }
 }
 

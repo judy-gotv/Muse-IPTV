@@ -26,3 +26,4 @@ errors-current-password-invalid = Ƈŭřřḗñŧ ƥàşşŵøřď îş îñƈø
 errors-subscription-token-invalid = Şŭƀşƈřîƥŧîøñ ŧøķḗñ ɱŭşŧ ƀḗ 8–64 ŀḗŧŧḗřş, ñŭɱƀḗřş, ŭñďḗřşƈøřḗş øř ĥŷƥĥḗñş [~~~]
 errors-subscription-token-taken = Ŧĥîş şŭƀşƈřîƥŧîøñ ŧøķḗñ îş àŀřḗàďŷ ŧàķḗñ [~~~]
 errors-request-failed = Řḗợŭḗşŧ ƒàīŀḗḓ, ƥŀḗàşḗ ŧřẏ àɠàīñ [~~~]
+errors-password-setup-required = Şḗŧ à ŀøɠîñ ƥàşşẇøřď ƀḗƒøřḗ ƈĥàñɠîñɠ ŷøŭř şŭƀşƈřîƥŧîøñ ŧøķḗñ [~~~]

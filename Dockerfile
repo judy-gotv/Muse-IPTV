@@ -1,7 +1,9 @@
 # Muse-IPTV 全 Rust 播放平台 — 多架构镜像（amd64 / arm64）
 # 作者: Passwd Word
 # 构建：docker buildx build --platform linux/amd64,linux/arm64 -t ghcr.io/judy-gotv/muse-iptv:latest .
-FROM rust:1.100-bookworm AS builder
+# B-L9: base images pinned by digest (tag is documentation; bump
+# digest deliberately, floating tag alone can change under a release).
+FROM rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
@@ -9,7 +11,8 @@ COPY xtask ./xtask
 COPY locales ./locales
 COPY migrations ./migrations
 # B4：hydrate 产物——装 wasm 目标 + cargo-leptos，先构建 portal/admin 的
-# 前端（target/site/pkg/*.js + *_bg.wasm）与服务端二进制（编译时烘入
+# 前端（target/site-portal|site-admin/pkg/iptv-portal.js +
+# iptv-portal.wasm、iptv-admin.js + iptv-admin.wasm）与服务端二进制（编译时烘入
 # LEPTOS_OUTPUT_NAME，见 crates/*/Cargo.toml 的 [package.metadata.leptos]），
 # 再构建其余三个二进制。没有这一步，shell 引用的 /pkg/*.js 全是 404，
 # 语言切换与全部 WASM 交互都是死的（v0.1.1 现场复现）。
@@ -38,6 +41,9 @@ COPY migrations ./migrations
 # 红，根本没到推送阶段；与并发推送/manifest 冲突无关。修法同 B5：构建器里
 # apt 装 binaryen（bookworm 自带 wasm-opt，-Oz 等优化参数版本无关），让
 # cargo-leptos 直接用 PATH 上的 wasm-opt，不再下载。
+# B-L9: apt packages are not version-pinned (bookworm point updates
+# drop old .deb versions, a pin would break rebuilds); base digest
+# above is the reproducibility anchor.
 RUN apt-get update && apt-get install -y --no-install-recommends binaryen \
     && rm -rf /var/lib/apt/lists/* && wasm-opt --version
 RUN rustup target add wasm32-unknown-unknown \
@@ -49,9 +55,11 @@ RUN rustup target add wasm32-unknown-unknown \
 # 五个二进制 + 前端 site 目录（两项目各用各的 site-root，见各包 Cargo.toml
 # 的 [package.metadata.leptos]，这里把两边的 pkg/ 合并成一个 site/ 供运行时
 # LEPTOS_SITE_ROOT 指向；直接 COPY target/site 会丢其中一个项目，见 B4）。
-RUN mkdir -p /out /out/site/pkg && cp target/release/iptv-api target/release/iptv-worker target/release/iptv-portal target/release/iptv-admin target/release/iptv-gateway /out/ && cp target/site-portal/pkg/* target/site-admin/pkg/* /out/site/pkg/ && ls -la /out && ls -la /out/site/pkg/
+# B-L9/B-H1: assert the merged site really has both js + both wasm
+# under their real names; a silent empty merge would ship SSR-only.
+RUN mkdir -p /out /out/site/pkg && cp target/release/iptv-api target/release/iptv-worker target/release/iptv-portal target/release/iptv-admin target/release/iptv-gateway /out/ && cp target/site-portal/pkg/* target/site-admin/pkg/* /out/site/pkg/ && for f in iptv-portal.js iptv-portal.wasm iptv-admin.js iptv-admin.wasm; do test -f "/out/site/pkg/$f" || { echo "missing /out/site/pkg/$f"; exit 1; }; done && ls -la /out && ls -la /out/site/pkg/
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates sqlite3 wget && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=builder /out/iptv-api /usr/local/bin/iptv-api
@@ -74,7 +82,10 @@ ENV LEPTOS_SITE_ROOT=/app/site
 ENV MODE=all
 # 对外只暴露网关一个端口 :8081；API :8080 与门户/后台内部门口 :18081/:18082 不对外。
 EXPOSE 8081
-# v0.1.17：容器健康检查（运行时镜像只有 wget，没有 curl）。
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget -q -O /dev/null http://127.0.0.1:8081/healthz || exit 1
+# B-M12: health probes gateway + portal + admin direct (MODE=all);
+# gateway-only probing hid a dead portal/admin/worker. Worker has
+# no HTTP port: entrypoint supervision exits the container if any
+# of the five processes dies. (Runtime image has wget, no curl.)
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD wget -q -O /dev/null http://127.0.0.1:8081/healthz && wget -q -O /dev/null http://127.0.0.1:18081/healthz && wget -q -O /dev/null http://127.0.0.1:18082/healthz || exit 1
 ENTRYPOINT ["/entrypoint.sh"]

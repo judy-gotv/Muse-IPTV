@@ -6,7 +6,7 @@
 // 作者: Passwd Word
 
 use crate::{masked, ok, ApiError, ApiResult, AppState, PortalAuth};
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
@@ -349,10 +349,10 @@ pub async fn change_password(
 }
 
 /// H-1（v0.1.26）：Token 修改请求体——在 DTO 字段外加当前密码
-/// 再认证。`current_password` 也可经 `x-current-password` 头传
-/// （SSR 表单转发用）；账号已设密码时必填且须验过，窃会话者
-/// 不能改/重置 Token 劫持订阅。未设密码的存量账号（待补设）
-/// 无密码可验，只受限流约束。
+/// 再认证。`current_password` 只走请求体（低6：不再接受
+/// x-current-password 头）；账号已设密码时必填且须验过，
+/// 窃会话者不能改/重置 Token 劫持订阅。未设密码的存量
+/// 账号（待补设）禁止改 Token（低5）。
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct UpdateSubscriptionTokenBody {
     pub token: String,
@@ -382,32 +382,33 @@ async fn guard_token_change(
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     }
     let account = load_account(state, auth.user_id).await?;
+    // 低5（v0.1.27）：无密码存量账号补设完成前禁止改/重置
+    // 订阅 Token——旧版无密码可验，窃会话即可劫持订阅。
     let Some(password_hash) = account.password_hash.as_deref() else {
-        return Ok(());
+        return Err(ApiError::with_key(
+            ErrorCode::Forbidden,
+            "errors.password-setup-required",
+            "set a login password before changing the subscription token",
+            vec![],
+        ));
     };
-    let verify_user_key = format!("change-pw-user:{}", auth.user_id);
-    let verify_ip_key = format!("change-pw-ip:{ip}");
-    if state.password_verify_limiter.is_limited(&verify_user_key)
-        || state.password_verify_limiter.is_limited(&verify_ip_key)
+    // 低6：Token 验密独立失败桶，不再与改密共用（刷满一处
+    // 连带另一处 429）。
+    let verify_user_key = format!("token-verify-user:{}", auth.user_id);
+    let verify_ip_key = format!("token-verify-ip:{ip}");
+    if state.token_verify_limiter.is_limited(&verify_user_key)
+        || state.token_verify_limiter.is_limited(&verify_ip_key)
     {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     }
-    let current = current_password
-        .map(|s| s.to_string())
-        .or_else(|| {
-            headers
-                .get("x-current-password")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string())
-        })
-        .unwrap_or_default();
-    match verify_password_async(password_hash, &current).await {
+    // 低6：当前密码只走请求体，不再接受 x-current-password
+    // 头（头易被中间层日志记录；仓内前端均走 body）。
+    let current = current_password.unwrap_or_default();
+    match verify_password_async(password_hash, current).await {
         Argon2Outcome::Ok(true) => Ok(()),
         Argon2Outcome::Ok(false) => {
-            state
-                .password_verify_limiter
-                .record_failure(&verify_user_key);
-            state.password_verify_limiter.record_failure(&verify_ip_key);
+            state.token_verify_limiter.record_failure(&verify_user_key);
+            state.token_verify_limiter.record_failure(&verify_ip_key);
             Err(ApiError::with_key(
                 ErrorCode::Unauthorized,
                 "errors.current-password-invalid",
@@ -497,21 +498,23 @@ pub async fn reset_subscription_token(
 #[utoipa::path(get, path = "/sub/{token}.m3u", tag = "me", responses((status = 200, description = "订阅 M3U（text/plain）")))]
 pub async fn subscription_m3u(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     Path(rest): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    // H-4（v0.1.20）：DB 查询前 IP 预认证失败限流——无效 Token
-    // 此前不消耗任何限流预算，可无限在线猜测并打 DB。现在失败
-    // （格式非法/查无此 Token/账号不可播）记 IP 失败桶，达上限
-    // 后在查库前直接 429；成功不占失败桶，合法刷新不受影响。
-    let ip = crate::client_ip(&headers, None).unwrap_or_else(|| "unknown".to_string());
+    // 中2（v0.1.27）：失败桶后置——旧版查库前按 IP 拦截，
+    // 同 IP 任一攻击者刷满失败桶即连带合法订阅刷新 429。
+    // 现在先查 Token，命中合法订阅不受桶影响；失败记桶，
+    // 桶满后失败响应改 429 钳制猜测速率。
+    let ip = crate::client_ip(&headers, Some(peer)).unwrap_or_else(|| "unknown".to_string());
     let fail_key = format!("sub-fail:{ip}");
-    if state.preauth_fail_limiter.is_limited(&fail_key) {
-        return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
-    }
     let not_found = |state: &Arc<AppState>| {
         state.preauth_fail_limiter.record_failure(&fail_key);
-        ApiError::new(ErrorCode::NotFound, "subscription not found")
+        if state.preauth_fail_limiter.is_limited(&fail_key) {
+            ApiError::new(ErrorCode::RateLimited, "too many requests")
+        } else {
+            ApiError::new(ErrorCode::NotFound, "subscription not found")
+        }
     };
     let Some(token) = rest.strip_suffix(".m3u") else {
         return Err(not_found(&state));

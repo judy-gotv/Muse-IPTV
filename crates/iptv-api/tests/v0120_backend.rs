@@ -4,7 +4,7 @@
 //! 直接调 handler（同 v0119_backend 模式）。
 // 作者: Passwd Word
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue};
 use axum::Json;
 use chrono::Utc;
@@ -407,15 +407,16 @@ async fn batch_channel_ids_capped_at_handler() {
     assert_eq!(err.code, ErrorCode::ValidationFailed);
 }
 
-/// H-4：无效订阅 Token 记 IP 失败桶，达上限后查库前 429；
-/// 换 IP 不受影响。
+/// H-4/中2（v0.1.27）：无效订阅 Token 记 IP 失败桶，桶满
+/// 后失败响应 429（合法 Token 不受桶拦截）；换 IP 不受影响。
 #[tokio::test]
 async fn subscription_token_failures_are_rate_limited() {
     let fx = setup().await;
     let state = fx.state.clone();
-    for i in 0..30 {
+    for i in 0..29 {
         let err = me::subscription_m3u(
             State(state.clone()),
+            ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
             Path(format!("badtoken{i}.m3u")),
             headers_ip("203.0.113.7"),
         )
@@ -425,6 +426,7 @@ async fn subscription_token_failures_are_rate_limited() {
     }
     let err = me::subscription_m3u(
         State(state.clone()),
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
         Path("badtoken-final.m3u".to_string()),
         headers_ip("203.0.113.7"),
     )
@@ -434,6 +436,7 @@ async fn subscription_token_failures_are_rate_limited() {
     // 另一 IP 仍可尝试（失败桶按 IP 隔离）。
     let err = me::subscription_m3u(
         State(state.clone()),
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
         Path("badtoken-other.m3u".to_string()),
         headers_ip("203.0.113.8"),
     )
@@ -475,6 +478,7 @@ async fn manifest_preauth_unified_error_and_limit() {
         async move {
             proxy::proxy_manifest(
                 State(state),
+                ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
                 Path("1.m3u8".to_string()),
                 headers_ip(ip),
                 Query(PlayQuery {

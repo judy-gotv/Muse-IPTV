@@ -89,7 +89,7 @@ async fn migrate_repairs_partial_and_empty_version_records() {
             .fetch_all(s.pool())
             .await
             .unwrap();
-    assert_eq!(versions, (1..=15).collect::<Vec<_>>());
+    assert_eq!(versions, (1..=16).collect::<Vec<_>>());
     // 数据未被重跑脚本破坏。
     assert_eq!(
         s.get_user(user.id).await.unwrap().unwrap().points_balance,
@@ -106,7 +106,7 @@ async fn migrate_repairs_partial_and_empty_version_records() {
             .fetch_all(s.pool())
             .await
             .unwrap();
-    assert_eq!(versions, (1..=15).collect::<Vec<_>>());
+    assert_eq!(versions, (1..=16).collect::<Vec<_>>());
     assert!(s.get_user(user.id).await.unwrap().is_some());
 }
 

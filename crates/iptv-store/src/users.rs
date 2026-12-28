@@ -139,8 +139,14 @@ impl Store {
                         .ok_or_else(|| anyhow::anyhow!("新建用户后回查失败 id={id}"));
                 }
                 Err(e) if is_unique_violation_error(&e) => {
-                    // 可能是随机订阅 Token 撞键，也可能是 username/email
-                    // 冲突；重试后仍冲突则原样返回，由 API 映射 409。
+                    // 低14（v0.1.27）：只有随机订阅 Token 撞键才
+                    // 值得换 Token 重试；username/email 冲突重试
+                    // 16 次纯浪费并放大时序差异，直接返回由 API
+                    // 映射 409。撞键列名三方言错误信息均含
+                    // subscription_token（索引名/列名）。
+                    if !e.to_string().contains("subscription_token") {
+                        return Err(e);
+                    }
                     last_err = Some(e);
                     continue;
                 }
@@ -456,6 +462,21 @@ impl Store {
         let now = epoch(Utc::now());
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
+            // 中1（v0.1.27）：事务首步锁用户行——全站统一锁序
+            // 「用户行 → 租约/会话」（扣费/建会话/acquire 均
+            // 先锁用户），旧版 delete 先锁会话/租约最后删用户
+            // 行，与扣费并发反序死锁、与登录建会话并发留孤儿
+            // 会话。SQLite BEGIN IMMEDIATE 已串行化，无害。
+            sqlx::query(&ph(
+                &format!(
+                    "SELECT id FROM app_user WHERE id = ?{}",
+                    for_update(self.dialect)
+                ),
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
             sqlx::query(&ph(
                 "UPDATE portal_session SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
                 self.dialect,
@@ -512,7 +533,7 @@ impl Store {
         // 旧签名保持忽略 points_delta（积分走 adjust_points 或
         // 下面的 update_user_with_points），避免已接线的 handler
         // 两步走时重复加分。
-        match self.update_user_inner(id, req, false).await? {
+        match self.update_user_inner(id, req, false, None).await? {
             UpdateUserOutcome::Updated(user) => Ok(Some(*user)),
             UpdateUserOutcome::NotFound => Ok(None),
             UpdateUserOutcome::InsufficientPoints => {
@@ -532,7 +553,19 @@ impl Store {
         id: i64,
         req: &UpdateUserRequest,
     ) -> anyhow::Result<UpdateUserOutcome> {
-        self.update_user_inner(id, req, true).await
+        self.update_user_inner(id, req, true, None).await
+    }
+
+    /// 低2（v0.1.27）：字段+积分+points.adjust 审计同事务
+    /// ——审计写失败整批回滚，不再字段生效审计缺失。
+    /// `audit` 为 (actor, actor_role, ip_address)。
+    pub async fn update_user_with_points_audited(
+        &self,
+        id: i64,
+        req: &UpdateUserRequest,
+        audit: (String, Option<String>, Option<String>),
+    ) -> anyhow::Result<UpdateUserOutcome> {
+        self.update_user_inner(id, req, true, Some(audit)).await
     }
 
     async fn update_user_inner(
@@ -540,6 +573,7 @@ impl Store {
         id: i64,
         req: &UpdateUserRequest,
         apply_points: bool,
+        points_audit: Option<(String, Option<String>, Option<String>)>,
     ) -> anyhow::Result<UpdateUserOutcome> {
         let points_delta = if apply_points {
             req.points_delta.unwrap_or(0)
@@ -684,18 +718,45 @@ impl Store {
                 // 返回 InsufficientPoints 由外层回滚整批。
                 let balance_cap = i64::MAX - points_delta.max(0);
                 let changed = sqlx::query(&ph(
-                    "UPDATE app_user SET points_balance = points_balance + ? WHERE id = ? AND points_balance + ? >= 0 AND points_balance <= ?",
+                    "UPDATE app_user SET points_balance = points_balance + ? WHERE id = ? AND points_balance >= ? AND points_balance <= ?",
                     self.dialect,
                 ))
                 .bind(points_delta)
                 .bind(id)
-                .bind(points_delta)
+                // 低4：守卫改 points_balance >= -delta，余额近
+                // i64::MAX 时旧表达式 points_balance + delta
+                // 先溢出报错而非返回 0 行。
+                .bind(-points_delta)
                 .bind(balance_cap)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
                 if changed == 0 {
                     return Ok(UpdateUserOutcome::InsufficientPoints);
+                }
+                if let Some((actor, actor_role, ip)) = &points_audit {
+                    let balance: i64 = sqlx::query_scalar(&ph(
+                        "SELECT points_balance FROM app_user WHERE id = ?",
+                        self.dialect,
+                    ))
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    sqlx::query(&ph(
+                        "INSERT INTO audit_log (actor, actor_role, action, object_type, object_id, before_json, after_json, ip_address, created_at) VALUES (?, ?, 'points.adjust', 'user', ?, NULL, ?, ?, ?)",
+                        self.dialect,
+                    ))
+                    .bind(actor)
+                    .bind(actor_role)
+                    .bind(id.to_string())
+                    .bind(
+                        serde_json::json!({"delta": points_delta, "balance": balance})
+                            .to_string(),
+                    )
+                    .bind(ip)
+                    .bind(epoch(Utc::now()))
+                    .execute(&mut *tx)
+                    .await?;
                 }
             }
             if revoke_needed {
@@ -874,7 +935,17 @@ impl Store {
             .await?
             .rows_affected();
             if n == 0 {
-                return Ok(false);
+                // 低14（v0.1.27）：MySQL 同哈希同秒更新
+                // rows_affected=0——以行存在性判定，不误报
+                // 用户不存在（吊销/结束租约仍须执行）。
+                let exists: Option<i64> =
+                    sqlx::query_scalar(&ph("SELECT id FROM app_user WHERE id = ?", self.dialect))
+                        .bind(user_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if exists.is_none() {
+                    return Ok(false);
+                }
             }
             if let Some(except) = revoke_except {
                 self.revoke_all_portal_sessions_tx(&mut tx, user_id, except)

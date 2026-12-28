@@ -11,6 +11,10 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# B-M6：CI 只读仓库，不给写 token（依赖 build script 在此运行）。
+permissions:
+  contents: read
+
 # v0.1.17：同一 ref 的新推送取消进行中的旧构建，避免旧 CI 与新推送互相覆盖结论。
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -22,20 +26,83 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: install/release consistency (B-H1/B-L13/B-L14/B-L15)
+        # 真实产物名是 iptv-portal.wasm / iptv-admin.wasm（cargo-leptos
+        # 把 _bg.wasm 改名）；install.sh 曾误查 _bg.wasm 致真实包必失败
+        # （B-H1），此步断言 install.sh / install.ps1 / release.yml /
+        # Dockerfile 引用的 site/pkg 文件名与真实产物一致，出现
+        # _bg.wasm（.d.ts 除外）直接失败；并校验版本多处一致与
+        # release matrix / expected 清单不漂移。输出纯 ASCII。
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          root = pathlib.Path(".")
+          want = ["iptv-portal.js", "iptv-portal.wasm",
+                  "iptv-admin.js", "iptv-admin.wasm"]
+          bad = []
+          for name in ["install.sh", "install.ps1",
+                       ".github/workflows/release.yml", "Dockerfile"]:
+              text = (root / name).read_text(encoding="utf-8")
+              scrubbed = text.replace("_bg.wasm.d.ts", "")
+              if "_bg.wasm" in scrubbed:
+                  bad.append(name + " references _bg.wasm (real name is .wasm)")
+              for f in want:
+                  if f not in text:
+                      bad.append(name + " missing site/pkg reference " + f)
+          cargo = (root / "Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r"(?ms)^\[workspace\.package\].*?^version\s*=\s*\"([^\"]+)\"", cargo)
+          if not m:
+              bad.append("Cargo.toml workspace version not found")
+              version = ""
+          else:
+              version = m.group(1)
+          if version:
+              for name in ["README.md", ".env.example", "docs/ACCEPTANCE.md"]:
+                  head = (root / name).read_text(encoding="utf-8").splitlines()[0]
+                  if ("v" + version) not in head:
+                      bad.append(name + " title version != v" + version)
+              tauri = (root / "deploy/tauri-shell/tauri.conf.json").read_text(encoding="utf-8")
+              if ('"version":"' + version + '"') not in tauri.replace(" ", ""):
+                  bad.append("deploy/tauri-shell/tauri.conf.json version != " + version)
+          rel = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+          pairs = re.findall(r"pkg_os:\s*(\w+)\s*\n\s*pkg_arch:\s*(\w+)", rel)
+          if len(pairs) != 6:
+              bad.append("release matrix pairs != 6: " + repr(pairs))
+          for os_, arch in pairs:
+              ext = "zip" if os_ == "windows" else "tar.gz"
+              fname = "muse-iptv-$REF_NAME-%s-%s.%s" % (os_, arch, ext)
+              if fname not in rel:
+                  bad.append("release expected list missing " + fname)
+          if bad:
+              for b in bad:
+                  print("::error::" + b)
+              sys.exit(1)
+          print("consistency ok: site/pkg names, version " + version + ", matrix/expected")
+          PY
+          sh -n install.sh
+          sh -n deploy/entrypoint.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck --severity=error install.sh deploy/entrypoint.sh
+          else
+            echo "shellcheck not available, skipped"
+          fi
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch pinned 2026-12-27
         with:
           toolchain: "1.100"
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: i18n-check
-        run: cargo run -p xtask -- i18n-check
+        run: cargo run --locked -p xtask -- i18n-check
       - name: test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
       - name: leptos build (portal + admin, dev profile)
         # v0.1.18（B7）：此前 CI 从不构建前端，Leptos/WASM 回归要等
         # Docker/Release 构建才暴露；此处构建 portal + admin 的
@@ -48,22 +115,47 @@ jobs:
           cargo install cargo-leptos --version "=0.3.12" --locked
           cargo leptos build --cargo-locked -p iptv-portal
           cargo leptos build --cargo-locked -p iptv-admin
-      - name: smoke (SQLite 实跑)
+      - name: smoke (SQLite five services)
+        # B-L13: smoke all five binaries (was api only): api + worker +
+        # portal + admin + gateway, gateway /healthz must report ok
+        # and the Cargo version, portal/admin direct /healthz ok.
         run: |
-          cargo build --release -p iptv-api -p iptv-worker
-          mkdir -p /tmp/iptv-smoke
+          cargo build --release --locked -p iptv-api -p iptv-worker -p iptv-portal -p iptv-admin -p iptv-gateway
+          mkdir -p /tmp/iptv-smoke/site/pkg
+          cp target/site-portal/pkg/* target/site-admin/pkg/* /tmp/iptv-smoke/site/pkg/
+          for f in iptv-portal.js iptv-portal.wasm iptv-admin.js iptv-admin.wasm; do
+            test -f "/tmp/iptv-smoke/site/pkg/$f" || { echo "missing site/pkg/$f"; exit 1; }
+          done
           cd /tmp/iptv-smoke
-          DATABASE_URL=sqlite://./iptv.db IPTV_ADMIN_USER=admin IPTV_ADMIN_PASSWORD='smoke-test-123' PLAY_SECRET='smoke-test-play-secret' ADMIN_SECRET='smoke-test-admin-secret' BIND_ADDR=127.0.0.1:18080 timeout 30 ${{ github.workspace }}/target/release/iptv-api &
-          API_PID=$!
-          # v0.1.17：15 秒轮询等 /healthz（原 sleep 6 只试一次，启动稍慢就误红）。
+          export DATABASE_URL=sqlite://./iptv.db IPTV_ADMIN_USER=admin IPTV_ADMIN_PASSWORD='smoke-test-123' PLAY_SECRET='smoke-test-play-secret' ADMIN_SECRET='smoke-test-admin-secret'
+          export BIND_ADDR=127.0.0.1:18080 IPTV_API_BASE=http://127.0.0.1:18080
+          export IPTV_PORTAL_ADDR=127.0.0.1:18081 IPTV_ADMIN_ADDR=127.0.0.1:18082
+          export IPTV_PORTAL_BASE=http://127.0.0.1:18081 IPTV_ADMIN_BASE=http://127.0.0.1:18082
+          export GATEWAY_BIND_ADDR=127.0.0.1:18088 LEPTOS_SITE_ROOT=/tmp/iptv-smoke/site
+          BIN=${{ github.workspace }}/target/release
+          timeout 60 "$BIN/iptv-api" & API_PID=$!
+          timeout 60 "$BIN/iptv-worker" & WORKER_PID=$!
+          LEPTOS_SITE_ADDR=127.0.0.1:18081 timeout 60 "$BIN/iptv-portal" & PORTAL_PID=$!
+          LEPTOS_SITE_ADDR=127.0.0.1:18082 timeout 60 "$BIN/iptv-admin" & ADMIN_PID=$!
+          timeout 60 "$BIN/iptv-gateway" & GW_PID=$!
+          cleanup() { kill $API_PID $WORKER_PID $PORTAL_PID $ADMIN_PID $GW_PID 2>/dev/null || true; }
           _i=0
-          until curl -fsSL http://127.0.0.1:18080/healthz; do
+          until curl -fsS --max-time 3 http://127.0.0.1:18088/healthz > health.json 2>/dev/null \
+            && curl -fsS --max-time 3 http://127.0.0.1:18081/healthz >/dev/null 2>&1 \
+            && curl -fsS --max-time 3 http://127.0.0.1:18082/healthz >/dev/null 2>&1; do
             _i=$((_i + 1))
-            [ "$_i" -ge 15 ] && { echo "smoke 健康检查 15 秒内未通过"; kill $API_PID || true; exit 1; }
+            if [ "$_i" -ge 20 ]; then echo "smoke health 20s timeout"; cat health.json 2>/dev/null || true; cleanup; exit 1; fi
             sleep 1
           done
-          curl -fsSL http://127.0.0.1:18080/api/v1/openapi.json | head -c 200
-          kill $API_PID || true
+          cat health.json; echo
+          grep -q '"status":"ok"' health.json || { echo "health status not ok"; cleanup; exit 1; }
+          version="$(grep -m1 '^version = ' ${{ github.workspace }}/Cargo.toml | cut -d '"' -f2)"
+          grep -q "\"version\":\"$version\"" health.json || { echo "health version != $version"; cleanup; exit 1; }
+          curl -fsS --max-time 5 http://127.0.0.1:18088/api/v1/openapi.json | head -c 200; echo
+          for pid in $API_PID $WORKER_PID $PORTAL_PID $ADMIN_PID $GW_PID; do
+            kill -0 $pid 2>/dev/null || { echo "smoke process $pid died"; cleanup; exit 1; }
+          done
+          cleanup
 
   contract-postgres:
     name: 契约测试 PostgreSQL（§16）
@@ -79,15 +171,17 @@ jobs:
         ports: ["5432:5432"]
         options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch pinned 2026-12-27
         with:
           toolchain: "1.100"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: contract tests (PostgreSQL)
         env:
           DATABASE_URL: postgres://iptv:iptv@127.0.0.1:5432/iptv
-        run: cargo test -p iptv-store --test contract
+        run: cargo test --locked -p iptv-store --test contract
 
   contract-mysql:
     name: 契约测试 MySQL（§16）
@@ -102,12 +196,14 @@ jobs:
         ports: ["3306:3306"]
         options: --health-cmd "mysqladmin ping -h 127.0.0.1" --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch pinned 2026-12-27
         with:
           toolchain: "1.100"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: contract tests (MySQL)
         env:
           DATABASE_URL: mysql://root:iptv@127.0.0.1:3306/iptv
-        run: cargo test -p iptv-store --test contract
+        run: cargo test --locked -p iptv-store --test contract

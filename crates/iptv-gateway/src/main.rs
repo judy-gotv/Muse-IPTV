@@ -66,13 +66,36 @@ use tower_http::compression::CompressionLayer;
 const HOP_BY_HOP: &[&str] = &[
     "connection",
     "keep-alive",
+    "proxy-connection",
     "proxy-authenticate",
     "proxy-authorization",
     "te",
     "trailer",
+    "trailers",
     "transfer-encoding",
     "upgrade",
+    // G-L6：Forwarded 家族不透传——网关自己覆写 XFF/XFH/XFP，
+    // 客户端自带的 forwarded/x-forwarded-port 等一律丢弃，
+    // 上游只认网关写的那套。
+    "forwarded",
+    "x-forwarded-by",
+    "x-forwarded-port",
+    "x-forwarded-server",
+    "via",
 ];
+
+/// Connection 头里点名的逐跳头（G-L6，纯函数）：`Connection:
+/// X-Foo` 表示 X-Foo 只在本跳有效，转发时必须一并剥掉。
+fn connection_named_headers(headers: &header::HeaderMap) -> Vec<String> {
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Upstream {
@@ -248,8 +271,10 @@ fn normalize_path(path: &str) -> Option<String> {
         // 段内斜杠/反斜杠/控制字符：判定与转发必然分歧，直接拒绝。
         if decoded
             .iter()
-            .any(|&b| b == b'/' || b == b'\\' || b < 0x20 || b == 0x7f)
+            .any(|&b| b == b'/' || b == b'\\' || b == b';' || b < 0x20 || b == 0x7f)
         {
+            // ';' 是路径参数分隔符（..; 段上游可能按 .. 处理），
+            // 判定与转发必然分歧，直接拒绝（旧 G3）。
             return None;
         }
         trailing_slash = Some(idx) == last_nonempty && path.ends_with('/');
@@ -363,6 +388,16 @@ fn cache_control_is_public(cc: &str) -> bool {
 ///   或标了 public → no-store（G3，退出后后退/共享缓存不留私有页）；
 /// - 上游无 CC 时白名单静态产物补 public（见 cache_control_for）；
 /// - 其余保留上游（API 自带 no-store、/p 分片不干预）。
+///
+/// Cache-Control 是否含 max-age/s-maxage（纯函数）：非 public
+/// 但带 max-age 的私有响应同样会被浏览器/共享缓存留存。
+fn cache_control_has_max_age(cc: &str) -> bool {
+    cc.split(',').any(|d| {
+        let d = d.trim().to_ascii_lowercase();
+        d.starts_with("max-age") || d.starts_with("s-maxage")
+    })
+}
+
 fn response_cache_control(
     target: Upstream,
     status: StatusCode,
@@ -370,13 +405,24 @@ fn response_cache_control(
     upstream_cc: Option<&str>,
     has_set_cookie: bool,
 ) -> Option<&'static str> {
-    let upstream_public = upstream_cc.is_some_and(cache_control_is_public);
-    if has_set_cookie && (upstream_cc.is_none() || upstream_public) {
+    // G-L1：不只降级 public——带 max-age 的私有响应（无
+    // public 指令）此前原样保留，退出后后退仍能看到。
+    let upstream_cacheable =
+        upstream_cc.is_some_and(|cc| cache_control_is_public(cc) || cache_control_has_max_age(cc));
+    if has_set_cookie && (upstream_cc.is_none() || upstream_cacheable) {
         return Some("no-store");
     }
     if matches!(target, Upstream::Portal | Upstream::Admin)
         && static_cache_control(path).is_none()
-        && (upstream_cc.is_none() || upstream_public)
+        && (upstream_cc.is_none() || upstream_cacheable)
+    {
+        return Some("no-store");
+    }
+    // G-L1：API 非播放/订阅路径无 CC 时补 no-store（JSON 私有
+    // 数据不进缓存；/p 分片与 /sub 清单由 API 自己定缓存）。
+    if target == Upstream::Api
+        && upstream_cc.is_none()
+        && !(path == "/p" || path.starts_with("/p/") || path == "/sub" || path.starts_with("/sub/"))
     {
         return Some("no-store");
     }
@@ -422,6 +468,28 @@ fn add_security_headers(headers: &mut header::HeaderMap, https: bool) {
             HeaderValue::from_static("max-age=31536000"),
         );
     }
+    // G-L9：CSP + Referrer-Policy。此前只有 X-Frame-Options/
+    // nosniff/HSTS。CSP 按本站实际需要放行：Leptos hydration
+    // 内联脚本与内联样式、wasm 编译、频道 logo 外链图、hls.js
+    // blob worker/media；其余默认同源，object/base/form 收紧。
+    if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; \
+                 style-src 'self' 'unsafe-inline'; img-src 'self' data: http: https:; \
+                 media-src 'self' blob: http: https:; connect-src 'self' http: https:; \
+                 worker-src 'self' blob:; font-src 'self' data:; object-src 'none'; \
+                 base-uri 'self'; form-action 'self'; frame-ancestors 'self'",
+            ),
+        );
+    }
+    if !headers.contains_key(header::REFERRER_POLICY) {
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("same-origin"),
+        );
+    }
 }
 
 /// 上传超时豁免判定（纯函数，N2-G1）：只限 POST
@@ -444,6 +512,8 @@ fn skip_compression(path: &str) -> bool {
         || path.starts_with("/sub/")
         || lower.ends_with(".m3u")
         || lower.ends_with(".m3u8")
+        // 旧 G12：wasm 每请求现压 CPU 贵且收益小，跳过。
+        || lower.ends_with(".wasm")
 }
 
 /// 全站 gzip 压缩，但排除播放路径 `/p/*`：分片流式透传，压缩会缓冲
@@ -457,7 +527,12 @@ async fn compression_middleware(req: Request, next: Next) -> Response {
     if skip {
         return next.run(req).await;
     }
-    let service = CompressionLayer::new().gzip(true).layer(next);
+    // 旧 G12：压缩层进程级缓存，不每请求新建。
+    static LAYER: std::sync::OnceLock<CompressionLayer> = std::sync::OnceLock::new();
+    let service = LAYER
+        .get_or_init(|| CompressionLayer::new().gzip(true))
+        .clone()
+        .layer(next);
     match service.oneshot(req).await {
         Ok(resp) => resp.map(Body::new),
         Err(err) => match err {},
@@ -479,6 +554,53 @@ struct Gate {
     /// N17：可信反代白名单（`GATEWAY_TRUSTED_PROXIES`）；只有对端 IP
     /// 在此列时，`trust_xff` 才追加入站 XFF。空 = 不信任任何入站 XFF。
     trusted_proxies: Vec<IpAddr>,
+    /// G-M3：请求级信号量分池——普通请求与 /p 长流分开，
+    /// /p 慢连接占满不饿死登录/healthz；healthz 独立小池预留。
+    general_permits: Arc<tokio::sync::Semaphore>,
+    p_permits: Arc<tokio::sync::Semaphore>,
+    healthz_permits: Arc<tokio::sync::Semaphore>,
+    /// G-M3：per-IP 并发上限（按网关认定的客户端 IP 计数）。
+    per_ip: Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>>,
+    max_per_ip: usize,
+}
+
+/// per-IP 并发计数守卫：Drop 时递减，归零移除条目。
+struct PerIpGuard {
+    map: Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl Drop for PerIpGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.map.lock() {
+            if let Some(n) = map.get_mut(&self.ip) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    map.remove(&self.ip);
+                }
+            }
+        }
+    }
+}
+
+/// 把 permit/守卫绑到 body 流上（G-M3）：响应体流完/断开才
+/// 释放，长流期间一直占池，不只占到响应头。
+fn hold_permits_stream<S>(
+    stream: S,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ip_guard: Option<PerIpGuard>,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>>
+where
+    S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+{
+    use futures_util::stream::unfold;
+    let stream = Box::pin(stream);
+    unfold(
+        (stream, permit, ip_guard),
+        move |(mut s, permit, ip_guard)| async move {
+            s.next().await.map(|item| (item, (s, permit, ip_guard)))
+        },
+    )
 }
 
 /// 解析 `GATEWAY_TRUSTED_PROXIES`（逗号分隔 IP）；解析失败的条目忽略并记 warning。
@@ -572,7 +694,14 @@ fn resolve_client_ip(
             return *hop;
         }
     }
-    chain[0]
+    // G-L10：全链可信时最左项是客户端自报（首个反代若 append
+    // 而非覆写，伪造项就在最左）；取对端亲眼看到的上一跳
+    //（倒数第二项），无上一跳时用对端本身。
+    if chain.len() >= 2 {
+        chain[chain.len() - 2]
+    } else {
+        peer
+    }
 }
 
 /// 出站 X-Forwarded-Proto 取值（v0.1.17，纯函数）：网关无 TLS，默认
@@ -580,8 +709,10 @@ fn resolve_client_ip(
 /// `https`（客户端直连时自带的 proto 头一律不信任）。多跳时入站值
 /// 形如 `https, http`，取首项（最外层客户端实际用的协议）。
 fn forwarded_proto(peer_trusted: bool, incoming: Option<&str>) -> &'static str {
-    let first = incoming.and_then(|p| p.split(',').next());
-    if peer_trusted && first.is_some_and(|p| p.trim().eq_ignore_ascii_case("https")) {
+    // G-L2：多值 XFP 取最后一项——那是离网关最近的可信反代
+    // 声明的入站协议；首项是客户端可伪造的自报值。
+    let last = incoming.and_then(|p| p.rsplit(',').next());
+    if peer_trusted && last.is_some_and(|p| p.trim().eq_ignore_ascii_case("https")) {
         "https"
     } else {
         "http"
@@ -596,11 +727,21 @@ fn forwarded_proto(peer_trusted: bool, incoming: Option<&str>) -> &'static str {
 fn build_upstream_client(total_timeout: Option<std::time::Duration>) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(5))
+        // G-M3：上游连接池空闲上限，慢连接不无限堆积 socket。
+        .pool_max_idle_per_host(32)
         .redirect(reqwest::redirect::Policy::none());
     if let Some(t) = total_timeout {
         builder = builder.timeout(t);
     }
-    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+    // G-L11：构建失败不再静默降级为默认客户端（那会丢超时与
+    // 禁重定向，登录 303 被吃成 200）；直接退出让部署方看见。
+    match builder.build() {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("gateway: refusing to start: cannot build upstream HTTP client: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 impl Gate {
@@ -623,11 +764,22 @@ fn upstream_base_error(value: &str) -> Option<String> {
         Ok(url) if url.scheme() == "http" || url.scheme() == "https" => {
             // host_str() 要求非空：`http://` 这类空 host 必须拦住
             //（`http:///path` 按 WHATWG 解析 host 是 `path`，不在此拦）。
-            if url.host_str().is_some_and(|h| !h.is_empty()) {
-                None
-            } else {
-                Some("missing host".to_string())
+            if url.host_str().is_none_or(|h| h.is_empty()) {
+                return Some("missing host".to_string());
             }
+            // G-L4/G-M4：userinfo/query/fragment/非根路径一律拒
+            // ——转发是 base+path 直接拼接，带路径会拼错、带
+            // userinfo 会把凭据写进启动日志与错误信息。
+            if !url.username().is_empty() || url.password().is_some() {
+                return Some("userinfo is not allowed".to_string());
+            }
+            if url.query().is_some() || url.fragment().is_some() {
+                return Some("query/fragment is not allowed".to_string());
+            }
+            if url.path() != "/" && !url.path().is_empty() {
+                return Some("path must be empty (base is scheme://host:port)".to_string());
+            }
+            None
         }
         Ok(url) => Some(format!("scheme {:?} is not http/https", url.scheme())),
         Err(e) => Some(format!("not a valid absolute URL ({e})")),
@@ -645,7 +797,7 @@ fn validate_upstream_base(var: &str, value: &str) -> String {
         );
         std::process::exit(1);
     }
-    value.to_string()
+    value.trim_end_matches('/').to_string()
 }
 
 fn is_hop_by_hop(name: &str) -> bool {
@@ -745,6 +897,10 @@ where
 struct UploadProgress {
     last_chunk: std::time::Instant,
     completed_at: Option<std::time::Instant>,
+    /// G-L3：流出错（客户端断开）与正常发完分开记——此前出错
+    /// 也记完成，看门狗按「等响应头 600 秒」误判。
+    failed: bool,
+    started_at: std::time::Instant,
 }
 
 /// 给上传请求体流打进展标记：每 chunk 更新时刻，流结束（或出错）
@@ -773,7 +929,7 @@ where
                 }
                 Some(Err(e)) => {
                     if let Ok(mut p) = progress.lock() {
-                        p.completed_at = Some(std::time::Instant::now());
+                        p.failed = true;
                     }
                     Some((Err(e), (s, true)))
                 }
@@ -798,13 +954,17 @@ fn upstream_response(
     upload: bool,
     target: Upstream,
     https: bool,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ip_guard: Option<PerIpGuard>,
 ) -> Response {
     let status = res.status();
     let mut headers = res.headers().clone();
     let stream = res.bytes_stream();
+    // G-L6：逐跳头 + Connection 点名的头一并剥掉。
+    let named = connection_named_headers(&headers);
     let hop_names: Vec<header::HeaderName> = headers
         .keys()
-        .filter(|name| is_hop_by_hop(name.as_str()))
+        .filter(|name| is_hop_by_hop(name.as_str()) || named.iter().any(|n| n == name.as_str()))
         .cloned()
         .collect();
     for name in hop_names {
@@ -814,9 +974,29 @@ fn upstream_response(
         let cookies: Vec<HeaderValue> = headers
             .get_all(header::SET_COOKIE)
             .iter()
-            .map(|v| match v.to_str().ok().and_then(secure_cookie_value) {
-                Some(new) => HeaderValue::from_str(&new).unwrap_or_else(|_| v.clone()),
-                None => v.clone(),
+            .map(|v| {
+                // G-L2：非 UTF-8 Set-Cookie 按字节判 Secure 并
+                // 追加，不再因 to_str 失败漏加。
+                match v.to_str() {
+                    Ok(text) => match secure_cookie_value(text) {
+                        Some(new) => HeaderValue::from_str(&new).unwrap_or_else(|_| v.clone()),
+                        None => v.clone(),
+                    },
+                    Err(_) => {
+                        let bytes = v.as_bytes();
+                        let has_secure = bytes
+                            .split(|b| *b == b';')
+                            .skip(1)
+                            .any(|attr| attr.trim_ascii().eq_ignore_ascii_case(b"secure"));
+                        if has_secure {
+                            v.clone()
+                        } else {
+                            let mut new = bytes.to_vec();
+                            new.extend_from_slice(b"; Secure");
+                            HeaderValue::from_bytes(&new).unwrap_or_else(|_| v.clone())
+                        }
+                    }
+                }
             })
             .collect();
         headers.remove(header::SET_COOKIE);
@@ -839,17 +1019,16 @@ fn upstream_response(
     }
     add_security_headers(&mut headers, https);
     let is_p = path == "/p" || path.starts_with("/p/");
-    let body = if is_p {
-        Body::from_stream(bounded_stream(
-            stream,
-            UPSTREAM_BODY_IDLE_TIMEOUT,
-            Some(P_TOTAL_TIMEOUT),
-        ))
+    // G-L8：非 /p 响应体空闲放宽到 180 秒，慢下行（大清单/
+    // 弱网）不被 60 秒截断；请求体空闲仍 60 秒。
+    let bounded = if is_p {
+        bounded_stream(stream, UPSTREAM_BODY_IDLE_TIMEOUT, Some(P_TOTAL_TIMEOUT))
     } else if upload {
-        Body::from_stream(idle_timeout_stream(stream, UPLOAD_IDLE_TIMEOUT))
+        bounded_stream(stream, UPLOAD_IDLE_TIMEOUT, None)
     } else {
-        Body::from_stream(idle_timeout_stream(stream, BODY_IDLE_TIMEOUT))
+        bounded_stream(stream, Duration::from_secs(180), None)
     };
+    let body = Body::from_stream(hold_permits_stream(bounded, permit, ip_guard));
     let mut out = Response::new(body);
     *out.status_mut() = status;
     *out.headers_mut() = headers;
@@ -866,9 +1045,68 @@ fn gateway_response(status: StatusCode, msg: &'static str, https: bool) -> Respo
     out
 }
 
+/// 超限 503（G-M3）：带 Retry-After，客户端/播放器知道退避，
+/// 不再静默 drop 连接。
+fn gateway_busy(https: bool) -> Response {
+    let mut out = gateway_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "gateway: too many concurrent requests",
+        https,
+    );
+    out.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    out
+}
+
 /// 内嵌 favicon：16×16 蓝色圆角方块 + 白色 M 字（SVG，无需额外文件；
 /// 浏览器接受 SVG favicon）。网关直接回 200，不再让它落到门户/后台 404。
 const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" rx="3" fill="#2563eb"/><text x="8" y="12" font-size="10" text-anchor="middle" fill="#fff" font-family="sans-serif">M</text></svg>"##;
+
+/// 已知前缀大小写归一（旧 G6，纯函数）：首段大小写不敏感命中
+/// admin/api/p/sub/healthz/metrics/pkg/favicon.ico 时改小写，
+/// `/Admin/users` 不再落门户 404；其余段（Token 等）原样保留。
+/// `/api` 的第二段 v1 同样归一。
+fn normalize_known_prefix(path: &str) -> String {
+    let mut parts: Vec<&str> = path.split('/').collect();
+    if parts.len() > 1 {
+        let first = parts[1].to_ascii_lowercase();
+        if matches!(
+            first.as_str(),
+            "admin" | "api" | "p" | "sub" | "healthz" | "metrics" | "pkg" | "favicon.ico"
+        ) && first != parts[1]
+        {
+            // 用 owned 重组，避免借用问题。
+            let mut owned: Vec<String> = parts.iter().map(|p| p.to_string()).collect();
+            owned[1] = first;
+            if owned.len() > 2 && owned[1] == "api" && owned[2].eq_ignore_ascii_case("v1") {
+                owned[2] = "v1".to_string();
+            }
+            return owned.join("/");
+        }
+        if parts[1] == "api"
+            && parts.len() > 2
+            && parts[2].eq_ignore_ascii_case("v1")
+            && parts[2] != "v1"
+        {
+            let mut owned: Vec<String> = parts.iter().map(|p| p.to_string()).collect();
+            owned[2] = "v1".to_string();
+            return owned.join("/");
+        }
+    }
+    let _ = &mut parts;
+    path.to_string()
+}
+
+/// 日志路径脱敏（G-M4，纯函数）：订阅 Token、播放签名、票据
+/// 都在路径里，上游失败日志只记路径形状不记凭据。
+fn redact_path(path: &str) -> String {
+    for prefix in ["/sub/", "/p/", "/t/"] {
+        if path.starts_with(prefix) {
+            return format!("{prefix}***");
+        }
+    }
+    path.to_string()
+}
 
 async fn proxy(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -880,16 +1118,56 @@ async fn proxy(
     // 先判定可信 proto（决定 Secure Cookie/HSTS/安全头），早期
     // 拒绝/重定向响应同样适用；入站 proto 只在对端可信时采信。
     let peer_trusted = peer_is_trusted(peer.ip(), &gate.trusted_proxies);
-    let incoming_proto = req
+    // G-L2：proto 信任门与 XFF 一致——开关开且对端在白名单才
+    // 采信（此前只看白名单，开关关时 proto 仍被信任）。
+    let trust_forwarded = gate.trust_xff && peer_trusted;
+    // 多个 XFP 头按序合并（G-L10：非 UTF-8 头使整组不可信，
+    // 不再静默丢弃后用残余值判定）。
+    let proto_values: Vec<Option<&str>> = req
         .headers()
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    let proto = forwarded_proto(peer_trusted, incoming_proto.as_deref());
+        .get_all("x-forwarded-proto")
+        .iter()
+        .map(|v| v.to_str().ok())
+        .collect();
+    let incoming_proto = if proto_values.is_empty() || proto_values.iter().any(|v| v.is_none()) {
+        None
+    } else {
+        Some(
+            proto_values
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    };
+    let proto = forwarded_proto(trust_forwarded, incoming_proto.as_deref());
     let https = proto == "https";
+    // G-M2：入站带转发头但未被信任（多半是按 README 反代部署
+    // 却没设 GATEWAY_TRUST_XFF/TRUSTED_PROXIES）时打一次
+    // warning，Secure/HSTS/XFF 不生效的原因不再无声无息。
+    if !trust_forwarded
+        && (req.headers().contains_key("x-forwarded-for")
+            || req.headers().contains_key("x-forwarded-proto"))
+    {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            tracing::warn!(
+                "gateway: inbound X-Forwarded-* headers from {peer} are being ignored                  (GATEWAY_TRUST_XFF/TRUSTED_PROXIES not configured for this peer);                  Secure cookie/HSTS/client-IP will reflect the direct connection.                  Behind a reverse proxy, set GATEWAY_TRUST_XFF=1 and                  GATEWAY_TRUSTED_PROXIES to the proxy IP."
+            );
+        }
+    }
+    // G-L7：TRACE/CONNECT 不转发（TRACE 回显头、CONNECT 是
+    // 隧道语义，网关都不是它们的代理）。
+    if matches!(method, Method::TRACE | Method::CONNECT) {
+        return gateway_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "gateway: method not allowed",
+            https,
+        );
+    }
     // v0.1.17：双斜杠归一——`//` 开头的 protocol-relative 路径直接
     // 400，不转发；其余连续斜杠压成一个后再路由/归一/转发。
-    let Some(normalized) = normalize_path(uri.path()) else {
+    let Some(normalized) = normalize_path(uri.path()).map(|p| normalize_known_prefix(&p)) else {
         return gateway_response(
             StatusCode::BAD_REQUEST,
             "gateway: invalid path rejected",
@@ -964,18 +1242,21 @@ async fn proxy(
     // XFF 可能拆在多个头里，按序合并再做可信链解析（只取首个头
     // 会漏掉后段真实跳数）。
     let incoming_xff = {
-        let values: Vec<&str> = parts
+        // G-L10：任一 XFF 头非 UTF-8 则整组不可信（此前丢弃
+        // 该头、用残余链判定，可被构造绕过）。
+        let values: Vec<Option<&str>> = parts
             .headers
             .get_all("x-forwarded-for")
             .iter()
-            .filter_map(|v| v.to_str().ok())
+            .map(|v| v.to_str().ok())
             .collect();
-        if values.is_empty() {
+        if values.is_empty() || values.iter().any(|v| v.is_none()) {
             None
         } else {
-            Some(values.join(", "))
+            Some(values.into_iter().flatten().collect::<Vec<_>>().join(", "))
         }
     };
+    let named = connection_named_headers(&parts.headers);
     for (name, value) in parts.headers.iter() {
         let n = name.as_str();
         if n == "host"
@@ -985,6 +1266,7 @@ async fn proxy(
             || n == "x-real-ip"
             || n == "x-forwarded-proto"
             || is_hop_by_hop(n)
+            || named.iter().any(|x| x == n)
         {
             continue;
         }
@@ -1018,6 +1300,37 @@ async fn proxy(
         out = out.header("x-forwarded-proto", v);
     }
 
+    // G-M3：请求级限流分池。healthz 独立小池（/p 长流占满也
+    // 不饿死健康检查）；/p 与普通请求分池；per-IP 上限防单
+    // 客户端占满。超限回 503 + Retry-After。permit 随响应
+    // body 流持有到流完（见 upstream_response）。
+    let pool = if path == "/healthz" {
+        &gate.healthz_permits
+    } else if is_p {
+        &gate.p_permits
+    } else {
+        &gate.general_permits
+    };
+    let permit = match pool.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => return gateway_busy(https),
+    };
+    let ip_guard = {
+        let mut map = match gate.per_ip.lock() {
+            Ok(map) => map,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let count = map.entry(client_ip).or_insert(0);
+        if *count >= gate.max_per_ip {
+            return gateway_busy(https);
+        }
+        *count += 1;
+        PerIpGuard {
+            map: gate.per_ip.clone(),
+            ip: client_ip,
+        }
+    };
+
     // 流式转发 body（不缓冲；空 body 的 GET/HEAD 同样走这条路）。
     let has_body = !matches!(method, Method::GET | Method::HEAD | Method::DELETE)
         || parts.headers.contains_key(header::CONTENT_LENGTH)
@@ -1029,6 +1342,8 @@ async fn proxy(
     let upload_progress = Arc::new(std::sync::Mutex::new(UploadProgress {
         last_chunk: std::time::Instant::now(),
         completed_at: None,
+        failed: false,
+        started_at: std::time::Instant::now(),
     }));
     if has_body {
         if is_upload {
@@ -1070,14 +1385,25 @@ async fn proxy(
             match tokio::time::timeout(Duration::from_secs(5), &mut send_fut).await {
                 Ok(r) => break r,
                 Err(_) => {
-                    let (idle, completed_idle) = upload_progress
+                    let (idle, completed_idle, failed, total) = upload_progress
                         .lock()
-                        .map(|p| (p.last_chunk.elapsed(), p.completed_at.map(|t| t.elapsed())))
+                        .map(|p| {
+                            (
+                                p.last_chunk.elapsed(),
+                                p.completed_at.map(|t| t.elapsed()),
+                                p.failed,
+                                p.started_at.elapsed(),
+                            )
+                        })
                         .unwrap_or_default();
-                    let timed_out = match completed_idle {
-                        Some(done_idle) => done_idle > UPLOAD_RESPONSE_HEAD_TIMEOUT,
-                        None => idle > UPLOAD_IDLE_TIMEOUT,
-                    };
+                    // G-L3：出错立即放弃（不再等 600 秒）；总时长
+                    // 宽松上限 6 小时，慢滴无限挂有界。
+                    let timed_out = failed
+                        || total > Duration::from_secs(6 * 60 * 60)
+                        || match completed_idle {
+                            Some(done_idle) => done_idle > UPLOAD_RESPONSE_HEAD_TIMEOUT,
+                            None => idle > UPLOAD_IDLE_TIMEOUT,
+                        };
                     if timed_out {
                         return gateway_response(
                             StatusCode::GATEWAY_TIMEOUT,
@@ -1092,23 +1418,63 @@ async fn proxy(
         out.send().await
     };
     match res {
-        Ok(res) => upstream_response(res, path, is_upload, target, https),
+        Ok(res) => upstream_response(
+            res,
+            path,
+            is_upload,
+            target,
+            https,
+            Some(permit),
+            Some(ip_guard),
+        ),
         Err(e) => {
-            tracing::warn!("gateway: upstream {target:?} {method} {path} failed: {e}");
-            gateway_response(
-                StatusCode::BAD_GATEWAY,
-                "gateway: upstream unreachable",
-                https,
-            )
+            // G-M4/G-L8：日志路径脱敏、错误只记类别（reqwest
+            // 错误串含完整 URL，订阅 Token/签名不进日志）；
+            // 超时回 504 与不可达 502 分开。
+            let kind = if e.is_timeout() {
+                "timeout"
+            } else if e.is_connect() {
+                "connect"
+            } else if e.is_request() {
+                "request"
+            } else {
+                "other"
+            };
+            tracing::warn!(
+                "gateway: upstream {target:?} {method} {} failed: {kind}",
+                redact_path(path)
+            );
+            if e.is_timeout() {
+                gateway_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "gateway: upstream timed out",
+                    https,
+                )
+            } else {
+                gateway_response(
+                    StatusCode::BAD_GATEWAY,
+                    "gateway: upstream unreachable",
+                    https,
+                )
+            }
         }
     }
 }
 
-/// 解析正整数环境变量（非法/缺失回落默认并告警）。
+/// 解析正整数环境变量（非法/缺失回落默认并告警；G-L5：
+/// 超上界钳制并告警，极端值不再让 Semaphore::new panic）。
 fn parse_env_usize(var: &str, default: usize) -> usize {
+    parse_env_usize_capped(var, default, 65_536)
+}
+
+fn parse_env_usize_capped(var: &str, default: usize, max: usize) -> usize {
     match std::env::var(var) {
         Ok(v) => match v.trim().parse::<usize>() {
-            Ok(n) if n > 0 => n,
+            Ok(n) if n > 0 && n <= max => n,
+            Ok(n) if n > max => {
+                tracing::warn!("gateway: {var}={n} exceeds max {max}, clamping");
+                max
+            }
             _ => {
                 tracing::warn!("gateway: ignoring invalid {var}={v:?}, using {default}");
                 default
@@ -1145,12 +1511,34 @@ async fn main() {
         api,
         portal,
         admin,
-        trust_xff: std::env::var("GATEWAY_TRUST_XFF")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false),
+        trust_xff: match std::env::var("GATEWAY_TRUST_XFF") {
+            Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
+            Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.trim().is_empty() => false,
+            Ok(v) => {
+                // G-L5：开关非法值不再静默当关。
+                tracing::warn!(
+                    "gateway: ignoring invalid GATEWAY_TRUST_XFF={v:?} (expected 1/0), treating as off"
+                );
+                false
+            }
+            Err(_) => false,
+        },
         trusted_proxies: parse_trusted_proxies(
             &std::env::var("GATEWAY_TRUSTED_PROXIES").unwrap_or_default(),
         ),
+        general_permits: Arc::new(tokio::sync::Semaphore::new(parse_env_usize_capped(
+            "GATEWAY_MAX_REQUESTS",
+            384,
+            8192,
+        ))),
+        p_permits: Arc::new(tokio::sync::Semaphore::new(parse_env_usize_capped(
+            "GATEWAY_MAX_P_REQUESTS",
+            512,
+            8192,
+        ))),
+        healthz_permits: Arc::new(tokio::sync::Semaphore::new(32)),
+        per_ip: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        max_per_ip: parse_env_usize_capped("GATEWAY_MAX_PER_IP", 128, 8192),
     });
     // N17：trust 开关开了但白名单为空时，开关不起任何作用——明确告警，
     // 避免以为已信任反代而实际仍在覆盖 XFF。
@@ -1174,7 +1562,7 @@ async fn main() {
     // builder 直连，ConnectInfo 注入与 axum::serve 完全一致。
     let max_connections = parse_env_usize("GATEWAY_MAX_CONNECTIONS", 1024);
     let header_timeout =
-        Duration::from_secs(parse_env_usize("GATEWAY_HEADER_TIMEOUT_SECS", 10) as u64);
+        Duration::from_secs(parse_env_usize_capped("GATEWAY_HEADER_TIMEOUT_SECS", 10, 3600) as u64);
     tracing::info!(
         "gateway listening on {bind_addr} (api={} portal={} admin={} max_connections={max_connections} header_timeout={header_timeout:?})",
         gate.api,
@@ -1193,17 +1581,53 @@ async fn main() {
         .http2()
         .keep_alive_interval(Duration::from_secs(30))
         .keep_alive_timeout(Duration::from_secs(10))
-        .max_concurrent_streams(128u32)
+        .max_concurrent_streams(32u32)
         .timer(hyper_util::rt::TokioTimer::new());
     let builder = Arc::new(builder);
-    loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!("gateway: accept failed: {e}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
+    // 旧 G9：优雅停机——SIGINT/SIGTERM 后停 accept、等在飞
+    // 连接排空（上限 10 秒）再退出，systemd 重启不硬切长流。
+    let mut connections = tokio::task::JoinSet::new();
+    let shutdown = async {
+        let ctrl_c = tokio::signal::ctrl_c();
+        #[cfg(unix)]
+        {
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("install SIGTERM handler");
+            tokio::select! {
+                _ = ctrl_c => {}
+                _ = term.recv() => {}
             }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = ctrl_c.await;
+        }
+    };
+    tokio::pin!(shutdown);
+    let mut accept_errors = 0u32;
+    loop {
+        let (stream, peer) = tokio::select! {
+            _ = &mut shutdown => {
+                tracing::info!("gateway: shutdown signal received, draining connections");
+                break;
+            }
+            accepted = listener.accept() => match accepted {
+                Ok(v) => {
+                    accept_errors = 0;
+                    v
+                }
+                Err(e) => {
+                    // 旧 G9：accept 连续失败指数退避，不刷屏。
+                    accept_errors += 1;
+                    if accept_errors == 1 || accept_errors % 10 == 0 {
+                        tracing::warn!("gateway: accept failed ({accept_errors} in a row): {e}");
+                    }
+                    let backoff = Duration::from_millis(100u64 << accept_errors.min(5));
+                    tokio::time::sleep(backoff).await;
+                    continue;
+                }
+            },
         };
         let Ok(permit) = semaphore.clone().try_acquire_owned() else {
             tracing::debug!("gateway: connection limit reached, closing {peer}");
@@ -1212,7 +1636,9 @@ async fn main() {
         };
         let make_service = make_service.clone();
         let builder = builder.clone();
-        tokio::spawn(async move {
+        // 回收已结束的连接任务，JoinSet 不无界累积。
+        while connections.try_join_next().is_some() {}
+        connections.spawn(async move {
             let _permit = permit;
             let svc = match make_service.oneshot(peer).await {
                 Ok(svc) => svc,
@@ -1226,6 +1652,14 @@ async fn main() {
                 tracing::debug!("gateway: connection from {peer} ended: {e}");
             }
         });
+    }
+    // 排空在飞连接（上限 10 秒，超时直接退出）。
+    let drain = async { while connections.join_next().await.is_some() {} };
+    if tokio::time::timeout(Duration::from_secs(10), drain)
+        .await
+        .is_err()
+    {
+        tracing::warn!("gateway: drain timed out, exiting with connections still open");
     }
 }
 
@@ -1251,7 +1685,11 @@ mod tests {
         // 合法：默认三值与带路径/端口的绝对 URL。
         assert_eq!(upstream_base_error("http://127.0.0.1:8080"), None);
         assert_eq!(upstream_base_error("http://127.0.0.1:18081"), None);
-        assert_eq!(upstream_base_error("https://example.com:8443/api"), None);
+        assert_eq!(upstream_base_error("https://example.com:8443"), None);
+        // G-L4：带路径/userinfo/query 的 base 拒绝。
+        assert!(upstream_base_error("https://example.com:8443/api").is_some());
+        assert!(upstream_base_error("http://user:pass@127.0.0.1:8080").is_some());
+        assert!(upstream_base_error("http://127.0.0.1:8080/?x=1").is_some());
         // 非法：无 scheme（m28 原案）、scheme 非 http/https、无 host。
         assert!(upstream_base_error("127.0.0.1:8080").is_some());
         assert!(upstream_base_error("localhost:8080").is_some());
@@ -1582,6 +2020,50 @@ mod tests {
     }
 
     #[test]
+    fn redact_and_prefix_normalization() {
+        // G-M4：凭据路径脱敏，普通路径原样。
+        assert_eq!(redact_path("/sub/secret123.m3u"), "/sub/***");
+        assert_eq!(redact_path("/p/signed/seg.ts"), "/p/***");
+        assert_eq!(redact_path("/admin/users"), "/admin/users");
+        // 旧 G6：已知前缀大小写归一，Token 段不动。
+        assert_eq!(normalize_known_prefix("/Admin/users"), "/admin/users");
+        assert_eq!(normalize_known_prefix("/API/V1/me"), "/api/v1/me");
+        assert_eq!(normalize_known_prefix("/sub/AbC123.m3u"), "/sub/AbC123.m3u");
+        assert_eq!(normalize_known_prefix("/channels"), "/channels");
+        // 旧 G3：分号段拒绝。
+        assert!(normalize_path("/admin/..;/users").is_none());
+    }
+
+    #[test]
+    fn connection_named_and_cache_max_age() {
+        let mut h = header::HeaderMap::new();
+        h.insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("X-Foo, keep-alive"),
+        );
+        assert_eq!(connection_named_headers(&h), vec!["x-foo", "keep-alive"]);
+        // G-L1：非 public 带 max-age 的私有响应降级 no-store。
+        assert_eq!(
+            response_cache_control(
+                Upstream::Portal,
+                StatusCode::OK,
+                "/me",
+                Some("private, max-age=600"),
+                false,
+            ),
+            Some("no-store")
+        );
+        assert_eq!(
+            response_cache_control(Upstream::Api, StatusCode::OK, "/api/v1/me", None, false),
+            Some("no-store")
+        );
+        assert_eq!(
+            response_cache_control(Upstream::Api, StatusCode::OK, "/p/seg.ts", None, false),
+            None
+        );
+    }
+
+    #[test]
     fn forwarded_proto_values() {
         // v0.1.17：默认 http；只有可信反代 + 入站声明 https 才写 https；
         // 客户端直连时自带的 proto 头一律不信任。
@@ -1592,8 +2074,9 @@ mod tests {
         assert_eq!(forwarded_proto(true, Some("https")), "https");
         assert_eq!(forwarded_proto(true, Some("HTTPS")), "https");
         assert_eq!(forwarded_proto(true, Some(" https ")), "https");
-        assert_eq!(forwarded_proto(true, Some("https, http")), "https");
-        assert_eq!(forwarded_proto(true, Some("http, https")), "http");
+        // G-L2：多值取最后一项（最近可信反代声明），首项可伪造。
+        assert_eq!(forwarded_proto(true, Some("https, http")), "http");
+        assert_eq!(forwarded_proto(true, Some("http, https")), "https");
     }
 
     #[test]
@@ -1743,10 +2226,10 @@ mod tests {
             resolve_client_ip(peer, Some("[2001:db8::5]:443, 10.0.0.1"), true, &trusted),
             "2001:db8::5".parse::<IpAddr>().unwrap()
         );
-        // 全链可信取最左合法项。
+        // G-L10：全链可信取对端亲眼看到的上一跳，不取最左自报项。
         assert_eq!(
             resolve_client_ip(peer, Some("10.0.0.1, 127.0.0.1"), true, &trusted),
-            "10.0.0.1".parse::<IpAddr>().unwrap()
+            "127.0.0.1".parse::<IpAddr>().unwrap()
         );
     }
 

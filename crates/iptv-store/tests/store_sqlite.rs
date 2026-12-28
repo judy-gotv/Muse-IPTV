@@ -1122,7 +1122,7 @@ async fn update_user_does_not_rewrite_points_snapshot() {
 /// v0.1.18：版本化迁移——重复 migrate 成功，`schema_migrations` 恰好
 /// 14 行（版本 1–14），V13 的认领列与新索引存在。
 #[tokio::test]
-async fn migrate_twice_records_fifteen_versions() {
+async fn migrate_twice_records_sixteen_versions() {
     let fx = setup().await;
     let s = &fx.store;
     s.migrate().await.unwrap();
@@ -1132,7 +1132,7 @@ async fn migrate_twice_records_fifteen_versions() {
             .fetch_all(s.pool())
             .await
             .unwrap();
-    assert_eq!(versions, (1..=15).collect::<Vec<_>>());
+    assert_eq!(versions, (1..=16).collect::<Vec<_>>());
     // V13 认领列存在。
     let col: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pragma_table_info('playlist_source') WHERE name = 'sync_claim_token'",
@@ -1213,7 +1213,7 @@ async fn legacy_bootstrap_keeps_data_and_applies_v13_and_v14() {
             .fetch_all(s.pool())
             .await
             .unwrap();
-    assert_eq!(versions, (1..=15).collect::<Vec<_>>());
+    assert_eq!(versions, (1..=16).collect::<Vec<_>>());
 }
 
 async fn search_channel_names(s: &Store, q: &str) -> Vec<String> {
@@ -1447,7 +1447,12 @@ async fn v14_repairs_half_applied_v13() {
             .unwrap();
     }
     for ddl in [
-        "CREATE TABLE app_user (id INTEGER PRIMARY KEY, subscription_token TEXT)",
+        // v0.1.27 schema 标记断言要求 V12 关键件在位（真实
+        // 1-12 已记的库必然有），fixture 同步补齐。
+        "CREATE TABLE app_user (id INTEGER PRIMARY KEY, username TEXT, subscription_token TEXT)",
+        "CREATE UNIQUE INDEX uq_app_user_username ON app_user(username)",
+        "CREATE UNIQUE INDEX uq_app_user_subscription_token ON app_user(subscription_token)",
+        "CREATE TABLE playback_lease (id INTEGER PRIMARY KEY)",
         "CREATE TABLE playlist_source (id INTEGER PRIMARY KEY)",
         "CREATE TABLE epg_source (id INTEGER PRIMARY KEY)",
         "CREATE TABLE audit_log (id INTEGER PRIMARY KEY, created_at BIGINT NOT NULL)",

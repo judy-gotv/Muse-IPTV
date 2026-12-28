@@ -29,6 +29,27 @@ pub fn locale() -> String {
         .unwrap_or_else(|| iptv_i18n::DEFAULT_LOCALE.to_string())
 }
 
+/// 剥掉 URL 里的 flash 查询参数（`error` / `saved`，F-L4）：
+/// 语言切换的 redirect_to 若带上旧 ?error=/?saved=，切完语言
+/// 旧提示会原样再显示一遍。保留其余参数与顺序。
+pub fn strip_flash_params(url: &str) -> String {
+    let Some((path, query)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|kv| {
+            let key = kv.split('=').next().unwrap_or("");
+            !matches!(key, "error" | "saved")
+        })
+        .collect();
+    if kept.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", kept.join("&"))
+    }
+}
+
 /// 查文案；key 缺失（`I18n::t` 原样返回 key）时用英文兜底，并打警告
 /// （M11：此前静默回退，缺 key 无任何信号）。
 /// 注意：`log` crate 不在 workspace 依赖里、且本 crate 是同构 Leptos
@@ -153,17 +174,10 @@ pub fn ChannelCard(
             {match logo {
                 // N3-F17：坏链 logo 隐藏不留破图图标；alt 置空避免与
                 // 相邻频道名重复朗读。
-                Some(url) => view! { <img class="channel-card-logo" src=url alt="" loading="lazy" on:error=move |ev| {
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        use wasm_bindgen::JsCast;
-                        if let Some(el) = ev.target().and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok()) {
-                            let _ = el.style().set_property("display", "none");
-                        }
-                    }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let _ = ev;
-                }/> }.into_any(),
+                // F-L6：用内联 onerror 属性而非 Leptos on:error——
+                // hydrate 前图片已加载失败时 on:error 还没挂上，
+                // 破图图标会一直留着；内联属性 SSR 输出即生效。
+                Some(url) => view! { <img class="channel-card-logo" src=url alt="" loading="lazy" onerror="this.style.display='none'"/> }.into_any(),
                 None => view! { <div class="channel-card-logo-fallback" aria-hidden="true">{initial}</div> }.into_any(),
             }}
             <div class="channel-card-body">
@@ -322,7 +336,12 @@ pub fn Pager(
     let total_pages = total.div_ceil(page_size as u64).max(1) as u32;
     let extra = extra_query.unwrap_or_default();
     view! {
-        <div class="pagination">
+        <div class="pagination" style="flex-wrap:wrap">
+            {if page > 1 {
+                view! { <a class="btn btn-tinted" href=format!("{base}?page=1{}", extra.clone())>{t_or("common.first-page", "« First")}</a> }.into_any()
+            } else {
+                view! { "" }.into_any()
+            }}
             {if page > 1 {
                 view! { <a class="btn btn-tinted" href=format!("{base}?page={}{}", page - 1, extra.clone())>{t_or("common.prev", "‹ Prev")}</a> }.into_any()
             } else {
@@ -330,7 +349,12 @@ pub fn Pager(
             }}
             <span>{t_args_or("common.pager", &[("page", page.to_string()), ("pages", total_pages.to_string()), ("total", total.to_string())], format!("{page} / {total_pages} · total {total}"))}</span>
             {if page < total_pages {
-                view! { <a class="btn btn-tinted" href=format!("{base}?page={}{}", page + 1, extra)>{t_or("common.next", "Next ›")}</a> }.into_any()
+                view! { <a class="btn btn-tinted" href=format!("{base}?page={}{}", page + 1, extra.clone())>{t_or("common.next", "Next ›")}</a> }.into_any()
+            } else {
+                view! { "" }.into_any()
+            }}
+            {if page < total_pages {
+                view! { <a class="btn btn-tinted" href=format!("{base}?page={}{}", total_pages, extra)>{t_or("common.last-page", "Last »")}</a> }.into_any()
             } else {
                 view! { "" }.into_any()
             }}
@@ -512,6 +536,24 @@ thread_local! {
 }
 
 static PLAYER_TIMER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// 在飞续签请求的 abort 句柄（F-M1）：超时重武装前先 abort
+    /// 旧请求，迟到旧签不会再落地与新签竞态（Leptos Action 的
+    /// version 每完成一次就自增、value 只留最后完成者，旧签
+    /// 迟到会被误当新签接收、真新签反而被丢弃）。
+    static REFRESH_ABORT: RefCell<Option<leptos::reactive::actions::ActionAbortHandle>> =
+        const { RefCell::new(None) };
+}
+
+/// abort 并清掉在飞续签（无在飞时无操作）。
+fn abort_pending_refresh() {
+    REFRESH_ABORT.with(|slot| {
+        if let Some(handle) = slot.borrow_mut().take() {
+            handle.abort();
+        }
+    });
+}
 
 fn player_generation_current(gen: u64) -> bool {
     PLAYER_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == gen
@@ -948,6 +990,20 @@ pub fn Player(
     // 是否必须换新签重载。
     let loaded_deadline_ms =
         RwSignal::new(now_ms() + (initial.expires_in_sec.max(0) as f64) * 1000.0);
+    // 最新签发 URL（play_url）的到期时刻（F-L1）：reload 应用
+    // pending 新签时 loaded_deadline 直接取它，不再按全量 TTL
+    // 从 reload 时刻重算高估剩余。
+    let play_deadline_ms = RwSignal::new(loaded_deadline_ms.get_untracked());
+    // 本次续签 dispatch 时刻（F-M1）：结果到达时按已耗时间扣
+    // TTL，迟到旧签不再按全量 TTL 武装下一次续签。
+    let dispatch_started_ms = RwSignal::new(0.0f64);
+    // stall 看门狗（F-M2）：waiting/stalled 持续无 playing 时
+    // 换签重载；token 防旧定时器误触，active 防重复武装。
+    let stall_token = RwSignal::new(0u32);
+    let stall_active = RwSignal::new(false);
+    // Retry 防连点自动解锁（F-L2）：retrying 置位 20 秒后若
+    // 仍未出画自动复位，stall 时重试按钮不永久锁死。
+    let retry_token = RwSignal::new(0u32);
     let session_uid = RwSignal::new(initial.session_uid.clone());
     let expires_in = RwSignal::new(initial.expires_in_sec);
     let quality = RwSignal::new(
@@ -986,6 +1042,16 @@ pub fn Player(
         .display_name
         .clone()
         .unwrap_or_else(|| channel.name.clone());
+    let mark_retrying = move || {
+        retrying.set(true);
+        let tok = retry_token.get_untracked() + 1;
+        retry_token.set(tok);
+        player_timer(gen, Duration::from_secs(20), move || {
+            if retry_token.get_untracked() == tok {
+                retrying.set(false);
+            }
+        });
+    };
     // src 只在 reload_nonce 变化时变；退避延迟到时才由定时器 bump 它。
     // 基准是 loaded_url 而非 play_url：主动续签换 play_url 不触发
     // src 变化、不重载（N3-F1）。
@@ -1004,7 +1070,7 @@ pub fn Player(
     let reload_current = move || {
         loaded_url.set(play_url.get_untracked());
         pending_url.set(false);
-        loaded_deadline_ms.set(now_ms() + (expires_in.get_untracked().max(0) as f64) * 1000.0);
+        loaded_deadline_ms.set(play_deadline_ms.get_untracked());
         reload_nonce.update(|v| *v += 1);
         if hls_active.get_untracked() {
             hls_reload(&video_src());
@@ -1032,6 +1098,16 @@ pub fn Player(
             }
             return;
         }
+        if timed_out_refresh.get_untracked() != 0 {
+            // F-M1：旧请求已超时但可能迟到。主动续签不叠加新
+            // dispatch（等看门狗 abort 后重武装）；错误/手动
+            // 重试不等——先 abort 旧请求再发新的，旧签永不落地。
+            if !for_retry {
+                return;
+            }
+            abort_pending_refresh();
+            timed_out_refresh.set(0);
+        }
         let awaiting = action.version().get_untracked() + 1;
         awaiting_refresh.set(awaiting);
         // 新一次 dispatch 取代旧的超时等待（旧迟到结果不再接收，
@@ -1040,7 +1116,9 @@ pub fn Player(
         refresh_for_retry.set(for_retry);
         // N3-F3：续签传当前档位（quality 信号已由 initial_quality
         // 初始化、按钮点击同步更新）。
-        action.dispatch(Some(quality.get_untracked()));
+        dispatch_started_ms.set(now_ms());
+        let handle = action.dispatch(Some(quality.get_untracked()));
+        REFRESH_ABORT.with(|slot| *slot.borrow_mut() = Some(handle));
         player_timer(gen, Duration::from_secs(15), move || {
             if awaiting_refresh.get_untracked() == awaiting {
                 awaiting_refresh.set(0);
@@ -1051,12 +1129,15 @@ pub fn Player(
                 if refresh_for_retry.get_untracked() {
                     reload_current();
                 } else {
-                    player_timer(gen, Duration::from_secs(10), move || {
-                        // 迟到结果已到达并重新武装时 awaiting/
-                        // timed_out 均已清，不重复 dispatch。经
-                        // rearm_trigger 信号触发（闭包不能递归引用
-                        // 自身，见下方 Effect）。
+                    // F-M1：再给迟到结果 20 秒（到达时按 dispatch
+                    // 时刻扣 TTL 接收）；仍无结果判定挂死，先
+                    // abort 旧请求再重武装——旧签此后永不落地，
+                    // 不会与新签竞态。经 rearm_trigger 信号触发
+                    //（闭包不能递归引用自身，见下方 Effect）。
+                    player_timer(gen, Duration::from_secs(20), move || {
                         if timed_out_refresh.get_untracked() == awaiting {
+                            abort_pending_refresh();
+                            timed_out_refresh.set(0);
                             rearm_trigger.update(|v| *v += 1);
                         }
                     });
@@ -1097,7 +1178,7 @@ pub fn Player(
             let n = attempts.get_untracked() + 1;
             attempts.set(n);
             if n <= 5 {
-                retrying.set(true);
+                mark_retrying();
                 reload_current();
                 return;
             }
@@ -1116,7 +1197,7 @@ pub fn Player(
             }
             return;
         }
-        retrying.set(true);
+        mark_retrying();
         let delay = 1u64 << n.min(5);
         status.set(t_args_or(
             "portal.player-retrying",
@@ -1151,11 +1232,18 @@ pub fn Player(
             }
             match action.value().get() {
                 Some(Ok(Some(resp))) => {
+                    // F-M1：按 dispatch 起已耗时间扣 TTL（签发
+                    // 时刻不晚于 dispatch，扣减是保守下界），
+                    // 迟到结果不按全量 TTL 高估剩余。
+                    let elapsed_sec =
+                        ((now_ms() - dispatch_started_ms.get_untracked()) / 1000.0).ceil() as i64;
+                    let remaining = (resp.expires_in_sec - elapsed_sec.max(0)).max(5);
                     play_url.set(resp.play_url.clone());
                     session_uid.set(resp.session_uid.clone());
-                    expires_in.set(resp.expires_in_sec);
+                    expires_in.set(remaining);
+                    play_deadline_ms.set(now_ms() + (remaining as f64) * 1000.0);
                     refresh_failures.set(0);
-                    arm_refresh_timer(resp.expires_in_sec);
+                    arm_refresh_timer(remaining);
                     if refresh_for_retry.get_untracked() {
                         // 错误重试/手动重试：必须重载换新签（暂停态
                         // reload_current 内会再 pause，不 autoplay）。
@@ -1191,6 +1279,31 @@ pub fn Player(
     // 忽略，避免 MSE 附着后原生 error 事件误触退避。hls.js 尚在接管前
     // （轮询 window.Hls 期间）原生 error 仍走退避，其定时器回调
     // 会在 MSE 已激活时改走 hls_reload，不会误刷 src。
+    // F-M2 stall 看门狗：waiting/stalled 后 8 秒仍无 playing/
+    // canplay，判定旧签到期卡住（Safari 原生 HLS 分片 403 常
+    // 只 stall 不 error、hls.js 非致命错误内部重试旧 URL）——
+    // 走 schedule_retry：有 pending 新签立即换签重载，无则
+    // 退避后刷新换签；attempts 上限防无限循环，playing 清零。
+    let on_stall = move |_| {
+        if paused.get_untracked() || failed.get_untracked() || stall_active.get_untracked() {
+            return;
+        }
+        stall_active.set(true);
+        let tok = stall_token.get_untracked() + 1;
+        stall_token.set(tok);
+        player_timer(gen, Duration::from_secs(8), move || {
+            if stall_token.get_untracked() == tok
+                && stall_active.get_untracked()
+                && !paused.get_untracked()
+                && !failed.get_untracked()
+            {
+                stall_active.set(false);
+                // F-L2：stall 判定后解锁 Retry，用户可手动重试。
+                retrying.set(false);
+                schedule_retry();
+            }
+        });
+    };
     let on_error = move |_| {
         if hls_active.get_untracked() {
             return;
@@ -1205,7 +1318,7 @@ pub fn Player(
         attempts.set(0);
         failed.set(false);
         paused.set(false);
-        retrying.set(true);
+        mark_retrying();
         status.set(String::new());
         dispatch_refresh(true);
     };
@@ -1217,6 +1330,7 @@ pub fn Player(
     on_cleanup(move || {
         if player_generation_current(gen) {
             PLAYER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            abort_pending_refresh();
             clear_player_timers();
             hls_destroy();
         }
@@ -1259,6 +1373,12 @@ pub fn Player(
                     src=move || if hls_active.get() { None } else { Some(video_src()) }
                     aria-label=channel_name.clone()
                     on:error=on_error
+                    on:waiting=on_stall
+                    on:stalled=on_stall
+                    on:canplay=move |_| {
+                        stall_active.set(false);
+                        stall_token.update(|v| *v += 1);
+                    }
                     on:pause=move |_| paused.set(true)
                     on:play=move |_| {
                         let was_paused = paused.get_untracked();
@@ -1299,6 +1419,8 @@ pub fn Player(
                         // Safari 累计 6 次瞬时错误即 failed）。
                         attempts.set(0);
                         retrying.set(false);
+                        stall_active.set(false);
+                        stall_token.update(|v| *v += 1);
                         status.set(String::new());
                     }
                 ></video>
@@ -1313,7 +1435,11 @@ pub fn Player(
                     let q2 = q.clone();
                     let active = move || quality.get() == q2;
                     let q3 = q.clone();
-                    let label = q.clone();
+                    let label = if q == "auto" {
+                        t_or("portal.player-hls-auto", "Auto")
+                    } else {
+                        q.clone()
+                    };
                     view! {
                         <form method="post" action=format!("/watch/{channel_id}/quality") style="display:inline">
                             <input type="hidden" name="quality" value=q.clone()/>
@@ -1366,9 +1492,6 @@ pub fn Player(
                     </div>
                 }
             })}
-            <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">
-                {format!("session: {}", session_uid.get())}
-            </p>
         </div>
     }
 }
@@ -1386,6 +1509,20 @@ mod tests {
         assert_eq!(refresh_delay_sec(10), 5);
         assert_eq!(refresh_delay_sec(0), 5);
         assert_eq!(refresh_delay_sec(-5), 5);
+    }
+
+    #[test]
+    fn strip_flash_params_removes_error_and_saved() {
+        assert_eq!(strip_flash_params("/me?error=x&saved=1"), "/me");
+        assert_eq!(
+            strip_flash_params("/channels?group=a&error=x&page=2"),
+            "/channels?group=a&page=2"
+        );
+        assert_eq!(strip_flash_params("/me"), "/me");
+        assert_eq!(
+            strip_flash_params("/admin/users?q=saved"),
+            "/admin/users?q=saved"
+        );
     }
 
     #[test]

@@ -28,8 +28,8 @@ use iptv_dto::{
 use iptv_dto::Envelope;
 use iptv_ui::dpad::TvRemoteHint;
 use iptv_ui::{
-    confirm_submit, error_text, fmt_dt, role_label, status_label, t_args_or, t_or,
-    LanguageSwitcher, LocaleCtx,
+    confirm_submit, error_text, fmt_dt, role_label, status_label, strip_flash_params, t_args_or,
+    t_or, LanguageSwitcher, LocaleCtx,
 };
 use leptos::prelude::*;
 use leptos_meta::{provide_meta_context, MetaTags, Title};
@@ -113,10 +113,11 @@ fn http_client() -> reqwest::Client {
 /// m22：转发浏览器的 `iptv_locale` Cookie 与 `Accept-Language`，API 的
 /// 错误本地化中间件才能按管理员真实语言渲染 `env.message`（此前的
 /// server fn 请求只带会话 Cookie，错误文案一律回退系统默认简体中文）。
+/// 捕获当前请求的转发头（Cookie + Accept-Language），供并行
+/// 子请求显式携带——tokio spawn 的任务没有 Leptos 请求上下文，
+/// `parts_cookie` 在子任务里取不到会话（F-M8 并行台数用）。
 #[cfg(feature = "ssr")]
-async fn admin_get<T: DeserializeOwned>(path: &str) -> Result<Option<T>, String> {
-    let url = format!("{}{path}", api_base());
-    let mut req = http_client().get(&url);
+fn forwarded_headers() -> (String, Option<String>) {
     let mut cookie = String::new();
     if let Some(s) = parts_cookie("iptv_admin_sid") {
         cookie.push_str(&format!("iptv_admin_sid={s}"));
@@ -127,10 +128,27 @@ async fn admin_get<T: DeserializeOwned>(path: &str) -> Result<Option<T>, String>
         }
         cookie.push_str(&format!("iptv_locale={l}"));
     }
+    (cookie, parts_accept_language())
+}
+
+#[cfg(feature = "ssr")]
+async fn admin_get<T: DeserializeOwned>(path: &str) -> Result<Option<T>, String> {
+    let (cookie, accept) = forwarded_headers();
+    admin_get_with(path, &cookie, accept.as_deref()).await
+}
+
+#[cfg(feature = "ssr")]
+async fn admin_get_with<T: DeserializeOwned>(
+    path: &str,
+    cookie: &str,
+    accept: Option<&str>,
+) -> Result<Option<T>, String> {
+    let url = format!("{}{path}", api_base());
+    let mut req = http_client().get(&url);
     if !cookie.is_empty() {
         req = req.header("Cookie", cookie);
     }
-    if let Some(al) = parts_accept_language() {
+    if let Some(al) = accept {
         if !al.trim().is_empty() {
             req = req.header("Accept-Language", al);
         }
@@ -163,6 +181,36 @@ pub fn admin_role() -> Option<AdminRole> {
     use_context::<AdminRoleCtx>().and_then(|c| c.0.get_untracked())
 }
 
+/// 写权限 Memo（F-M5）：跟踪角色信号，60 秒轮询刷新角色后
+/// 写按钮即时增减，不再是挂载时 `get_untracked` 的快照
+///（降权后仍见写按钮点出 403、提权后看不到入口）。
+fn can_write_memo(check: fn(&AdminRole) -> bool) -> Memo<bool> {
+    let role_sig = use_context::<AdminRoleCtx>().map(|c| c.0);
+    Memo::new(move |_| {
+        role_sig
+            .and_then(|sig| sig.get())
+            .map(|r| check(&r))
+            .unwrap_or(false)
+    })
+}
+
+/// 次要资源「已就绪」信号（F-M9）：只在首次到达时置真、永不
+/// 回落。主表 gate 读它而不是直接读次要资源——此前 gate 的
+/// tracked 读让外层闭包订阅次要资源，其 refetch 成功即整表
+/// 重建，清编辑/details/焦点。
+fn ready_signal<T>(res: Resource<T>) -> RwSignal<bool>
+where
+    T: Clone + Send + Sync + 'static,
+{
+    let ready = RwSignal::new(false);
+    Effect::new(move |_| {
+        if res.get().is_some() {
+            ready.set(true);
+        }
+    });
+    ready
+}
+
 /// `GET /api/v1/admin/me` 的响应形状（只取 role；后端若返回完整
 /// AdminUser 亦兼容，多余字段忽略）。
 #[cfg(feature = "ssr")]
@@ -193,19 +241,39 @@ pub async fn admin_group_channel_counts(
     let Some(groups) = groups else {
         return Ok(None);
     };
-    let mut out = Vec::new();
-    for g in groups {
-        let url = format!(
-            "/api/v1/admin/channels?page=1&page_size=1&group={}",
-            pct_encode(&g.name)
-        );
-        let count = match admin_get::<Paged<Channel>>(&url).await {
-            Ok(Some(paged)) => Some(paged.total),
-            _ => None,
-        };
-        out.push((g.name, count));
+    // F-M8：逐组台数并行查（上限 8 并发），不再串行 N+1 拖住
+    // 分组页；转发头先捕获再分发给子任务（见 forwarded_headers）。
+    let (cookie, accept) = forwarded_headers();
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, g) in groups.into_iter().enumerate() {
+        let (cookie, accept, semaphore) = (cookie.clone(), accept.clone(), semaphore.clone());
+        set.spawn(async move {
+            let _permit = semaphore.acquire().await;
+            let url = format!(
+                "/api/v1/admin/channels?page=1&page_size=1&group={}",
+                pct_encode(&g.name)
+            );
+            let count =
+                match admin_get_with::<Paged<Channel>>(&url, &cookie, accept.as_deref()).await {
+                    Ok(Some(paged)) => Some(paged.total),
+                    _ => None,
+                };
+            (idx, g.name, count)
+        });
     }
-    Ok(Some(out))
+    let mut out: Vec<(usize, String, Option<u64>)> = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(item) = joined {
+            out.push(item);
+        }
+    }
+    out.sort_by_key(|(idx, _, _)| *idx);
+    Ok(Some(
+        out.into_iter()
+            .map(|(_, name, count)| (name, count))
+            .collect(),
+    ))
 }
 
 fn negotiated_locale() -> String {
@@ -483,7 +551,7 @@ pub fn shell(props: leptos::config::LeptosOptions) -> impl IntoView {
             <head>
                 <meta charset="utf-8"/>
                 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
-                <meta name="referrer" content="no-referrer"/>
+                <meta name="referrer" content="same-origin"/>
                 <AutoReload options=props.clone()/>
                 <HydrationScripts options=props.clone()/>
                 <MetaTags/>
@@ -527,9 +595,9 @@ pub fn App() -> impl IntoView {
     // N3-F9：每请求刷新角色；长驻 SPA 会话每 60 秒再刷一次
     //（不可见时暂停）。后端报错（端点未就绪/不可达）保留 Cookie
     // 角色不降级为空；后端明确未登录（Ok(None)）才清角色。
-    let role_res = Resource::new_blocking(|| (), |_| async move { admin_current_role().await });
-    // 长驻会话的周期刷新走 Action 而非 refetch 资源：refetch 会让
-    // 下方 Suspense 闭包重跑、Routes 整页重挂清输入。
+    // F-M6：角色刷新不 blocking 首屏——先用 Cookie 角色渲染
+    // Routes（登录页不再等后端 15 秒超时），hydrate 后 Action
+    // 拉新角色更新信号，徽标与写按钮（F-M5 Memo）随之更新。
     let role_action = Action::new(|_: &()| async move { admin_current_role().await });
     Effect::new(move |_| {
         if let Some(Ok(fresh)) = role_action.value().get() {
@@ -537,6 +605,10 @@ pub fn App() -> impl IntoView {
                 role.set(fresh);
             }
         }
+    });
+    // 挂载即刷一次（Effect 只在浏览器端跑，SSR 不发请求）。
+    Effect::new(move |_| {
+        role_action.dispatch(());
     });
     poll_every(
         60,
@@ -550,16 +622,6 @@ pub fn App() -> impl IntoView {
     view! {
         <Router>
             <TvRemoteHint is_tv=is_tv/>
-            <Suspense fallback=LoadingSkeleton>
-                {move || match role_res.get() {
-                    None => view! { <LoadingSkeleton/> }.into_any(),
-                    Some(res) => {
-                        if let Ok(fresh) = res {
-                            if role.get_untracked() != fresh {
-                                role.set(fresh);
-                            }
-                        }
-                        view! {
             <Routes fallback=|| view! { <NotFoundPage/> }>
                 <Route path=path!("/admin/login") view=LoginPage/>
                 <Route path=path!("/admin") view=DashboardPage/>
@@ -574,10 +636,6 @@ pub fn App() -> impl IntoView {
                 <Route path=path!("/admin/audit") view=AuditPage/>
                 <Route path=path!("/admin/settings") view=SettingsPage/>
             </Routes>
-                        }.into_any()
-                    }
-                }}
-            </Suspense>
         </Router>
     }
 }
@@ -637,12 +695,41 @@ fn editing_in_progress() -> bool {
                 let _ = active.dyn_into::<web_sys::HtmlElement>();
                 return true;
             }
+            // F-M7：焦点在表格内（按钮/链接）时轮询重建会把
+            // 焦点打回 body、行移位误踢——同样跳过本轮。
+            if let Ok(el) = active.dyn_into::<web_sys::Element>() {
+                if el.closest(".admin-table").ok().flatten().is_some() {
+                    return true;
+                }
+            }
         }
         false
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         false
+    }
+}
+
+/// 手动刷新守卫（F-M7）：正在编辑时先确认，刷新整表重建会
+/// 清掉未保存输入；取消则不刷新。无编辑时直接放行。
+fn confirm_refresh_if_editing() -> bool {
+    if !editing_in_progress() {
+        return true;
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let msg = t_or(
+            "admin.confirm-refresh-editing",
+            "You have unsaved edits. Refreshing will discard them. Continue?",
+        );
+        web_sys::window()
+            .and_then(|w| w.confirm_with_message(&msg).ok())
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        true
     }
 }
 
@@ -718,6 +805,17 @@ fn AdminLayout(
                 .and_then(|d| d.body())
             {
                 let _ = body.class_list().toggle_with_force("no-scroll", open);
+            }
+            if open {
+                if let Some(first) = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.query_selector("#admin-sidebar a[href]").ok().flatten())
+                {
+                    use wasm_bindgen::JsCast;
+                    if let Ok(el) = first.dyn_into::<web_sys::HtmlElement>() {
+                        let _ = el.focus();
+                    }
+                }
             }
             let listener =
                 window_event_listener(leptos::ev::keydown, move |ev: leptos::ev::KeyboardEvent| {
@@ -803,13 +901,66 @@ fn AdminLayout(
     let close_mobile = Callback::new(move |_| mobile_open.set(false));
     // 角色徽标响应式读信号，周期刷新后即时更新（N3-F9）。
     let role_ctx = use_context::<AdminRoleCtx>();
+    // 旧 F4：抽屉打开时 Tab 焦点陷阱在侧栏内循环，主内容
+    // inert 不可达（见下方 app-main 的 inert 属性）。
+    let on_shell_keydown = move |ev: leptos::ev::KeyboardEvent| {
+        #[cfg(target_arch = "wasm32")]
+        {
+            use wasm_bindgen::JsCast;
+            if ev.key() != "Tab" || !mobile_open.get_untracked() {
+                return;
+            }
+            let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+                return;
+            };
+            let Ok(focusables) = document.query_selector_all(
+                "#admin-sidebar a[href], #admin-sidebar button:not([disabled])",
+            ) else {
+                return;
+            };
+            if focusables.length() == 0 {
+                return;
+            }
+            let first = focusables.item(0);
+            let last = focusables.item(focusables.length() - 1);
+            let active = document.active_element();
+            let active_node = active
+                .as_ref()
+                .map(|el| el.clone().dyn_into::<web_sys::Node>().ok())
+                .flatten();
+            let at_first = active_node.is_some() && active_node == first;
+            let at_last = active_node.is_some() && active_node == last;
+            let outside = match (
+                &active,
+                document.query_selector("#admin-sidebar").ok().flatten(),
+            ) {
+                (Some(el), Some(sidebar)) => !sidebar.contains(Some(el)),
+                _ => true,
+            };
+            let target = if ev.shift_key() && (at_first || outside) {
+                last
+            } else if !ev.shift_key() && (at_last || outside) {
+                first
+            } else {
+                None
+            };
+            if let Some(node) = target {
+                if let Ok(el) = node.dyn_into::<web_sys::HtmlElement>() {
+                    ev.prevent_default();
+                    let _ = el.focus();
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = ev;
+    };
     view! {
-        <div class="app-shell">
+        <div class="app-shell" on:keydown=on_shell_keydown>
             {move || mobile_open.get().then(|| view! {
                 <button class="sidebar-overlay" type="button" aria-label=t_or("common.close-navigation", "关闭导航菜单") on:click=move |_| mobile_open.set(false)></button>
             })}
             <Sidebar title=t_or("common.app-name", "IPTV Platform") items=items collapsed=collapsed mobile_open=mobile_open on_toggle=toggle on_navigate=close_mobile toggle_label=t_or("common.toggle-sidebar", "Toggle sidebar")/>
-            <div class="app-main">
+            <div class="app-main" inert=move || mobile_open.get()>
                 <Toolbar title=title>
                     <button class="btn btn-plain mobile-nav-toggle" type="button" node_ref=nav_toggle aria-label=t_or("common.open-navigation", "打开导航菜单") aria-expanded=move || mobile_open.get().to_string() aria-controls="admin-sidebar" on:click=move |_| mobile_open.update(|v| *v = !*v)>"☰"</button>
                     {move || {
@@ -822,7 +973,7 @@ fn AdminLayout(
                     }}
                     <LanguageSwitcher action="/admin/locale" redirect_to={
                         let loc = use_location();
-                        format!("{}{}", loc.pathname.get_untracked(), loc.search.get_untracked())
+                        strip_flash_params(&format!("{}{}", loc.pathname.get_untracked(), loc.search.get_untracked()))
                     }/>
                     <form method="post" action="/admin/logout" style="display:inline">
                         <button class="btn btn-plain" type="submit">{t_or("common.logout", "Sign out")}</button>
@@ -919,7 +1070,12 @@ fn Pager(
     let total_pages = total.div_ceil(page_size as u64).max(1) as u32;
     let extra = extra_query.unwrap_or_default();
     view! {
-        <div class="pagination">
+        <div class="pagination" style="flex-wrap:wrap">
+            {if page > 1 {
+                view! { <a class="btn btn-tinted" href=format!("{base}?page=1{}", extra.clone())>{t_or("common.first-page", "« First")}</a> }.into_any()
+            } else {
+                view! { "" }.into_any()
+            }}
             {if page > 1 {
                 view! { <a class="btn btn-tinted" href=format!("{base}?page={}{}", page - 1, extra.clone())>{t_or("common.prev", "‹ Prev")}</a> }.into_any()
             } else {
@@ -927,7 +1083,12 @@ fn Pager(
             }}
             <span>{t_args_or("common.pager", &[("page", page.to_string()), ("pages", total_pages.to_string()), ("total", total.to_string())], format!("{page} / {total_pages} · total {total}"))}</span>
             {if page < total_pages {
-                view! { <a class="btn btn-tinted" href=format!("{base}?page={}{}", page + 1, extra)>{t_or("common.next", "Next ›")}</a> }.into_any()
+                view! { <a class="btn btn-tinted" href=format!("{base}?page={}{}", page + 1, extra.clone())>{t_or("common.next", "Next ›")}</a> }.into_any()
+            } else {
+                view! { "" }.into_any()
+            }}
+            {if page < total_pages {
+                view! { <a class="btn btn-tinted" href=format!("{base}?page={}{}", total_pages, extra)>{t_or("common.last-page", "Last »")}</a> }.into_any()
             } else {
                 view! { "" }.into_any()
             }}
@@ -972,15 +1133,16 @@ fn DashboardPage() -> impl IntoView {
     // N3-F8：仪表盘 15 秒轮询（不可见暂停）+ 刷新按钮/时间戳。
     let updated = RwSignal::new(String::new());
     Effect::new(move |_| {
-        if stats.get().is_some() {
+        // F-L16：失败不更新时间戳（此前报错也显示「刚更新」）。
+        if matches!(stats.get(), Some(Ok(_))) {
             updated.set(now_label());
         }
     });
-    poll_every(15, move || stats.refetch(), || false);
+    poll_every(15, move || stats.refetch(), editing_in_progress);
     view! {
         <AdminLayout title=t_or("admin.dashboard", "Dashboard") active="dashboard">
             <OpNotice/>
-            <RefreshBar updated=updated on_refresh=Callback::new(move |_| stats.refetch())/>
+            <RefreshBar updated=updated on_refresh=Callback::new(move |_| { if confirm_refresh_if_editing() { stats.refetch(); } })/>
             <Suspense fallback=LoadingSkeleton>
                 {move || stats.get().map(|res| match res {
                     Ok(Some(s)) => {
@@ -1003,7 +1165,16 @@ fn DashboardPage() -> impl IntoView {
                                 } else {
                                     view! {
                                         <ul class="list">
-                                            {s.alerts.into_iter().map(|a| view! { <li class="row"><span>{a}</span></li> }).collect_view()}
+                                            {s.alerts.into_iter().map(|a| {
+                                                // F-L15：后端告警串「订阅源 {name} 同步失败」
+                                                // 在前端按当前语言重组，不直出原始串。
+                                                let text = a
+                                                    .strip_prefix("订阅源 ")
+                                                    .and_then(|rest| rest.strip_suffix(" 同步失败"))
+                                                    .map(|name| t_args_or("admin.alert-source-sync-failed", &[("name", name.to_string())], format!("Source {name} failed to sync")))
+                                                    .unwrap_or(a);
+                                                view! { <li class="row"><span>{text}</span></li> }
+                                            }).collect_view()}
                                         </ul>
                                     }.into_any()
                                 }}
@@ -1030,7 +1201,13 @@ fn DashboardPage() -> impl IntoView {
 ///   `parse_expires_at`）按展示时区解析为 UTC（见该处注释）。
 /// - 空值 = 永不过期。
 #[component]
-fn ExpiresAtField(#[prop(optional, into)] initial_rfc3339: Option<String>) -> impl IntoView {
+fn ExpiresAtField(
+    #[prop(optional, into)] initial_rfc3339: Option<String>,
+    /// 输入框 id（F-L13：每行一个，label 才能正确关联）。
+    #[prop(optional, into)]
+    id: Option<String>,
+) -> impl IntoView {
+    let id = id.unwrap_or_else(|| "expires-at".to_string());
     let input_ref = NodeRef::<leptos::html::Input>::new();
     #[cfg(not(feature = "ssr"))]
     Effect::new(move |_| {
@@ -1049,8 +1226,9 @@ fn ExpiresAtField(#[prop(optional, into)] initial_rfc3339: Option<String>) -> im
     };
     view! {
         <div class="field">
-            <label>{t_or("common.expires-at", "Expires at")}</label>
+            <label for=id.clone()>{t_or("common.expires-at", "Expires at")}</label>
             <input
+                id=id
                 class="textfield expires-local"
                 type="datetime-local"
                 name="expires_at"
@@ -1273,12 +1451,12 @@ fn ChannelEditForm(
                     view! {
                         <form method="post" action=format!("/admin/channels/{cid}/update")>
                             <div class="form-grid">
-                                <div class="field"><label>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" name="name" value=ch_name.clone()/></div>
+                                <div class="field"><label for=format!("ch-name-{cid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("ch-name-{cid}") name="name" value=ch_name.clone()/></div>
                                 <GroupSelect groups=groups_list.clone() id=format!("group-select-{cid}") current=ch_group.clone()/>
-                                <div class="field"><label>{t_or("common.play-url", "Play URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" name="play_url" value=play/></div>
-                                <div class="field"><label>{t_or("common.backup-url", "Backup URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" name="backup_url" value=backup/></div>
-                                <div class="field"><label>{t_or("common.status", "Status")}</label>
-                                    <select name="status" class="textfield">
+                                <div class="field"><label for=format!("ch-play-{cid}")>{t_or("common.play-url", "Play URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("ch-play-{cid}") name="play_url" value=play/></div>
+                                <div class="field"><label for=format!("ch-backup-{cid}")>{t_or("common.backup-url", "Backup URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("ch-backup-{cid}") name="backup_url" value=backup/></div>
+                                <div class="field"><label for=format!("ch-status-{cid}")>{t_or("common.status", "Status")}</label>
+                                    <select id=format!("ch-status-{cid}") name="status" class="textfield">
                                         <option value="active" selected=is_active>{t_or("common.status-active", "Active")}</option>
                                         <option value="disabled" selected=!is_active>{t_or("common.status-disabled", "Disabled")}</option>
                                     </select>
@@ -1315,6 +1493,9 @@ fn PlanSelect(
 ) -> impl IntoView {
     let empty = plans.is_empty();
     let id = id.unwrap_or_else(|| "plan-select".to_string());
+    // N-F7：当前套餐不在列表（列表为空/加载失败/套餐已删）时
+    // 保留现值选项，保存编辑不再把 plan_id 静默清空。
+    let orphan = current.filter(|cid| !plans.iter().any(|p| p.id == *cid));
     view! {
         <div class="field">
             <label for=id.clone()>{t_or("common.plan", "Plan")}</label>
@@ -1324,6 +1505,7 @@ fn PlanSelect(
                     let selected = Some(p.id) == current;
                     view! { <option value=p.id.to_string() selected=selected>{p.name}</option> }
                 }).collect_view()}
+                {orphan.map(|cid| view! { <option value=cid.to_string() selected=true>{format!("#{cid}")}</option> })}
             </select>
             {if empty {
                 view! { <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("admin.no-plans-hint", "No plans yet. Create one on the Plans page first.")}</p> }.into_any()
@@ -1346,7 +1528,8 @@ fn UsersPage() -> impl IntoView {
     );
     // 问题 6：新建/编辑表单的套餐下拉共用同一套餐列表。
     let plans = Resource::new_blocking(|| (), |_| async move { admin_plans().await });
-    let can_write = admin_role().map(|r| r.can_write_users()).unwrap_or(false);
+    let plans_ready = ready_signal(plans);
+    let can_write = can_write_memo(AdminRole::can_write_users);
     // 批量分发积分确认（v0.1.18，F12）：读表单里的 amount，confirm
     // 文案写明影响全部用户；取消即 prevent_default，不提交。
     // 无 JS 时表单原样提交（服务端仍按全部用户执行，见 main.rs）。
@@ -1402,7 +1585,7 @@ fn UsersPage() -> impl IntoView {
                 <SearchField value=q().unwrap_or_default() placeholder=t_or("common.search", "Search")/>
                 <button class="btn btn-tinted" type="submit">{t_or("common.search", "Search")}</button>
             </form>
-            {can_write.then(|| view! {
+            {move || can_write.get().then(|| view! {
                 <div class="card">
                     <h3 style="margin-top:0">{t_or("admin.create-user", "Create user")}</h3>
                     <form method="post" action="/admin/users">
@@ -1420,8 +1603,8 @@ fn UsersPage() -> impl IntoView {
                                 })}
                             </Suspense>
                             <div class="field">
-                                <label for="locale-select">{t_or("common.language", "Language")}</label>
-                                <select id="locale-select" name="locale" class="textfield">
+                                <label for="new-user-locale-select">{t_or("common.language", "Language")}</label>
+                                <select id="new-user-locale-select" name="locale" class="textfield">
                                     {iptv_i18n::I18n::supported_locales().into_iter().map(|l| {
                                         // N3-F10：新建用户语言默认跟随管理员当前
                                         // 界面语言，不再恒系统默认。
@@ -1452,9 +1635,10 @@ fn UsersPage() -> impl IntoView {
             })}
             <Suspense fallback=LoadingSkeleton>
                 {move || {
-                    // N3-F4：等套餐列表就绪再渲染用户表，避免套餐
-                    // 晚到整表重建清掉勾选/编辑输入。
-                    if plans.get().is_none() {
+                    // N3-F4/F-M9：等套餐列表首次就绪再渲染用户表；
+                    // gate 读就绪信号而非资源本身，套餐 refetch
+                    // 不再整表重建清勾选/编辑输入。
+                    if !plans_ready.get() {
                         return view! { <LoadingSkeleton/> }.into_any();
                     }
                     users.get().map(|res| match res {
@@ -1467,7 +1651,7 @@ fn UsersPage() -> impl IntoView {
                         } else {
                             view! {
                                 <div class="table-wrap">
-                                    <table class="admin-table">
+                                    <table class="admin-table sticky-actions">
                                         <thead><tr><th>{t_or("common.id", "ID")}</th><th>{t_or("portal.username-label", "Username")}</th><th>{t_or("common.name", "Name")}</th><th>{t_or("common.email", "Email")}</th><th>{t_or("admin.account-status", "Account")}</th><th>{t_or("portal.subscription-token-label", "Subscription token")}</th><th>{t_or("admin.points-balance", "Points balance")}</th><th>{t_or("common.status", "Status")}</th><th>{t_or("common.locale", "Locale")}</th><th>{t_or("common.expires", "Expires")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
                                         <tbody>
                                             {paged.items.into_iter().map(|u| {
@@ -1508,21 +1692,21 @@ fn UsersPage() -> impl IntoView {
                                                         <td>{iptv_i18n::locale_display_name(&u.locale)}</td>
                                                         <td>{u.expires_at.map(fmt_dt).unwrap_or_default()}</td>
                                                         <td>
-                                                            {can_write.then(|| view! {
+                                                            {can_write.get().then(|| view! {
                                                                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
                                                                     <details>
                                                                         <summary>{t_or("admin.edit-user", "Edit user")}</summary>
                                                                         <form method="post" action=format!("/admin/users/{uid}/update") on:submit=expires_submit_handler>
                                                                             <div class="form-grid">
-                                                                                <div class="field"><label>{t_or("portal.username-label", "Username")}</label><input autocapitalize="off" spellcheck="false" class="textfield" name="username" value=username/></div>
-                                                                                <div class="field"><label>{t_or("portal.display-name", "Display name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" name="display_name" value=display_name/></div>
-                                                                                <div class="field"><label>{t_or("common.email", "Email")}</label><input autocapitalize="off" spellcheck="false" class="textfield" type="email" name="email" value=email/></div>
-                                                                                <div class="field"><label>{t_or("common.phone", "Phone")}</label><input autocapitalize="off" spellcheck="false" class="textfield" name="phone" value=phone/></div>
-                                                                                <div class="field"><label>{t_or("common.remark", "Remark")}</label><input autocapitalize="off" spellcheck="false" class="textfield" name="remark" value=remark/></div>
-                                                                                <div class="field"><label>{t_or("admin.points-balance", "Points balance")}</label><input autocapitalize="off" spellcheck="false" class="textfield" type="number" name="points_balance" value=points_balance.to_string()/></div>
+                                                                                <div class="field"><label for=format!("user-username-{uid}")>{t_or("portal.username-label", "Username")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-username-{uid}") name="username" value=username/></div>
+                                                                                <div class="field"><label for=format!("user-display-{uid}")>{t_or("portal.display-name", "Display name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-display-{uid}") name="display_name" value=display_name/></div>
+                                                                                <div class="field"><label for=format!("user-email-{uid}")>{t_or("common.email", "Email")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-email-{uid}") type="email" name="email" value=email/></div>
+                                                                                <div class="field"><label for=format!("user-phone-{uid}")>{t_or("common.phone", "Phone")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-phone-{uid}") name="phone" value=phone/></div>
+                                                                                <div class="field"><label for=format!("user-remark-{uid}")>{t_or("common.remark", "Remark")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-remark-{uid}") name="remark" value=remark/></div>
+                                                                                <div class="field"><label for=format!("user-points-{uid}")>{t_or("admin.points-balance", "Points balance")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-points-{uid}") type="number" name="points_balance" value=points_balance.to_string()/></div>
                                                                                 <PlanSelect plans=plans_list current=plan_id id=format!("plan-select-{uid}")/>
-                                                                                <div class="field"><label>{t_or("common.status", "Status")}</label><select name="status" class="textfield"><option value="active" selected=status == UserStatus::Active>{status_label("Active")}</option><option value="suspended" selected=status == UserStatus::Suspended>{status_label("Suspended")}</option><option value="expired" selected=status == UserStatus::Expired>{status_label("Expired")}</option></select></div>
-                                                                                <ExpiresAtField initial_rfc3339=expires_at.clone().unwrap_or_default()/>
+                                                                                <div class="field"><label for=format!("user-status-{uid}")>{t_or("common.status", "Status")}</label><select id=format!("user-status-{uid}") name="status" class="textfield"><option value="active" selected=status == UserStatus::Active>{status_label("Active")}</option><option value="suspended" selected=status == UserStatus::Suspended>{status_label("Suspended")}</option><option value="expired" selected=status == UserStatus::Expired>{status_label("Expired")}</option></select></div>
+                                                                                <ExpiresAtField initial_rfc3339=expires_at.clone().unwrap_or_default() id=format!("expires-at-{uid}")/>
                                                                             </div>
                                                                             <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
                                                                         </form>
@@ -1530,7 +1714,7 @@ fn UsersPage() -> impl IntoView {
                                                                     <details>
                                                                         <summary>{t_or("admin.reset-user-password", "Reset password")}</summary>
                                                                         <form method="post" action=format!("/admin/users/{uid}/password/reset") on:submit=confirm_submit(reset_pw_msg)>
-                                                                            <div class="field"><label>{t_or("portal.new-password", "New password")}</label><input autocapitalize="off" spellcheck="false" class="textfield" type="password" name="password" required=true autocomplete="new-password"/></div>
+                                                                            <div class="field"><label for=format!("user-new-password-{uid}")>{t_or("portal.new-password", "New password")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-new-password-{uid}") type="password" name="password" required=true autocomplete="new-password"/></div>
                                                                             <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
                                                                         </form>
                                                                     </details>
@@ -1565,6 +1749,38 @@ fn UsersPage() -> impl IntoView {
     }
 }
 
+/// 同步全选框 checked/indeterminate（旧 F8）：按本表行复选框
+/// 勾选比例设置，半选时 indeterminate。
+#[cfg_attr(feature = "ssr", allow(dead_code))]
+fn sync_select_all(table: &web_sys::Element) {
+    #[cfg(not(feature = "ssr"))]
+    {
+        use wasm_bindgen::JsCast;
+        let Ok(rows) = table.query_selector_all("input.batch-channel-check") else {
+            return;
+        };
+        let total = rows.length();
+        let mut checked_count = 0u32;
+        for i in 0..total {
+            if let Some(el) = rows.item(i) {
+                if let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() {
+                    if input.checked() {
+                        checked_count += 1;
+                    }
+                }
+            }
+        }
+        if let Ok(Some(head)) = table.query_selector("input.select-all-check") {
+            if let Ok(input) = head.dyn_into::<web_sys::HtmlInputElement>() {
+                input.set_checked(total > 0 && checked_count == total);
+                input.set_indeterminate(checked_count > 0 && checked_count < total);
+            }
+        }
+    }
+    #[cfg(feature = "ssr")]
+    let _ = table;
+}
+
 /// `/admin/channels` 频道管理（问题 5 新版）：按分组筛选、行复选框 + 全选 +
 /// 批量划组/批量删除（服务端按筛选执行）、行内编辑（名称/分组/播放链接/
 /// 备用链接/状态，端点懒加载）、从订阅导入分组。
@@ -1580,6 +1796,7 @@ fn ChannelsPage() -> impl IntoView {
     );
     // 问题 5：创建/编辑/批量/导入表单的分组下拉共用同一分组列表。
     let groups = Resource::new_blocking(|| (), |_| async move { admin_groups().await });
+    let groups_ready = ready_signal(groups);
     // 导入卡片的源下拉。
     let sources = Resource::new_blocking(|| (), |_| async move { admin_sources().await });
     // 导入卡片选中的源（查询参数 `import_source`；`Memo` 是 Copy，
@@ -1596,9 +1813,7 @@ fn ChannelsPage() -> impl IntoView {
             None => Ok(None),
         }
     });
-    let can_write = admin_role()
-        .map(|r| r.can_write_channels())
-        .unwrap_or(false);
+    let can_write = can_write_memo(AdminRole::can_write_channels);
     // 翻页保留筛选参数（值已编码；`Pager` 的 `extra_query` 追加在
     // `?page=N` 后）。响应式读 query（N2-F1）：客户端导航翻页/
     // 改筛选后 extra 与各隐藏字段都跟当前 URL 一致，不用快照。
@@ -1628,8 +1843,14 @@ fn ChannelsPage() -> impl IntoView {
         #[cfg(not(feature = "ssr"))]
         {
             use wasm_bindgen::JsCast;
-            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-                if let Ok(list) = doc.query_selector_all("input.batch-channel-check") {
+            // 旧 F8：全选只作用于本表（此前全文档查），并同步
+            // indeterminate 状态。
+            let table = ev
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                .and_then(|el| el.closest("table").ok().flatten());
+            if let Some(table) = table {
+                if let Ok(list) = table.query_selector_all("input.batch-channel-check") {
                     for i in 0..list.length() {
                         if let Some(el) = list.item(i) {
                             if let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() {
@@ -1649,6 +1870,7 @@ fn ChannelsPage() -> impl IntoView {
                         }
                     }
                 }
+                sync_select_all(&table);
             }
         }
         let _ = checked;
@@ -1688,7 +1910,7 @@ fn ChannelsPage() -> impl IntoView {
                 </Suspense>
                 <button class="btn btn-tinted" type="submit">{t_or("common.search", "Search")}</button>
             </form>
-            {can_write.then(|| view! {
+            {move || can_write.get().then(|| view! {
                 <div class="card">
                     <h3 style="margin-top:0">{t_or("admin.add-channel", "Add channel")}</h3>
                     <form method="post" action="/admin/channels">
@@ -1712,7 +1934,7 @@ fn ChannelsPage() -> impl IntoView {
                     </form>
                 </div>
             })}
-            {can_write.then(|| view! {
+            {move || can_write.get().then(|| view! {
                 <div class="card">
                     <h3 style="margin-top:0">{t_or("admin.import-groups", "Import groups from subscription")}</h3>
                     <Suspense fallback=LoadingSkeleton>
@@ -1747,9 +1969,9 @@ fn ChannelsPage() -> impl IntoView {
                                             view! {
                                                 <Suspense fallback=LoadingSkeleton>
                                                     {move || {
-                                                        // N3-F4：等分组列表就绪再渲染导入表，
-                                                        // 晚到不整表重建清勾选。
-                                                        if groups.get().is_none() {
+                                                        // N3-F4/F-M9：等分组首次就绪再渲染
+                                                        // 导入表，refetch 不整表重建。
+                                                        if !groups_ready.get() {
                                                             return view! { <LoadingSkeleton/> }.into_any();
                                                         }
                                                         import_groups.get().map(|res| match res {
@@ -1759,7 +1981,7 @@ fn ChannelsPage() -> impl IntoView {
                                                             } else {
                                                                 let groups_list = groups.get_untracked().and_then(|r| r.ok()).flatten().unwrap_or_default();
                                                                 view! {
-                                                                    <form method="post" action="/admin/channels/import-groups">
+                                                                    <form method="post" action="/admin/channels/import-groups" on:submit=confirm_submit(t_or("admin.confirm-import-groups", "Import the selected groups? Existing channels in target groups may be updated."))>
                                                                         <input autocapitalize="off" spellcheck="false" type="hidden" name="source_id" value=sid.to_string()/>
                                                                         <div class="table-wrap">
                                                                             <table class="admin-table">
@@ -1769,7 +1991,7 @@ fn ChannelsPage() -> impl IntoView {
                                                                                         let gname = g.group_title.clone();
                                                                                         view! {
                                                                                             <tr>
-                                                                                                <td><input autocapitalize="off" spellcheck="false" type="checkbox" name="groups" value=gname.clone()/></td>
+                                                                                                <td><label class="check-cell"><input autocapitalize="off" spellcheck="false" type="checkbox" name="group_indexes" value=i.to_string() aria-label=t_args_or("admin.select-group", &[("name", gname.clone())], format!("Select group {}", gname))/></label></td>
                                                                                                 <td>{g.group_title.clone()}<input autocapitalize="off" spellcheck="false" type="hidden" name="all_groups" value=gname/></td>
                                                                                                 <td>{g.count}</td>
                                                                                                 <td><GroupSelect groups=groups_list.clone() id=format!("import-target-{i}") current=g.group_title.clone() field_name="targets".to_string() hide_label=true/></td>
@@ -1802,9 +2024,9 @@ fn ChannelsPage() -> impl IntoView {
             })}
             <Suspense fallback=LoadingSkeleton>
                 {move || {
-                    // N3-F4：等分组列表就绪再渲染频道表，晚到不
-                    // 整表重建清勾选/编辑输入。
-                    if groups.get().is_none() {
+                    // N3-F4/F-M9：等分组首次就绪再渲染频道表，
+                    // refetch 不整表重建清勾选/编辑输入。
+                    if !groups_ready.get() {
                         return view! { <LoadingSkeleton/> }.into_any();
                     }
                     channels.get().map(|res| match res {
@@ -1831,6 +2053,34 @@ fn ChannelsPage() -> impl IntoView {
                                         .submitter()
                                         .and_then(|el| el.get_attribute("formaction"))
                                         .is_some_and(|a| a.contains("batch-delete"));
+                                    // 旧 N-F2：批量移动也确认；ids 范围
+                                    // 0 勾选直接拦下提示，不发空请求。
+                                    {
+                                        let doc0 = web_sys::window().and_then(|w| w.document());
+                                        let scope_filtered0 = doc0
+                                            .as_ref()
+                                            .and_then(|d| d.query_selector("input[name=\"scope\"]:checked").ok().flatten())
+                                            .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
+                                            .is_some_and(|input| input.value() == "filtered");
+                                        if !scope_filtered0 && selected_ids.get_untracked().is_empty() {
+                                            ev.prevent_default();
+                                            if let Some(w) = web_sys::window() {
+                                                let _ = w.alert_with_message(&t_or("admin.batch-none-selected", "Select at least one channel first"));
+                                            }
+                                            return;
+                                        }
+                                        if !is_delete {
+                                            let count = if scope_filtered0 { total } else { selected_ids.get_untracked().len() as u64 };
+                                            let msg = t_args_or("admin.confirm-batch-move", &[("count", count.to_string())], format!("Move {count} channels to the target group?"));
+                                            let confirmed = web_sys::window()
+                                                .and_then(|w| w.confirm_with_message(&msg).ok())
+                                                .unwrap_or(false);
+                                            if !confirmed {
+                                                ev.prevent_default();
+                                            }
+                                            return;
+                                        }
+                                    }
                                     if is_delete {
                                         let doc = web_sys::window().and_then(|w| w.document());
                                         let scope_filtered = doc
@@ -1872,7 +2122,7 @@ fn ChannelsPage() -> impl IntoView {
                                 let _ = ev;
                             };
                             view! {
-                                {can_write.then(|| view! {
+                                {can_write.get().then(|| view! {
                                     <form id="batch-form" method="post" action="/admin/channels/batch-move" on:submit=on_batch_submit style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-bottom:12px">
                                         <Suspense fallback=LoadingSkeleton>
                                             {move || groups.get().map(|res| match res {
@@ -1902,8 +2152,8 @@ fn ChannelsPage() -> impl IntoView {
                                     </form>
                                 })}
                                 <div class="table-wrap">
-                                    <table class="admin-table">
-                                        <thead><tr>{can_write.then(|| view! { <th><input autocapitalize="off" spellcheck="false" type="checkbox" on:change=toggle_all aria-label=t_or("admin.select-all", "Select all")/></th> })}<th>{t_or("common.id", "ID")}</th><th>{t_or("common.tvg-id", "tvg-id")}</th><th>{t_or("common.name", "Name")}</th><th>{t_or("common.group", "Group")}</th><th>{t_or("common.status", "Status")}</th><th>{t_or("common.available", "Available")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
+                                    <table class="admin-table sticky-actions">
+                                        <thead><tr>{can_write.get().then(|| view! { <th><label class="check-cell"><input autocapitalize="off" spellcheck="false" type="checkbox" class="select-all-check" on:change=toggle_all aria-label=t_or("admin.select-all", "Select all")/></label></th> })}<th>{t_or("common.id", "ID")}</th><th>{t_or("common.tvg-id", "tvg-id")}</th><th>{t_or("common.name", "Name")}</th><th>{t_or("common.group", "Group")}</th><th>{t_or("common.status", "Status")}</th><th>{t_or("common.available", "Available")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
                                         <tbody>
                                             {paged.items.into_iter().map(|c| {
                                                 let cid = c.id;
@@ -1912,11 +2162,14 @@ fn ChannelsPage() -> impl IntoView {
                                                 let ch_status = c.status.clone();
                                                 let groups_list = groups_list.clone();
                                                 let opened = RwSignal::new(false);
-                                                let delete_channel_msg = t_args_or("admin.confirm-delete-channel", &[("name", ch_name.clone())], format!("Delete channel {}? This cannot be undone.", ch_name));
+                                                let delete_channel_msg = t_args_or("admin.confirm-delete-channel", &[("name", ch_name.clone())], format!("Delete channel {}? This cannot be undone.", ch_name.clone()));
+                                                // noscript 兜底表单的预克隆（opened 闭包会 move 原值）。
+                                                let (ch_name_ns, ch_group_ns, ch_status_ns, groups_list_ns) =
+                                                    (ch_name.clone(), ch_group.clone(), ch_status.clone(), groups_list.clone());
                                                 view! {
                                                     <tr>
-                                                        {can_write.then(|| view! {
-                                                            <td><input
+                                                        {can_write.get().then(|| view! {
+                                                            <td><label class="check-cell"><input
                                                                 type="checkbox"
                                                                 form="batch-form"
                                                                 name="channel_ids"
@@ -1935,8 +2188,15 @@ fn ChannelsPage() -> impl IntoView {
                                                                             ids.retain(|id| *id != cid);
                                                                         }
                                                                     });
+                                                                    #[cfg(not(feature = "ssr"))]
+                                                                    {
+                                                                        use wasm_bindgen::JsCast;
+                                                                        if let Some(table) = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).and_then(|el| el.closest("table").ok().flatten()) {
+                                                                            sync_select_all(&table);
+                                                                        }
+                                                                    }
                                                                 }
-                                                            /></td>
+                                                            /></label></td>
                                                         })}
                                                         <td>{c.id}</td>
                                                         <td class="mono">{c.tvg_id.unwrap_or_default()}</td>
@@ -1953,13 +2213,27 @@ fn ChannelsPage() -> impl IntoView {
                                                             view! { <span role="img" aria-label=label.clone() title=label>{if b { "●" } else { "○" }}</span> }
                                                         })}</td>
                                                         <td>
-                                                            {can_write.then(|| view! {
+                                                            {can_write.get().then(|| view! {
                                                                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
                                                                     <details>
                                                                         <summary on:click=move |_| opened.set(true)>{t_or("admin.edit-channel", "Edit channel")}</summary>
                                                                         {move || opened.get().then(|| view! {
                                                                             <ChannelEditForm cid=cid ch_name=ch_name.clone() ch_group=ch_group.clone() ch_status=ch_status.clone() groups_list=groups_list.clone()/>
                                                                         })}
+                                                                        // N-F6：无 JS 时 opened 永不置位、
+                                                                        // 编辑表单不渲染——noscript 兜底
+                                                                        // 纯 HTML 表单（名称/分组/状态；
+                                                                        // 播放链接留空=不改，见端点提示）。
+                                                                        <noscript>
+                                                                            <form method="post" action=format!("/admin/channels/{cid}/update")>
+                                                                                <div class="form-grid">
+                                                                                    <div class="field"><label for=format!("ch-name-noscript-{cid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("ch-name-noscript-{cid}") name="name" value=ch_name_ns/></div>
+                                                                                    <GroupSelect groups=groups_list_ns id=format!("group-select-noscript-{cid}") current=ch_group_ns/>
+                                                                                    <div class="field"><label for=format!("ch-status-noscript-{cid}")>{t_or("common.status", "Status")}</label><select id=format!("ch-status-noscript-{cid}") name="status" class="textfield"><option value="active" selected=ch_status_ns == ChannelStatus::Active>{t_or("common.status-active", "Active")}</option><option value="disabled" selected=ch_status_ns != ChannelStatus::Active>{t_or("common.status-disabled", "Disabled")}</option></select></div>
+                                                                                </div>
+                                                                                <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
+                                                                            </form>
+                                                                        </noscript>
                                                                     </details>
                                                                     <form method="post" action=format!("/admin/channels/{cid}/delete") style="display:inline" on:submit=confirm_submit(delete_channel_msg)>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
@@ -2014,21 +2288,31 @@ fn SourcesPage() -> impl IntoView {
             }
         },
     );
-    let can_write = admin_role().map(|r| r.can_write_sources()).unwrap_or(false);
+    let can_write = can_write_memo(AdminRole::can_write_sources);
     // N3-F8：源状态 15 秒轮询（不可见暂停、行内编辑时跳过，
     // 「立即同步」后 syncing 不再永远停住）+ 刷新按钮/时间戳。
     let updated = RwSignal::new(String::new());
     Effect::new(move |_| {
-        if sources.get().is_some() {
+        if matches!(sources.get(), Some(Ok(_))) {
             updated.set(now_label());
         }
     });
-    poll_every(15, move || sources.refetch(), editing_in_progress);
+    // F-L16：diff/logs 跟随轮询（此前只刷源表，同步后差异/
+    // 日志停在旧数据须手动整页刷新）。
+    poll_every(
+        15,
+        move || {
+            sources.refetch();
+            diff.refetch();
+            logs.refetch();
+        },
+        editing_in_progress,
+    );
     view! {
         <AdminLayout title=t_or("admin.sources", "Sources") active="sources">
             <OpNotice/>
-            <RefreshBar updated=updated on_refresh=Callback::new(move |_| sources.refetch())/>
-            {can_write.then(|| view! {
+            <RefreshBar updated=updated on_refresh=Callback::new(move |_| { if confirm_refresh_if_editing() { sources.refetch(); diff.refetch(); logs.refetch(); } })/>
+            {move || can_write.get().then(|| view! {
                 <div class="card">
                     <h3 style="margin-top:0">{t_or("admin.add-source", "Add subscription source")}</h3>
                     <form method="post" action="/admin/sources">
@@ -2074,7 +2358,7 @@ fn SourcesPage() -> impl IntoView {
                         } else {
                             view! {
                                 <div class="table-wrap">
-                                    <table class="admin-table">
+                                    <table class="admin-table sticky-actions">
                                         <thead><tr><th>{t_or("common.id", "ID")}</th><th>{t_or("common.name", "Name")}</th><th>{t_or("common.url", "URL")}</th><th>{t_or("common.interval", "Interval")}</th><th>{t_or("common.last-sync", "Last sync")}</th><th>{t_or("common.status", "Status")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
                                         <tbody>
                                             {list.into_iter().map(|s| {
@@ -2096,22 +2380,22 @@ fn SourcesPage() -> impl IntoView {
                                                         <td>
                                                             <a class="btn btn-tinted" href=format!("/admin/sources?source={sid}")>{t_or("admin.diff-logs", "diff / logs")}</a>
                                                             " "
-                                                            {can_write.then(|| view! {
-                                                                <form method="post" action=format!("/admin/sources/{sid}/sync") style="display:inline">
+                                                            {can_write.get().then(|| view! {
+                                                                <form method="post" action=format!("/admin/sources/{sid}/sync") style="display:inline" on:submit=confirm_submit(t_args_or("admin.confirm-sync-source", &[("name", src_name.clone())], format!("Sync source {} now?", src_name.clone())))>
                                                                     <button class="btn btn-filled" type="submit">{t_or("admin.sync-now", "Sync now")}</button>
                                                                 </form>
                                                             })}
-                                                            {can_write.then(|| view! {
+                                                            {can_write.get().then(|| view! {
                                                                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
                                                                     <details>
                                                                         <summary>{t_or("admin.edit-source", "Edit source")}</summary>
                                                                         <form method="post" action=format!("/admin/sources/{sid}/update")>
                                                                             <div class="form-grid">
-                                                                                <div class="field"><label>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" name="name" value=src_name/></div>
-                                                                                <div class="field"><label>{t_or("common.url", "URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" name="url" value=src_url/></div>
-                                                                                <div class="field"><label>{t_or("common.sync-interval", "Sync interval (sec, min 300)")}</label><input autocapitalize="off" spellcheck="false" class="textfield" name="sync_interval_sec" type="number" value=s.sync_interval_sec.to_string()/></div>
-                                                                                <div class="field"><label>{t_or("common.epg-url", "EPG URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" name="epg_url" value=src_epg_url/></div>
-                                                                                <div class="field"><label>{t_or("common.on-missing", "On missing")}</label><select name="on_missing" class="textfield"><option value="disable" selected=format!("{:?}", src_on_missing) == "Disable">{t_or("common.disable", "Disable")}</option><option value="delete" selected=format!("{:?}", src_on_missing) == "Delete">{t_or("common.delete", "Delete")}</option></select></div>
+                                                                                <div class="field"><label for=format!("src-name-{sid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("src-name-{sid}") name="name" value=src_name/></div>
+                                                                                <div class="field"><label for=format!("src-url-{sid}")>{t_or("common.url", "URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("src-url-{sid}") name="url" value=src_url/></div>
+                                                                                <div class="field"><label for=format!("src-interval-{sid}")>{t_or("common.sync-interval", "Sync interval (sec, min 300)")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("src-interval-{sid}") name="sync_interval_sec" type="number" value=s.sync_interval_sec.to_string()/></div>
+                                                                                <div class="field"><label for=format!("src-epg-{sid}")>{t_or("common.epg-url", "EPG URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("src-epg-{sid}") name="epg_url" value=src_epg_url/></div>
+                                                                                <div class="field"><label for=format!("src-on-missing-{sid}")>{t_or("common.on-missing", "On missing")}</label><select id=format!("src-on-missing-{sid}") name="on_missing" class="textfield"><option value="disable" selected=format!("{:?}", src_on_missing) == "Disable">{t_or("common.disable", "Disable")}</option><option value="delete" selected=format!("{:?}", src_on_missing) == "Delete">{t_or("common.delete", "Delete")}</option></select></div>
                                                                             </div>
                                                                             <Toggle label=t_or("common.enabled", "Enabled") name="enabled" checked=src_enabled/>
                                                                             <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
@@ -2147,19 +2431,24 @@ fn SourcesPage() -> impl IntoView {
                             || d.missing_total as usize > d.missing.len();
                         let added_shown = d.added.len().min(100);
                         let missing_shown = d.missing.len().min(100);
+                        let changed_shown =
+                            (d.metadata_changed.len() + d.url_changed.len()).min(100);
                         view! {
                             <div class="card">
                                 <h3 style="margin-top:0">{t_or("admin.sync-diff", "Sync diff")}</h3>
                                 <p>{t_args_or("admin.sync-diff-summary", &[("added", d.added_total.to_string()), ("changed", (d.metadata_changed_total + d.url_changed_total).to_string()), ("missing", d.missing_total.to_string())], format!("Added {} · changed {} · missing {}", d.added_total, d.metadata_changed_total + d.url_changed_total, d.missing_total))}</p>
                                 // N3-F20：差异列表最多渲染 100 条并明示截断，
                                 // 不再 2000 行全量渲染拖垮页面。
-                                {(truncated || d.added.len() > 100 || d.missing.len() > 100).then(|| view! {
+                                {(truncated || d.added.len() > 100 || d.missing.len() > 100 || changed_shown < d.metadata_changed.len() + d.url_changed.len()).then(|| view! {
                                     <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">
-                                        {t_args_or("admin.list-truncated", &[("shown", (added_shown + missing_shown).to_string()), ("total", (d.added_total + d.missing_total).to_string())], format!("Showing first {} of {} entries", added_shown + missing_shown, d.added_total + d.missing_total))}
+                                        {t_args_or("admin.list-truncated", &[("shown", (added_shown + missing_shown + changed_shown).to_string()), ("total", (d.added_total + d.missing_total + d.metadata_changed_total + d.url_changed_total).to_string())], format!("Showing first {} of {} entries", added_shown + missing_shown + changed_shown, d.added_total + d.missing_total + d.metadata_changed_total + d.url_changed_total))}
                                     </p>
                                 })}
                                 <ul class="list">
                                     {d.added.into_iter().take(100).map(|c| view! { <li class="row"><span>{format!("+ {}", c.name)}</span></li> }).collect_view()}
+                                    // F-L16：变更（元数据/链接）也列明细，
+                                    // 不再只计数。
+                                    {d.metadata_changed.into_iter().chain(d.url_changed).take(100).map(|c| view! { <li class="row"><span>{format!("~ {}", c.name)}</span></li> }).collect_view()}
                                     {d.missing.into_iter().take(100).map(|c| view! { <li class="row"><span>{format!("− {}", c.name)}</span></li> }).collect_view()}
                                 </ul>
                             </div>
@@ -2215,13 +2504,11 @@ fn GroupsPage() -> impl IntoView {
     // N3-F6：每组台数（改名前确认明示影响）。
     let counts =
         Resource::new_blocking(|| (), |_| async move { admin_group_channel_counts().await });
-    let can_write = admin_role()
-        .map(|r| r.can_write_channels())
-        .unwrap_or(false);
+    let can_write = can_write_memo(AdminRole::can_write_channels);
     view! {
         <AdminLayout title=t_or("admin.groups", "Groups") active="groups">
             <OpNotice/>
-            {can_write.then(|| view! {
+            {move || can_write.get().then(|| view! {
                 <div class="card">
                     <h3 style="margin-top:0">{t_or("admin.add-group", "Add group")}</h3>
                     <form method="post" action="/admin/groups">
@@ -2234,18 +2521,18 @@ fn GroupsPage() -> impl IntoView {
                     </form>
                 </div>
             })}
+            // F-M8：台数加载失败给重试入口（不挡主表）。
+            <Suspense fallback=LoadingSkeleton>
+                {move || counts.get().map(|res| match res {
+                    Err(e) => view! { <ErrorNotice message=error_text(&e) on_retry=Callback::new(move |_| counts.refetch())/> }.into_any(),
+                    _ => view! { "" }.into_any(),
+                })}
+            </Suspense>
             <Suspense fallback=LoadingSkeleton>
                 {move || {
-                    if counts.get().is_none() {
-                        return view! { <LoadingSkeleton/> }.into_any();
-                    }
-                    let counts_map: std::collections::HashMap<String, Option<u64>> = counts
-                        .get_untracked()
-                        .and_then(|r| r.ok())
-                        .flatten()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .collect();
+                    // F-M8：台数只用于改名确认文案，不 gate 主表；
+                    // 确认时现读 counts（见 on_group_update），
+                    // 台数晚到/失败都不挡分组表渲染。
                     groups.get().map(|res| match res {
                     Ok(Some(list)) => {
                         if list.is_empty() {
@@ -2253,7 +2540,7 @@ fn GroupsPage() -> impl IntoView {
                         } else {
                             view! {
                                 <div class="table-wrap">
-                                    <table class="admin-table">
+                                    <table class="admin-table sticky-actions">
                                         <thead><tr><th>{t_or("common.id", "ID")}</th><th>{t_or("common.name", "Name")}</th><th>{t_or("common.sort", "Sort")}</th><th>{t_or("common.icon", "Icon")}</th><th>{t_or("common.default", "Default")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
                                         <tbody>
                                             {list.into_iter().map(|g| {
@@ -2265,8 +2552,8 @@ fn GroupsPage() -> impl IntoView {
                                                 // N3-F6：改名确认明示影响台数（频道
                                                 // group_title 级联在 store 侧；此处
                                                 // 先让管理员知情再提交）。
-                                                let channel_count = counts_map.get(&grp_name).copied().flatten();
                                                 let rename_old = grp_name.clone();
+                                                let counts_for_rename = counts;
                                                 let on_group_update = move |ev: web_sys::SubmitEvent| {
                                                     #[cfg(not(feature = "ssr"))]
                                                     {
@@ -2279,6 +2566,15 @@ fn GroupsPage() -> impl IntoView {
                                                             .map(|input| input.value())
                                                             .unwrap_or_default();
                                                         if new_name.trim() != rename_old {
+                                                            let channel_count = counts_for_rename
+                                                                .get_untracked()
+                                                                .and_then(|r| r.ok())
+                                                                .flatten()
+                                                                .and_then(|list| {
+                                                                    list.into_iter()
+                                                                        .find(|(name, _)| *name == rename_old)
+                                                                        .and_then(|(_, c)| c)
+                                                                });
                                                             let msg = match channel_count {
                                                                 Some(count) => t_args_or(
                                                                     "admin.confirm-rename-group",
@@ -2300,7 +2596,7 @@ fn GroupsPage() -> impl IntoView {
                                                         }
                                                     }
                                                     #[cfg(feature = "ssr")]
-                                                    let _ = (ev, &rename_old, channel_count);
+                                                    let _ = (ev, &rename_old, counts_for_rename);
                                                 };
                                                 view! {
                                                     <tr>
@@ -2310,15 +2606,15 @@ fn GroupsPage() -> impl IntoView {
                                                         <td>{g.icon.unwrap_or_default()}</td>
                                                         <td>{if g.is_default { "✓" } else { "" }}</td>
                                                         <td>
-                                                            {can_write.then(|| view! {
+                                                            {can_write.get().then(|| view! {
                                                                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
                                                                     <details>
                                                                         <summary>{t_or("admin.edit-group", "Edit group")}</summary>
                                                                         <form method="post" action=format!("/admin/groups/{gid}/update") on:submit=on_group_update>
                                                                             <div class="form-grid">
-                                                                                <div class="field"><label>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" name="name" value=grp_name/></div>
-                                                                                <div class="field"><label>{t_or("common.sort-weight", "Sort weight")}</label><input autocapitalize="off" spellcheck="false" class="textfield" name="sort_weight" type="number" value=g.sort_weight.to_string()/></div>
-                                                                                <div class="field"><label>{t_or("common.icon", "Icon")}</label><input autocapitalize="off" spellcheck="false" class="textfield" name="icon" value=grp_icon/></div>
+                                                                                <div class="field"><label for=format!("grp-name-{gid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("grp-name-{gid}") name="name" value=grp_name/></div>
+                                                                                <div class="field"><label for=format!("grp-sort-{gid}")>{t_or("common.sort-weight", "Sort weight")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("grp-sort-{gid}") name="sort_weight" type="number" value=g.sort_weight.to_string()/></div>
+                                                                                <div class="field"><label for=format!("grp-icon-{gid}")>{t_or("common.icon", "Icon")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("grp-icon-{gid}") name="icon" value=grp_icon/></div>
                                                                             </div>
                                                                             <Toggle label=t_or("common.default", "Default") name="is_default" checked=grp_default/>
                                                                             <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
@@ -2367,11 +2663,11 @@ fn EpgPage() -> impl IntoView {
     });
     // m19：全部映射（按 EPG 源 + tvg-id 列出，配映射与删映射共用）。
     let maps = Resource::new_blocking(|| (), |_| async move { admin_epg_maps(None).await });
-    let can_write = admin_role().map(|r| r.can_write_sources()).unwrap_or(false);
+    let can_write = can_write_memo(AdminRole::can_write_sources);
     view! {
         <AdminLayout title=t_or("admin.epg", "EPG") active="epg">
             <OpNotice/>
-            {can_write.then(|| view! {
+            {move || can_write.get().then(|| view! {
                 <div class="card">
                     <h3 style="margin-top:0">{t_or("admin.add-epg-source", "Add EPG source")}</h3>
                     <form method="post" action="/admin/epg/sources">
@@ -2383,7 +2679,7 @@ fn EpgPage() -> impl IntoView {
                     </form>
                 </div>
             })}
-            {can_write.then(|| view! {
+            {move || can_write.get().then(|| view! {
                 <div class="card">
                     <h3 style="margin-top:0">{t_or("admin.epg-channel-map-title", "EPG channel mapping")}</h3>
                     <form method="post" action="/admin/epg/maps">
@@ -2404,7 +2700,7 @@ fn EpgPage() -> impl IntoView {
                         } else {
                             view! {
                                 <div class="table-wrap">
-                                    <table class="admin-table">
+                                    <table class="admin-table sticky-actions">
                                         <thead><tr><th>{t_or("common.id", "ID")}</th><th>{t_or("admin.epg-map-source-id", "EPG source ID")}</th><th>{t_or("admin.epg-map-tvg-id", "EPG channel ID (tvg-id)")}</th><th>{t_or("admin.epg-map-channel-id", "Channel ID")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
                                         <tbody>
                                             {list.into_iter().map(|m| {
@@ -2418,7 +2714,7 @@ fn EpgPage() -> impl IntoView {
                                                         <td class="mono">{m.tvg_id.unwrap_or_default()}</td>
                                                         <td>{m.channel_id.map(|c| c.to_string()).unwrap_or_default()}</td>
                                                         <td>
-                                                            {can_write.then(|| view! {
+                                                            {can_write.get().then(|| view! {
                                                                 <form method="post" action=format!("/admin/epg/maps/{mid}/delete") style="display:inline" on:submit=confirm_submit(delete_map_msg)>
                                                                     <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                 </form>
@@ -2478,7 +2774,7 @@ fn EpgPage() -> impl IntoView {
                         } else {
                             view! {
                                 <div class="table-wrap">
-                                    <table class="admin-table">
+                                    <table class="admin-table sticky-actions">
                                         <thead><tr><th>{t_or("common.id", "ID")}</th><th>{t_or("common.name", "Name")}</th><th>{t_or("common.url", "URL")}</th><th>{t_or("common.last-sync", "Last sync")}</th><th>{t_or("common.status", "Status")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
                                         <tbody>
                                             {list.into_iter().map(|s| {
@@ -2494,14 +2790,14 @@ fn EpgPage() -> impl IntoView {
                                                         <td>{s.last_sync_at.map(fmt_dt).unwrap_or_default()}</td>
                                                         <td>{status_label(s.last_status.as_deref().unwrap_or_default())}</td>
                                                         <td>
-                                                            {can_write.then(|| view! {
+                                                            {can_write.get().then(|| view! {
                                                                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
                                                                     <details>
                                                                         <summary>{t_or("admin.edit-epg-source", "Edit EPG source")}</summary>
                                                                         <form method="post" action=format!("/admin/epg/sources/{eid}/update")>
                                                                             <div class="form-grid">
-                                                                                <div class="field"><label>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" name="name" value=epg_name/></div>
-                                                                                <div class="field"><label>{t_or("common.url", "URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" name="url" value=epg_url/></div>
+                                                                                <div class="field"><label for=format!("epg-name-{eid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("epg-name-{eid}") name="name" value=epg_name/></div>
+                                                                                <div class="field"><label for=format!("epg-url-{eid}")>{t_or("common.url", "URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("epg-url-{eid}") name="url" value=epg_url/></div>
                                                                             </div>
                                                                             <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
                                                                         </form>
@@ -2535,19 +2831,21 @@ fn SessionsPage() -> impl IntoView {
     let query = use_query_map();
     let page_no = page_of(query);
     let sessions = Resource::new_blocking(page_no, |p| async move { admin_sessions(p).await });
-    let can_kick = admin_role().map(|r| r.can_kick_session()).unwrap_or(false);
+    let can_kick = can_write_memo(AdminRole::can_kick_session);
     // N3-F8：会话 15 秒轮询（不可见暂停）+ 刷新按钮/时间戳。
     let updated = RwSignal::new(String::new());
     Effect::new(move |_| {
-        if sessions.get().is_some() {
+        if matches!(sessions.get(), Some(Ok(_))) {
             updated.set(now_label());
         }
     });
-    poll_every(15, move || sessions.refetch(), || false);
+    // F-M7：会话页轮询带编辑/焦点守卫，不再每 15 秒整表
+    // 重建丢焦点、行移位误踢。
+    poll_every(15, move || sessions.refetch(), editing_in_progress);
     view! {
         <AdminLayout title=t_or("admin.sessions", "Sessions") active="sessions">
             <OpNotice/>
-            <RefreshBar updated=updated on_refresh=Callback::new(move |_| sessions.refetch())/>
+            <RefreshBar updated=updated on_refresh=Callback::new(move |_| { if confirm_refresh_if_editing() { sessions.refetch(); } })/>
             <Suspense fallback=LoadingSkeleton>
                 {move || sessions.get().map(|res| match res {
                     Ok(Some(paged)) => {
@@ -2559,7 +2857,7 @@ fn SessionsPage() -> impl IntoView {
                         } else {
                             view! {
                                 <div class="table-wrap">
-                                    <table class="admin-table">
+                                    <table class="admin-table sticky-actions">
                                         <thead><tr><th>{t_or("common.id", "ID")}</th><th>{t_or("common.session", "Session")}</th><th>{t_or("common.user", "User")}</th><th>{t_or("common.channel", "Channel")}</th><th>{t_or("common.device", "Device")}</th><th>{t_or("common.started", "Started")}</th><th>{t_or("common.last-heartbeat", "Last heartbeat")}</th><th>{t_or("common.status", "Status")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
                                         <tbody>
                                             {paged.items.into_iter().map(|s| {
@@ -2577,7 +2875,7 @@ fn SessionsPage() -> impl IntoView {
                                                         <td>{fmt_dt(s.last_heartbeat_at)}</td>
                                                         <td><StatusDot label=status_label(&s.status) kind=if s.status == "active" { StatusKind::Online } else { StatusKind::Offline }/></td>
                                                         <td>
-                                                            {can_kick.then(|| view! {
+                                                            {can_kick.get().then(|| view! {
                                                                 <form method="post" action=format!("/admin/sessions/{sid}/kick") style="display:inline" on:submit=confirm_submit(kick_msg)>
                                                                     <button class="btn btn-destructive" type="submit">{t_or("common.kick", "Kick")}</button>
                                                                 </form>
@@ -2605,13 +2903,11 @@ fn SessionsPage() -> impl IntoView {
 #[component]
 fn PlansPage() -> impl IntoView {
     let plans = Resource::new_blocking(|| (), |_| async move { admin_plans().await });
-    let can_write = admin_role()
-        .map(|r| r.can_write_settings())
-        .unwrap_or(false);
+    let can_write = can_write_memo(AdminRole::can_write_settings);
     view! {
         <AdminLayout title=t_or("admin.plans", "Plans") active="plans">
             <OpNotice/>
-            {can_write.then(|| view! {
+            {move || can_write.get().then(|| view! {
                 <div class="card">
                     <h3 style="margin-top:0">{t_or("admin.add-plan", "Add plan")}</h3>
                     <form method="post" action="/admin/plans">
@@ -2633,7 +2929,7 @@ fn PlansPage() -> impl IntoView {
                         } else {
                             view! {
                                 <div class="table-wrap">
-                                    <table class="admin-table">
+                                    <table class="admin-table sticky-actions">
                                         <thead><tr><th>{t_or("common.id", "ID")}</th><th>{t_or("common.name", "Name")}</th><th>{t_or("common.duration", "Duration")}</th><th>{t_or("common.price", "Price")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
                                         <tbody>
                                             {list.into_iter().map(|p| {
@@ -2648,16 +2944,16 @@ fn PlansPage() -> impl IntoView {
                                                         <td>{p.duration_days}</td>
                                                         <td>{format!("{} {:.2}", p.currency, p.price_cents as f64 / 100.0)}</td>
                                                         <td>
-                                                            {can_write.then(|| view! {
+                                                            {can_write.get().then(|| view! {
                                                                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
                                                                     <details>
                                                                         <summary>{t_or("admin.edit-plan", "Edit plan")}</summary>
                                                                         <form method="post" action=format!("/admin/plans/{pid}/update")>
                                                                             <div class="form-grid">
-                                                                                <div class="field"><label>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" name="name" value=plan_name/></div>
-                                                                                <div class="field"><label>{t_or("common.duration-days", "Duration (days)")}</label><input autocapitalize="off" spellcheck="false" class="textfield" name="duration_days" type="number" value=p.duration_days.to_string()/></div>
-                                                                                <div class="field"><label>{t_or("common.price-cents", "Price (cents)")}</label><input autocapitalize="off" spellcheck="false" class="textfield" name="price_cents" type="number" value=p.price_cents.to_string()/></div>
-                                                                                <div class="field"><label>{t_or("common.currency", "Currency")}</label><input autocapitalize="off" spellcheck="false" class="textfield" name="currency" value=plan_currency/></div>
+                                                                                <div class="field"><label for=format!("plan-name-{pid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("plan-name-{pid}") name="name" value=plan_name/></div>
+                                                                                <div class="field"><label for=format!("plan-duration-{pid}")>{t_or("common.duration-days", "Duration (days)")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("plan-duration-{pid}") name="duration_days" type="number" value=p.duration_days.to_string()/></div>
+                                                                                <div class="field"><label for=format!("plan-price-{pid}")>{t_or("common.price-cents", "Price (cents)")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("plan-price-{pid}") name="price_cents" type="number" value=p.price_cents.to_string()/></div>
+                                                                                <div class="field"><label for=format!("plan-currency-{pid}")>{t_or("common.currency", "Currency")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("plan-currency-{pid}") name="currency" value=plan_currency/></div>
                                                                             </div>
                                                                             <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
                                                                         </form>
@@ -2689,7 +2985,7 @@ fn PlansPage() -> impl IntoView {
 #[component]
 fn AdminsPage() -> impl IntoView {
     let admins = Resource::new_blocking(|| (), |_| async move { admin_admins().await });
-    let is_super = admin_role() == Some(AdminRole::SuperAdmin);
+    let is_super = can_write_memo(|r| *r == AdminRole::SuperAdmin);
     view! {
         <AdminLayout title=t_or("admin.admins", "Admins") active="admins">
             <OpNotice/>
@@ -2708,7 +3004,7 @@ fn AdminsPage() -> impl IntoView {
                 </div>
                 <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("admin.permissions-note", "Permissions are enforced server-side; the frontend only hides actions.")}</p>
             </div>
-            {is_super.then(|| view! {
+            {move || is_super.get().then(|| view! {
                 <div class="card">
                     <h3 style="margin-top:0">{t_or("admin.add-admin", "Add admin")}</h3>
                     <form method="post" action="/admin/admins">
@@ -2740,7 +3036,7 @@ fn AdminsPage() -> impl IntoView {
                         } else {
                             view! {
                                 <div class="table-wrap">
-                                    <table class="admin-table">
+                                    <table class="admin-table sticky-actions">
                                         <thead><tr><th>{t_or("common.id", "ID")}</th><th>{t_or("admin.username", "Username")}</th><th>{t_or("common.role", "Role")}</th><th>{t_or("common.totp-status", "TOTP status")}</th><th>{t_or("common.totp-required", "TOTP required")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
                                         <tbody>
                                             {list.into_iter().map(|a| {
@@ -2769,9 +3065,9 @@ fn AdminsPage() -> impl IntoView {
                                                         <td>{totp_status}</td>
                                                         <td>{if required { "✓" } else { "" }}</td>
                                                         <td>
-                                                            {is_super.then(|| view! {
+                                                            {is_super.get().then(|| view! {
                                                                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-                                                                    <form method="post" action=format!("/admin/admins/{id}/update") style="display:inline-flex;gap:6px;align-items:center">
+                                                                    <form method="post" action=format!("/admin/admins/{id}/update") style="display:inline-flex;gap:6px;align-items:center" on:submit=confirm_submit(t_args_or("admin.confirm-admin-role-change", &[("name", admin_name.clone())], format!("Change role / TOTP requirement for admin {}?", admin_name.clone())))>
                                                                         <select name="role">
                                                                             <option value="super_admin" selected=is_super_admin>{t_or("common.role-super-admin", "Super admin")}</option>
                                                                             <option value="operator" selected=is_operator>{t_or("common.role-operator", "Operator")}</option>
@@ -2820,11 +3116,11 @@ fn AuditPage() -> impl IntoView {
         move || (actor(), action(), page_no()),
         |(actor, action, page)| async move { admin_audit(actor, action, page).await },
     );
-    let can_read = admin_role().map(|r| r.can_read_audit()).unwrap_or(false);
+    let can_read = can_write_memo(AdminRole::can_read_audit);
     view! {
         <AdminLayout title=t_or("admin.audit", "Audit log") active="audit">
             <OpNotice/>
-            {if !can_read {
+            {move || if !can_read.get() {
                 view! {
                     <EmptyState title=t_or("errors.e40300", "Forbidden") icon="⚿">
                         <p>{t_or("admin.only-superadmin-audit", "Only SuperAdmin can read the audit log.")}</p>
@@ -2906,13 +3202,11 @@ fn SettingsPage() -> impl IntoView {
     let settings = Resource::new_blocking(|| (), |_| async move { admin_settings().await });
     // m22：文案覆盖列表（读到的覆盖由 server fn 装入本进程覆盖表）。
     let overrides = Resource::new_blocking(|| (), |_| async move { admin_i18n_overrides().await });
-    let can_write = admin_role()
-        .map(|r| r.can_write_settings())
-        .unwrap_or(false);
+    let can_write = can_write_memo(AdminRole::can_write_settings);
     view! {
         <AdminLayout title=t_or("admin.settings", "Settings") active="settings">
             <OpNotice/>
-            {can_write.then(|| view! {
+            {move || can_write.get().then(|| view! {
                 <div class="card">
                     <h3 style="margin-top:0">{t_or("admin.update-setting", "Update setting")}</h3>
                     <form method="post" action="/admin/settings">
@@ -2945,7 +3239,7 @@ fn SettingsPage() -> impl IntoView {
                     </p>
                 </div>
             })}
-            {can_write.then(|| view! {
+            {move || can_write.get().then(|| view! {
                 <div class="card">
                     <h3 style="margin-top:0">{t_or("admin.allow-public-registration", "Allow public registration")}</h3>
                     <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">
@@ -2961,7 +3255,7 @@ fn SettingsPage() -> impl IntoView {
                                     .and_then(|s| s.value.as_bool())
                                     .unwrap_or(true);
                                 view! {
-                                    <form method="post" action="/admin/settings/registration">
+                                    <form method="post" action="/admin/settings/registration" on:submit=confirm_submit(t_or("admin.confirm-registration-toggle", "Change the public registration setting?"))>
                                         <Toggle label=t_or("admin.allow-public-registration", "Allow public registration") name="allow_public_registration" checked=open/>
                                         <button class="btn btn-filled" type="submit">{t_or("common.save", "Save")}</button>
                                     </form>
@@ -3007,7 +3301,7 @@ fn SettingsPage() -> impl IntoView {
                 <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">
                     {t_or("admin.i18n-overrides-hint", "Override individual strings without a release (applies to the given key and locale only).")}
                 </p>
-                {can_write.then(|| view! {
+                {move || can_write.get().then(|| view! {
                     <form method="post" action="/admin/i18n-overrides">
                         <div class="form-grid">
                             <div class="field">
@@ -3033,7 +3327,7 @@ fn SettingsPage() -> impl IntoView {
                             } else {
                                 view! {
                                     <div class="table-wrap">
-                                        <table class="admin-table">
+                                        <table class="admin-table sticky-actions">
                                             <thead><tr><th>{t_or("admin.i18n-overrides-locale", "Locale")}</th><th>{t_or("common.key", "Key")}</th><th>{t_or("admin.i18n-overrides-value", "Override value")}</th><th>{t_or("common.updated", "Updated")}</th><th>{t_or("common.actions", "Actions")}</th></tr></thead>
                                             <tbody>
                                                 {list.into_iter().map(|o| {
@@ -3047,7 +3341,7 @@ fn SettingsPage() -> impl IntoView {
                                                             <td class="mono">{o.value.clone()}</td>
                                                             <td>{if o.updated_at.timestamp() == 0 { "—".to_string() } else { fmt_dt(o.updated_at) }}</td>
                                                             <td>
-                                                                {can_write.then(|| view! {
+                                                                {can_write.get().then(|| view! {
                                                                     <form method="post" action=delete_action style="display:inline" on:submit=confirm_submit(delete_override_msg)>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                     </form>

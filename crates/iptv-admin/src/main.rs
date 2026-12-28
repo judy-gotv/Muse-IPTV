@@ -299,17 +299,27 @@ async fn csrf_middleware(req: Request, next: Next) -> Response {
                 return (StatusCode::FORBIDDEN, "cross-site write rejected").into_response();
             }
         } else {
+            let has_session = admin_sid(&headers).is_some_and(|v| !v.trim().is_empty());
             if headers
                 .get("sec-fetch-site")
                 .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+                .is_some_and(|v| {
+                    let v = v.trim();
+                    v.eq_ignore_ascii_case("cross-site")
+                        // G-M1：同站子域表单 POST 带会话直接拒
+                        //（本站页面为 same-origin）。
+                        || (has_session && v.eq_ignore_ascii_case("same-site"))
+                })
             {
                 return (StatusCode::FORBIDDEN, "cross-site write rejected").into_response();
             }
             if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-                // v0.1.9：页面带 `<meta name="referrer" content="no-referrer"/>` 时，
-                // Chrome 在表单 POST 里发 `Origin: null`（不透明源，无 host 信息）；
-                // "null" 无 "://" 故 origin_host 为空，不能按失配拒——按无 Origin 处理。
+                // G-M1：与 API 中8 同步——带会话 + Origin: null
+                // + 无双提交头直接拒；本站已改 referrer=
+                // same-origin，同源表单发真实 Origin 不受影响。
+                if origin.trim().eq_ignore_ascii_case("null") && has_session {
+                    return (StatusCode::FORBIDDEN, "cross-site write rejected").into_response();
+                }
                 let origin_host = origin.split("://").nth(1).unwrap_or("");
                 if !origin_host.is_empty() {
                     let host_ok = headers
@@ -1395,14 +1405,14 @@ async fn batch_delete_channels(headers: HeaderMap, RawForm(raw): RawForm) -> (He
 
 /// v0.1.10（问题 5）：从订阅导入分组。
 /// 表单每行三件套（按文档顺序提交，重复字段名按顺序收集）：隐藏字段
-/// `all_groups`（全部行源分组名）、复选框 `groups`（勾选的源分组名）、
-/// 下拉 `targets`（每行目标分组，空串 = 同名）。按 `all_groups[i]` ↔
-/// `targets[i]` 配对，只保留勾选的组发给后端。
+/// `all_groups`（全部行源分组名）、复选框 `group_indexes`（勾选
+/// 行下标）、下拉 `targets`（每行目标分组，空串 = 同名）。按下标
+/// 配对（旧 F8：按组名匹配时重名分组会两行一起被导入）。
 /// 三个字段都是重复键多值提交，走 `RawForm`（见 `FormPairs`）。
 struct ImportGroupsForm {
     source_id: i64,
     all_groups: Vec<String>,
-    groups: Vec<String>,
+    group_indexes: Vec<String>,
     targets: Vec<String>,
 }
 
@@ -1411,7 +1421,7 @@ impl ImportGroupsForm {
         Some(Self {
             source_id: p.req_i64("source_id")?,
             all_groups: p.all("all_groups"),
-            groups: p.all("groups"),
+            group_indexes: p.all("group_indexes"),
             targets: p.all("targets"),
         })
     }
@@ -1422,12 +1432,16 @@ async fn import_groups(headers: HeaderMap, RawForm(raw): RawForm) -> (HeaderMap,
     else {
         return ok_redirect("/admin/channels", &form_parse_error(), &headers);
     };
-    let selected: std::collections::HashSet<&str> = f.groups.iter().map(String::as_str).collect();
+    let selected: std::collections::HashSet<usize> = f
+        .group_indexes
+        .iter()
+        .filter_map(|v| v.parse::<usize>().ok())
+        .collect();
     let groups: Vec<serde_json::Value> = f
         .all_groups
         .iter()
         .enumerate()
-        .filter(|(_, g)| selected.contains(g.as_str()))
+        .filter(|(i, _)| selected.contains(i))
         .map(|(i, g)| {
             serde_json::json!({
                 "source_group": g,
@@ -1595,6 +1609,38 @@ async fn read_upload_field(
     }
 }
 
+/// 把 file 字段逐 chunk 落临时文件（G-L3：此前整包进内存，
+/// 不限大小上传可把后台进程内存打满）。空闲超时同
+/// `read_upload_field`；写盘失败显式报错。
+async fn spool_upload_field(
+    field: &mut axum::extract::multipart::Field<'_>,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::File::create(path)
+        .await
+        .map_err(|e| e.to_string())?;
+    loop {
+        match tokio::time::timeout(UPLOAD_IDLE_TIMEOUT, field.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+            }
+            Ok(Ok(None)) => {
+                file.flush().await.map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+            Ok(Err(e)) => return Err(e.to_string()),
+            Err(_) => return Err("upload idle timeout".to_string()),
+        }
+    }
+}
+
+fn remove_temp_upload(path: &Option<std::path::PathBuf>) {
+    if let Some(path) = path {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// POST /admin/sources/upload：multipart 转发给后端（§7.1 本地 M3U 上传）。
 /// N-G3：字段读取错误显式报错（此前全吞，>2MB 被体限截断后仍以
 /// 空/残缺文件转发建任务，用户看到“上传成功但 0 频道”）；缺 file
@@ -1607,7 +1653,8 @@ async fn upload_m3u(headers: HeaderMap, mut multipart: Multipart) -> Html<String
     }
     let sid = admin_sid(&headers);
     let mut name = "upload".to_string();
-    let mut file_bytes: Vec<u8> = Vec::new();
+    // G-L3：file 字段落临时文件转发，不整包进内存。
+    let mut file_path: Option<std::path::PathBuf> = None;
     let mut filename = "upload.m3u".to_string();
     let mut seen_file = false;
     // 读取失败统一错误页（文案走 FTL，与上传任务 read-failed 同 key）。
@@ -1626,10 +1673,12 @@ async fn upload_m3u(headers: HeaderMap, mut multipart: Multipart) -> Html<String
             Ok(Ok(None)) => break,
             Ok(Err(e)) => {
                 tracing::warn!("admin upload: multipart read failed: {e}");
+                remove_temp_upload(&file_path);
                 return read_failed(&headers);
             }
             Err(_) => {
                 tracing::warn!("admin upload: multipart idle timeout");
+                remove_temp_upload(&file_path);
                 return read_failed(&headers);
             }
         };
@@ -1638,18 +1687,36 @@ async fn upload_m3u(headers: HeaderMap, mut multipart: Multipart) -> Html<String
         if fname == "name" {
             let mut buf = Vec::new();
             match read_upload_field(&mut field, Some(&mut buf)).await {
-                Ok(()) => name = String::from_utf8_lossy(&buf).into_owned(),
+                Ok(()) if buf.len() <= 64 * 1024 => {
+                    name = String::from_utf8_lossy(&buf).into_owned()
+                }
+                Ok(()) => {
+                    tracing::warn!("admin upload: name field too large");
+                    remove_temp_upload(&file_path);
+                    return read_failed(&headers);
+                }
                 Err(e) => {
                     tracing::warn!("admin upload: name field read failed: {e}");
+                    remove_temp_upload(&file_path);
                     return read_failed(&headers);
                 }
             }
         } else if fname == "file" {
             filename = field.file_name().unwrap_or("upload.m3u").to_string();
-            match read_upload_field(&mut field, Some(&mut file_bytes)).await {
-                Ok(()) => seen_file = true,
+            remove_temp_upload(&file_path);
+            let path = std::env::temp_dir().join(format!(
+                "iptv-admin-upload-{}-{}.m3u",
+                std::process::id(),
+                new_csrf_token()
+            ));
+            match spool_upload_field(&mut field, &path).await {
+                Ok(()) => {
+                    seen_file = true;
+                    file_path = Some(path);
+                }
                 Err(e) => {
                     tracing::warn!("admin upload: file field read failed: {e}");
+                    let _ = std::fs::remove_file(&path);
                     return read_failed(&headers);
                 }
             }
@@ -1657,15 +1724,27 @@ async fn upload_m3u(headers: HeaderMap, mut multipart: Multipart) -> Html<String
             // 未知字段排空丢弃（不缓冲）并显式报错截断信号。
             if let Err(e) = read_upload_field(&mut field, None).await {
                 tracing::warn!("admin upload: field {fname} read failed: {e}");
+                remove_temp_upload(&file_path);
                 return read_failed(&headers);
             }
         }
     }
     if !seen_file {
         tracing::warn!("admin upload: missing file field");
+        remove_temp_upload(&file_path);
         return read_failed(&headers);
     }
-    let part = reqwest::multipart::Part::bytes(file_bytes).file_name(filename);
+    let Some(spooled) = file_path.clone() else {
+        return read_failed(&headers);
+    };
+    let part = match reqwest::multipart::Part::file(&spooled).await {
+        Ok(part) => part.file_name(filename),
+        Err(e) => {
+            tracing::warn!("admin upload: open spooled file failed: {e}");
+            remove_temp_upload(&file_path);
+            return read_failed(&headers);
+        }
+    };
     let form = reqwest::multipart::Form::new()
         .text("name", name)
         .part("file", part);
@@ -1703,7 +1782,9 @@ async fn upload_m3u(headers: HeaderMap, mut multipart: Multipart) -> Html<String
     if !cookie.is_empty() {
         req = req.header("Cookie", cookie);
     }
-    let Ok(res) = req.send().await else {
+    let send_result = req.send().await;
+    remove_temp_upload(&file_path);
+    let Ok(res) = send_result else {
         // N1：同款 backend unreachable 错误页（文案走 FTL）。
         let locale = locale_from_headers(&headers);
         let msg = t_or(

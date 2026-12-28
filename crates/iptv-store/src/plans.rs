@@ -82,13 +82,16 @@ impl Store {
 
     pub async fn list_plans(&self) -> anyhow::Result<Vec<Plan>> {
         let rows = sqlx::query(&ph(
-            &format!("SELECT {PLAN_COLS} FROM plan ORDER BY id ASC LIMIT 1000"),
+            &format!("SELECT {PLAN_COLS} FROM plan ORDER BY id ASC LIMIT 1001"),
             self.dialect,
         ))
         .fetch_all(&self.pool)
         .await?;
+        if rows.len() > 1000 {
+            tracing::warn!("list_plans truncated at 1000 rows");
+        }
         let mut out = Vec::with_capacity(rows.len());
-        for r in &rows {
+        for r in rows.iter().take(1000) {
             out.push(row_to_plan(r)?);
         }
         Ok(out)
@@ -197,13 +200,16 @@ impl Store {
 
     pub async fn list_groups(&self) -> anyhow::Result<Vec<ChannelGroup>> {
         let rows = sqlx::query(&ph(
-            &format!("SELECT {GROUP_COLS} FROM channel_group ORDER BY sort_weight ASC, id ASC LIMIT 1000"),
+            &format!("SELECT {GROUP_COLS} FROM channel_group ORDER BY sort_weight ASC, id ASC LIMIT 1001"),
             self.dialect,
         ))
         .fetch_all(&self.pool)
         .await?;
+        if rows.len() > 1000 {
+            tracing::warn!("list_groups truncated at 1000 rows");
+        }
         let mut out = Vec::with_capacity(rows.len());
-        for r in &rows {
+        for r in rows.iter().take(1000) {
             out.push(row_to_group(r)?);
         }
         Ok(out)
@@ -292,9 +298,9 @@ impl Store {
         id: i64,
         req: &UpdateGroupRequest,
     ) -> anyhow::Result<Option<ChannelGroup>> {
-        let Some(old_group) = self.get_group(id).await? else {
+        if self.get_group(id).await?.is_none() {
             return Ok(None);
-        };
+        }
         let mut sets: Vec<&str> = Vec::new();
         if req.name.is_some() {
             sets.push("name = ?");
@@ -326,17 +332,32 @@ impl Store {
         if let Some(v) = req.is_default {
             q = q.bind(i64::from(v));
         }
-        // N3-F6（v0.1.26）：改名级联频道 group_title（频道靠字符串挂组），
-        // 与组名更新同事务，频道不再被孤儿化。
-        let rename = req
-            .name
-            .as_ref()
-            .filter(|n| *n != &old_group.name)
-            .map(|n| (old_group.name.clone(), n.clone()));
-        if req.is_default == Some(true) || rename.is_some() {
-            // 低24/中22：置默认与清其他默认同事务。
+        // N3-F6（v0.1.26）：改名级联频道 group_title（频道靠
+        // 字符串挂组）。中3/低5（v0.1.27）：旧名在事务内
+        // FOR UPDATE 重读（事务外读的 old_group 并发改名时
+        // 级联命中 0、频道与组名脱钩）；组行更新先行提交，
+        // 级联按 id 分批 1000 逐批短事务（旧版无界单 UPDATE
+        // 长持写锁：SQLite 阻塞全部写、PG 撞 statement_timeout
+        // 永远改不了名）。语义为最终一致：级联期间频道新旧
+        // 组名短暂并存，批次间隙放锁。
+        let want_rename = req.name.is_some();
+        if req.is_default == Some(true) || want_rename {
             let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
             let result = async {
+                // 事务内重读当前组名（行锁串行化并发改名）。
+                let current_name: Option<String> = sqlx::query_scalar(&ph(
+                    &format!(
+                        "SELECT name FROM channel_group WHERE id = ?{}",
+                        for_update(self.dialect)
+                    ),
+                    self.dialect,
+                ))
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(current_name) = current_name else {
+                    return Ok::<Option<(String, String)>, anyhow::Error>(None);
+                };
                 if req.is_default == Some(true) {
                     sqlx::query(&ph(
                         "UPDATE channel_group SET is_default = 0 WHERE is_default <> 0 AND id <> ?",
@@ -347,24 +368,40 @@ impl Store {
                     .await?;
                 }
                 q.bind(id).execute(&mut *tx).await?;
-                if let Some((old_name, new_name)) = &rename {
-                    sqlx::query(&ph(
-                        "UPDATE channel SET group_title = ? WHERE group_title = ?",
-                        self.dialect,
-                    ))
-                    .bind(new_name.clone())
-                    .bind(old_name.clone())
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                Ok::<(), anyhow::Error>(())
+                let rename = req
+                    .name
+                    .as_ref()
+                    .filter(|n| *n != &current_name)
+                    .map(|n| (current_name, n.clone()));
+                Ok(rename)
             }
             .await;
-            match result {
-                Ok(()) => tx.commit().await?,
+            let rename = match result {
+                Ok(r) => {
+                    tx.commit().await?;
+                    r
+                }
                 Err(e) => {
                     let _ = tx.rollback().await;
                     return Err(e);
+                }
+            };
+            if let Some((old_name, new_name)) = rename {
+                // 分批级联：每批 id IN (派生表 LIMIT 1000)，
+                // 与批删同款三方言通用形态；批间释放写锁。
+                loop {
+                    let n = sqlx::query(&ph(
+                        "UPDATE channel SET group_title = ? WHERE id IN (SELECT id FROM (SELECT id FROM channel WHERE group_title = ? LIMIT 1000) AS batch_ids)",
+                        self.dialect,
+                    ))
+                    .bind(&new_name)
+                    .bind(&old_name)
+                    .execute(&self.pool)
+                    .await?
+                    .rows_affected();
+                    if n < 1000 {
+                        break;
+                    }
                 }
             }
         } else {

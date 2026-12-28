@@ -15,6 +15,14 @@ impl Store {
             return Ok(v);
         }
         let started = std::time::Instant::now();
+        // 低3（v0.1.27）：读表前记缓存代次——期间 set_setting
+        // 清空缓存（代次递增）时，本次旧表读结果不得回填
+        // （旧版把 None 当可覆盖，刚写的设置 60 秒读不到）。
+        let gen_before = self
+            .settings_cache
+            .read()
+            .map(|c| c.as_ref().map(|(g, _, _)| *g).unwrap_or(0))
+            .unwrap_or(0);
         // 缓存未命中/过期：整表读出并填缓存（一次查询供后续 60 秒内所有键用）。
         let all = self.list_settings().await?;
         let mut map = HashMap::with_capacity(all.len());
@@ -23,11 +31,12 @@ impl Store {
         }
         let value = map.get(key).cloned();
         if let Ok(mut cache) = self.settings_cache.write() {
-            // 回填竞态：期间已有更新的缓存（set_setting 已失效或他人
-            // 先回填）时不覆盖，避免旧值续命。
-            let stale = cache.as_ref().is_none_or(|(at, _)| *at <= started);
-            if stale {
-                *cache = Some((std::time::Instant::now(), map));
+            // 回填竞态：代次未变（期间无 set_setting）且无更新
+            // 的回填时才写入，避免旧值续命。
+            let cur_gen = cache.as_ref().map(|(g, _, _)| *g).unwrap_or(0);
+            let stale = cache.as_ref().is_none_or(|(_, at, _)| *at <= started);
+            if cur_gen == gen_before && stale {
+                *cache = Some((gen_before, std::time::Instant::now(), map));
             }
         }
         Ok(value)
@@ -36,7 +45,7 @@ impl Store {
     /// 缓存新鲜时返回 Some(值或 None=负缓存)；无缓存/过期返回 None。
     fn get_setting_cached(&self, key: &str) -> Option<Option<serde_json::Value>> {
         let cache = self.settings_cache.read().ok()?;
-        let (at, map) = cache.as_ref()?;
+        let (_, at, map) = cache.as_ref()?;
         if at.elapsed() > std::time::Duration::from_secs(60) {
             return None;
         }
@@ -132,21 +141,34 @@ impl Store {
                 .await?;
             }
         }
-        // 写后清空本进程缓存，下次读重新加载（跨进程最多 stale 60 秒）。
+        // 写后清空本进程缓存并递增代次（低3：回填方凭代次
+        // 识别期间发生过写入），下次读重新加载（跨进程最多
+        // stale 60 秒）。代次借缓存槽位传递：清空时留一个
+        // 过期空表占位带新代次。
         if let Ok(mut cache) = self.settings_cache.write() {
-            *cache = None;
+            let gen = cache.as_ref().map(|(g, _, _)| *g).unwrap_or(0) + 1;
+            *cache = Some((
+                gen,
+                std::time::Instant::now() - std::time::Duration::from_secs(3600),
+                HashMap::new(),
+            ));
         }
         Ok(())
     }
 
     pub async fn list_settings(&self) -> anyhow::Result<Vec<SystemSetting>> {
         let rows = sqlx::query(
-            "SELECT setting_key, setting_value, updated_at FROM system_setting ORDER BY setting_key ASC LIMIT 1000",
+            "SELECT setting_key, setting_value, updated_at FROM system_setting ORDER BY setting_key ASC LIMIT 1001",
         )
         .fetch_all(&self.pool)
         .await?;
+        // 低11（v0.1.27）：LIMIT 截断不再静默——多读一行
+        // 判定超限并 warn。
+        if rows.len() > 1000 {
+            tracing::warn!("list_settings truncated at 1000 rows");
+        }
         let mut out = Vec::with_capacity(rows.len());
-        for r in &rows {
+        for r in rows.iter().take(1000) {
             let key: String = r.try_get("setting_key")?;
             // v0.1.14 已退役的旧机制键即使残留在库里也不再展示/生效。
             if matches!(

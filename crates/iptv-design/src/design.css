@@ -16,7 +16,9 @@
   --c-label-secondary: rgba(60, 60, 67, 0.78);
   --c-separator: rgba(60, 60, 67, 0.29);
   --c-accent: #0066cc;
+  --c-on-accent: #ffffff;
   --c-destructive: #d70015;
+  --c-on-destructive: #ffffff;
   --c-success: #34c759;
   --c-warning: #ff9f0a;
 
@@ -67,7 +69,10 @@
   --c-label-secondary: rgba(235, 235, 245, 0.72);
   --c-separator: rgba(84, 84, 88, 0.65);
   --c-accent: #409cff;
+  /* F-L8：深色 accent/destructive 上白字仅约 2.8:1，改黑字约 7:1。 */
+  --c-on-accent: #000000;
   --c-destructive: #ff6961;
+  --c-on-destructive: #000000;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -79,7 +84,10 @@
     --c-label-secondary: rgba(235, 235, 245, 0.72);
     --c-separator: rgba(84, 84, 88, 0.65);
     --c-accent: #409cff;
+    /* F-L8：深色 accent/destructive 上白字仅约 2.8:1，改黑字约 7:1。 */
+    --c-on-accent: #000000;
     --c-destructive: #ff6961;
+    --c-on-destructive: #000000;
   }
 }
 
@@ -111,11 +119,17 @@ button, input, select, textarea { font: inherit; color: inherit; }
 /* §11.7：触控目标 >= 44px */
 button, a, input, select, [role="button"] { min-height: 44px; }
 /* N3-F7/F19：summary 是可点展开控件，纳入 44px 触控与焦点可见规则。 */
-summary { min-height: 44px; display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) 0; cursor: pointer; }
+summary { min-height: 44px; display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) 0; cursor: pointer; list-style: none; }
+/* F-L9：display:flex 后原生 ::marker 不再渲染，自绘展开三角。 */
+summary::-webkit-details-marker { display: none; }
+summary::before { content: "▸"; flex-shrink: 0; color: var(--c-label-secondary); }
+details[open] > summary::before { content: "▾"; }
 summary:focus-visible, a:focus-visible, button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid var(--c-accent); outline-offset: 2px; }
 /* 复选框/单选框本体 22px（44px 高会撑变形），靠所在 label/单元格扩触控面。 */
 input[type="checkbox"], input[type="radio"] { width: 22px; height: 22px; min-height: 22px; flex-shrink: 0; accent-color: var(--c-accent); }
 label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) { min-height: 44px; }
+/* F-L12：表格复选框用 label 包裹扩到 44px 触控面（本体仍 22px）。 */
+label.check-cell { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; cursor: pointer; }
 button { cursor: pointer; }
 img { max-width: 100%; }
 
@@ -246,10 +260,10 @@ body.no-scroll { overflow: hidden; }
 }
 .btn:active { transform: scale(0.97); }
 .btn:disabled { opacity: 0.4; cursor: not-allowed; }
-.btn-filled { background: var(--c-accent); color: #fff; }
+.btn-filled { background: var(--c-accent); color: var(--c-on-accent); }
 .btn-tinted { background: color-mix(in srgb, var(--c-accent) 14%, transparent); color: var(--c-accent); }
 .btn-plain { background: transparent; color: var(--c-accent); padding-left: var(--space-2); padding-right: var(--space-2); }
-.btn-destructive { background: var(--c-destructive); color: #fff; }
+.btn-destructive { background: var(--c-destructive); color: var(--c-on-destructive); }
 
 /* ---------- SegmentedControl ---------- */
 .segmented {
@@ -387,19 +401,22 @@ body.no-scroll { overflow: hidden; }
 /* ---------- 响应式与电视端（§11.6） ---------- */
 @media (max-width: 768px) {
   /* N3-F7：移动端操作列（末列）sticky 在右侧，横滚时操作始终够得着。 */
-  .admin-table th:last-child, .admin-table td:last-child {
+  /* F-L10：只对标了 sticky-actions 的表（末列确为操作列）粘住末列，
+     审计/日志等末列是数据列的表不再被误伤。 */
+  .admin-table.sticky-actions th:last-child, .admin-table.sticky-actions td:last-child {
     position: sticky; right: 0; z-index: 1;
     background: var(--c-surface);
     box-shadow: -8px 0 8px -8px rgb(0 0 0 / 25%);
   }
-  .admin-table tr:hover td:last-child { background: var(--c-bg); }
+  .admin-table.sticky-actions tr:hover td:last-child { background: var(--c-bg); }
   .toolbar { flex-wrap: wrap; }
   .toolbar-actions { flex-wrap: wrap; }
   .sidebar { display: none; }
   .sidebar.mobile-open { display: flex; position: fixed; z-index: 40; top: 0; bottom: 0; left: 0; box-shadow: var(--shadow-l, 0 8px 32px rgb(0 0 0 / 24%)); overflow-y: auto; overscroll-behavior: contain; }
   .mobile-nav-toggle { display: inline-flex; }
   .sidebar-overlay { display: block; position: fixed; inset: 0; z-index: 39; border: 0; padding: 0; background: rgb(0 0 0 / 40%); cursor: pointer; }
-  .page { padding: var(--space-3); }
+  /* F-L11：简写 padding 会覆盖 .page 的 safe-area 内边距，逐边写。 */
+  .page { padding-top: var(--space-3); padding-bottom: max(var(--space-3), env(safe-area-inset-bottom)); padding-left: max(var(--space-3), env(safe-area-inset-left)); padding-right: max(var(--space-3), env(safe-area-inset-right)); }
   .toolbar-title { font-size: var(--text-headline); }
 }
 @media (min-width: 769px) {

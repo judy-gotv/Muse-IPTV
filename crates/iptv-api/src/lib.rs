@@ -300,22 +300,26 @@ pub fn reset_login_limit(state: &AppState, key: &str) {
     state.login_limiter.reset(key);
 }
 
-/// v0.1.26（中7）：账号维度失败桶 key（用户/管理员分命名空间，
-/// identifier 已由调用方规范化小写）。
+/// 账号失败桶 key（标识维度）：未知标识记此桶，与真实账号
+/// 同口径渐进延迟，不留存在性预言机（中1，v0.1.27）。
 pub fn account_fail_key(kind: &str, identifier: &str) -> String {
     format!("{kind}-acct-fail:{identifier}")
 }
 
-/// v0.1.26（中7）：账号失败桶已达上限（60 次/10 分钟）时在验密
-/// 前直接拦截——分布式 IP 对同一账号的总猜测量有界。
-pub fn account_fail_limited(state: &AppState, key: &str) -> bool {
-    state.account_fail_limiter.is_limited(key)
+/// 账号失败桶 key（账号维度）：账号已解析时按 id 记——同一
+/// 用户以用户名/邮箱登录共用一桶，猜测预算不翻倍（中1）。
+pub fn account_fail_id_key(kind: &str, id: i64) -> String {
+    format!("{kind}-acct-fail:id:{id}")
 }
 
-/// v0.1.26（中7）：记一笔账号失败并渐进延迟：失败超 5 次后每次
-/// 响应前多等 200ms×超出数（上限 2 秒），抬高分布式猜测成本；
-/// 成功登录后由调用方 `reset_account_fail` 清桶。只对「账号
-/// 存在且密码错」调用，未知账号不记（防借桶锁死他人标识）。
+/// 中1（v0.1.27）：记一笔登录失败并渐进延迟（失败超 5 次后
+/// 每次响应前多等 200ms×超出数，上限 2 秒）。与 v0.1.26 的
+/// 区别：① 未知标识/无密码账号同样记账同延迟——旧版只记
+/// 「账号存在且密码错」且达 60 次硬 429，未知标识永远 401，
+/// 形成确定性存在性预言机；② 不再硬拦截——正确密码永远
+/// 能登录（旧版分布式刷满 60 次可锁死受害者乃至超管 10
+/// 分钟），分布式猜测成本由渐进延迟 + IP/复合桶承担；
+/// 成功登录后由调用方 `reset_account_fail` 清桶。
 pub async fn record_account_failure(state: &AppState, key: &str) {
     state.account_fail_limiter.record_failure(key);
     let count = state.account_fail_limiter.failure_count(key);
@@ -423,6 +427,20 @@ fn tokens_equal(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).unwrap_u8() == 1
 }
 
+/// authority 归一：小写、去尾斜杠、剥 scheme 默认端口。
+fn normalize_authority(authority: &str, scheme: Option<&str>) -> String {
+    let a = authority.trim().trim_end_matches('/').to_ascii_lowercase();
+    let default_port = match scheme.map(|v| v.to_ascii_lowercase()).as_deref() {
+        Some("https") => Some(":443"),
+        Some("http") => Some(":80"),
+        _ => None,
+    };
+    match default_port {
+        Some(p) => a.strip_suffix(p).unwrap_or(&a).to_string(),
+        None => a,
+    }
+}
+
 /// 写请求是否通过 CSRF 检查（纯函数，供单测；`csrf_middleware` 的决策层）。
 /// 返回 `false` 即 403。
 fn csrf_check(headers: &HeaderMap, method: &Method) -> bool {
@@ -464,7 +482,10 @@ fn csrf_check(headers: &HeaderMap, method: &Method) -> bool {
                 .any(|name| cookie_value(cookies, name).is_some_and(|v| !v.is_empty()));
             return !has_session;
         }
-        let origin_host = origin.split("://").nth(1).unwrap_or("");
+        let (origin_scheme, origin_host) = match origin.split_once("://") {
+            Some((scheme, host)) => (Some(scheme), host),
+            None => (None, ""),
+        };
         if !origin_host.is_empty() {
             // 经网关来的请求：reqwest 按上游 URL 把 Host 重写成内网
             // 地址（127.0.0.1:8080），与浏览器 Origin 里的网关地址
@@ -479,7 +500,10 @@ fn csrf_check(headers: &HeaderMap, method: &Method) -> bool {
                 .map(|s| s.trim())
                 .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()))
                 .is_some_and(|host| {
-                    origin_host.trim_end_matches('/') == host.trim_end_matches('/')
+                    // 低8（v0.1.27）：大小写不敏感 + 默认端口
+                    // 归一（https://host 与 host:443 不再误拒）。
+                    normalize_authority(origin_host, origin_scheme)
+                        == normalize_authority(host, origin_scheme)
                 });
             if !host_ok {
                 return false;
@@ -487,6 +511,18 @@ fn csrf_check(headers: &HeaderMap, method: &Method) -> bool {
         }
     }
     true
+}
+
+/// 低1（v0.1.27）：HEAD 全局 405（healthz 除外）——axum
+/// get 路由默认同时响应 HEAD 并执行 handler，敏感 GET
+/// （订阅 Token 查看/审计导出写审计、PortalAuth 滑动续期）
+/// 此前可被 HEAD 触发灌水/白跑。播放路由本就有显式 405，
+/// 这里统一兜底全部路由。
+async fn head_guard_middleware(req: Request, next: Next) -> Response {
+    if req.method() == Method::HEAD && req.uri().path() != "/healthz" {
+        return proxy::head_not_allowed().await;
+    }
+    next.run(req).await
 }
 
 pub async fn csrf_middleware(req: Request, next: Next) -> Response {
@@ -519,6 +555,8 @@ pub fn build_cors_layer(origins: &[String]) -> tower_http::cors::CorsLayer {
         .allow_methods(AllowMethods::list([
             Method::GET,
             Method::POST,
+            // 低8：自定义 Token/i18n 覆盖是 PUT，旧版预检必失败。
+            Method::PUT,
             Method::PATCH,
             Method::DELETE,
         ]))
@@ -1528,6 +1566,7 @@ impl AppState {
                 localize_errors_middleware,
             ))
             .layer(axum::middleware::from_fn(csrf_middleware))
+            .layer(axum::middleware::from_fn(head_guard_middleware))
             .layer(axum::middleware::from_fn(security_headers_middleware))
             .layer(build_cors_layer(&state.config.cors_origins))
             .with_state(state)

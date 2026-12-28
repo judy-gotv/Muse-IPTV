@@ -109,13 +109,16 @@ impl Store {
 
     pub async fn list_admins(&self) -> anyhow::Result<Vec<AdminUser>> {
         let rows = sqlx::query(&ph(
-            &format!("SELECT {ADMIN_COLS} FROM admin_user ORDER BY id ASC LIMIT 1000"),
+            &format!("SELECT {ADMIN_COLS} FROM admin_user ORDER BY id ASC LIMIT 1001"),
             self.dialect,
         ))
         .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());
-        for r in &rows {
+        if rows.len() > 1000 {
+            tracing::warn!("list_admins truncated at 1000 rows");
+        }
+        for r in rows.iter().take(1000) {
             out.push(row_to_admin(r)?);
         }
         Ok(out)

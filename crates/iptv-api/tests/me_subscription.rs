@@ -5,7 +5,7 @@
 // 作者: Passwd Word
 
 use axum::body::to_bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue};
 use axum::Json;
 use iptv_api::handlers::me;
@@ -68,7 +68,8 @@ async fn make_user(state: &Arc<AppState>, username: &str, points: i64) -> AppUse
                 expires_at: None,
                 points_balance: Some(points),
             },
-            None,
+            // v0.1.27：改订阅 Token 须当前密码再认证，用户须有密码。
+            Some(&iptv_auth::hash_password("password-123").unwrap()),
         )
         .await
         .unwrap()
@@ -98,7 +99,12 @@ async fn start_stub() -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     addr
 }
@@ -198,6 +204,7 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
 
     let resp = me::subscription_m3u(
         State(state.clone()),
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
         Path(format!("{}.m3u", me_data.subscription_token)),
         headers_with_host(),
     )
@@ -230,6 +237,7 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
     assert_eq!(query.u, user.id);
     let manifest = proxy::proxy_manifest(
         State(state.clone()),
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
         Path(format!("{channel_id}.m3u8")),
         headers_with_host(),
         Query(proxy::PlayQuery {
@@ -272,6 +280,7 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
     for expected_balance in [1, 1] {
         let seg = proxy::proxy_segment(
             State(state.clone()),
+            ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
             headers_with_host(),
             Query(seg_query(&seg_line)),
         )
@@ -299,7 +308,7 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
         headers_with_host(),
         Json(me::UpdateSubscriptionTokenBody {
             token: "my-custom-token_1".to_string(),
-            current_password: None,
+            current_password: Some("password-123".to_string()),
         }),
     )
     .await
@@ -314,6 +323,7 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
     );
     let err = me::subscription_m3u(
         State(state.clone()),
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
         Path(format!("{}.m3u", me_data.subscription_token)),
         headers_with_host(),
     )
@@ -322,6 +332,7 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
     assert_eq!(err.code, ErrorCode::NotFound);
     let err = proxy::proxy_manifest(
         State(state.clone()),
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
         Path(format!("{channel_id}.m3u8")),
         headers_with_host(),
         Query(query),
@@ -332,6 +343,7 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
 
     let resp = me::subscription_m3u(
         State(state.clone()),
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
         Path("my-custom-token_1.m3u".to_string()),
         headers_with_host(),
     )
@@ -354,7 +366,7 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
         headers_with_host(),
         Json(me::UpdateSubscriptionTokenBody {
             token: "my-custom-token_1".to_string(),
-            current_password: None,
+            current_password: Some("password-123".to_string()),
         }),
     )
     .await
@@ -366,7 +378,7 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
         headers_with_host(),
         Json(me::UpdateSubscriptionTokenBody {
             token: "bad token!".to_string(),
-            current_password: None,
+            current_password: Some("password-123".to_string()),
         }),
     )
     .await
@@ -403,6 +415,7 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
         .unwrap();
     let err = me::subscription_m3u(
         State(state.clone()),
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
         Path(format!("{}.m3u", other_account.subscription_token)),
         headers_with_host(),
     )

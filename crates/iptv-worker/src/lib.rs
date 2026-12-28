@@ -105,7 +105,9 @@ impl Drop for RoundGuard {
 fn claim_throttle_slot(last: &AtomicI64, interval_secs: i64) -> bool {
     let now = Utc::now().timestamp();
     let prev = last.load(Ordering::SeqCst);
-    if now - prev < interval_secs {
+    // 低4（v0.1.27）：时钟回拨后 prev 在未来——视为到期，
+    // 不再等回拨量+间隔才恢复清理。
+    if prev <= now && now - prev < interval_secs {
         return false;
     }
     last.compare_exchange(prev, now, Ordering::SeqCst, Ordering::SeqCst)
@@ -529,7 +531,7 @@ impl Worker {
     /// 封顶 6 次：满 6 次即停同步，重启后不应带着更大的旧数回来。
     async fn load_failures(&self, source_id: i64) -> u32 {
         {
-            let failures = self.failures.lock().unwrap();
+            let failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(n) = failures.get(&source_id) {
                 return *n;
             }
@@ -540,21 +542,31 @@ impl Worker {
             .await
             .unwrap_or(0)
             .min(6);
-        self.failures.lock().unwrap().insert(source_id, n);
+        self.failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(source_id, n);
         n
     }
 
     async fn record_failure(&self, source_id: i64) -> u32 {
         // 先恢复（本次失败尚未写入 sync_log，库里数 +1 即本次累计）。
         let base = self.load_failures(source_id).await;
-        let mut failures = self.failures.lock().unwrap();
+        let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        // 低4：缓存有界——超限清空（可从 sync_log 重载）。
+        if failures.len() > 10_000 {
+            failures.clear();
+        }
         let n = failures.entry(source_id).or_insert(base);
         *n += 1;
         *n
     }
 
     fn record_success(&self, source_id: i64) {
-        self.failures.lock().unwrap().remove(&source_id);
+        self.failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&source_id);
     }
 
     /// 带逐跳 SSRF 校验的请求（M17① + N2）：每跳先 `resolve_checked_ip`
@@ -610,18 +622,26 @@ impl Worker {
                 };
                 let base = reqwest::Url::parse(&current)?;
                 let next = base.join(&loc)?;
+                // 低10：Referer 也算降级敏感头。
                 let has_sensitive = !strip_custom
                     && headers
                         .map(|h| {
-                            h.keys()
-                                .any(|k| is_sensitive_header(k) || !is_cross_origin_safe_header(k))
+                            h.keys().any(|k| {
+                                is_sensitive_header(k)
+                                    || !is_cross_origin_safe_header(k)
+                                    || k.eq_ignore_ascii_case("referer")
+                            })
                         })
                         .unwrap_or(false);
                 if !redirect_allowed(&base, &next, has_sensitive) {
                     anyhow::bail!("redirect downgrade with credentials refused");
                 }
+                let mut next = next;
                 if !same_origin(&base, &next) {
                     strip_custom = true;
+                    // 低10：跨源剥 Location userinfo。
+                    let _ = next.set_username("");
+                    let _ = next.set_password(None);
                 }
                 current = next.to_string();
                 continue;
@@ -638,7 +658,12 @@ fn valid_forward_header(name: &str, value: &str) -> bool {
     if name.is_empty() || name.len() > 128 || value.len() > 4096 {
         return false;
     }
-    if value.contains(['\r', '\n']) {
+    // 低5：值限可见 ASCII + HTAB（非 ASCII 存量头跳过，
+    // 不让 reqwest 整单报错）。
+    if value
+        .bytes()
+        .any(|b| !(b == b'\t' || (0x20..=0x7e).contains(&b)))
+    {
         return false;
     }
     let lower = name.to_ascii_lowercase();
@@ -653,6 +678,9 @@ fn valid_forward_header(name: &str, value: &str) -> bool {
             | "transfer-encoding"
             | "upgrade"
             | "content-length"
+            // 低2：accept-encoding/range 不转发（拉取侧自管）。
+            | "accept-encoding"
+            | "range"
     ) {
         return false;
     }
@@ -906,7 +934,18 @@ impl Worker {
             if !source.enabled {
                 continue;
             }
-            let due = source.next_sync_at.map(|t| t <= now).unwrap_or(true);
+            // 低4：next_sync_at 远超 now+2 个周期（时钟回拨/
+            // 脏数据）视为到期，不再长期停同步。
+            let due = source
+                .next_sync_at
+                .map(|t| {
+                    t <= now
+                        || t > now
+                            + Duration::seconds(
+                                source.sync_interval_sec.clamp(300, 2_592_000) * 2 + 3600,
+                            )
+                })
+                .unwrap_or(true);
             if !due {
                 continue;
             }
@@ -1087,7 +1126,11 @@ impl Worker {
         // 时在此中止，不再继续解析/入库。
         claim.maybe_heartbeat().await?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
-        let outcome = parse_m3u(&text);
+        // 中5（v0.1.27）：大 M3U 解析移 blocking 线程，
+        // 不占 async worker（解析器已有频道/字段上限）。
+        let outcome = tokio::task::spawn_blocking(move || parse_m3u(&text))
+            .await
+            .map_err(|e| anyhow::anyhow!("m3u parse task failed: {e}"))?;
         // 低32：解析 errors 不再静默丢弃——记计数+首条样本；
         // x-tvg-url 记录可见（自动建 EPG 源属产品决策，不在此
         // 擅自落库）。
@@ -1518,22 +1561,37 @@ async fn import_epg_source<E: EpgRepository>(
     if !fetched.status.is_success() {
         return Ok(false);
     }
-    // 中28：.xml.gz 源支持——按 gzip 魔数（或 URL 后缀/
-    // Content-Type）解压，解压输出套 64MB 上限防解压炸弹。
-    let bytes = match maybe_gunzip(&fetched.bytes, &source.url, fetched.content_type.as_deref()) {
-        Ok(b) => b,
-        Err(e) => {
+    // 中6（v0.1.27）：gunzip+XMLTV 解析移 blocking 线程并
+    // 纳入与匹配共用的总预算——旧版在 async 线程同步跑，
+    // 64MB 解压+解析可冻住整个 Worker。超时记 failed；
+    // blocking 任务本身不被杀（跑完自弃），Worker 继续。
+    let deadline = std::time::Instant::now() + EPG_MATCH_BUDGET;
+    let raw = fetched.bytes;
+    let parse_task = tokio::task::spawn_blocking(move || {
+        let bytes = maybe_gunzip(&raw, "", None)?;
+        parse_xmltv(&bytes).map_err(anyhow::Error::from)
+    });
+    let data = match tokio::time::timeout(EPG_MATCH_BUDGET, parse_task).await {
+        Ok(Ok(Ok(d))) => d,
+        Ok(Ok(Err(e))) => {
             tracing::warn!(
-                "epg gunzip {} failed: {e:#}",
+                "epg gunzip/parse {} failed: {e:#}",
                 redact_url_for_log(&source.url)
             );
             return Ok(false);
         }
-    };
-    let data = match parse_xmltv(&bytes) {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::warn!("epg parse {} failed: {e}", redact_url_for_log(&source.url));
+        Ok(Err(e)) => {
+            tracing::warn!(
+                "epg parse task {} failed: {e}",
+                redact_url_for_log(&source.url)
+            );
+            return Ok(false);
+        }
+        Err(_) => {
+            tracing::warn!(
+                "epg {} gunzip/parse exceeded budget, marking failed",
+                redact_url_for_log(&source.url)
+            );
             return Ok(false);
         }
     };
@@ -1557,16 +1615,22 @@ async fn import_epg_source<E: EpgRepository>(
         .collect();
     // XMLTV channel id → display-name（prog.channel 命名与库
     // 不一致时用显示名规范化精确匹配兜底）。
-    let display_names: std::collections::HashMap<&str, &str> = data
+    // 低7：同 id 多 display-name 先到先得（旧 collect 后者
+    // 覆盖，匹配结果随文件顺序漂移）。
+    let mut display_names: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for c in data
         .channels
         .iter()
         .filter(|c| !c.display_name.trim().is_empty())
-        .map(|c| (c.id.as_str(), c.display_name.as_str()))
-        .collect();
+    {
+        display_names
+            .entry(c.id.as_str())
+            .or_insert(c.display_name.as_str());
+    }
     // H-3：按 prog.channel 记忆化 + 索引查表 + 单源匹配
     // 总时限——旧版每个未命中节目对全部频道两次子串扫描，
     // 命名不一致的源可挂死整个 Worker 小时级。
-    let deadline = std::time::Instant::now() + EPG_MATCH_BUDGET;
+    // 中6：匹配与 gunzip/解析共用同一 deadline。
     let mut memo: std::collections::HashMap<String, Option<i64>> = std::collections::HashMap::new();
     let mut inputs = Vec::new();
     for (i, prog) in data.programmes.into_iter().enumerate() {
@@ -1612,10 +1676,13 @@ async fn import_epg_source<E: EpgRepository>(
     }
     claim.maybe_heartbeat().await?;
     let mut total: u64 = 0;
-    let mut rest = inputs;
-    while !rest.is_empty() {
-        let n = rest.len().min(EPG_IMPORT_BATCH);
-        let chunk: Vec<EpgProgramInput> = rest.drain(..n).collect();
+    // 中6：into_iter 分块，避免 drain(..500) 反复搬移尾部。
+    let mut iter = inputs.into_iter();
+    loop {
+        let chunk: Vec<EpgProgramInput> = iter.by_ref().take(EPG_IMPORT_BATCH).collect();
+        if chunk.is_empty() {
+            break;
+        }
         total += epg.upsert_epg_programs(chunk).await?;
         claim.maybe_heartbeat().await?;
     }
@@ -1635,20 +1702,15 @@ pub const EPG_MATCH_BUDGET: StdDuration = StdDuration::from_secs(120);
 /// 64MB 封顶防炸弹）。
 pub const EPG_GUNZIP_MAX_BYTES: usize = 64 * 1024 * 1024;
 
-fn maybe_gunzip(bytes: &[u8], url: &str, content_type: Option<&str>) -> anyhow::Result<Vec<u8>> {
-    let is_gzip = bytes.starts_with(&[0x1f, 0x8b])
-        || url
-            .split(['?', '#'])
-            .next()
-            .unwrap_or(url)
-            .to_ascii_lowercase()
-            .ends_with(".gz")
-        || content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("gzip"));
-    if !is_gzip {
+fn maybe_gunzip(bytes: &[u8], _url: &str, _content_type: Option<&str>) -> anyhow::Result<Vec<u8>> {
+    // 低7（v0.1.27）：只认 gzip 魔数——.gz 后缀/Content-Type
+    // 误标的明文 XML 不再必失败；多成员 gzip 用
+    // MultiGzDecoder 全读（旧 GzDecoder 只读首成员截断）。
+    if !bytes.starts_with(&[0x1f, 0x8b]) {
         return Ok(bytes.to_vec());
     }
     use std::io::Read;
-    let mut decoder = flate2::read::GzDecoder::new(bytes);
+    let mut decoder = flate2::read::MultiGzDecoder::new(bytes);
     let mut out = Vec::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -1693,7 +1755,8 @@ pub fn epg_source_due(source: &iptv_dto::EpgSource, now: chrono::DateTime<Utc>) 
     } else {
         Duration::hours(6)
     };
-    last + interval <= now
+    // 低4：last 超前 now+interval（时钟回拨）视为到期。
+    last > now + interval || last + interval <= now
 }
 
 /// H-3：EPG 频道匹配索引——tvg-id 精确表 + 规范化
@@ -1703,7 +1766,9 @@ pub fn epg_source_due(source: &iptv_dto::EpgSource, now: chrono::DateTime<Utc>) 
 /// 规范化精确匹配保留 "CCTV-5"/"cctv5" 类命名差异的命中。
 pub struct EpgChannelIndex {
     by_tvg_id: std::collections::HashMap<String, i64>,
-    by_normalized: std::collections::HashMap<String, i64>,
+    /// 低7（v0.1.27）：规范化键碰撞不同频道时记 None
+    /// （ambiguous）不误配——旧版先到先得静默配错频道。
+    by_normalized: std::collections::HashMap<String, Option<i64>>,
 }
 
 fn normalize_epg_key(s: &str) -> String {
@@ -1717,20 +1782,32 @@ impl EpgChannelIndex {
     pub fn build(match_keys: &[(i64, Option<String>, String, i64)]) -> Self {
         let mut by_tvg_id = std::collections::HashMap::new();
         let mut by_normalized = std::collections::HashMap::new();
-        // match_keys 按 sort_weight DESC、id ASC：先到先得，
-        // 与旧子串回退的首选语义一致。
+        // match_keys 按 sort_weight DESC、id ASC：tvg 精确
+        // 先到先得；规范化键碰撞不同 id 标 ambiguous。
+        fn insert_normalized(
+            map: &mut std::collections::HashMap<String, Option<i64>>,
+            key: String,
+            id: i64,
+        ) {
+            if key.is_empty() {
+                return;
+            }
+            match map.get(&key) {
+                None => {
+                    map.insert(key, Some(id));
+                }
+                Some(Some(existing)) if *existing != id => {
+                    map.insert(key, None);
+                }
+                _ => {}
+            }
+        }
         for (id, tvg_id, name, _w) in match_keys {
             if let Some(t) = tvg_id {
                 by_tvg_id.entry(t.clone()).or_insert(*id);
-                let key = normalize_epg_key(t);
-                if !key.is_empty() {
-                    by_normalized.entry(key).or_insert(*id);
-                }
+                insert_normalized(&mut by_normalized, normalize_epg_key(t), *id);
             }
-            let key = normalize_epg_key(name);
-            if !key.is_empty() {
-                by_normalized.entry(key).or_insert(*id);
-            }
+            insert_normalized(&mut by_normalized, normalize_epg_key(name), *id);
         }
         Self {
             by_tvg_id,
@@ -1761,7 +1838,7 @@ impl EpgChannelIndex {
         if key.is_empty() {
             return None;
         }
-        self.by_normalized.get(&key).copied()
+        self.by_normalized.get(&key).copied().flatten()
     }
 }
 

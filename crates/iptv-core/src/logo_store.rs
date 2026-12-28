@@ -352,9 +352,15 @@ async fn try_upload_thumbnails(
     // 中27：解码+缩放是纯 CPU，spawn_blocking 不占 tokio
     // async 线程（旧版同步解码阻塞 worker/API 任务线程）。
     let owned = bytes.to_vec();
-    let (thumb128, thumb256) = tokio::task::spawn_blocking(move || make_thumbnails(&owned, format))
-        .await
-        .ok()??;
+    // 低9（v0.1.27）：解码加 10 秒超时——病理图片解码
+    // 不再无限占 blocking 线程（超时任务跑完自弃）。
+    let (thumb128, thumb256) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || make_thumbnails(&owned, format)),
+    )
+    .await
+    .ok()?
+    .ok()??;
     let key128 = thumbnail_key_for(&thumb128, detected.ext());
     let key256 = thumbnail_key_for(&thumb256, detected.ext());
     let content_type = detected.content_type();

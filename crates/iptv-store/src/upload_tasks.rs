@@ -323,7 +323,9 @@ impl Store {
             if ids.is_empty() {
                 break;
             }
-            let n = self.delete_upload_tasks_by_ids(&ids).await?;
+            let n = self
+                .delete_upload_tasks_by_ids_status(&ids, "status IN ('done', 'failed')")
+                .await?;
             deleted += n;
             if n == 0 {
                 break;
@@ -345,7 +347,14 @@ impl Store {
                 if ids.is_empty() {
                     break;
                 }
-                let n = self.delete_upload_tasks_by_ids(&ids).await?;
+                // 低9（v0.1.27）：DELETE 带状态复核——选中后
+                // 刚转 running 的任务不再被封顶误删。
+                let cond = if terminal {
+                    "status IN ('done', 'failed')"
+                } else {
+                    "status = 'queued'"
+                };
+                let n = self.delete_upload_tasks_by_ids_status(&ids, cond).await?;
                 deleted += n;
                 if n == 0 {
                     break;
@@ -377,10 +386,14 @@ impl Store {
         rows.iter().map(|r| r_string(r, "task_id")).collect()
     }
 
-    async fn delete_upload_tasks_by_ids(&self, ids: &[String]) -> anyhow::Result<u64> {
+    async fn delete_upload_tasks_by_ids_status(
+        &self,
+        ids: &[String],
+        status_cond: &str,
+    ) -> anyhow::Result<u64> {
         let mut total: u64 = 0;
         for chunk in ids.chunks(500) {
-            let mut sql = String::from("DELETE FROM upload_task WHERE task_id IN ");
+            let mut sql = format!("DELETE FROM upload_task WHERE {status_cond} AND task_id IN ");
             push_in_list(&mut sql, "(", chunk.len());
             let query_sql = ph(&sql, self.dialect);
             let mut q = sqlx::query(&query_sql);

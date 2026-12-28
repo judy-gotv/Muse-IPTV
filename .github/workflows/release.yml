@@ -9,12 +9,26 @@ on:
   push:
     tags: ["v*"]
 
+# B-M6: top level read-only; write only on the release job (build
+# jobs run dependency build scripts and must not hold a write token).
 permissions:
-  contents: write
+  contents: read
+
+# B-L12: same-tag reruns serialize, never cancel a publishing run.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
     name: build ${{ matrix.target }} (${{ matrix.os }})
+    # B-M4: provenance is attested in the build job that produced the
+    # package (not only re-hashed in the release job); contents stays
+    # read-only, only id-token/attestations write for the attestation.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -54,7 +68,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       # N-B5：tag 必须与 Cargo workspace 版本一致，否则包名是新版、
       # 二进制自报旧版，安装脚本版本判断全错位。release 只由 tag 触发。
       - name: assert tag matches Cargo version
@@ -71,13 +87,17 @@ jobs:
             exit 1
           fi
           echo "tag $REF_NAME matches Cargo version $version"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch pinned 2026-12-27
         with:
           toolchain: "1.100"
           targets: ${{ matrix.target }}
-      # N3-B6：release 构建只恢复缓存、不回写（save-if: false），
-      # main 推送污染的中间产物不能经可写缓存进入 tag 产物。
-      - uses: Swatinem/rust-cache@v2
+      # B-M5 honest note: save-if:false only stops write-back; tag
+      # builds DO restore cache written by main/CI runs (same key
+      # prefix). A poisoned main cache could therefore enter a tag
+      # artifact; true isolation needs a tag-only scope or no
+      # restore (cold 6-arch rebuild, timeout risk). Accepted with
+      # cargo hash verification; do not claim isolation here.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
           save-if: false
@@ -218,6 +238,9 @@ jobs:
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.cross_gcc }}
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: ${{ matrix.cross_gcc }}
+          # B-L15: pin macOS deployment target (runner default drifts
+          # with macos-15 image updates); empty on non-mac jobs.
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.pkg_os == 'macos' && '11.0' || '' }}
         run: |
           # B4：先由 cargo-leptos 构建 portal/admin 的前端（target/site-portal/pkg/
           # 与 target/site-admin/pkg/）；其余三个二进制走普通 cargo build。
@@ -262,7 +285,32 @@ jobs:
           for f in iptv-portal.js iptv-portal.wasm iptv-admin.js iptv-admin.wasm; do
             test -f "$PKG/site/pkg/$f" || { echo "::error::missing $PKG/site/pkg/$f"; exit 1; }
           done
-          tar -czf "$PKG.tar.gz" "$PKG"
+          # B-L15: glibc baseline precheck on the native linux-x86_64
+          # leg (ubuntu-22.04 = glibc 2.35); a runner image bump that
+          # silently raises the baseline fails here, not on user hosts.
+          if [ "${{ matrix.pkg_os }}-${{ matrix.pkg_arch }}" = "linux-x86_64" ]; then
+            python3 - "$PKG" <<'PY'
+          import re, subprocess, sys
+          pkg = sys.argv[1]
+          worst = (0, 0)
+          for b in ["iptv-api", "iptv-worker", "iptv-portal", "iptv-admin", "iptv-gateway"]:
+              out = subprocess.run(["objdump", "-T", pkg + "/" + b],
+                                   capture_output=True, text=True).stdout
+              for major, minor in re.findall(r"GLIBC_(\d+)\.(\d+)", out):
+                  worst = max(worst, (int(major), int(minor)))
+          print("max GLIBC required: %d.%d" % worst)
+          if worst > (2, 35):
+              print("::error::glibc baseline exceeded: %d.%d > 2.35" % worst)
+              sys.exit(1)
+          PY
+          fi
+          # B-L15: reproducible tar where GNU tar is available
+          # (linux legs); macOS bsdtar lacks --sort=name, plain tar.
+          if tar --version 2>/dev/null | grep -q GNU; then
+            tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='@0' -I 'gzip -n' -cf "$PKG.tar.gz" "$PKG"
+          else
+            tar -czf "$PKG.tar.gz" "$PKG"
+          fi
           sha256sum "$PKG.tar.gz" >> SHA256SUMS
           echo "PKG=$PKG.tar.gz" >> "$GITHUB_ENV"
       - name: package (windows)
@@ -291,9 +339,20 @@ jobs:
           Compress-Archive -Path $Pkg -DestinationPath "$Pkg.zip"
           (Get-FileHash -Algorithm SHA256 "$Pkg.zip").Hash.ToLower() + "  $Pkg.zip" | Out-File -Append -Encoding ascii SHA256SUMS
           echo "PKG=$Pkg.zip" >> $env:GITHUB_ENV
-      - uses: actions/upload-artifact@v4
+      # B-M4: attest this package in the job that built it, so
+      # install.sh/install.ps1 `gh attestation verify` proves the
+      # build job, not just the release job re-hashing downloads.
+      - name: attest package provenance (build job)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: ${{ env.PKG }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pkg-${{ matrix.pkg_os }}-${{ matrix.pkg_arch }}
+          # B-L15: artifacts are only a hand-off to the release job;
+          # 7 days caps quota (rerun-failed-jobs window), Release
+          # assets are the durable copy.
+          retention-days: 7
           # N3-B8：Re-run failed jobs 补包时同名 artifact 允许覆盖，
           # 不撞 v4 不可变 artifact 名。
           overwrite: true
@@ -313,18 +372,17 @@ jobs:
     if: ${{ !cancelled() && needs.build.result != 'skipped' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 30
-    # N3-B7：构建溯源证明权限只给 release job（build job 只有
-    # 顶层 contents: write，不给 id-token/attestations）。
+    # B-M6: only this job gets contents:write (publish/prune);
+    # build jobs are contents:read + attestation permissions.
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
-      # N3-B13：零 artifact 时 download-artifact 先报错会遮蔽下面
-      # merge 步的明确断言文案，故容错后由 merge 步统一判定
-      # （无包硬失败并说明原因；有包但下载步失败则 warning 明示，
-      # 按部分发布语义继续，缺包清单进正文）。
-      - uses: actions/download-artifact@v4
+      # B-M3: continue-on-error only so the merge step can print a
+      # clear error; any download failure then hard-fails there
+      # (no partial publish, no prune from an untrusted set).
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         id: download
         continue-on-error: true
         with:
@@ -340,7 +398,15 @@ jobs:
           # 各 build job 的 SHA256SUMS 同名，下载时会互相覆盖，故在此按包文件重新计算汇总。
           ls -la
           if [ "$DOWNLOAD_OUTCOME" != "success" ]; then
-            echo "::warning::download-artifact outcome=$DOWNLOAD_OUTCOME, judging by packages present"
+            # B-M3: a failed download (transient or zero artifacts)
+            # must not degrade a complete release into a partial one
+            # and must never reach prune. Partial release is only for
+            # build jobs that failed to produce a package; a download
+            # failure means the present set cannot be trusted.
+            # Rerun the failed jobs instead of publishing/pruning.
+            echo "::error::download-artifact outcome=$DOWNLOAD_OUTCOME; refusing to publish or prune from an untrusted package set, rerun failed jobs"
+            ls -la
+            exit 1
           fi
           # 部分发布：预期 6 包，实际到几个发几个；缺失逐个 ::warning::
           # 并写入正文披露（N3-B3），但 linux-x86_64（服务器主包）
@@ -388,9 +454,36 @@ jobs:
             fi
             echo "EOF_MISSING"
           } >> "$GITHUB_OUTPUT"
-      # N3-B2：发布前删除不在本次清单内的旧资产（同 tag 重跑/移
-      # tag 后旧架构包残留会与新 SHA256SUMS 对不上）。Release
-      # 不存在（首次发布）时跳过。
+      # N3-B7/B-M4: packages are attested in their build jobs;
+      # this attests the merged SHA256SUMS generated here. Install
+      # scripts verify the package attestation with gh when present.
+      - name: attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: SHA256SUMS
+      - name: create release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          # N2-B5：files 任一 glob 无匹配直接失败。
+          fail_on_unmatched_files: true
+          tag_name: ${{ github.ref_name }}
+          name: Muse-IPTV ${{ github.ref_name }}
+          body: |
+            Muse-IPTV ${{ github.ref_name }} — 全 Rust IPTV 播放平台（开发文档 v1.2）。
+            架构包（linux x86_64/aarch64/armv7、macOS x86_64/arm64、windows x86_64，以下方实际资产为准），每个包 5 个二进制：iptv-api / iptv-worker / iptv-portal / iptv-admin / iptv-gateway（单端口 :8081，门户 /、后台 /admin、API /api/* 与 /healthz 全走它）+ 前端 hydrate 产物 site/（/pkg/*.js，语言切换与全部 WASM 交互由此恢复，v0.1.2 修 B4）。
+            ${{ steps.merge.outputs.missing_note }}
+            一键安装（脚本与本版包同 tag，不拉 main 避免错位）：`curl -fsSL https://raw.githubusercontent.com/judy-gotv/Muse-IPTV/${{ github.ref_name }}/install.sh | sh`
+            Windows：`irm https://raw.githubusercontent.com/judy-gotv/Muse-IPTV/${{ github.ref_name }}/install.ps1 | iex`
+            校验构建溯源（可选，需 gh）：`gh attestation verify <包文件> --repo judy-gotv/Muse-IPTV`（install 脚本在 gh 已登录时自动校验）
+            Docker：`ghcr.io/judy-gotv/muse-iptv:${{ github.ref_name }}`（amd64/arm64，镜像由 Docker workflow 独立构建，构建完成后可用；若暂时拉不到请稍后重试，进度见 https://github.com/judy-gotv/Muse-IPTV/actions/workflows/docker.yml ）
+          # N3-B1：显式清单，不用扩展名 glob。
+          files: ${{ steps.merge.outputs.files }}
+      # B-M3/N3-B2: prune stale assets only AFTER create release
+      # succeeded (same-tag rerun / moved tag leftovers would not
+      # match the new SHA256SUMS). Pruning before create meant a
+      # later failure left the old release already mutilated.
+      # The release exists at this point, so a view failure is a
+      # real error, not "no release yet": fail, do not skip.
       - name: prune stale release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -398,9 +491,9 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           ASSET_FILES: ${{ steps.merge.outputs.files }}
         run: |
-          if ! gh release view "$REF_NAME" --json assets --jq '.assets[].name' > existing-assets.txt 2>/dev/null; then
-            echo "no existing release for $REF_NAME, nothing to prune"
-            exit 0
+          if ! gh release view "$REF_NAME" --json assets --jq '.assets[].name' > existing-assets.txt; then
+            echo "::error::gh release view failed after create; cannot prune safely"
+            exit 1
           fi
           echo "existing assets:"
           cat existing-assets.txt
@@ -413,28 +506,6 @@ jobs:
               gh release delete-asset "$REF_NAME" "$asset" --yes
             fi
           done < existing-assets.txt
-      # N3-B7：给全部资产（含 SHA256SUMS）生成构建溯源证明，
-      # 校验不再只靠与包同源的 SHA256SUMS 自证。
-      - name: attest build provenance
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: ${{ steps.merge.outputs.files }}
-      - name: create release
-        uses: softprops/action-gh-release@v2
-        with:
-          # N2-B5：files 任一 glob 无匹配直接失败。
-          fail_on_unmatched_files: true
-          tag_name: ${{ github.ref_name }}
-          name: Muse-IPTV ${{ github.ref_name }}
-          body: |
-            Muse-IPTV ${{ github.ref_name }} — 全 Rust IPTV 播放平台（开发文档 v1.2）。
-            架构包（linux x86_64/aarch64/armv7、macOS x86_64/arm64、windows x86_64，以下方实际资产为准），每个包 5 个二进制：iptv-api / iptv-worker / iptv-portal / iptv-admin / iptv-gateway（单端口 :8081，门户 /、后台 /admin、API /api/* 与 /healthz 全走它）+ 前端 hydrate 产物 site/（/pkg/*.js，语言切换与全部 WASM 交互由此恢复，v0.1.2 修 B4）。
-            ${{ steps.merge.outputs.missing_note }}
-            一键安装：`curl -fsSL https://raw.githubusercontent.com/judy-gotv/Muse-IPTV/main/install.sh | sh`
-            Windows：`irm https://raw.githubusercontent.com/judy-gotv/Muse-IPTV/main/install.ps1 | iex`
-            Docker：`ghcr.io/judy-gotv/muse-iptv:${{ github.ref_name }}`（amd64/arm64，镜像由 Docker workflow 独立构建，构建完成后可用；若暂时拉不到请稍后重试，进度见 https://github.com/judy-gotv/Muse-IPTV/actions/workflows/docker.yml ）
-          # N3-B1：显式清单，不用扩展名 glob。
-          files: ${{ steps.merge.outputs.files }}
       # N3-B2：发布后断言资产集 == 清单集，残留/漏传当场红。
       - name: assert release assets match manifest
         env:

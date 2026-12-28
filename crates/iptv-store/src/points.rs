@@ -58,13 +58,13 @@ impl Store {
                 // 守卫在 WHERE 里，超限/余额不足不写、返回 None。
                 let balance_cap = i64::MAX - delta.max(0);
                 let n = sqlx::query(&ph(
-                    "UPDATE app_user SET points_balance = points_balance + ?, updated_at = ? WHERE id = ? AND points_balance + ? >= 0 AND points_balance <= ?",
+                    "UPDATE app_user SET points_balance = points_balance + ?, updated_at = ? WHERE id = ? AND points_balance >= ? AND points_balance <= ?",
                     self.dialect,
                 ))
                 .bind(delta)
                 .bind(epoch(Utc::now()))
                 .bind(user_id)
-                .bind(delta)
+                .bind(-delta)
                 .bind(balance_cap)
                 .execute(&mut *tx)
                 .await?
@@ -84,8 +84,23 @@ impl Store {
             .await;
             match result {
                 Ok(v) => {
-                    tx.commit().await?;
-                    return Ok(v);
+                    // 低8（v0.1.27）：commit 阶段死锁/BUSY 同样
+                    // 有界重试整事务（旧版直接上抛）。调分非
+                    // 幂等：commit 报错时事务可能已提交——PG/
+                    // MySQL 死锁回滚发生在提交期即整事务未落，
+                    // SQLite BUSY 在 COMMIT 时事务仍开着可回滚；
+                    // 两类都保证未提交，重试不重复调分。
+                    match tx.commit().await {
+                        Ok(()) => return Ok(v),
+                        Err(e) if is_deadlock_error(&e) && attempt < 3 => {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                50 * (attempt as u64 + 1),
+                            ))
+                            .await;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 Err(e) => {
                     let _ = tx.rollback().await;
@@ -197,11 +212,17 @@ impl Store {
             }
             // 已有扣费凭据但租约未标记（旧流程残留/手工修复）：同步标记，
             // 不重复扣。
+            // 低14（v0.1.27）：已有凭据须校验 user_id/amount
+            // 与本次一致才标记已扣（scope 含随机 instance_uid
+            // 实际不可达，防御性收紧：不一致按未扣继续走
+            // INSERT 撞唯一键回滚，不免费放行）。
             let existing: i64 = sqlx::query_scalar(&ph(
-                "SELECT COUNT(*) FROM point_charge WHERE scope_key = ?",
+                "SELECT COUNT(*) FROM point_charge WHERE scope_key = ? AND user_id = ? AND amount = ?",
                 self.dialect,
             ))
             .bind(&scope_key)
+            .bind(user_id)
+            .bind(amount.max(0))
             .fetch_one(&mut *conn)
             .await?;
             if existing > 0 {
@@ -253,7 +274,19 @@ impl Store {
                     return Ok(ChargeOutcome::InsufficientPoints);
                 }
                 Ok(outcome) => {
-                    conn.commit().await?;
+                    // 低8：commit 阶段死锁/BUSY 重试整事务——
+                    // 扣费凭据唯一键+charged_at 双保险保证
+                    // 已提交时重试走 AlreadyCharged 不重复扣。
+                    if let Err(e) = conn.commit().await {
+                        if is_deadlock_error(&e) && attempt < 3 {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                50 * (attempt as u64 + 1),
+                            ))
+                            .await;
+                            continue;
+                        }
+                        return Err(e);
+                    }
                     // v0.1.18 H3：事务内走 AlreadyCharged 的路径（竞态兜底 /
                     // 旧凭据同步标记）同样刷新活动时间，30 秒节流在 touch 内。
                     // 注意：touch 内部要从池里再取连接，commit 已消费
@@ -381,6 +414,39 @@ impl Store {
     /// 层守卫，不只靠 handler）；任一用户余额接近 i64::MAX 时整批
     /// 拒绝（不写），防溢出转 REAL 污染全表。UPDATE 的 WHERE 再带
     /// 余额上限兜并发竞态（竞态下个别用户被跳过、计数如实反映）。
+    /// 低2（v0.1.27）：该播放实例的扣费凭据金额（无凭据
+    /// 返回 None）——补审计时取真实扣费额而非当前单价。
+    pub async fn point_charge_amount(&self, instance_uid: &str) -> anyhow::Result<Option<i64>> {
+        let row = sqlx::query(&ph(
+            "SELECT amount FROM point_charge WHERE scope_key = ?",
+            self.dialect,
+        ))
+        .bind(format!("playback:{instance_uid}"))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.get::<i64, _>(0)))
+    }
+
+    /// 低2（v0.1.27）：该实例是否已有 points.charge 审计
+    /// （after_json 含 instance_uid）。LIKE 通配符转义，
+    /// ESCAPE 显式指定（三方言一致）。
+    pub async fn has_points_charge_audit(&self, instance_uid: &str) -> anyhow::Result<bool> {
+        let escaped = instance_uid
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%\"instance_uid\":\"{escaped}\"%");
+        let count: i64 = sqlx::query_scalar(&ph(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'points.charge' \
+             AND after_json LIKE ? ESCAPE '\\'",
+            self.dialect,
+        ))
+        .bind(pattern)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count > 0)
+    }
+
     pub async fn distribute_points(&self, amount: i64) -> anyhow::Result<u64> {
         if !(1..=MAX_POINTS_DELTA).contains(&amount) {
             anyhow::bail!("distribute amount out of range: {amount}");

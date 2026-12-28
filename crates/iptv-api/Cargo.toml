@@ -29,6 +29,8 @@ tracing = { workspace = true }
 reqwest = { workspace = true }
 futures-util = { workspace = true }
 bytes = "1"
+# v0.1.27：上游清单 gzip 体的受限解压。
+flate2 = "1"
 base64 = { workspace = true }
 hex = { workspace = true }
 image = { workspace = true }

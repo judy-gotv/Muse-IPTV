@@ -74,6 +74,28 @@ fn redact_source_urls(role: &AdminRole, source: &mut PlaylistSource) {
     source.last_error = None;
 }
 
+/// 低5（v0.1.27）：源审计 JSON 脱敏——http_headers 值与
+/// URL 内嵌凭证不进 audit_log（审计可读角色更广），只留
+/// 头名与脱敏 URL。PlaylistSource/EpgSource 共用。
+fn audit_source_json<T: serde::Serialize>(source: &T) -> serde_json::Value {
+    let mut v = serde_json::to_value(source).unwrap_or_default();
+    if let Some(obj) = v.as_object_mut() {
+        if let Some(headers) = obj.get_mut("http_headers") {
+            if let Some(map) = headers.as_object_mut() {
+                for (_, val) in map.iter_mut() {
+                    *val = serde_json::Value::String("***".to_string());
+                }
+            }
+        }
+        for key in ["url", "epg_url"] {
+            if let Some(serde_json::Value::String(u)) = obj.get_mut(key) {
+                *u = iptv_core::redact_url_for_log(u);
+            }
+        }
+    }
+    v
+}
+
 /// H-2：EPG 源 URL 同款脱敏。
 fn redact_epg_source_url(role: &AdminRole, source: &mut EpgSource) {
     if !role.can_read_upstream_urls() {
@@ -169,37 +191,40 @@ fn ph(sql: &str, dialect: iptv_store::Dialect) -> String {
 }
 
 /// 中1：批量分发积分 + 审计同事务（同上 fail-closed）。
+/// 低8（v0.1.27）：手工 BEGIN 改走 store WriteTx（SQLite
+/// BUSY 总预算）；低4：分发 UPDATE 带余额 cap，任一用户
+/// 余额近 i64::MAX 时整批拒绝（与 store distribute 同口径）。
 async fn distribute_points_with_audit(
     state: &Arc<AppState>,
     admin: &AdminAuth,
     amount: i64,
     ip: Option<&str>,
 ) -> Result<u64, ApiError> {
-    use sqlx::Executor as _;
     let dialect = state.store.dialect();
-    let mut conn = state
-        .store
-        .pool()
-        .acquire()
+    let mut tx = iptv_store::WriteTx::begin(state.store.pool(), dialect)
         .await
-        .map_err(|e| ApiError::from(anyhow::Error::from(e)))?;
-    let begin = if dialect == iptv_store::Dialect::Sqlite {
-        "BEGIN IMMEDIATE"
-    } else {
-        "BEGIN"
-    };
-    if let Err(e) = (&mut *conn).execute(begin).await {
-        conn.close_on_drop();
-        return Err(ApiError::from(anyhow::Error::from(e)));
-    }
+        .map_err(ApiError::from)?;
     let result = async {
+        let balance_cap = i64::MAX - amount;
+        let over: i64 = sqlx::query_scalar(&ph(
+            "SELECT COUNT(*) FROM app_user WHERE points_balance > ?",
+            dialect,
+        ))
+        .bind(balance_cap)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(anyhow::Error::from)?;
+        if over > 0 {
+            anyhow::bail!("distribute refused: {over} user(s) balance near i64 max");
+        }
         let n = sqlx::query(&ph(
-            "UPDATE app_user SET points_balance = points_balance + ?, updated_at = ?",
+            "UPDATE app_user SET points_balance = points_balance + ?, updated_at = ? WHERE points_balance <= ?",
             dialect,
         ))
         .bind(amount)
         .bind(Utc::now().timestamp())
-        .execute(&mut *conn)
+        .bind(balance_cap)
+        .execute(&mut *tx)
         .await
         .map_err(anyhow::Error::from)?
         .rows_affected();
@@ -216,7 +241,7 @@ async fn distribute_points_with_audit(
         .bind(serde_json::json!({ "amount": amount, "distributed_to": n }).to_string())
         .bind(ip.map(|v| v.to_string()))
         .bind(Utc::now().timestamp())
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await
         .map_err(anyhow::Error::from)?;
         Ok::<u64, anyhow::Error>(n)
@@ -224,20 +249,17 @@ async fn distribute_points_with_audit(
     .await;
     match result {
         Ok(n) => {
-            if let Err(e) = (&mut *conn).execute("COMMIT").await {
-                conn.close_on_drop();
+            if let Err(e) = tx.commit().await {
                 state
                     .metrics
                     .audit_write_failures
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Err(ApiError::from(anyhow::Error::from(e)));
+                return Err(ApiError::from(e));
             }
             Ok(n)
         }
         Err(e) => {
-            if (&mut *conn).execute("ROLLBACK").await.is_err() {
-                conn.close_on_drop();
-            }
+            let _ = tx.rollback().await;
             state
                 .metrics
                 .audit_write_failures
@@ -313,18 +335,20 @@ pub async fn login(
     // M2：按“账号 + IP”复合 key 计（5/分钟）+ 按 IP 聚合（30/分钟），
     // 不再三类登录共用一个 "unknown" 桶。
     // 中7（v0.1.26）：管理员入口用自己的 IP 聚合桶 + 账号失败桶。
-    let acct_key = crate::account_fail_key("admin", &req.username.to_ascii_lowercase());
+    // 中1（v0.1.27）：账号失败桶不再硬拦截（分布式刷满可
+    // 锁死超管登录+存在性预言机），只作渐进延迟依据。
+    let acct_key = crate::account_fail_key("admin", &req.username.trim().to_ascii_lowercase());
     if !crate::check_login_limit(
         &state,
         &state.admin_login_ip_limiter,
         &ip,
         &format!("admin-login:{}:{ip}", req.username),
-    ) || crate::account_fail_limited(&state, &acct_key)
-    {
+    ) {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     }
     if req.username.len() > 254 || req.password.len() > 1024 {
         iptv_auth::verify_dummy_password_async(&req.password).await;
+        crate::record_account_failure(&state, &acct_key).await;
         return Err(ApiError::new(
             ErrorCode::AdminAuthFailed,
             "invalid username or password",
@@ -344,15 +368,19 @@ pub async fn login(
         // 路径的耗时，否则可用响应时间差枚举管理员用户名。
         // M-K（v0.1.19）：不占 Argon2 许可。
         iptv_auth::verify_dummy_password_async(&req.password).await;
+        // 中1：未知管理员同记失败桶同延迟。
+        crate::record_account_failure(&state, &acct_key).await;
         return Err(ApiError::new(
             ErrorCode::AdminAuthFailed,
             "invalid username or password",
         ));
     };
+    // 中1：账号已解析，失败按 admin id 记桶。
+    let acct_id_key = crate::account_fail_id_key("admin", admin.id);
     match verify_password_async(&password_hash, &req.password).await {
         Argon2Outcome::Ok(true) => {}
         Argon2Outcome::Ok(false) => {
-            crate::record_account_failure(&state, &acct_key).await;
+            crate::record_account_failure(&state, &acct_id_key).await;
             return Err(ApiError::new(
                 ErrorCode::AdminAuthFailed,
                 "invalid username or password",
@@ -379,7 +407,7 @@ pub async fn login(
         // 低2 重放防护 + 低13 阶段不区分：TOTP 错与密码错同
         // 错误码同文案，并记账号失败桶。
         if !totp.verify_once(code, iptv_auth::now_unix()) {
-            crate::record_account_failure(&state, &acct_key).await;
+            crate::record_account_failure(&state, &acct_id_key).await;
             return Err(ApiError::new(
                 ErrorCode::AdminAuthFailed,
                 "invalid username or password",
@@ -398,7 +426,7 @@ pub async fn login(
                     ApiError::new(ErrorCode::AdminAuthFailed, "invalid username or password")
                 })?;
                 if !totp.verify_once(code, iptv_auth::now_unix()) {
-                    crate::record_account_failure(&state, &acct_key).await;
+                    crate::record_account_failure(&state, &acct_id_key).await;
                     return Err(ApiError::new(
                         ErrorCode::AdminAuthFailed,
                         "invalid username or password",
@@ -433,6 +461,7 @@ pub async fn login(
     // m25：登录成功，重置该复合 key 的计数——成功登录不占限流桶。
     crate::reset_login_limit(&state, &format!("admin-login:{}:{ip}", req.username));
     crate::reset_account_fail(&state, &acct_key);
+    crate::reset_account_fail(&state, &acct_id_key);
     // 低6（v0.1.26）：管理员登录成功写审计。
     audit(
         &state,
@@ -724,9 +753,19 @@ pub async fn update_user(
     let before = state.store.get_user(id).await.map_err(ApiError::from)?;
     // 中15（v0.1.26）：字段与积分增量同事务（update_user_with_points），
     // 余额不足整事务回滚，不留半更新。
+    // 低2：points.adjust 审计与字段/积分同事务（delta=0 时
+    // store 内不写审计）。
     let user = match state
         .store
-        .update_user_with_points(id, &req)
+        .update_user_with_points_audited(
+            id,
+            &req,
+            (
+                admin.username.clone(),
+                Some(format!("{:?}", admin.role)),
+                ip_of(&headers),
+            ),
+        )
         .await
         .map_err(ApiError::from)?
     {
@@ -741,21 +780,6 @@ pub async fn update_user(
             ));
         }
     };
-    if let Some(delta) = req.points_delta {
-        if delta != 0 {
-            audit(
-                &state,
-                &admin,
-                "points.adjust",
-                "user",
-                &id.to_string(),
-                None,
-                Some(serde_json::json!({"delta": delta, "balance": user.points_balance})),
-                ip_of(&headers).as_deref(),
-            )
-            .await;
-        }
-    }
     audit(
         &state,
         &admin,
@@ -1110,6 +1134,22 @@ pub async fn update_channel(
         &[AdminRole::SuperAdmin, AdminRole::Operator],
         "update channels",
     )?;
+    // 低10（v0.1.27）：全部校验前置到写库前——旧版先写
+    // 字段再验 play_url 非空，422 时字段已生效半更新。
+    if req.play_url.as_ref().is_some_and(|u| u.trim().is_empty()) {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "play_url required",
+        ));
+    }
+    if req.play_url.as_ref().is_some_and(|u| u.len() > 4096)
+        || req.backup_url.as_ref().is_some_and(|u| u.len() > 4096)
+    {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "play_url too long",
+        ));
+    }
     let before = state.store.get_channel(id).await.map_err(ApiError::from)?;
     let mut channel = state
         .store
@@ -1122,12 +1162,6 @@ pub async fn update_channel(
     // 不改；主地址空串 = 422；备用地址空串 = 清掉备用地址）。整组端点一起
     // 替换：未提供的那一端沿用旧值（先读旧端点再拼新值）。
     if req.play_url.is_some() || req.backup_url.is_some() {
-        if req.play_url.as_ref().is_some_and(|u| u.trim().is_empty()) {
-            return Err(ApiError::new(
-                ErrorCode::ValidationFailed,
-                "play_url required",
-            ));
-        }
         let old_eps = state
             .store
             .list_endpoints(id)
@@ -1607,7 +1641,7 @@ pub async fn create_source(
         "source",
         &source.id.to_string(),
         None,
-        Some(serde_json::to_value(&source).unwrap_or_default()),
+        Some(audit_source_json(&source)),
         ip_of(&headers).as_deref(),
     )
     .await;
@@ -1659,8 +1693,8 @@ pub async fn update_source(
         "source.update",
         "source",
         &id.to_string(),
-        before.map(|s| serde_json::to_value(s).unwrap_or_default()),
-        Some(serde_json::to_value(&source).unwrap_or_default()),
+        before.as_ref().map(audit_source_json),
+        Some(audit_source_json(&source)),
         ip_of(&headers).as_deref(),
     )
     .await;
@@ -1692,7 +1726,7 @@ pub async fn delete_source(
         "source.delete",
         "source",
         &id.to_string(),
-        before.map(|s| serde_json::to_value(s).unwrap_or_default()),
+        before.as_ref().map(audit_source_json),
         None,
         ip_of(&headers).as_deref(),
     )
@@ -1722,8 +1756,9 @@ pub async fn upload_m3u(
     use tokio::io::AsyncWriteExt;
     // 中20（v0.1.26）：并发上传护栏——同时最多 2 个落盘中，
     // 超限 429，不无限占磁盘/任务（大小仍不限，用户已批）。
-    static UPLOAD_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-    let _upload_permit = UPLOAD_SEMAPHORE
+    // 低9（v0.1.27）：与 paste 导入共用 AppState 信号量。
+    let _upload_permit = state
+        .upload_semaphore
         .try_acquire()
         .map_err(|_| ApiError::new(ErrorCode::RateLimited, "too many concurrent uploads"))?;
     // 临时文件 RAII：任何提前返回都删文件，成功移交后台任务才解除。
@@ -2612,7 +2647,7 @@ pub async fn create_epg_source(
         "epg_source",
         &source.id.to_string(),
         None,
-        Some(serde_json::to_value(&source).unwrap_or_default()),
+        Some(audit_source_json(&source)),
         ip_of(&headers).as_deref(),
     )
     .await;
@@ -2646,8 +2681,8 @@ pub async fn update_epg_source(
         "epg_source.update",
         "epg_source",
         &id.to_string(),
-        before.map(|s| serde_json::to_value(s).unwrap_or_default()),
-        Some(serde_json::to_value(&source).unwrap_or_default()),
+        before.as_ref().map(audit_source_json),
+        Some(audit_source_json(&source)),
         ip_of(&headers).as_deref(),
     )
     .await;
@@ -2683,7 +2718,7 @@ pub async fn delete_epg_source(
         "epg_source.delete",
         "epg_source",
         &id.to_string(),
-        before.map(|s| serde_json::to_value(s).unwrap_or_default()),
+        before.as_ref().map(audit_source_json),
         None,
         ip_of(&headers).as_deref(),
     )
@@ -2901,31 +2936,29 @@ pub async fn delete_plan(
 /// 写不同事务，两超管并发互降/互删可至零超管。事务内先按 id
 /// 序锁全部 super_admin 行（PG/MySQL FOR UPDATE；SQLite
 /// BEGIN IMMEDIATE 串行化写者），再以 WHERE 守卫执行降级/删除
-/// （守卫子查询用派生表避 MySQL 同表限制）。事务语句走
-/// `Executor::execute(&str)` 文本协议。
-/// 返回 Ok(true)=已执行，Ok(false)=被守卫拦下（最后超管）。
+/// （守卫子查询用派生表避 MySQL 同表限制）。
+/// 中3（v0.1.27）：所有角色变更/删除一律走本函数，不再按
+/// 陈旧 before 角色分流（before 非超管、并发被提为超管后
+/// 降级曾绕过守卫）；新角色为超管时不带守卫子句。n=0 时
+/// 事务内回查行存在性/角色/超管数区分被拦/不存在/MySQL
+/// 同值更新。事务走 store WriteTx（BUSY 总预算）。
+enum GuardedOutcome {
+    Done,
+    Blocked,
+    NotFound,
+}
+
 async fn guarded_admin_write(
     state: &Arc<AppState>,
     sql_template: &str,
     binds: Vec<AdminBind>,
-) -> Result<bool, ApiError> {
-    use sqlx::Executor as _;
+    target_id: i64,
+    is_delete: bool,
+) -> Result<GuardedOutcome, ApiError> {
     let dialect = state.store.dialect();
-    let mut conn = state
-        .store
-        .pool()
-        .acquire()
+    let mut tx = iptv_store::WriteTx::begin(state.store.pool(), dialect)
         .await
-        .map_err(|e| ApiError::from(anyhow::Error::from(e)))?;
-    let begin = if dialect == iptv_store::Dialect::Sqlite {
-        "BEGIN IMMEDIATE"
-    } else {
-        "BEGIN"
-    };
-    if let Err(e) = (&mut *conn).execute(begin).await {
-        conn.close_on_drop();
-        return Err(ApiError::from(anyhow::Error::from(e)));
-    }
+        .map_err(ApiError::from)?;
     let result = async {
         if dialect != iptv_store::Dialect::Sqlite {
             // 按 id 序锁全部超管行：并发互降/互删在此串行化，
@@ -2933,7 +2966,16 @@ async fn guarded_admin_write(
             sqlx::query(
                 "SELECT id FROM admin_user WHERE role = 'super_admin' ORDER BY id FOR UPDATE",
             )
-            .fetch_all(&mut *conn)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(anyhow::Error::from)?;
+            // 目标行本身也锁（非超管目标不在上锁集合内）。
+            sqlx::query(&ph(
+                "SELECT id FROM admin_user WHERE id = ? FOR UPDATE",
+                dialect,
+            ))
+            .bind(target_id)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(anyhow::Error::from)?;
         }
@@ -2946,25 +2988,49 @@ async fn guarded_admin_write(
             };
         }
         let n = q
-            .execute(&mut *conn)
+            .execute(&mut *tx)
             .await
             .map_err(anyhow::Error::from)?
             .rows_affected();
-        Ok::<bool, anyhow::Error>(n > 0)
+        if n > 0 {
+            return Ok::<GuardedOutcome, anyhow::Error>(GuardedOutcome::Done);
+        }
+        // n=0：回查判定（同一事务、已锁行，结论可信）。
+        let role: Option<String> =
+            sqlx::query_scalar(&ph("SELECT role FROM admin_user WHERE id = ?", dialect))
+                .bind(target_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(anyhow::Error::from)?;
+        let Some(role) = role else {
+            return Ok(GuardedOutcome::NotFound);
+        };
+        if is_delete {
+            // 行还在 = 被最后超管守卫拦下。
+            return Ok(GuardedOutcome::Blocked);
+        }
+        if role == "super_admin" {
+            let supers: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM admin_user WHERE role = 'super_admin'")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(anyhow::Error::from)?;
+            if supers <= 1 {
+                return Ok(GuardedOutcome::Blocked);
+            }
+        }
+        // MySQL 同值更新 rows_affected=0：行存在且未被守卫
+        // 拦，视为已达成目标状态。
+        Ok(GuardedOutcome::Done)
     }
     .await;
     match result {
-        Ok(done) => {
-            if let Err(e) = (&mut *conn).execute("COMMIT").await {
-                conn.close_on_drop();
-                return Err(ApiError::from(anyhow::Error::from(e)));
-            }
-            Ok(done)
+        Ok(outcome) => {
+            tx.commit().await.map_err(ApiError::from)?;
+            Ok(outcome)
         }
         Err(e) => {
-            if (&mut *conn).execute("ROLLBACK").await.is_err() {
-                conn.close_on_drop();
-            }
+            let _ = tx.rollback().await;
             Err(ApiError::from(e))
         }
     }
@@ -3101,17 +3167,17 @@ pub async fn update_admin(
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "admin not found"))?;
-    // 中3：降级超管走同事务守卫写（锁行+WHERE 守卫），并发
-    // 互降至多成功一个；其余更新走 store 原路径。
-    let demoting_super = before.role == AdminRole::SuperAdmin
-        && req
-            .role
-            .as_ref()
-            .is_some_and(|r| *r != AdminRole::SuperAdmin);
-    let updated = if demoting_super {
-        let new_role = req.role.clone().unwrap();
-        let mut sets = vec!["role = ?"];
-        let mut binds = vec![AdminBind::Text(admin_role_str(&new_role).to_string())];
+    // 中3（v0.1.27）：角色变更一律走同事务守卫写（不按
+    // 陈旧 before 分流）；新角色为超管时不带守卫子句（提
+    // 升/保持超管不受最后超管计数影响）。只改 TOTP 不涉
+    // 角色，走 store 原路径。
+    let updated = if req.role.is_some() || req.totp_required.is_some() {
+        let mut sets: Vec<&str> = Vec::new();
+        let mut binds: Vec<AdminBind> = Vec::new();
+        if let Some(role) = &req.role {
+            sets.push("role = ?");
+            binds.push(AdminBind::Text(admin_role_str(role).to_string()));
+        }
         if let Some(totp) = req.totp_required {
             sets.push("totp_required = ?");
             binds.push(AdminBind::Int(i64::from(totp)));
@@ -3119,15 +3185,30 @@ pub async fn update_admin(
         sets.push("updated_at = ?");
         binds.push(AdminBind::Int(Utc::now().timestamp()));
         binds.push(AdminBind::Int(id));
+        let guard = if req
+            .role
+            .as_ref()
+            .is_some_and(|r| *r != AdminRole::SuperAdmin)
+        {
+            format!(" AND {LAST_SUPER_GUARD}")
+        } else {
+            String::new()
+        };
         let sql = format!(
-            "UPDATE admin_user SET {} WHERE id = ? AND {LAST_SUPER_GUARD}",
+            "UPDATE admin_user SET {} WHERE id = ?{guard}",
             sets.join(", ")
         );
-        if !guarded_admin_write(&state, &sql, binds).await? {
-            return Err(ApiError::new(
-                ErrorCode::Forbidden,
-                "cannot demote the last super admin",
-            ));
+        match guarded_admin_write(&state, &sql, binds, id, false).await? {
+            GuardedOutcome::Done => {}
+            GuardedOutcome::Blocked => {
+                return Err(ApiError::new(
+                    ErrorCode::Forbidden,
+                    "cannot demote the last super admin",
+                ));
+            }
+            GuardedOutcome::NotFound => {
+                return Err(ApiError::new(ErrorCode::NotFound, "admin not found"));
+            }
         }
         state
             .store
@@ -3179,21 +3260,20 @@ pub async fn delete_admin(
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "admin not found"))?;
-    // 中3：删超管走同事务守卫写；删非超管走 store 原路径。
-    let deleted = if before.role == AdminRole::SuperAdmin {
-        let sql = format!("DELETE FROM admin_user WHERE id = ? AND {LAST_SUPER_GUARD}");
-        if !guarded_admin_write(&state, &sql, vec![AdminBind::Int(id)]).await? {
+    // 中3（v0.1.27）：删除一律走同事务守卫写（不按陈旧
+    // before 分流，非超管并发被提超管后删除同样受守卫）。
+    let sql = format!("DELETE FROM admin_user WHERE id = ? AND {LAST_SUPER_GUARD}");
+    match guarded_admin_write(&state, &sql, vec![AdminBind::Int(id)], id, true).await? {
+        GuardedOutcome::Done => {}
+        GuardedOutcome::Blocked => {
             return Err(ApiError::new(
                 ErrorCode::Forbidden,
                 "cannot delete the last super admin",
             ));
         }
-        true
-    } else {
-        state.store.delete_admin(id).await.map_err(ApiError::from)?
-    };
-    if !deleted {
-        return Err(ApiError::new(ErrorCode::NotFound, "admin not found"));
+        GuardedOutcome::NotFound => {
+            return Err(ApiError::new(ErrorCode::NotFound, "admin not found"));
+        }
     }
     audit(
         &state,

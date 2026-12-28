@@ -10,7 +10,7 @@
 // 作者: Passwd Word
 
 use crate::{ApiError, AppState};
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 use bytes::Bytes;
@@ -95,6 +95,9 @@ async fn channel_endpoints(
         .await
         .map_err(ApiError::from)?;
     endpoints.sort_by_key(|e| !e.is_primary);
+    // 中4（v0.1.27）：端点尝试数钳制——旧版无上限，每端点
+    // 失败整份下载 20MB，60 秒内可烧数 GB 入站带宽。
+    endpoints.truncate(MAX_ENDPOINT_ATTEMPTS);
     if endpoints.is_empty() {
         return Err(ApiError::new(
             iptv_dto::ErrorCode::SourceUnavailable,
@@ -103,6 +106,9 @@ async fn channel_endpoints(
     }
     Ok(endpoints.into_iter().map(|e| e.url).collect())
 }
+
+/// 中4（v0.1.27）：清单切备最多尝试端点数（主+3 备）。
+const MAX_ENDPOINT_ATTEMPTS: usize = 4;
 
 /// 中32（v0.1.26）：/p/* 的 HEAD 显式 405——不建租约、不扣费。
 pub async fn head_not_allowed() -> Response {
@@ -155,7 +161,13 @@ pub fn validate_http_headers(value: &serde_json::Value) -> Result<Vec<(String, S
         return Err("http_headers must contain at most 32 entries".to_string());
     }
     let mut out = Vec::with_capacity(obj.len());
+    let mut seen_names = std::collections::HashSet::new();
     for (name, v) in obj {
+        // 低2：大小写变体重复头（Cookie + cookie）拒绝，
+        // 避免双发语义含糊。
+        if !seen_names.insert(name.to_ascii_lowercase()) {
+            return Err(format!("duplicate http header: {name}"));
+        }
         let Some(val) = v.as_str() else {
             return Err(format!("http_headers.{name} must be a string"));
         };
@@ -191,7 +203,13 @@ fn validate_one_header(name: &str, val: &str) -> Result<(), String> {
     {
         return Err(format!("invalid http header name: {name}"));
     }
-    if val.len() > 4096 || val.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+    // 低5（v0.1.27）：值限可见 ASCII + HTAB——非 ASCII/控制
+    // 字符此前通过校验后在 reqwest builder 层报错整单失败。
+    if val.len() > 4096
+        || val
+            .bytes()
+            .any(|b| !(b == b'\t' || (0x20..=0x7e).contains(&b)))
+    {
         return Err(format!("invalid http header value for {name}"));
     }
     let lower = name.to_ascii_lowercase();
@@ -208,6 +226,11 @@ fn validate_one_header(name: &str, val: &str) -> Result<(), String> {
             | "proxy-connection"
             | "proxy-authorization"
             | "proxy-authenticate"
+            // 低2（v0.1.27）：accept-encoding/range 由代理
+            // 自身管理——源头带 gzip 触发上游压缩体直通断播，
+            // 带 Range 与客户端 Range 双发。
+            | "accept-encoding"
+            | "range"
     ) {
         return Err(format!("http header not allowed: {name}"));
     }
@@ -275,6 +298,7 @@ fn clamp_segment_exp(exp: i64, now_ts: i64) -> i64 {
 #[utoipa::path(get, path = "/p/{channel_id}.m3u8", tag = "playback", params(PlayQuery), responses((status = 200, description = "用户绑定签名播放清单代理")))]
 pub async fn proxy_manifest(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     Path(rest): Path<String>,
     headers: HeaderMap,
     Query(q): Query<PlayQuery>,
@@ -290,7 +314,8 @@ pub async fn proxy_manifest(
     // 当前凭据版本。无 `cv` 的旧地址（7 天内自然过期）走兼容
     // 路径：先过 IP 预认证失败桶才查库，且查库/验签的全部失败
     // 统一为同一错误，不区分用户不存在/版本不符/停用过期。
-    let ip_for_preauth = crate::client_ip(&headers, None).unwrap_or_else(|| "unknown".to_string());
+    let ip_for_preauth =
+        crate::client_ip(&headers, Some(peer)).unwrap_or_else(|| "unknown".to_string());
     let fail_key = format!("manifest-fail:{ip_for_preauth}");
     let invalid_play_url = |state: &Arc<AppState>| {
         state.preauth_fail_limiter.record_failure(&fail_key);
@@ -349,7 +374,8 @@ pub async fn proxy_manifest(
     let channel = ensure_public_channel(&state, channel_id).await?;
     // v0.1.17：清单限流（用户+IP，600/分钟）——签名/鉴权之后、建租约
     // （扣费前）之前；超限返回 42903。
-    let ip_for_limit = crate::client_ip(&headers, None).unwrap_or_else(|| "unknown".to_string());
+    let ip_for_limit =
+        crate::client_ip(&headers, Some(peer)).unwrap_or_else(|| "unknown".to_string());
     crate::check_playback_limit(
         &state.manifest_limiter,
         &format!("manifest:{}:{ip_for_limit}", q.u),
@@ -382,8 +408,8 @@ pub async fn proxy_manifest(
             ));
         }
     }
-    let fingerprint = crate::client_fingerprint(&headers, None);
-    let ip = crate::client_ip(&headers, None);
+    let fingerprint = crate::client_fingerprint(&headers, Some(peer));
+    let ip = crate::client_ip(&headers, Some(peer));
     let ua = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok());
@@ -418,6 +444,13 @@ pub async fn proxy_manifest(
     // H-4：全部尝试共享 60 秒总预算（慢滴流不再无限占连接）。
     let endpoints = channel_endpoints(&state, channel_id).await?;
     let src_headers = source_headers(&state, &channel).await;
+    // 中3（v0.1.27）：源 headers 可信 origin 锚定主端点——
+    // 切备到跨 origin 端点同样剥离非安全头（旧版每端点以
+    // 自身为 origin，playlist 埋的备端点可收走源凭证）。
+    // 备源带头校验的兼容性无回归：其分片旧版同样被剥头、
+    // 本就播不了，现在清单与分片口径一致。
+    let anchor_origin = reqwest::Url::parse(&endpoints[0])
+        .map_err(|_| ApiError::new(iptv_dto::ErrorCode::SourceUnavailable, "bad upstream url"))?;
     let segment_exp = clamp_segment_exp(q.exp, now.timestamp());
     let deadline = tokio::time::Instant::now() + MANIFEST_TOTAL_BUDGET;
     let mut last_err: Option<ApiError> = None;
@@ -428,6 +461,7 @@ pub async fn proxy_manifest(
         }
         match fetch_manifest_rewritten(
             upstream,
+            &anchor_origin,
             &src_headers,
             &state,
             &lease,
@@ -475,13 +509,19 @@ pub async fn proxy_manifest(
 const MANIFEST_MAX_BYTES: usize = 20 * 1024 * 1024;
 /// H-2（v0.1.26）：改写行数上限——2 字节极短行可把 20MB 清单
 /// 膨胀成千万行/GB 级签名输出，行数与输出字节双钳制。
-const MANIFEST_MAX_LINES: usize = 100_000;
+const MANIFEST_MAX_LINES: usize = 50_000;
 /// H-2：改写后总字节上限（超限 502，不下发半截清单）。
 const MANIFEST_REWRITTEN_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// H-4（v0.1.26）：清单拉取总预算（含切备与读 body）。
 const MANIFEST_TOTAL_BUDGET: Duration = Duration::from_secs(60);
 /// H-4：等上游响应头时限（每跳）。
 const UPSTREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+/// 中1（v0.1.27）：分片目标封堵的敏感端口（非 HTTP 服务）。
+const SEGMENT_BLOCKED_PORTS: &[u16] = &[
+    22, 23, 25, 53, 110, 143, 389, 445, 587, 993, 995, 1433, 2375, 2376, 3306, 3389, 5432, 5900,
+    6379, 9200, 9300, 11211, 27017,
+];
+
 /// H-4：分片单请求最大时长（慢滴流到点断流；正常分片远短于此，
 /// VOD 大分片靠 Range 分段拉取）。
 const SEGMENT_MAX_DURATION: Duration = Duration::from_secs(15 * 60);
@@ -489,20 +529,23 @@ const SEGMENT_MAX_DURATION: Duration = Duration::from_secs(15 * 60);
 /// 单端点清单拉取+校验+改写（中30 切备的单次尝试）。
 async fn fetch_manifest_rewritten(
     upstream: &str,
+    anchor_origin: &reqwest::Url,
     src_headers: &[(String, String)],
     state: &Arc<AppState>,
     lease: &PlaybackLease,
     segment_exp: i64,
     deadline: tokio::time::Instant,
 ) -> Result<String, ApiError> {
-    let (resp, final_url) = fetch_checked(upstream, src_headers).await?;
+    let (resp, final_url) = fetch_checked(upstream, anchor_origin, src_headers, deadline).await?;
     if !resp.status().is_success() {
         return Err(ApiError::new(
             ErrorCode::SourceUnavailable,
             "upstream manifest unavailable",
         ));
     }
+    let gzipped = is_gzip_encoding(&resp);
     let bytes = read_capped(resp, MANIFEST_MAX_BYTES, deadline).await?;
+    let bytes = maybe_gunzip_manifest(bytes, gzipped)?;
     let body = String::from_utf8_lossy(&bytes).into_owned();
     // H-2：顶层清单必须验 #EXTM3U，任意文本不再逐行改写放大。
     if !is_hls_manifest(&body) {
@@ -516,12 +559,46 @@ async fn fetch_manifest_rewritten(
     rewrite_manifest(&body, &base, state, lease, segment_exp)
 }
 
+/// 低2（v0.1.27）：上游强行 gzip 的清单受限解压——源
+/// headers 已禁 accept-encoding 且请求带 identity，仍有
+/// 上游无视。解压后同 MANIFEST_MAX_BYTES 上限。
+fn is_gzip_encoding(resp: &reqwest::Response) -> bool {
+    resp.headers()
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"))
+}
+
+fn maybe_gunzip_manifest(bytes: Vec<u8>, gzipped: bool) -> Result<Vec<u8>, ApiError> {
+    if !gzipped && !bytes.starts_with(&[0x1f, 0x8b]) {
+        return Ok(bytes);
+    }
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    flate2::read::MultiGzDecoder::new(&bytes[..])
+        .take((MANIFEST_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut out)
+        .map_err(|_| ApiError::new(ErrorCode::SourceUnavailable, "upstream manifest invalid"))?;
+    if out.len() > MANIFEST_MAX_BYTES {
+        return Err(ApiError::new(
+            ErrorCode::SourceUnavailable,
+            "upstream manifest too large",
+        ));
+    }
+    Ok(out)
+}
+
 /// 清单首个非空行是否为 #EXTM3U（容忍 BOM）。
 fn is_hls_manifest(body: &str) -> bool {
+    // 低6（v0.1.27）：首个非空行须为 #EXTM3U 标签本身
+    // （#EXTM3Uevil 不再过）。
     body.trim_start_matches('\u{feff}')
         .lines()
         .find(|l| !l.trim().is_empty())
-        .is_some_and(|l| l.trim_start().starts_with("#EXTM3U"))
+        .is_some_and(|l| {
+            let l = l.trim();
+            l == "#EXTM3U" || l.starts_with("#EXTM3U ") || l.starts_with("#EXTM3U\t")
+        })
 }
 
 /// 带逐跳 SSRF 校验的 GET（M17①② + N2）：每跳先 `resolve_checked_ip`
@@ -534,19 +611,41 @@ fn is_hls_manifest(body: &str) -> bool {
 /// 302 跳到内网仍会被跟进。
 async fn fetch_checked(
     url: &str,
+    anchor_origin: &reqwest::Url,
     src_headers: &[(String, String)],
+    deadline: tokio::time::Instant,
 ) -> Result<(reqwest::Response, String), ApiError> {
-    // 中30：源 headers 以首跳 origin 为准逐跳过滤（跨源剥离）。
-    let origin = reqwest::Url::parse(url)
-        .map_err(|_| ApiError::new(iptv_dto::ErrorCode::SourceUnavailable, "bad upstream url"))?;
-    let has_sensitive = src_headers
-        .iter()
-        .any(|(n, _)| is_sensitive_header(n) || !is_cross_origin_safe_header(n));
+    // 中3：源 headers 以锚定 origin（主端点）为准逐跳过滤。
+    let origin = anchor_origin.clone();
+    // 低10：Referer 也算降级敏感头（https→http 不明文发出）。
+    let has_sensitive = src_headers.iter().any(|(n, _)| {
+        is_sensitive_header(n)
+            || !is_cross_origin_safe_header(n)
+            || n.eq_ignore_ascii_case("referer")
+    });
     let mut current = url.to_string();
     for _ in 0..=3 {
-        let ip = resolve_checked_ip(&current).await.map_err(|_| {
-            ApiError::new(iptv_dto::ErrorCode::Forbidden, "upstream url not allowed")
-        })?;
+        // 中4（v0.1.27）：总预算罩住 DNS+等头+重定向段——
+        // 每跳等待取 min(单跳上限, 剩余预算)，过期放弃。
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ApiError::new(
+                iptv_dto::ErrorCode::SourceUnavailable,
+                "upstream fetch timed out",
+            ));
+        }
+        let ip = tokio::time::timeout(
+            remaining.min(Duration::from_secs(iptv_core::DNS_TIMEOUT_SECS)),
+            resolve_checked_ip(&current),
+        )
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                iptv_dto::ErrorCode::SourceUnavailable,
+                "upstream fetch timed out",
+            )
+        })?
+        .map_err(|_| ApiError::new(iptv_dto::ErrorCode::Forbidden, "upstream url not allowed"))?;
         let parsed = reqwest::Url::parse(&current).map_err(|_| {
             ApiError::new(iptv_dto::ErrorCode::SourceUnavailable, "bad upstream url")
         })?;
@@ -555,8 +654,9 @@ async fn fetch_checked(
         for (name, value) in headers_for_target(src_headers, &origin, &parsed) {
             req = req.header(name, value);
         }
-        // H-4：等响应头有时限，慢滴流清单不再无限占用。
-        let resp = tokio::time::timeout(UPSTREAM_HEADER_TIMEOUT, req.send())
+        // H-4/中4：等响应头取单跳上限与剩余总预算小者。
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let resp = tokio::time::timeout(UPSTREAM_HEADER_TIMEOUT.min(remaining), req.send())
             .await
             .map_err(|_| {
                 ApiError::new(
@@ -590,6 +690,13 @@ async fn fetch_checked(
                     iptv_dto::ErrorCode::SourceUnavailable,
                     "redirect downgrade with credentials refused",
                 ));
+            }
+            // 低10：跨源重定向剥 Location userinfo，reqwest
+            // 不再自动发 Basic 凭证给新 host。
+            let mut next = next;
+            if !same_origin(&base, &next) {
+                let _ = next.set_username("");
+                let _ = next.set_password(None);
             }
             current = next.to_string();
             continue;
@@ -665,23 +772,28 @@ where
     S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
     E: std::error::Error + Send + Sync + 'static,
 {
-    use futures_util::stream::unfold;
-    unfold(
-        (stream, 0u64, false, guard),
-        |(mut s, total, done, mut guard)| async move {
-            if done {
-                return None;
-            }
-            // 最大时长到点断流（慢滴流总预算）。
+    // 中2（v0.1.27）：独立 watchdog 任务泵流——旧版守卫在
+    // unfold 闭包内、仅被 poll 时执行，慢客户端停读后最大
+    // 时长/租约复核全部停摆，许可与上游连接被无限钉住。
+    // 现在泵任务持有上游流+许可，经有界 channel 转发；
+    // deadline/租约复核在 select 里独立计时，客户端停读
+    // 到点也主动断上游放许可。客户端断开（receiver drop）
+    // 时泵任务随 send 失败/closed 退出。
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    tokio::spawn(async move {
+        let mut stream = stream;
+        let mut guard = guard;
+        let mut total: u64 = 0;
+        loop {
             let now = tokio::time::Instant::now();
             if now >= guard.deadline {
-                return Some((
-                    Err(std::io::Error::new(
+                let _ = tx
+                    .send(Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "segment max duration exceeded",
-                    )),
-                    (s, total, true, guard),
-                ));
+                    )))
+                    .await;
+                return;
             }
             // 租约周期复核：60 秒一次查 status/exp，吊销即断。
             if let Some((state, instance_uid, exp)) = &guard.lease_check {
@@ -693,34 +805,60 @@ where
                             Ok(Some(lease)) if lease.status == "active"
                         );
                     if !alive {
-                        return Some((
-                            Err(std::io::Error::other("playback lease revoked")),
-                            (s, total, true, guard),
-                        ));
+                        let _ = tx
+                            .send(Err(std::io::Error::other("playback lease revoked")))
+                            .await;
+                        return;
                     }
                 }
             }
             let wait = BODY_IDLE_TIMEOUT.min(guard.deadline - now);
-            match tokio::time::timeout(wait, s.next()).await {
+            let lease_wait = if guard.lease_check.is_some() {
+                Duration::from_secs(60).saturating_sub(now.duration_since(guard.last_lease_check))
+            } else {
+                wait
+            };
+            let item = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep(lease_wait.min(wait)), if guard.lease_check.is_some() => {
+                    continue;
+                }
+                r = tokio::time::timeout(wait, stream.next()) => r,
+            };
+            let chunk = match item {
                 Ok(Some(Ok(chunk))) => match segment_cap_add(total, chunk.len()) {
-                    Some(next) => Some((Ok(chunk), (s, next, false, guard))),
-                    None => Some((
-                        Err(std::io::Error::other("segment exceeds 256MB limit")),
-                        (s, total, true, guard),
-                    )),
+                    Some(next) => {
+                        total = next;
+                        Ok(chunk)
+                    }
+                    None => Err(std::io::Error::other("segment exceeds 256MB limit")),
                 },
-                Ok(Some(Err(e))) => Some((Err(std::io::Error::other(e)), (s, total, true, guard))),
-                Ok(None) => None,
-                Err(_) => Some((
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "segment upstream idle timeout",
-                    )),
-                    (s, total, true, guard),
+                Ok(Some(Err(e))) => Err(std::io::Error::other(e)),
+                Ok(None) => return,
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "segment upstream idle timeout",
                 )),
+            };
+            let is_err = chunk.is_err();
+            // 发送同样受 deadline 约束：客户端停读、channel
+            // 满时到点断开，不无限钉住许可。
+            let send_wait = guard
+                .deadline
+                .saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(send_wait, tx.send(chunk)).await {
+                Ok(Ok(())) => {}
+                _ => return,
             }
-        },
-    )
+            if is_err {
+                return;
+            }
+        }
+    });
+    futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    })
 }
 
 /// 流式读响应体，累计超 `limit` 立即报错中断，不继续消费上游。
@@ -798,8 +936,10 @@ fn rewrite_manifest_with<F: Fn(&str) -> String>(
     }
     let mut out = String::new();
     for line in body.lines() {
-        if line.starts_with('#') {
-            out.push_str(&rewrite_uri_attrs(line, base, &sign)?);
+        // 低3：行首空白的标签行同样按标签处理（旧版被当
+        // 分片行签名，播不了）。
+        if line.trim_start().starts_with('#') {
+            out.push_str(&rewrite_uri_attrs(line.trim_start(), base, &sign)?);
             out.push('\n');
         } else {
             let trimmed = line.trim();
@@ -821,22 +961,63 @@ fn rewrite_manifest_with<F: Fn(&str) -> String>(
     Ok(out)
 }
 
-/// 改写标签行里每一个 `URI="..."`（KEY/MAP/MEDIA/I-FRAME-STREAM-INF/
-/// SESSION-KEY/PART/PRELOAD-HINT/RENDITION-REPORT 等），不只首个。
+/// 改写标签行里每一个 URI 属性（KEY/MAP/MEDIA/
+/// I-FRAME-STREAM-INF/SESSION-KEY/PART/PRELOAD-HINT/
+/// RENDITION-REPORT 等），不只首个。
+/// 低3（v0.1.27）：兼容畸形上游变体——小写 uri、等号两侧
+/// 空白、单引号、无引号形态此前原样下发泄漏上游地址。
+/// 词边界判定（前一字符非字母数字/连字符）防 X-URI 误伤。
 fn rewrite_uri_attrs<F: Fn(&str) -> String>(
     line: &str,
     base: &reqwest::Url,
     sign: &F,
 ) -> Result<String, ApiError> {
+    let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some(start) = rest.find("URI=\"") {
-        let after = &rest[start + 5..];
-        let Some(end) = after.find('"') else { break };
-        let uri = &after[..end];
-        out.push_str(&rest[..start]);
+    let mut i = 0usize;
+    let mut copied = 0usize;
+    while i + 3 <= bytes.len() {
+        let is_uri = bytes[i..i + 3].eq_ignore_ascii_case(b"uri")
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-'));
+        if !is_uri {
+            i += 1;
+            continue;
+        }
+        // uri 后可选空白、=、可选空白，再是引号或裸值。
+        let mut j = i + 3;
+        while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b'=' {
+            i += 3;
+            continue;
+        }
+        j += 1;
+        while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+            j += 1;
+        }
+        if j >= bytes.len() {
+            break;
+        }
+        let (uri, next) = match bytes[j] {
+            b'"' | b'\'' => {
+                let quote = bytes[j];
+                match line[j + 1..].find(quote as char) {
+                    Some(end) => (&line[j + 1..j + 1 + end], j + 1 + end + 1),
+                    None => break,
+                }
+            }
+            _ => {
+                let end = line[j..]
+                    .find([',', ' ', '\t'])
+                    .map(|e| j + e)
+                    .unwrap_or(line.len());
+                (&line[j..end], end)
+            }
+        };
+        out.push_str(&line[copied..i]);
         if uri.is_empty() || uri.starts_with("data:") {
-            out.push_str(&rest[start..start + 5 + end + 1]);
+            out.push_str(&line[i..next]);
         } else {
             let abs = base
                 .join(uri)
@@ -844,8 +1025,9 @@ fn rewrite_uri_attrs<F: Fn(&str) -> String>(
                 .unwrap_or_else(|_| uri.to_string());
             out.push_str(&format!("URI=\"{}\"", sign(&abs)));
         }
-        rest = &after[end + 1..];
-        // H-2：单行海量 URI= 同样钳制，改写中途超限即停。
+        i = next;
+        copied = next;
+        // H-2：单行海量 URI 同样钳制，改写中途超限即停。
         if out.len() > MANIFEST_REWRITTEN_MAX_BYTES {
             return Err(ApiError::new(
                 iptv_dto::ErrorCode::SourceUnavailable,
@@ -853,7 +1035,7 @@ fn rewrite_uri_attrs<F: Fn(&str) -> String>(
             ));
         }
     }
-    out.push_str(rest);
+    out.push_str(&line[copied..]);
     Ok(out)
 }
 
@@ -930,17 +1112,17 @@ async fn charge_first_segment(
         )
         .await
         .map_err(ApiError::from)?;
-    match outcome {
-        ChargeOutcome::Charged => {
-            state
-                .metrics
-                .points_charges
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // 中1（v0.1.26）：积分类审计 fail-closed——写失败
-            // （已留 error 日志+指标）本请求不送分片；扣费凭据
-            // point_charge 已落库，重试走 AlreadyCharged 送达。
-            let audited = crate::write_audit_logged(
-                state,
+    // 低2（v0.1.27）：扣费审计统一入口——Charged 写审计并
+    // 登记；AlreadyCharged 未登记者查库确认审计存在，缺失
+    // （上次审计写失败）补写，补写失败仍 fail-closed 不送
+    // 分片。旧版 AlreadyCharged 直接放行，审计缺口永久化。
+    let write_charge_audit = |amount: i64| {
+        let state = state.clone();
+        let lease = lease.clone();
+        let ip = crate::client_ip(headers, None);
+        async move {
+            crate::write_audit_logged(
+                &state,
                 &NewAuditLog {
                     actor: format!("user:{}", lease.user_id),
                     actor_role: Some("portal".to_string()),
@@ -949,20 +1131,70 @@ async fn charge_first_segment(
                     object_id: lease.user_id.to_string(),
                     before_json: None,
                     after_json: Some(serde_json::json!({
-                        "amount": cost,
+                        "amount": amount,
                         "channel_id": lease.channel_id,
                         "instance_uid": lease.instance_uid,
                     })),
-                    ip_address: crate::client_ip(headers, None),
+                    ip_address: ip,
                 },
             )
-            .await;
-            if !audited {
+            .await
+        }
+    };
+    let mark_audited = |state: &Arc<AppState>, instance_uid: &str| {
+        let mut set = state
+            .audited_charge_instances
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if set.len() > 100_000 {
+            set.clear();
+        }
+        set.insert(instance_uid.to_string());
+    };
+    match outcome {
+        ChargeOutcome::Charged => {
+            state
+                .metrics
+                .points_charges
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // 中1（v0.1.26）：积分类审计 fail-closed——写失败
+            // 本请求不送分片；重试走 AlreadyCharged 补审计。
+            if !write_charge_audit(cost).await {
                 return Err(ApiError::new(ErrorCode::Internal, "audit write failed"));
             }
+            mark_audited(state, &lease.instance_uid);
             Ok(())
         }
-        ChargeOutcome::AlreadyCharged => Ok(()),
+        ChargeOutcome::AlreadyCharged => {
+            let known = state
+                .audited_charge_instances
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&lease.instance_uid);
+            if known {
+                return Ok(());
+            }
+            let exists = state
+                .store
+                .has_points_charge_audit(&lease.instance_uid)
+                .await
+                .map_err(ApiError::from)?;
+            if exists {
+                mark_audited(state, &lease.instance_uid);
+                return Ok(());
+            }
+            let amount = state
+                .store
+                .point_charge_amount(&lease.instance_uid)
+                .await
+                .map_err(ApiError::from)?
+                .unwrap_or(cost);
+            if !write_charge_audit(amount).await {
+                return Err(ApiError::new(ErrorCode::Internal, "audit write failed"));
+            }
+            mark_audited(state, &lease.instance_uid);
+            Ok(())
+        }
         ChargeOutcome::InsufficientPoints => Err(ApiError::new(
             ErrorCode::InsufficientPoints,
             "insufficient points",
@@ -982,17 +1214,17 @@ async fn charge_first_segment(
 #[utoipa::path(get, path = "/p/seg", tag = "playback", params(SegQuery), responses((status = 200, description = "绑定播放实例的分片代理（Range 透传，SSRF 校验）")))]
 pub async fn proxy_segment(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<SegQuery>,
 ) -> Result<Response, ApiError> {
     let now = Utc::now();
-    // 低12（v0.1.26）：分片验签失败记预认证失败桶（与清单同桶
-    // 语义，30 次/分钟/IP），伪造分片地址不再不限速打验签/DB。
-    let ip_for_preauth = crate::client_ip(&headers, None).unwrap_or_else(|| "unknown".to_string());
+    // 中2（v0.1.27）：先纯计算验签、失败才记桶——旧版验签前
+    // 查失败桶，同 IP（NAT/CGNAT）任一攻击者刷满 30 次伪造
+    // 分片即连带合法分片 429 断播。与清单 cv 路径统一。
+    let ip_for_preauth =
+        crate::client_ip(&headers, Some(peer)).unwrap_or_else(|| "unknown".to_string());
     let fail_key = format!("segment-fail:{ip_for_preauth}");
-    if state.preauth_fail_limiter.is_limited(&fail_key) {
-        return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
-    }
     if !verify_segment_url(
         state.config.play_secret.as_bytes(),
         &q.instance,
@@ -1005,6 +1237,9 @@ pub async fn proxy_segment(
         now.timestamp(),
     ) {
         state.preauth_fail_limiter.record_failure(&fail_key);
+        if state.preauth_fail_limiter.is_limited(&fail_key) {
+            return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+        }
         return Err(ApiError::new(
             ErrorCode::SessionExpired,
             "invalid or expired segment url",
@@ -1043,7 +1278,8 @@ pub async fn proxy_segment(
     }
     // v0.1.17：分片限流（用户+IP，1800/分钟）——签名/租约校验之后、
     // 扣费之前；超限返回 42903。
-    let ip_for_limit = crate::client_ip(&headers, None).unwrap_or_else(|| "unknown".to_string());
+    let ip_for_limit =
+        crate::client_ip(&headers, Some(peer)).unwrap_or_else(|| "unknown".to_string());
     crate::check_playback_limit(
         &state.segment_limiter,
         &format!("segment:{}:{ip_for_limit}", q.u),
@@ -1074,8 +1310,14 @@ pub async fn proxy_segment(
         .map_err(|_| ApiError::new(iptv_dto::ErrorCode::BadRequest, "bad segment url"))?;
     let src_headers = source_headers(&state, &channel).await;
     let range = headers.get(header::RANGE).cloned();
-    let (resp, final_url) =
-        fetch_segment_checked(&upstream_url, target, range, &src_headers).await?;
+    let (resp, final_url) = fetch_segment_checked(
+        &upstream_url,
+        target,
+        range,
+        &src_headers,
+        tokio::time::Instant::now() + MANIFEST_TOTAL_BUDGET,
+    )
+    .await?;
     // 上游 2xx 才扣；非 2xx 原样透传状态且不扣。扣费失败不送分片。
     if resp.status().is_success() {
         charge_first_segment(&state, &lease, &headers, now).await?;
@@ -1095,12 +1337,14 @@ pub async fn proxy_segment(
         .map(|v| v.to_string());
     // 变体清单经 seg 拉取时二次改写：内部地址全换签名地址，不下发上游相对地址。
     if status.is_success() && is_manifest_response(&final_url, raw_content_type.as_deref()) {
+        let gzipped = is_gzip_encoding(&resp);
         let bytes = read_capped(
             resp,
             MANIFEST_MAX_BYTES,
             tokio::time::Instant::now() + MANIFEST_TOTAL_BUDGET,
         )
         .await?;
+        let bytes = maybe_gunzip_manifest(bytes, gzipped)?;
         let body = String::from_utf8_lossy(&bytes).into_owned();
         if is_hls_manifest(&body) {
             // v0.1.18（G4）：嵌套变体清单二次改写同样用钳制后的
@@ -1126,6 +1370,13 @@ pub async fn proxy_segment(
             .body(axum::body::Body::from(bytes))
             .unwrap());
     }
+    // 低2：上游强行 gzip/deflate 的分片透传 Content-Encoding。
+    let content_encoding = resp
+        .headers()
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.eq_ignore_ascii_case("gzip") || v.eq_ignore_ascii_case("deflate"))
+        .map(|v| v.to_ascii_lowercase());
     let content_length = resp.headers().get(header::CONTENT_LENGTH).cloned();
     let content_range = resp.headers().get(header::CONTENT_RANGE).cloned();
     let accept_ranges = resp.headers().get(header::ACCEPT_RANGES).cloned();
@@ -1158,6 +1409,9 @@ pub async fn proxy_segment(
     }
     if let Some(v) = accept_ranges {
         builder = builder.header(header::ACCEPT_RANGES, v);
+    }
+    if let Some(v) = content_encoding {
+        builder = builder.header(header::CONTENT_ENCODING, v);
     }
     Ok(builder.body(axum::body::Body::from_stream(stream)).unwrap())
 }
@@ -1210,17 +1464,49 @@ async fn fetch_segment_checked(
     target: reqwest::Url,
     range: Option<header::HeaderValue>,
     src_headers: &[(String, String)],
+    deadline: tokio::time::Instant,
 ) -> Result<(reqwest::Response, reqwest::Url), ApiError> {
     // 中30：源 headers 以主端点 origin 为准逐跳跨源剥离；
-    // 每跳 resolve_checked_ip 公网校验+固定 IP（SSRF 不削弱）。
-    let has_sensitive = src_headers
-        .iter()
-        .any(|(n, _)| is_sensitive_header(n) || !is_cross_origin_safe_header(n));
+    // 每跳 resolve_checked_ip 公网校验+固定 IP（SSRF 不削弱，
+    // 中1 再加自有地址封堵，见 ssrf::resolve_checked_ip）。
+    let has_sensitive = src_headers.iter().any(|(n, _)| {
+        is_sensitive_header(n)
+            || !is_cross_origin_safe_header(n)
+            || n.eq_ignore_ascii_case("referer")
+    });
     let mut current = target;
     for _ in 0..=3 {
-        let ip = resolve_checked_ip(current.as_str()).await.map_err(|_| {
-            ApiError::new(iptv_dto::ErrorCode::Forbidden, "segment host not allowed")
-        })?;
+        // 中1（v0.1.27）：敏感非 HTTP 端口封堵——分片清单可
+        // 指向任意公网 host:port 全读，SSH/DB/缓存等端口的
+        // HTTP 探测无合法 IPTV 用途。
+        if let Some(port) = current.port() {
+            if SEGMENT_BLOCKED_PORTS.contains(&port) {
+                return Err(ApiError::new(
+                    iptv_dto::ErrorCode::Forbidden,
+                    "segment host not allowed",
+                ));
+            }
+        }
+        // 中4：fetch 段总预算（DNS+等头+重定向）。
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ApiError::new(
+                iptv_dto::ErrorCode::SourceUnavailable,
+                "upstream fetch timed out",
+            ));
+        }
+        let ip = tokio::time::timeout(
+            remaining.min(Duration::from_secs(iptv_core::DNS_TIMEOUT_SECS)),
+            resolve_checked_ip(current.as_str()),
+        )
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                iptv_dto::ErrorCode::SourceUnavailable,
+                "upstream fetch timed out",
+            )
+        })?
+        .map_err(|_| ApiError::new(iptv_dto::ErrorCode::Forbidden, "segment host not allowed"))?;
         let client = pinned_client(&current, ip);
         let mut req = client.get(current.clone());
         for (name, value) in headers_for_target(src_headers, upstream, &current) {
@@ -1229,8 +1515,9 @@ async fn fetch_segment_checked(
         if let Some(range) = &range {
             req = req.header(header::RANGE, range.clone());
         }
-        // H-4：等响应头有时限。
-        let resp = tokio::time::timeout(UPSTREAM_HEADER_TIMEOUT, req.send())
+        // H-4/中4：等响应头取单跳上限与剩余预算小者。
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let resp = tokio::time::timeout(UPSTREAM_HEADER_TIMEOUT.min(remaining), req.send())
             .await
             .map_err(|_| {
                 ApiError::new(
@@ -1261,6 +1548,12 @@ async fn fetch_segment_checked(
                     iptv_dto::ErrorCode::SourceUnavailable,
                     "redirect downgrade with credentials refused",
                 ));
+            }
+            // 低10：跨源重定向剥 userinfo。
+            let mut next = next;
+            if !same_origin(&current, &next) {
+                let _ = next.set_username("");
+                let _ = next.set_password(None);
             }
             current = next;
             continue;
@@ -1576,7 +1869,14 @@ mod tests {
 
         // 清单拉取（`fetch_checked` → `pinned_client`）。
         let manifest = format!("http://127.0.0.1:{}/live.m3u8", addr.port());
-        let (resp, _final) = fetch_checked(&manifest, &[]).await.unwrap();
+        let (resp, _final) = fetch_checked(
+            &manifest,
+            &reqwest::Url::parse(&manifest).unwrap(),
+            &[],
+            tokio::time::Instant::now() + MANIFEST_TOTAL_BUDGET,
+        )
+        .await
+        .unwrap();
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.text().await.unwrap(), "segment-ok");
 
@@ -1585,9 +1885,15 @@ mod tests {
         let seg =
             reqwest::Url::parse(&format!("http://127.0.0.1:{}/seg0.ts", addr.port())).unwrap();
         assert!(check_segment_target(&seg).await.is_ok());
-        let (resp, _final) = fetch_segment_checked(&upstream, seg, None, &[])
-            .await
-            .unwrap();
+        let (resp, _final) = fetch_segment_checked(
+            &upstream,
+            seg,
+            None,
+            &[],
+            tokio::time::Instant::now() + MANIFEST_TOTAL_BUDGET,
+        )
+        .await
+        .unwrap();
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.text().await.unwrap(), "segment-ok");
 
@@ -1613,7 +1919,14 @@ mod tests {
         // ① 清单拉取成功。
         let addr = spawn_stub(v4, http_ok("manifest-ok")).await;
         let manifest = format!("http://127.0.0.1:{}/live.m3u8", addr.port());
-        let (resp, _final) = fetch_checked(&manifest, &[]).await.unwrap();
+        let (resp, _final) = fetch_checked(
+            &manifest,
+            &reqwest::Url::parse(&manifest).unwrap(),
+            &[],
+            tokio::time::Instant::now() + MANIFEST_TOTAL_BUDGET,
+        )
+        .await
+        .unwrap();
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.text().await.unwrap(), "manifest-ok");
 
@@ -1625,9 +1938,15 @@ mod tests {
         let target =
             reqwest::Url::parse(&format!("http://127.0.0.1:{}/seg0.ts", seg_addr.port())).unwrap();
         assert!(check_segment_target(&target).await.is_ok());
-        let (resp, _final) = fetch_segment_checked(&upstream, target, None, &[])
-            .await
-            .unwrap();
+        let (resp, _final) = fetch_segment_checked(
+            &upstream,
+            target,
+            None,
+            &[],
+            tokio::time::Instant::now() + MANIFEST_TOTAL_BUDGET,
+        )
+        .await
+        .unwrap();
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.text().await.unwrap(), "segment-ok");
         // 中30（v0.1.26）：目标 host 与上游不一致放宽（异 CDN
@@ -1645,15 +1964,28 @@ mod tests {
         let target2 =
             reqwest::Url::parse(&format!("http://127.0.0.1:{}/seg0.ts", redir_addr.port()))
                 .unwrap();
-        let (resp, _final) = fetch_segment_checked(&upstream2, target2, None, &[])
-            .await
-            .unwrap();
+        let (resp, _final) = fetch_segment_checked(
+            &upstream2,
+            target2,
+            None,
+            &[],
+            tokio::time::Instant::now() + MANIFEST_TOTAL_BUDGET,
+        )
+        .await
+        .unwrap();
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.text().await.unwrap(), "redirect-ok");
 
         // ④ 开关关时清单与分片目标双双被拒（开关只放行 IP 段）。
         drop(_guard);
-        assert!(fetch_checked(&manifest, &[]).await.is_err());
+        assert!(fetch_checked(
+            &manifest,
+            &reqwest::Url::parse(&manifest).unwrap(),
+            &[],
+            tokio::time::Instant::now() + MANIFEST_TOTAL_BUDGET
+        )
+        .await
+        .is_err());
         assert!(check_segment_target(&upstream).await.is_err());
     }
     #[test]

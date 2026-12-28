@@ -116,3 +116,5 @@ common-navigation = 탐색
 common-toggle-sidebar = 사이드바 전환
 common-channel-available = 채널 사용 가능
 common-channel-unavailable = 채널 사용 불가
+common-first-page = « 처음
+common-last-page = 마지막 »

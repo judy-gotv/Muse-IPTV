@@ -171,7 +171,12 @@ async fn hls_vendor_js() -> ([(header::HeaderName, &'static str); 2], &'static [
     (
         [
             (header::CONTENT_TYPE, "text/javascript"),
-            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            // 旧 G11：文件名无内容哈希，immutable 一年会让升级后
+            // 旧 hls.js 长期滞留；与网关白名单口径一致 1 小时。
+            (
+                header::CACHE_CONTROL,
+                "public, max-age=3600, must-revalidate",
+            ),
         ],
         include_bytes!("../vendor/hls.min.js"),
     )
@@ -239,17 +244,30 @@ async fn csrf_middleware(req: Request, next: Next) -> Response {
                 return (StatusCode::FORBIDDEN, "cross-site write rejected").into_response();
             }
         } else {
+            let has_session = portal_sid(&headers).is_some_and(|v| !v.trim().is_empty());
             if headers
                 .get("sec-fetch-site")
                 .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+                .is_some_and(|v| {
+                    let v = v.trim();
+                    v.eq_ignore_ascii_case("cross-site")
+                        // G-M1：同站子域（same-site）表单 POST 不是
+                        // 本站页面发出的（本站为 same-origin），带
+                        // 会话时直接拒，沙箱 iframe 绕不过。
+                        || (has_session && v.eq_ignore_ascii_case("same-site"))
+                })
             {
                 return (StatusCode::FORBIDDEN, "cross-site write rejected").into_response();
             }
             if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-                // v0.1.9：页面带 `<meta name="referrer" content="no-referrer"/>` 时，
-                // Chrome 在表单 POST 里发 `Origin: null`（不透明源，无 host 信息）；
-                // "null" 无 "://" 故 origin_host 为空，不能按失配拒——按无 Origin 处理。
+                // G-M1：与 API 中8 同步——带会话 + Origin: null
+                // （不透明源，如同站子域沙箱 iframe）+ 无双提交头
+                // 直接拒；本站页面已改 referrer=same-origin，
+                // 同源表单 POST 发真实 Origin 不受影响。无会话的
+                // 登录/注册仍放行（无会话可劫持）。
+                if origin.trim().eq_ignore_ascii_case("null") && has_session {
+                    return (StatusCode::FORBIDDEN, "cross-site write rejected").into_response();
+                }
                 let origin_host = origin.split("://").nth(1).unwrap_or("");
                 if !origin_host.is_empty() {
                     let host_ok = headers
@@ -610,6 +628,7 @@ async fn login(headers: HeaderMap, Form(form): Form<LoginForm>) -> (HeaderMap, R
 struct RegisterForm {
     username: String,
     password: String,
+    confirm_password: Option<String>,
     display_name: Option<String>,
     email: Option<String>,
     phone: Option<String>,
@@ -617,6 +636,15 @@ struct RegisterForm {
 
 async fn register(headers: HeaderMap, Form(form): Form<RegisterForm>) -> (HeaderMap, Redirect) {
     let locale = locale_from_headers(&headers);
+    // 旧 F13：设密码须二次确认（服务端校验，无 JS 也生效）。
+    if form.confirm_password.as_deref() != Some(form.password.as_str()) {
+        let e = t_or(
+            &locale,
+            "portal.password-mismatch",
+            "Passwords do not match",
+        );
+        return redirect_with_cookies(&format!("/register?error={}", pct_encode(&e)), &[]);
+    }
     let mut cookies = Vec::new();
     let device_id = cookie_header(&headers)
         .and_then(|h| cookie_value(&h, "iptv_device_id"))
@@ -668,12 +696,22 @@ fn me_redirect(data: &Option<serde_json::Value>, headers: &HeaderMap) -> (Header
 struct SetupAccountForm {
     username: String,
     password: String,
+    confirm_password: Option<String>,
 }
 
 async fn setup_account(
     headers: HeaderMap,
     Form(form): Form<SetupAccountForm>,
 ) -> (HeaderMap, Redirect) {
+    if form.confirm_password.as_deref() != Some(form.password.as_str()) {
+        let locale = locale_from_headers(&headers);
+        let e = t_or(
+            &locale,
+            "portal.password-mismatch",
+            "Passwords do not match",
+        );
+        return redirect_with_cookies(&format!("/me?error={}", pct_encode(&e)), &[]);
+    }
     let body = serde_json::json!({
         "username": form.username.trim(),
         "password": form.password,
@@ -686,12 +724,22 @@ async fn setup_account(
 struct ChangePasswordForm {
     current_password: Option<String>,
     new_password: String,
+    confirm_new_password: Option<String>,
 }
 
 async fn change_password(
     headers: HeaderMap,
     Form(form): Form<ChangePasswordForm>,
 ) -> (HeaderMap, Redirect) {
+    if form.confirm_new_password.as_deref() != Some(form.new_password.as_str()) {
+        let locale = locale_from_headers(&headers);
+        let e = t_or(
+            &locale,
+            "portal.password-mismatch",
+            "Passwords do not match",
+        );
+        return redirect_with_cookies(&format!("/me?error={}", pct_encode(&e)), &[]);
+    }
     let body = serde_json::json!({
         "current_password": form.current_password.filter(|v| !v.is_empty()),
         "new_password": form.new_password,

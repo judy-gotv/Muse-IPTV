@@ -45,7 +45,11 @@ pub struct M3uParser {
     pending: Option<PendingChannel>,
     /// 中31：去重键 url+name——同 URL 不同名频道（多台共用
     /// 一条流）不再被误杀，只跳过完全重复条目。
-    seen_keys: std::collections::HashSet<(String, String)>,
+    /// 中6（v0.1.27）：只存 64 位哈希——旧版存 url+name 全量
+    /// 字符串副本，90 万台时与 channels 本体同量级再占一份。
+    seen_keys: std::collections::HashSet<u64>,
+    /// 中6：频道数超上限后丢弃的条数（结束时汇总报错）。
+    dropped_channels: usize,
     out: ParseOutcome,
     /// 超过错误上限后丢弃的错误条数（防超大文件把 errors 撑爆内存）。
     dropped_errors: usize,
@@ -57,6 +61,31 @@ pub const MAX_ERRORS: usize = 1000;
 /// 中31：单行长度上限（字节）。超限行整行丢弃并记一条截断
 /// 错误——旧版 read_line 单行无界，GB 级单行直接进内存。
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// 中6（v0.1.27）：单份订阅频道数上限。真实大源约 88 万台，
+/// 200 万留足余量；20MB 极短行可解析出约 90 万台、本地上传
+/// 不限大小时无上限可达千万级结构体驻留。超限条目跳过并
+/// 汇总报错，不整批失败。
+pub const MAX_CHANNELS: usize = 2_000_000;
+
+/// 中6：单频道 EXTVLCOPT/KODIPROP 条数上限（落库本就不用
+/// 这些 opts，无上限时单频道可挂百万条双分配元组）。
+pub const MAX_OPTS_PER_CHANNEL: usize = 32;
+
+/// 低8（v0.1.27）：字段落库前截断上限（字符数）——单行
+/// 64KiB 上限下 name/logo/group/tvg 仍可达 64KiB 落库。
+const MAX_NAME_CHARS: usize = 512;
+const MAX_LOGO_CHARS: usize = 2048;
+const MAX_GROUP_CHARS: usize = 512;
+const MAX_TVG_CHARS: usize = 256;
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect()
+    }
+}
 
 /// 待配播放地址的频道（EXTINF + 其后扩展行累积）。
 struct PendingChannel {
@@ -91,6 +120,7 @@ impl M3uParser {
         Self {
             pending: None,
             seen_keys: std::collections::HashSet::new(),
+            dropped_channels: 0,
             out: ParseOutcome::default(),
             dropped_errors: 0,
         }
@@ -110,6 +140,13 @@ impl M3uParser {
         // 中31：单行上限——整串入口同样受限（流式入口在
         // read_line 层另有有界读，见 parse_m3u_reader_progress）。
         if raw_line.len() > MAX_LINE_BYTES {
+            // 低8（v0.1.27）：超限行跳过时清 pending——旧版
+            // 超限 EXTINF 被跳过后，后续 URL 行错挂到上一
+            // 频道。扩展行（opts）超限不清，不误杀待配频道。
+            let head = raw_line.trim_start();
+            if !head.starts_with("#EXTVLCOPT:") && !head.starts_with("#KODIPROP:") {
+                self.pending = None;
+            }
             self.push_error(
                 line_no,
                 format!(
@@ -156,13 +193,17 @@ impl M3uParser {
         // 时忽略，不报错）。
         if let Some(rest) = line.strip_prefix("#EXTVLCOPT:") {
             if let (Some(pending), Some(kv)) = (&mut self.pending, parse_kv(rest)) {
-                pending.vlc_opts.push(kv);
+                if pending.vlc_opts.len() < MAX_OPTS_PER_CHANNEL {
+                    pending.vlc_opts.push(kv);
+                }
             }
             return;
         }
         if let Some(rest) = line.strip_prefix("#KODIPROP:") {
             if let (Some(pending), Some(kv)) = (&mut self.pending, parse_kv(rest)) {
-                pending.kodi_props.push(kv);
+                if pending.kodi_props.len() < MAX_OPTS_PER_CHANNEL {
+                    pending.kodi_props.push(kv);
+                }
             }
             return;
         }
@@ -182,11 +223,26 @@ impl M3uParser {
             );
             return;
         }
-        let tvg_id = parse_attr(&pending.attrs, "tvg-id");
-        let name = parse_attr(&pending.attrs, "tvg-name")
-            .filter(|s| !s.is_empty())
-            .unwrap_or(pending.title);
-        if !self.seen_keys.insert((line.to_string(), name.clone())) {
+        if self.out.channels.len() >= MAX_CHANNELS {
+            self.dropped_channels += 1;
+            return;
+        }
+        let tvg_id =
+            parse_attr(&pending.attrs, "tvg-id").map(|v| truncate_chars(&v, MAX_TVG_CHARS));
+        let name = truncate_chars(
+            &parse_attr(&pending.attrs, "tvg-name")
+                .filter(|s| !s.is_empty())
+                .unwrap_or(pending.title),
+            MAX_NAME_CHARS,
+        );
+        let seen_key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            line.hash(&mut h);
+            name.hash(&mut h);
+            h.finish()
+        };
+        if !self.seen_keys.insert(seen_key) {
             self.push_error(
                 line_no,
                 format!(
@@ -199,8 +255,10 @@ impl M3uParser {
         self.out.channels.push(NormalizedChannel {
             tvg_id,
             name,
-            logo: parse_attr(&pending.attrs, "tvg-logo"),
-            group: parse_attr(&pending.attrs, "group-title"),
+            logo: parse_attr(&pending.attrs, "tvg-logo")
+                .map(|v| truncate_chars(&v, MAX_LOGO_CHARS)),
+            group: parse_attr(&pending.attrs, "group-title")
+                .map(|v| truncate_chars(&v, MAX_GROUP_CHARS)),
             url: line.to_string(),
             catchup: parse_attr(&pending.attrs, "catchup"),
             catchup_source: parse_attr(&pending.attrs, "catchup-source"),
@@ -214,6 +272,15 @@ impl M3uParser {
         if let Some(pending) = self.pending.take() {
             let line_no = pending.line_no;
             self.push_error(line_no, "最后一个 #EXTINF 没有对应的播放地址".into());
+        }
+        if self.dropped_channels > 0 {
+            self.out.errors.push(M3uLineError {
+                line: 0,
+                message: format!(
+                    "频道数超过 {MAX_CHANNELS} 上限，另有 {} 条已跳过",
+                    self.dropped_channels
+                ),
+            });
         }
         if self.dropped_errors > 0 {
             self.out.errors.push(M3uLineError {
@@ -233,8 +300,16 @@ pub fn parse_m3u(input: &str) -> ParseOutcome {
     // §7.2：BOM 必须剥离，否则首行 `#EXTM3U` 认不出来（同类教训：BOM 致 0 频道）。
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut p = M3uParser::new();
-    for (idx, raw_line) in input.lines().enumerate() {
-        p.feed_line(idx + 1, raw_line);
+    // 低8（v0.1.27）：仅 CR 分隔（老 Mac 换行）整文件
+    // 此前被当一行解析出 0 频道；无 LF 时按 CR 切行。
+    if !input.contains('\n') && input.contains('\r') {
+        for (idx, raw_line) in input.split('\r').enumerate() {
+            p.feed_line(idx + 1, raw_line);
+        }
+    } else {
+        for (idx, raw_line) in input.lines().enumerate() {
+            p.feed_line(idx + 1, raw_line);
+        }
     }
     p.finish()
 }
@@ -342,6 +417,9 @@ fn is_playable_url(u: &str) -> bool {
         || lower.starts_with("rtmp://")
         || lower.starts_with("rtsp://"))
         && !u.contains(' ')
+        // 低8（v0.1.27）：tab/控制字符不进库（下游 Url 解析
+        // 口径虽一致，落库与日志回显都可能被污染）。
+        && !u.bytes().any(|b| b < 0x20 || b == 0x7f)
         && u.len() <= 8192
 }
 
@@ -351,27 +429,36 @@ fn is_playable_url(u: &str) -> bool {
 /// 属性值里出现的 `key=` 子串也不再误命中：逐个候选位置
 /// 校验前置边界与引号状态）。
 fn parse_attr(attrs: &str, key: &str) -> Option<String> {
+    // 中5（v0.1.27）：单遍增量扫描维护引号奇偶——旧版每个
+    // 候选位置全量数前缀引号，64KiB 畸形 attrs 约 108ms、
+    // 20MB 订阅约 36 秒单线程 CPU（二次方）。语义不变：
+    // 词边界（行首或前一字符空白）+ 不在双引号内才命中。
     let needle = format!("{key}=");
     let bytes = attrs.as_bytes();
-    let mut search_from = 0usize;
-    while let Some(rel) = attrs[search_from..].find(&needle) {
-        let start = search_from + rel;
-        // 词边界：前一字符须为空白（属性以空白分隔）或行首；
-        // 且该位置不在引号内（前面的双引号个数为偶数）。
-        let boundary_ok = start == 0 || bytes[start - 1].is_ascii_whitespace();
-        let quotes_before = bytes[..start].iter().filter(|b| **b == b'"').count();
-        if boundary_ok && quotes_before % 2 == 0 {
-            let rest = &attrs[start + needle.len()..];
-            let value = if let Some(stripped) = rest.strip_prefix('"') {
-                stripped.split('"').next().unwrap_or("").to_string()
-            } else if let Some(stripped) = rest.strip_prefix('\'') {
-                stripped.split('\'').next().unwrap_or("").to_string()
-            } else {
-                rest.split_whitespace().next().unwrap_or("").to_string()
-            };
-            return if value.is_empty() { None } else { Some(value) };
+    let mut in_quotes = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                in_quotes = !in_quotes;
+                i += 1;
+            }
+            _ => {
+                let boundary_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+                if boundary_ok && !in_quotes && attrs[i..].starts_with(&needle) {
+                    let rest = &attrs[i + needle.len()..];
+                    let value = if let Some(stripped) = rest.strip_prefix('"') {
+                        stripped.split('"').next().unwrap_or("").to_string()
+                    } else if let Some(stripped) = rest.strip_prefix('\'') {
+                        stripped.split('\'').next().unwrap_or("").to_string()
+                    } else {
+                        rest.split_whitespace().next().unwrap_or("").to_string()
+                    };
+                    return if value.is_empty() { None } else { Some(value) };
+                }
+                i += 1;
+            }
         }
-        search_from = start + needle.len();
     }
     None
 }

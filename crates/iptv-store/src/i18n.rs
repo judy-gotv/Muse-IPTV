@@ -31,11 +31,14 @@ impl Store {
     pub async fn list_i18n_overrides(&self) -> anyhow::Result<Vec<iptv_dto::I18nOverride>> {
         let kc = key_col(self.dialect);
         let rows = sqlx::query(&format!(
-            "SELECT id, locale, {kc}, value, updated_at FROM i18n_override ORDER BY locale ASC, {kc} ASC LIMIT 10000"
+            "SELECT id, locale, {kc}, value, updated_at FROM i18n_override ORDER BY locale ASC, {kc} ASC LIMIT 10001"
         ))
         .fetch_all(&self.pool)
         .await?;
-        rows.iter().map(row_to_override).collect()
+        if rows.len() > 10000 {
+            tracing::warn!("list_i18n_overrides truncated at 10000 rows");
+        }
+        rows.iter().take(10000).map(row_to_override).collect()
     }
 
     /// 读库装入 `I18n` 进程内覆盖表用的 Map（key 为 `(locale, key)`）。
