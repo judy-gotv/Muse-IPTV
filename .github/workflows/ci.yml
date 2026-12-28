@@ -156,7 +156,8 @@ jobs:
             test -f "/tmp/iptv-smoke/site/pkg/$f" || { echo "missing site/pkg/$f"; exit 1; }
           done
           cd /tmp/iptv-smoke
-          export DATABASE_URL=sqlite://./iptv.db IPTV_ADMIN_USER=admin IPTV_ADMIN_PASSWORD='smoke-test-123' PLAY_SECRET='smoke-test-play-secret' ADMIN_SECRET='smoke-test-admin-secret'
+          # A-L9: PLAY_SECRET/ADMIN_SECRET must be >=32 bytes or api refuses to start
+          export DATABASE_URL=sqlite://./iptv.db IPTV_ADMIN_USER=admin IPTV_ADMIN_PASSWORD='smoke-test-123' PLAY_SECRET='smoke-test-play-secret-0123456789abcdef' ADMIN_SECRET='smoke-test-admin-secret-0123456789abcdef'
           export BIND_ADDR=127.0.0.1:18080 IPTV_API_BASE=http://127.0.0.1:18080
           export IPTV_PORTAL_ADDR=127.0.0.1:18081 IPTV_ADMIN_ADDR=127.0.0.1:18082
           export IPTV_PORTAL_BASE=http://127.0.0.1:18081 IPTV_ADMIN_BASE=http://127.0.0.1:18082
