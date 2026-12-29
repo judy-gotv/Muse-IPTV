@@ -946,7 +946,7 @@ impl Store {
             }
             Dialect::Postgres => {
                 let rows = sqlx::query(&ph(
-                    "SELECT a.attname AS col_name FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON true JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum WHERE i.relname = ? AND t.relname = ? AND n.nspname = current_schema() ORDER BY k.ord",
+                    "SELECT a.attname::text AS col_name FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON true JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum WHERE i.relname = ? AND t.relname = ? AND n.nspname = current_schema() ORDER BY k.ord",
                     self.dialect,
                 ))
                 .bind(name)
