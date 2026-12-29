@@ -110,29 +110,74 @@ async fn mirror_channel_logos(state: &Arc<AppState>, channels: &mut [Channel]) {
     let Some(cfg) = S3Config::from_env() else {
         return;
     };
+    // C32-M6：并发 4 + 整批总预算 120 秒——旧版串行逐张
+    // （单张最长约 110 秒）200 张可占上传许可数小时。
+    // 超预算未完成的保留直链，下轮同步再转。
     let mut seen = std::collections::HashSet::new();
-    let mut n = 0;
-    for ch in channels.iter_mut() {
+    let mut jobs: Vec<(i64, String)> = Vec::new();
+    for ch in channels.iter() {
         let Some(logo_url) = ch.logo_url.clone() else {
             continue;
         };
         if logo_url.trim().is_empty() || !seen.insert(logo_url.clone()) {
             continue;
         }
-        if n >= LOGO_MIRROR_PER_SYNC {
+        if jobs.len() >= LOGO_MIRROR_PER_SYNC {
             break;
         }
-        n += 1;
-        match mirror_logo_if_configured(Some(&cfg), &logo_url).await {
-            Ok(Some(new_url)) => {
-                if let Err(e) = state.store.update_channel_logo_url(ch.id, &new_url).await {
-                    tracing::warn!("update logo url channel {} failed: {e:#}", ch.id);
-                } else {
-                    ch.logo_url = Some(new_url);
-                }
+        jobs.push((ch.id, logo_url));
+    }
+    if jobs.is_empty() {
+        return;
+    }
+    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut set = tokio::task::JoinSet::new();
+    for (id, logo_url) in jobs {
+        let cfg = cfg.clone();
+        let sem = sem.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            let result = mirror_logo_if_configured(Some(&cfg), &logo_url).await;
+            (id, result)
+        });
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut done: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            set.abort_all();
+            tracing::warn!("logo mirror batch budget exceeded, remaining kept direct");
+            break;
+        }
+        match tokio::time::timeout(remaining, set.join_next()).await {
+            Ok(Some(Ok((id, Ok(Some(new_url)))))) => {
+                done.insert(id, new_url);
             }
-            Ok(None) => {}
-            Err(e) => tracing::warn!("logo mirror channel {} failed: {e:#}", ch.id),
+            Ok(Some(Ok((id, Ok(None))))) => {
+                let _ = id;
+            }
+            Ok(Some(Ok((id, Err(e))))) => {
+                tracing::warn!("logo mirror channel {id} failed: {e:#}");
+            }
+            Ok(Some(Err(e))) => {
+                tracing::warn!("logo mirror task failed: {e}");
+            }
+            Ok(None) => break,
+            Err(_) => {
+                set.abort_all();
+                tracing::warn!("logo mirror batch budget exceeded, remaining kept direct");
+                break;
+            }
+        }
+    }
+    for ch in channels.iter_mut() {
+        if let Some(new_url) = done.get(&ch.id) {
+            if let Err(e) = state.store.update_channel_logo_url(ch.id, new_url).await {
+                tracing::warn!("update logo url channel {} failed: {e:#}", ch.id);
+            } else {
+                ch.logo_url = Some(new_url.clone());
+            }
         }
     }
 }
@@ -345,12 +390,12 @@ pub async fn login(
         &state,
         &state.admin_login_ip_limiter,
         &ip,
-        &format!("admin-login:{}:{ip}", req.username),
+        &format!("admin-login:{normalized_username}:{ip}"),
     ) {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     }
     if req.username.len() > 254 || req.password.len() > 1024 {
-        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key).await else {
+        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key, &ip).await else {
             return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
         };
         iptv_auth::verify_dummy_password_async(&req.password).await;
@@ -373,7 +418,7 @@ pub async fn login(
             .map_err(ApiError::from)?;
     }
     let Some((admin, password_hash, totp_secret)) = found else {
-        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key).await else {
+        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key, &ip).await else {
             return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
         };
         // 中5（v0.1.26）：过载时未知管理员与真实管理员同回 503。
@@ -391,17 +436,16 @@ pub async fn login(
             "invalid username or password",
         ));
     };
-    // 中1：账号已解析，失败按 admin id 记桶。
-    let acct_id_key = crate::account_fail_id_key("admin", admin.id);
-    // A-M2：串行许可+前置延迟，持有跨密码与 TOTP 校验。
-    let Some(_attempt_permit) = crate::begin_account_attempt(&state, &acct_id_key).await else {
+    // A32-M2：同 ident 桶（见 lib.rs），许可持有跨密码
+    // 与 TOTP 校验。
+    let Some(_attempt_permit) = crate::begin_account_attempt(&state, &acct_key, &ip).await else {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     };
     let totp_key = crate::totp_fail_id_key(admin.id);
     match verify_password_async(&password_hash, &req.password).await {
         Argon2Outcome::Ok(true) => {}
         Argon2Outcome::Ok(false) => {
-            crate::record_account_failure(&state, &acct_id_key).await;
+            crate::record_account_failure(&state, &acct_key).await;
             return Err(ApiError::new(
                 ErrorCode::AdminAuthFailed,
                 "invalid username or password",
@@ -431,7 +475,7 @@ pub async fn login(
         // 错误码同文案，并记账号失败桶。A-L10：重放按账号记。
         if !totp.verify_once_for(&format!("admin:{}", admin.id), code, iptv_auth::now_unix()) {
             crate::record_account_failure(&state, &totp_key).await;
-            crate::record_account_failure(&state, &acct_id_key).await;
+            crate::record_account_failure(&state, &acct_key).await;
             return Err(ApiError::new(
                 ErrorCode::AdminAuthFailed,
                 "invalid username or password",
@@ -450,13 +494,12 @@ pub async fn login(
                     ApiError::new(ErrorCode::AdminAuthFailed, "invalid username or password")
                 })?;
                 crate::totp_fail_predelay(&state, &totp_key).await;
-                if !totp.verify_once_for(
-                    &format!("admin:{}", admin.id),
-                    code,
-                    iptv_auth::now_unix(),
-                ) {
+                // A32-L9：先只验不消费——旧版 verify_once 先
+                // 消费码、启用写库失败回 500 后同码重试被判
+                // 重放并记失败。启用成功后再消费记账。
+                if !totp.verify(code, iptv_auth::now_unix()) {
                     crate::record_account_failure(&state, &totp_key).await;
-                    crate::record_account_failure(&state, &acct_id_key).await;
+                    crate::record_account_failure(&state, &acct_key).await;
                     return Err(ApiError::new(
                         ErrorCode::AdminAuthFailed,
                         "invalid username or password",
@@ -469,6 +512,13 @@ pub async fn login(
                     .set_admin_totp(admin.id, secret)
                     .await
                     .map_err(ApiError::from)?;
+                // 启用后消费该码防重放；并发下已被消费也无妨
+                // （启用已落库，本次登录密码+码均已验过）。
+                let _ = totp.verify_once_for(
+                    &format!("admin:{}", admin.id),
+                    code,
+                    iptv_auth::now_unix(),
+                );
             }
             _ => {
                 crate::write_audit_logged(
@@ -493,9 +543,9 @@ pub async fn login(
     let exp = Utc::now() + Duration::hours(12);
     let cookie = crate::sign_admin_cookie(&state.config.admin_secret, admin.id, exp.timestamp());
     // m25：登录成功，重置该复合 key 的计数——成功登录不占限流桶。
-    crate::reset_login_limit(&state, &format!("admin-login:{}:{ip}", req.username));
+    crate::reset_login_limit(&state, &format!("admin-login:{normalized_username}:{ip}"));
     crate::reset_account_fail(&state, &acct_key);
-    crate::reset_account_fail(&state, &acct_id_key);
+    crate::mark_login_known_good(&state, &acct_key, &ip);
     crate::reset_account_fail(&state, &totp_key);
     // 低6（v0.1.26）：管理员登录成功写审计。
     audit(
@@ -1186,45 +1236,26 @@ pub async fn update_channel(
         ));
     }
     let before = state.store.get_channel(id).await.map_err(ApiError::from)?;
-    // A-L8：字段+端点同事务（旧版两步写，第二步失败半更新）。
+    // A32-L8：端点合并下沉 store 事务内（旧版事务外读旧
+    // 端点再整组替换，并发编辑 lost-update；备地址与主
+    // 相同/无主地址时 store 显式 validation 错误）。
     let endpoints = if req.play_url.is_some() || req.backup_url.is_some() {
-        let old_eps = state
-            .store
-            .list_endpoints(id)
-            .await
-            .map_err(ApiError::from)?;
-        let old_primary = old_eps
-            .iter()
-            .find(|e| e.is_primary)
-            .or_else(|| old_eps.first())
-            .map(|e| e.url.clone());
-        let old_backup = old_eps
-            .iter()
-            .find(|e| !e.is_primary)
-            .map(|e| e.url.clone());
-        let new_play = req
-            .play_url
-            .as_ref()
-            .map(|u| u.trim().to_string())
-            .or(old_primary);
-        let new_backup = match &req.backup_url {
-            Some(b) if b.trim().is_empty() => None,
-            Some(b) => Some(b.trim().to_string()),
-            None => old_backup,
-        };
-        new_play.map(|play| (play, new_backup))
+        Some(iptv_store::EndpointPatch {
+            play_url: req.play_url.clone(),
+            backup_url: req.backup_url.clone().map(|b| {
+                if b.trim().is_empty() {
+                    None
+                } else {
+                    Some(b)
+                }
+            }),
+        })
     } else {
         None
     };
     let mut channel = state
         .store
-        .update_channel_with_endpoints(
-            id,
-            &req,
-            endpoints
-                .as_ref()
-                .map(|(play, backup)| (play.as_str(), backup.as_deref())),
-        )
+        .update_channel_with_endpoints(id, &req, endpoints)
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "channel not found"))?;
@@ -2141,6 +2172,9 @@ pub(crate) async fn run_upload_task(
     // 解析：阻塞线程跑（纯 CPU 活），每 2000 行回写一次进度。
     let parse_tasks = tasks.clone();
     let parse_id = task_id.clone();
+    // C32-L13：上传解析带 10 分钟 deadline 主动退出，
+    // 不再无界占 blocking 线程+上传许可。
+    let parse_deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
     let parsed = tokio::task::spawn_blocking(move || {
         // 解析回调跑在 spawn_blocking 线程内：用阻塞版行级 UPDATE
         // 写库（见 UploadTaskRegistry::update_progress_blocking）。
@@ -2157,17 +2191,31 @@ pub(crate) async fn run_upload_task(
                         return Err(e);
                     }
                 };
-                let out =
-                    iptv_m3u::parse_m3u_reader_progress(std::io::BufReader::new(file), &mut report);
+                let out = iptv_m3u::parse_m3u_reader_progress_deadline(
+                    std::io::BufReader::new(file),
+                    &mut report,
+                    Some(parse_deadline),
+                )
+                .and_then(|o| {
+                    o.ok_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "m3u parse deadline")
+                    })
+                });
                 let _ = std::fs::remove_file(&tmp_path);
                 out
             }
             // 文本经 Cursor 走同一流式解析器（BOM 只剥首行、进度回调
             // 每 2000 行触发，与文件路径行为一致）。
-            UploadTaskInput::Text(text) => iptv_m3u::parse_m3u_reader_progress(
+            UploadTaskInput::Text(text) => iptv_m3u::parse_m3u_reader_progress_deadline(
                 std::io::BufReader::new(std::io::Cursor::new(text.into_bytes())),
                 &mut report,
-            ),
+                Some(parse_deadline),
+            )
+            .and_then(|o| {
+                o.ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "m3u parse deadline")
+                })
+            }),
         }
     })
     .await;
@@ -3143,12 +3191,16 @@ pub async fn create_admin(
         ));
     }
     // M10：建前预查用户名（store 层唯一约束兜底见 From<anyhow::Error>）。
+    // A32-L5：大小写不敏感预查——存量非规范名 "Alice" 与
+    // 新建规范名 "alice" 并存会成影子号（登录规范化先命中
+    // 新号、老号只能原样名登录），建前一律拒。
     if state
         .store
-        .find_admin_by_username(&username)
+        .list_admins()
         .await
         .map_err(ApiError::from)?
-        .is_some()
+        .iter()
+        .any(|a| a.username.trim().to_ascii_lowercase() == username)
     {
         return Err(ApiError::new(
             ErrorCode::Conflict,

@@ -183,6 +183,11 @@ fn normalize_endpoint(raw: &str) -> String {
     if authority.starts_with('[') || authority.matches(':').count() < 2 {
         return raw.to_string();
     }
+    // C32-L12：整 authority 先试裸 IPv6 无端口形态
+    // （::1 旧版误拆 host=":" 失败原样返回）。
+    if authority.parse::<std::net::Ipv6Addr>().is_ok() {
+        return format!("{scheme}://[{authority}]{path}");
+    }
     // 裸 IPv6：末段若为纯数字端口则拆出。
     let (host, port) = match authority.rsplit_once(':') {
         Some((h, p))
@@ -312,11 +317,27 @@ pub async fn mirror_logo_if_configured(
     if logo_url.is_empty() {
         return Ok(None);
     }
-    match mirror_logo(cfg, logo_url).await {
-        Ok(url) => Ok(Some(url)),
-        Err(e) => {
+    // C32-L12：单张总预算 60 秒（下载 30+解码排队/解码
+    // 20+PUT×3 曾最长约 110 秒）。
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        mirror_logo(cfg, logo_url),
+    )
+    .await
+    {
+        Ok(r) => match r {
+            Ok(url) => Ok(Some(url)),
+            Err(e) => {
+                tracing::warn!(
+                    "logo mirror failed for {}: {e:#}",
+                    crate::redact_url_for_log(logo_url)
+                );
+                Ok(None)
+            }
+        },
+        Err(_) => {
             tracing::warn!(
-                "logo mirror failed for {}: {e:#}",
+                "logo mirror timed out for {}",
                 crate::redact_url_for_log(logo_url)
             );
             Ok(None)
@@ -337,6 +358,21 @@ async fn mirror_logo(cfg: &S3Config, logo_url: &str) -> anyhow::Result<String> {
 /// 固定 IP 版；API 走这里的 `mirror_logo_if_configured`，同样逐跳
 /// 固定 IP），上传目标是运营方配置的 S3 端点，不走 SSRF 校验。
 pub async fn upload_logo(
+    cfg: &S3Config,
+    bytes: &[u8],
+    content_type: Option<&str>,
+    source_url: &str,
+) -> anyhow::Result<String> {
+    // C32-L12：上传段总预算 60 秒。
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        upload_logo_inner(cfg, bytes, content_type, source_url),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("logo upload timed out"))?
+}
+
+async fn upload_logo_inner(
     cfg: &S3Config,
     bytes: &[u8],
     content_type: Option<&str>,

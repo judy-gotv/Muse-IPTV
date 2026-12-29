@@ -1,17 +1,49 @@
 # Muse-IPTV Dependabot：action 全钉 SHA 后靠这里定期提 PR 升版，
 # 否则钉死即永不更新（L12）。Docker 基础镜像 digest 同理。
 # 作者: Passwd Word
+# L15: group each ecosystem into one PR (merging several PRs in a
+# row used to trigger a full dual-arch Docker build per merge)
+# and cap open PRs. M7: dependabot PRs get a no-push docker
+# build in CI when docker inputs change, and the Dockerfile
+# rust base vs rust-toolchain sync is asserted there -- a rust
+# base bump PR goes red until rust-toolchain.toml is synced by
+# hand, instead of silently desyncing.
+# L14: cargo is listed with open-pull-requests-limit 0, which
+# disables version-update PRs (Cargo.lock stays pinned) while
+# keeping the ecosystem registered for security updates (repo
+# Dependabot security updates must also be enabled in Settings).
+# Accepted floating items (not dependabot-covered): CI service
+# images postgres:16-alpine / mysql:8, the commented postgres
+# image in deploy/docker-compose.yml, and runner labels
+# ubuntu-22.04 / macos-15 / windows-latest.
 version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      actions:
+        patterns:
+          - "*"
     commit-message:
       prefix: "ci"
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      docker:
+        patterns:
+          - "*"
     commit-message:
       prefix: "docker"
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+    commit-message:
+      prefix: "deps"

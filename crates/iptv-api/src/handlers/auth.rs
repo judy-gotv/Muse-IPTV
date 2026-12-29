@@ -125,7 +125,7 @@ pub async fn login(
     // 401（不区分格式问题与密码错误）。
     if identifier.len() > 254 || req.password.len() > 1024 {
         // A-M2：串行+前置延迟（排队超时 429 同口径）。
-        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key).await else {
+        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key, &ip).await else {
             return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
         };
         verify_dummy_password_async(&req.password).await;
@@ -152,7 +152,7 @@ pub async fn login(
     };
     let Some(account) = account else {
         // A-M2：未知标识同样串行+前置延迟。
-        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key).await else {
+        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key, &ip).await else {
             return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
         };
         // 中5（v0.1.26）：Argon2 过载时未知账号与真实账号同回
@@ -172,11 +172,9 @@ pub async fn login(
             vec![],
         ));
     };
-    // 中1：账号已解析，失败按 user_id 记桶（用户名/邮箱共用）。
-    let acct_id_key = crate::account_fail_id_key("user", account.user.id);
-    // A-M2：验密前取同账号串行许可+渐进延迟，持有到
-    // 本请求结束（成功/失败都释放）。
-    let Some(_attempt_permit) = crate::begin_account_attempt(&state, &acct_id_key).await else {
+    // A32-M2：已知账号与未知标识同 ident 桶同许可，
+    // 不切 id 桶（双桶时序预言机，见 lib.rs）。
+    let Some(_attempt_permit) = crate::begin_account_attempt(&state, &acct_key, &ip).await else {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     };
     let Some(password_hash) = account.password_hash.as_deref() else {
@@ -184,7 +182,7 @@ pub async fn login(
             return Err(crate::argon2_overloaded());
         }
         verify_dummy_password_async(&req.password).await;
-        crate::record_account_failure(&state, &acct_id_key).await;
+        crate::record_account_failure(&state, &acct_key).await;
         return Err(ApiError::with_key(
             ErrorCode::Unauthorized,
             "errors.invalid-credentials",
@@ -195,7 +193,7 @@ pub async fn login(
     match verify_password_async(password_hash, &req.password).await {
         Argon2Outcome::Ok(true) => {}
         Argon2Outcome::Ok(false) => {
-            crate::record_account_failure(&state, &acct_id_key).await;
+            crate::record_account_failure(&state, &acct_key).await;
             return Err(ApiError::with_key(
                 ErrorCode::Unauthorized,
                 "errors.invalid-credentials",
@@ -232,7 +230,7 @@ pub async fn login(
     .await?;
     crate::reset_login_limit(&state, &limit_key);
     crate::reset_account_fail(&state, &acct_key);
-    crate::reset_account_fail(&state, &acct_id_key);
+    crate::mark_login_known_good(&state, &acct_key, &ip);
     let mut h = HeaderMap::new();
     h.insert(
         header::SET_COOKIE,

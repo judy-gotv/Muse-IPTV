@@ -1,12 +1,17 @@
 # Muse-IPTV 一键部署（Docker Compose；不再需要 Redis）
 # 作者: Passwd Word
-# 用法：cp .env.example .env && 编辑 .env 后 docker compose -f deploy/docker-compose.yml up -d
+# 用法（仓库根目录执行）：cp .env.example deploy/.env && 编辑 deploy/.env 后 docker compose -f deploy/docker-compose.yml up -d
+# M8: Compose reads the interpolation .env from the project
+# directory, which defaults to this file's directory (deploy/);
+# a repo-root .env is NOT read and every setting in it (admin
+# password, port, image tag, gateway limits) would silently
+# fall back to defaults. The file must be deploy/.env.
 services:
   iptv:
     # N3-B12：latest 是 main 分支最新构建，不是最新发版；生产
     # 建议在 .env 里把 IPTV_IMAGE_TAG 钉到发版号，升级时改版本
     # 号再 pull，避免 main 未发版改动直接上线。
-    # B-L11 compose 专属开关（写在与本文件同目录的 .env 里）：
+    # B-L11 compose 专属开关（写在与本文件同目录的 deploy/.env 里，见文件头 M8）：
     #   IPTV_IMAGE_TAG=镜像标签（默认 latest，建议钉发版号）
     #   IPTV_BIND=宿主绑定地址（默认 0.0.0.0，反代时设 127.0.0.1）
     #   IPTV_PORT=宿主映射端口（默认 8081）
@@ -37,6 +42,10 @@ services:
       GATEWAY_MAX_REQUESTS: ${GATEWAY_MAX_REQUESTS:-}
       GATEWAY_MAX_P_REQUESTS: ${GATEWAY_MAX_P_REQUESTS:-}
       GATEWAY_MAX_PER_IP: ${GATEWAY_MAX_PER_IP:-}
+      GATEWAY_MAX_CONN_PER_IP: ${GATEWAY_MAX_CONN_PER_IP:-}
+      GATEWAY_MAX_CONNECTIONS: ${GATEWAY_MAX_CONNECTIONS:-}
+      GATEWAY_HEADER_TIMEOUT_SECS: ${GATEWAY_HEADER_TIMEOUT_SECS:-}
+      GATEWAY_DRAIN_SECS: ${GATEWAY_DRAIN_SECS:-}
       IPTV_CORS_ORIGINS: ${IPTV_CORS_ORIGINS:-}
       IPTV_SELF_PUBLIC_ADDRESSES: ${IPTV_SELF_PUBLIC_ADDRESSES:-}
     volumes:

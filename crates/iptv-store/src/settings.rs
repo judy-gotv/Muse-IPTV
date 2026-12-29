@@ -196,8 +196,10 @@ impl Store {
     }
 
     pub async fn list_settings(&self) -> anyhow::Result<Vec<SystemSetting>> {
+        // B32-L7：内部 pending/退役键在 SQL 层过滤，
+        // 不再挤占 LIMIT 1001 把真设置截断掉。
         let rows = sqlx::query(
-            "SELECT setting_key, setting_value, updated_at FROM system_setting ORDER BY setting_key ASC LIMIT 1001",
+            "SELECT setting_key, setting_value, updated_at FROM system_setting WHERE substr(setting_key, 1, 25) <> '__group_rename_pending__:' AND setting_key NOT IN ('default_max_concurrent_sessions', 'default_max_bound_devices', 'single_ip_token_limit', 'ticket_ttl_sec') ORDER BY setting_key ASC LIMIT 1001",
         )
         .fetch_all(&self.pool)
         .await?;

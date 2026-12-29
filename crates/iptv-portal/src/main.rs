@@ -318,7 +318,14 @@ fn csrf_origin_rejected(headers: &HeaderMap, has_session: bool) -> bool {
                 None => true,
             }
         }
-        None => has_session && sec_fetch.is_none(),
+        // F-L1：无 Origin 时只放行 same-origin 与无会话的
+        // 两头皆缺失；Sec-Fetch-Site 为 none/未知值一律拒
+        // （正常浏览器表单不会发此组合）。
+        None => match sec_fetch.as_deref() {
+            Some("same-origin") => false,
+            None => has_session,
+            Some(_) => true,
+        },
     }
 }
 
@@ -416,6 +423,18 @@ async fn backend_put(
     backend_request(reqwest::Method::PUT, path, body, headers).await
 }
 
+async fn backend_patch(
+    path: &str,
+    body: serde_json::Value,
+    headers: &HeaderMap,
+) -> (
+    reqwest::StatusCode,
+    Option<serde_json::Value>,
+    Option<String>,
+) {
+    backend_request(reqwest::Method::PATCH, path, body, headers).await
+}
+
 async fn backend_request(
     method: reqwest::Method,
     path: &str,
@@ -444,7 +463,7 @@ async fn backend_request(
     // m22：语言转发（Cookie 优先，Accept-Language 兜底）。
     if let Some(l) = cookie_header(headers)
         .and_then(|h| cookie_value(&h, "iptv_locale"))
-        .filter(|l| iptv_i18n::normalize_locale(l).is_some())
+        .and_then(|l| iptv_i18n::normalize_locale(&l))
     {
         if !cookie.is_empty() {
             cookie.push_str("; ");
@@ -543,7 +562,7 @@ async fn backend_delete(path: &str, headers: &HeaderMap) -> bool {
     // API 侧的错误日志/限流文案语言）。
     if let Some(l) = cookie_header(headers)
         .and_then(|h| cookie_value(&h, "iptv_locale"))
-        .filter(|l| iptv_i18n::normalize_locale(l).is_some())
+        .and_then(|l| iptv_i18n::normalize_locale(&l))
     {
         if !cookie.is_empty() {
             cookie.push_str("; ");
@@ -620,27 +639,34 @@ fn pct_encode(s: &str) -> String {
     out
 }
 
+/// 站内跳转校验共用 iptv-ui 单份实现（G-L12/F-L2）。
 fn safe_redirect(to: &str, fallback: &str) -> String {
-    // 只允许站内路径：`//evil.com`、`/\evil.com`（反斜杠形态
-    // 浏览器按 WHATWG 解析为协议相对地址）、含反斜杠/空白/
-    // 控制字符（如 `/\t/evil.com` 剥 tab 后同理、换行会让
-    // Redirect::to 构造非法 HeaderValue panic）一律回落默认页。
-    let ok = to.starts_with('/')
-        && !to.starts_with("//")
-        && !to.starts_with("/\\")
-        && !to.chars().any(|c| c == '\\' || c.is_control() || c == ' ');
-    if ok {
-        to.to_string()
-    } else {
-        fallback.to_string()
-    }
+    iptv_ui::safe_redirect(to, fallback)
+}
+
+/// flash 提示 Cookie（F-L3）：操作结果经短时效 Cookie 回显，
+/// 不再拼 `?error=`/`?saved=` 查询串（链接可塞任意文案）。
+fn flash_cookie(error: Option<&str>) -> String {
+    format!(
+        "iptv_flash_portal={}; Path=/; SameSite=Lax; Max-Age=90",
+        iptv_ui::flash_cookie_value(error)
+    )
+}
+
+/// 带 flash 提示跳转：error 为 None 时显示「已保存」。
+fn flash_redirect(to: &str, error: Option<&str>, cookies: &[String]) -> (HeaderMap, Redirect) {
+    let mut all: Vec<String> = cookies.to_vec();
+    all.push(flash_cookie(error));
+    redirect_with_cookies(to, &all)
 }
 
 /// 从请求头 Cookie 读 `iptv_locale`，非法/缺失时回退 `DEFAULT_LOCALE`（m13）。
+/// F-M1：返回规范化值而非 Cookie 原值——`en-…` 任意后缀都判
+/// Some，原值直拼 HTML lang 属性可被子域投毒 XSS。
 fn locale_from_headers(headers: &HeaderMap) -> String {
     cookie_header(headers)
         .and_then(|h| cookie_value(&h, "iptv_locale"))
-        .filter(|l| iptv_i18n::normalize_locale(l).is_some())
+        .and_then(|l| iptv_i18n::normalize_locale(&l))
         .unwrap_or_else(|| iptv_i18n::DEFAULT_LOCALE.to_string())
 }
 
@@ -706,7 +732,7 @@ async fn login(headers: HeaderMap, Form(form): Form<LoginForm>) -> (HeaderMap, R
     {
         let locale = locale_from_headers(&headers);
         let e = localize_login_error(&locale, err);
-        return redirect_with_cookies(&format!("/?error={}", pct_encode(&e)), &cookies);
+        return flash_redirect("/", Some(&e), &cookies);
     }
     redirect_with_cookies("/me", &cookies)
 }
@@ -731,7 +757,7 @@ async fn register(headers: HeaderMap, Form(form): Form<RegisterForm>) -> (Header
             "portal.password-mismatch",
             "Passwords do not match",
         );
-        return redirect_with_cookies(&format!("/register?error={}", pct_encode(&e)), &[]);
+        return flash_redirect("/register", Some(&e), &[]);
     }
     let mut cookies = Vec::new();
     let device_id = cookie_header(&headers)
@@ -762,7 +788,7 @@ async fn register(headers: HeaderMap, Form(form): Form<RegisterForm>) -> (Header
         .and_then(|e| e.as_str())
     {
         let e = localize_login_error(&locale, err);
-        return redirect_with_cookies(&format!("/register?error={}", pct_encode(&e)), &cookies);
+        return flash_redirect("/register", Some(&e), &cookies);
     }
     redirect_with_cookies("/me", &cookies)
 }
@@ -775,9 +801,9 @@ fn me_redirect(data: &Option<serde_json::Value>, headers: &HeaderMap) -> (Header
     {
         let locale = locale_from_headers(headers);
         let e = localize_login_error(&locale, err);
-        return redirect_with_cookies(&format!("/me?error={}", pct_encode(&e)), &[]);
+        return flash_redirect("/me", Some(&e), &[]);
     }
-    redirect_with_cookies("/me?saved=1", &[])
+    flash_redirect("/me", None, &[])
 }
 
 #[derive(Deserialize)]
@@ -798,7 +824,7 @@ async fn setup_account(
             "portal.password-mismatch",
             "Passwords do not match",
         );
-        return redirect_with_cookies(&format!("/me?error={}", pct_encode(&e)), &[]);
+        return flash_redirect("/me", Some(&e), &[]);
     }
     let body = serde_json::json!({
         "username": form.username.trim(),
@@ -826,7 +852,7 @@ async fn change_password(
             "portal.password-mismatch",
             "Passwords do not match",
         );
-        return redirect_with_cookies(&format!("/me?error={}", pct_encode(&e)), &[]);
+        return flash_redirect("/me", Some(&e), &[]);
     }
     let body = serde_json::json!({
         "current_password": form.current_password.filter(|v| !v.is_empty()),
@@ -917,12 +943,31 @@ async fn set_locale(headers: HeaderMap, Form(form): Form<LocaleForm>) -> (Header
         "iptv_locale={loc}; Path=/; SameSite=Lax; Max-Age=31536000"
     )];
     let sid = portal_sid(&headers);
+    let mut sync_error: Option<String> = None;
     if sid.is_some() {
+        // F-M2：API 只注册 PATCH，此前 POST 恒 405 静默失败。
         let body = serde_json::json!({ "locale": loc });
-        let (_, _, _) = backend_post("/api/v1/me/settings", body, &headers).await;
+        let (status, data, _) = backend_patch("/api/v1/me/settings", body, &headers).await;
+        if !status.is_success()
+            || data
+                .as_ref()
+                .and_then(|d| d.get("error"))
+                .and_then(|e| e.as_str())
+                .is_some()
+        {
+            // 本机 Cookie 已生效，账号级同步失败明示不假成功。
+            sync_error = Some(t_or(
+                &loc,
+                "errors.request-failed",
+                "Request failed, please try again",
+            ));
+        }
     }
     let to = safe_redirect(form.redirect_to.as_deref().unwrap_or("/me"), "/me");
-    redirect_with_cookies(&to, &cookies)
+    match sync_error {
+        Some(e) => flash_redirect(&to, Some(&e), &cookies),
+        None => redirect_with_cookies(&to, &cookies),
+    }
 }
 
 /// POST /me/devices/{id}/kick：下线自己的会话（服务端只认本用户会话）。
@@ -958,13 +1003,39 @@ async fn save_settings(
     if let Some(t) = &form.theme {
         body.insert("theme".to_string(), serde_json::json!(t));
     }
-    if sid.is_some() && !body.is_empty() {
-        let _ = backend_post(
+    // F-M2：PATCH 调后端并看结果——失败回 flash 错误，
+    // 不再无条件报「已保存」（显示名从不落库还假成功）。
+    let mut save_error: Option<String> = None;
+    if sid.is_none() {
+        let locale = locale_from_headers(&headers);
+        save_error = Some(t_or(
+            &locale,
+            "errors.e40101",
+            "Session expired, please sign in again",
+        ));
+    } else if !body.is_empty() {
+        let (status, data, _) = backend_patch(
             "/api/v1/me/settings",
             serde_json::Value::Object(body),
             &headers,
         )
         .await;
+        if !status.is_success() {
+            let locale = locale_from_headers(&headers);
+            let msg = data
+                .as_ref()
+                .and_then(|d| d.get("error"))
+                .and_then(|e| e.as_str())
+                .map(|e| localize_login_error(&locale, e))
+                .unwrap_or_else(|| {
+                    t_or(
+                        &locale,
+                        "errors.request-failed",
+                        "Request failed, please try again",
+                    )
+                });
+            save_error = Some(msg);
+        }
     }
     let mut cookies = Vec::new();
     if let Some(t) = &form.theme {
@@ -981,7 +1052,12 @@ async fn save_settings(
             ));
         }
     }
-    redirect_with_cookies("/settings?saved=1", &cookies)
+    match save_error {
+        // 保存失败时主题/语言 Cookie 也不写，避免本机与账号
+        // 状态不一致掩盖失败。
+        Some(e) => flash_redirect("/settings", Some(&e), &[]),
+        None => flash_redirect("/settings", None, &cookies),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1141,6 +1217,15 @@ mod tests {
         let mut h4 = h.clone();
         h4.insert(header::ORIGIN, "https://Example.COM.:443".parse().unwrap());
         assert!(!csrf_origin_rejected(&h4, true));
+        // F-L1：无 Origin + Sec-Fetch-Site none/未知拒，
+        // same-origin 放行（无会话亦然）。
+        let mut h6 = h.clone();
+        h6.insert("sec-fetch-site", "none".parse().unwrap());
+        assert!(csrf_origin_rejected(&h6, true));
+        assert!(csrf_origin_rejected(&h6, false));
+        let mut h7 = h.clone();
+        h7.insert("sec-fetch-site", "same-origin".parse().unwrap());
+        assert!(!csrf_origin_rejected(&h7, true));
         // 跨源拒。
         let mut h5 = h.clone();
         h5.insert(header::ORIGIN, "https://evil.com".parse().unwrap());

@@ -222,7 +222,7 @@ pub async fn get_me(
 pub async fn setup_account(
     State(state): State<Arc<AppState>>,
     auth: PortalAuth,
-    headers: HeaderMap,
+    _headers: HeaderMap,
     Json(req): Json<SetupAccountRequest>,
 ) -> ApiResult<serde_json::Value> {
     let account = load_account(&state, auth.user_id).await?;
@@ -278,7 +278,8 @@ pub async fn setup_account(
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "user not found"))?;
-    audit_user(&state, auth.user_id, "user.account_setup", &headers).await;
+    // A32-L4：补设审计已在 store 事务内写入（冷却判定
+    // 依据），此处不再重复写。
     ok(serde_json::json!({
         "username": updated.user.username,
         "account_setup_required": updated.user.account_setup_required,
@@ -401,7 +402,14 @@ async fn guard_token_change(
     // A-L4：无密码存量账号补设密码后 24 小时内禁止改
     // Token——窃会话者先自设密码再改 Token 的两步绕过被
     // 冷却期挡住，给账号主人留发现/找回窗口（补设写审计）。
-    if let Ok(Some(setup_at)) = state.store.latest_account_setup_at(auth.user_id).await {
+    // A32-L4：冷却判定 fail-closed——查审计失败回 500，
+    // 不再 if-let-Ok 静默跳过冷却。
+    let setup_at = state
+        .store
+        .latest_account_setup_at(auth.user_id)
+        .await
+        .map_err(ApiError::from)?;
+    if let Some(setup_at) = setup_at {
         if Utc::now().timestamp() - setup_at < 24 * 3600 {
             return Err(ApiError::with_key(
                 ErrorCode::Forbidden,
@@ -576,6 +584,10 @@ pub async fn subscription_m3u(
             return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
         }
     }
+    // A32-L2：订阅限流前置到查 DB 前（key 用 token 哈希，
+    // 合法 token 与猜测 token 不同桶不连带）——known-good
+    // 缓存绕失败桶时也不能不限速打 DB。
+    crate::check_playback_limit(&state.sub_limiter, &format!("sub:{ip}:{token_hash}"))?;
     let account = match state.store.find_user_by_subscription_token(token).await {
         Ok(Some(account)) => account,
         Ok(None) => return Err(not_found(&state)),
@@ -594,18 +606,16 @@ pub async fn subscription_m3u(
         if cache.len() >= 10_000 {
             let now = std::time::Instant::now();
             cache.retain(|_, exp| *exp > now);
-            if cache.len() >= 10_000 {
-                cache.clear();
-            }
         }
-        cache.insert(
-            token_hash,
-            std::time::Instant::now() + std::time::Duration::from_secs(3600),
-        );
+        // A32-L2：满表不 clear 连带全部合法 token 被 429，
+        // 本次不登记即可。
+        if cache.len() < 10_000 {
+            cache.insert(
+                token_hash,
+                std::time::Instant::now() + std::time::Duration::from_secs(3600),
+            );
+        }
     }
-    // v0.1.17：订阅限流（IP+Token，60/分钟）——鉴权之后、拉频道之前；
-    // 超限返回 42903。
-    crate::check_playback_limit(&state.sub_limiter, &format!("sub:{ip}:{token}"))?;
     let channels = state
         .store
         .list_all_public_channels()

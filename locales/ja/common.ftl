@@ -107,6 +107,7 @@ common-disable = 無効化
 common-on-missing = 見つからない場合
 common-tv-remote-hint = テレビリモコン：方向キーで移動、決定キーで選択、戻るキーで戻ります。
 common-refresh = 更新
+common-polling-paused = 編集中は自動更新を一時停止しています
 common-updated-at = { $time } に更新
 common-status-syncing = 同期中
 common-status-ok = 成功

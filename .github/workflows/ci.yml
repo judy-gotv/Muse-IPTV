@@ -44,9 +44,15 @@ jobs:
           want = ["iptv-portal.js", "iptv-portal.wasm",
                   "iptv-admin.js", "iptv-admin.wasm"]
           bad = []
+          def code_lines(text):
+              # L14: assertions must match non-comment lines; a
+              # needle surviving only in a comment must not pass.
+              return "\n".join(
+                  ln for ln in text.splitlines()
+                  if not ln.lstrip().startswith("#"))
           for name in ["install.sh", "install.ps1",
                        ".github/workflows/release.yml", "Dockerfile"]:
-              text = (root / name).read_text(encoding="utf-8")
+              text = code_lines((root / name).read_text(encoding="utf-8"))
               scrubbed = text.replace("_bg.wasm.d.ts", "")
               if "_bg.wasm" in scrubbed:
                   bad.append(name + " references _bg.wasm (real name is .wasm)")
@@ -66,7 +72,7 @@ jobs:
               "Dockerfile": ['test -f "/out/site/pkg/$f"'],
           }
           for name, needles in assertions.items():
-              text = (root / name).read_text(encoding="utf-8")
+              text = code_lines((root / name).read_text(encoding="utf-8"))
               for needle in needles:
                   if needle not in text:
                       bad.append(name + " missing site assertion: " + needle)
@@ -94,6 +100,31 @@ jobs:
               fname = "muse-iptv-$REF_NAME-%s-%s.%s" % (os_, arch, ext)
               if fname not in rel:
                   bad.append("release expected list missing " + fname)
+          # M7/L14: every action stays pinned to a 40-hex SHA,
+          # and the Dockerfile rust base matches rust-toolchain
+          # (a dependabot docker bump must not desync them; the
+          # dependabot-pr job below also builds the image).
+          for wf in sorted((root / ".github/workflows").glob("*.yml")):
+              for ln in wf.read_text(encoding="utf-8").splitlines():
+                  m = re.match(r"\s*-?\s*uses:\s*(\S+)", ln)
+                  if m and not re.search(r"@[0-9a-f]{40}$", m.group(1)):
+                      bad.append(str(wf) + " unpinned action: " + m.group(1))
+          dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+          m = re.search(r"(?m)^FROM rust:([0-9]+\.[0-9]+)", dockerfile)
+          toolchain = (root / "rust-toolchain.toml").read_text(encoding="utf-8")
+          t = re.search(r'channel\s*=\s*"([0-9]+\.[0-9]+)"', toolchain)
+          if not m or not t or m.group(1) != t.group(1):
+              bad.append("Dockerfile rust base != rust-toolchain channel")
+          # M8/gateway-M5: compose must pass the gateway limit
+          # variables through and docs must point at deploy/.env.
+          compose = (root / "deploy/docker-compose.yml").read_text(encoding="utf-8")
+          for var in ["GATEWAY_MAX_CONN_PER_IP", "GATEWAY_MAX_CONNECTIONS",
+                      "GATEWAY_HEADER_TIMEOUT_SECS"]:
+              if var not in compose:
+                  bad.append("deploy/docker-compose.yml missing " + var)
+          readme = (root / "README.md").read_text(encoding="utf-8")
+          if "cp .env.example deploy/.env" not in readme:
+              bad.append("README compose .env path != deploy/.env")
           if bad:
               for b in bad:
                   print("::error::" + b)
@@ -111,6 +142,17 @@ jobs:
             shellcheck --severity=error install.sh deploy/entrypoint.sh deploy/healthcheck.sh
           else
             echo "::error::shellcheck not available on runner"
+            exit 1
+          fi
+          # M7: workflow/compose/dependabot YAML must parse, so a
+          # dependabot action bump with broken syntax is red on
+          # the PR, not at tag time. Ruby YAML is on the runner.
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -ryaml -e 'ARGV.each { |f| YAML.load_file(f); puts "yaml ok: #{f}" }' .github/workflows/ci.yml .github/workflows/docker.yml .github/workflows/release.yml .github/dependabot.yml deploy/docker-compose.yml
+          elif python3 -c 'import yaml' 2>/dev/null; then
+            python3 -c 'import sys, yaml; [yaml.safe_load(open(f)) for f in sys.argv[1:]]; print("yaml ok")' .github/workflows/ci.yml .github/workflows/docker.yml .github/workflows/release.yml .github/dependabot.yml deploy/docker-compose.yml
+          else
+            echo "::error::no YAML parser (ruby/python-yaml) on runner"
             exit 1
           fi
           if command -v pwsh >/dev/null 2>&1; then
@@ -237,3 +279,44 @@ jobs:
         env:
           DATABASE_URL: mysql://root:iptv@127.0.0.1:3306/iptv
         run: cargo test --locked -p iptv-store --test contract
+
+  dependabot-docker:
+    # M7: dependabot PRs only ran CI before; a docker base-image
+    # or docker/release-only action bump was first exercised on
+    # main/tag. On dependabot PRs, build the image single-arch
+    # (no push) when Dockerfile/compose changed; workflow YAML
+    # syntax + action pins are checked in the check job above.
+    name: dependabot PR docker build (no push)
+    if: github.event_name == 'pull_request' && github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: decide whether docker inputs changed
+        id: changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          files="$(gh api "repos/${{ github.repository }}/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename' 2>/dev/null || echo unknown)"
+          echo "changed files:"; echo "$files"
+          if echo "$files" | grep -Eq '^(Dockerfile|deploy/|unknown)$'; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "no docker inputs changed; image build skipped"
+          fi
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        if: steps.changed.outputs.build == 'true'
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        if: steps.changed.outputs.build == 'true'
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          cache-from: type=gha,scope=amd64

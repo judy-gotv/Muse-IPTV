@@ -98,6 +98,8 @@ EXPOSE 8081
 # a status-code-only probe reported such a container healthy.
 # L9: gateway port follows GATEWAY_BIND_ADDR (see
 # deploy/healthcheck.sh; portal/admin stay 18081/18082).
+# L2: the probe branches on MODE, so single-service containers
+# are probed on their own route instead of the MODE=all trio.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD ["/healthcheck.sh"]
 ENTRYPOINT ["/entrypoint.sh"]

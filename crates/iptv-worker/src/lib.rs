@@ -122,6 +122,30 @@ fn parse_blocking_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
     SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
 }
 
+/// C32-L13：解析许可有界等待——等待者上限 4、等待
+/// 上限 30 秒快速失败，僵尸任务占许可时不再无限排队
+/// 保留 20MB 响应体。deadline 在拿到许可后才起算
+/// （C32-M5，与 M3U/EPG 口径一致）。
+async fn acquire_parse_permit() -> anyhow::Result<tokio::sync::OwnedSemaphorePermit> {
+    static WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    use std::sync::atomic::Ordering;
+    if WAITERS.fetch_add(1, Ordering::SeqCst) >= 4 {
+        WAITERS.fetch_sub(1, Ordering::SeqCst);
+        anyhow::bail!("parse busy (too many waiters)");
+    }
+    let result = tokio::time::timeout(
+        StdDuration::from_secs(30),
+        parse_blocking_semaphore().clone().acquire_owned(),
+    )
+    .await;
+    WAITERS.fetch_sub(1, Ordering::SeqCst);
+    match result {
+        Ok(Ok(p)) => Ok(p),
+        Ok(Err(_)) => anyhow::bail!("parse semaphore closed"),
+        Err(_) => anyhow::bail!("parse busy (wait timeout)"),
+    }
+}
+
 /// v0.1.17 同步认领租约（订阅源）：`claim_source_sync_token` 发的
 /// token 在同步期间持有；心跳与完成回写都经
 /// `update_source_sync_claimed` 带 token 条件执行，token 对不上
@@ -630,7 +654,10 @@ impl Worker {
             let ip = resolve_checked_ip(&current).await?;
             let parsed = reqwest::Url::parse(&current)?;
             let client = pinned_client(&parsed, ip);
-            let mut req = client.request(method.clone(), &current);
+            // C32-L8：声明只接受可解编码。
+            let mut req = client
+                .request(method.clone(), &current)
+                .header(reqwest::header::ACCEPT_ENCODING, "gzip, deflate");
             if let Some(headers) = headers {
                 // 中29 转发侧校验：数量/长度/CRLF/hop-by-hop
                 // 不合法的头直接跳过（入库校验归 handler，这里
@@ -638,6 +665,8 @@ impl Worker {
                 // C-L5：大小写变体重复头只发首个（JSON Map
                 // 只按原样键去重，X-Foo/x-foo 会双发）。
                 let mut seen_headers = std::collections::HashSet::new();
+                // C32-L7：截断/跳过计数 warn，不再静默。
+                let mut skipped_headers = headers.len().saturating_sub(32);
                 for (k, v) in headers.iter().take(32) {
                     if !seen_headers.insert(k.to_ascii_lowercase()) {
                         continue;
@@ -646,11 +675,17 @@ impl Worker {
                         continue;
                     }
                     if !valid_forward_header(k, v.as_str().unwrap_or("")) {
+                        skipped_headers += 1;
                         continue;
                     }
                     if let Some(v) = v.as_str() {
                         req = req.header(k.as_str(), v);
                     }
+                }
+                if skipped_headers > 0 {
+                    tracing::warn!(
+                        "fetch_checked skipped {skipped_headers} forward header(s) (over limit or invalid)"
+                    );
                 }
             }
             let resp = req.send().await?;
@@ -666,16 +701,17 @@ impl Worker {
                 let base = reqwest::Url::parse(&current)?;
                 let next = base.join(&loc)?;
                 // 低10：Referer 也算降级敏感头。
-                let has_sensitive = !strip_custom
-                    && headers
-                        .map(|h| {
-                            h.keys().any(|k| {
-                                is_sensitive_header(k)
-                                    || !is_cross_origin_safe_header(k)
-                                    || k.eq_ignore_ascii_case("referer")
-                            })
+                // C32-L7：降级判定不因已跨源剥头而放行
+                // （原始请求带凭证即拒 https→http）。
+                let has_sensitive = headers
+                    .map(|h| {
+                        h.keys().any(|k| {
+                            is_sensitive_header(k)
+                                || !is_cross_origin_safe_header(k)
+                                || k.eq_ignore_ascii_case("referer")
                         })
-                        .unwrap_or(false);
+                    })
+                    .unwrap_or(false);
                 if !redirect_allowed(&base, &next, has_sensitive) {
                     anyhow::bail!("redirect downgrade with credentials refused");
                 }
@@ -1180,13 +1216,7 @@ impl Worker {
         claim.maybe_heartbeat().await?;
         // C-M4：blocking 并发信号量+解析 deadline；C-L4：
         // 订阅 gzip 魔数解压（旧版整包乱码解析 0 台）。
-        let permit = tokio::time::timeout(
-            StdDuration::from_secs(120),
-            parse_blocking_semaphore().clone().acquire_owned(),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("m3u parse busy"))?
-        .map_err(|_| anyhow::anyhow!("m3u parse semaphore closed"))?;
+        let permit = acquire_parse_permit().await?;
         let deadline = std::time::Instant::now() + StdDuration::from_secs(120);
         let outcome = tokio::time::timeout(
             StdDuration::from_secs(130),
@@ -1279,23 +1309,56 @@ impl Worker {
         if candidates.is_empty() {
             return Ok(());
         }
+        // C32-M6：并发 4 + 整批 120 秒预算（旧版串行
+        // 200 张 × 5 分钟可钉住整轮 Worker 数小时）。
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut set = tokio::task::JoinSet::new();
         for ch in candidates {
             let logo_url = ch.logo_url.clone().unwrap_or_default();
-            match self.mirror_one_logo(&cfg, &logo_url).await {
-                Some(new_url) => {
-                    if let Err(e) = self.store.update_channel_logo_url(ch.id, &new_url).await {
-                        tracing::warn!("update logo url channel {} failed: {e:#}", ch.id);
+            let cfg = cfg.clone();
+            let sem = sem.clone();
+            let id = ch.id;
+            set.spawn(async move {
+                let _permit = sem.acquire_owned().await.ok();
+                let new_url = Self::mirror_one_logo(&cfg, &logo_url).await;
+                (id, logo_url, new_url)
+            });
+        }
+        let deadline = tokio::time::Instant::now() + StdDuration::from_secs(120);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                tracing::warn!("logo mirror batch budget exceeded, keeping direct links");
+                set.abort_all();
+                break;
+            }
+            match tokio::time::timeout(remaining, set.join_next()).await {
+                Ok(Some(Ok((id, logo_url, new_url)))) => {
+                    match new_url {
+                        Some(new_url) => {
+                            if let Err(e) = self.store.update_channel_logo_url(id, &new_url).await {
+                                tracing::warn!("update logo url channel {id} failed: {e:#}");
+                            }
+                        }
+                        None => {
+                            tracing::info!(
+                                "logo kept direct for channel {id}: {}",
+                                redact_url_for_log(&logo_url)
+                            );
+                        }
                     }
+                    claim.maybe_heartbeat().await?;
                 }
-                None => {
-                    tracing::info!(
-                        "logo kept direct for channel {}: {}",
-                        ch.id,
-                        redact_url_for_log(&logo_url)
-                    );
+                Ok(Some(Err(e))) => {
+                    tracing::warn!("logo mirror task failed: {e}");
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::warn!("logo mirror batch budget exceeded, keeping direct links");
+                    set.abort_all();
+                    break;
                 }
             }
-            claim.maybe_heartbeat().await?;
         }
         Ok(())
     }
@@ -1303,7 +1366,7 @@ impl Worker {
     /// 单张台标：下载走本 crate 的 `fetch_checked`（N2：解析一次、连接
     /// 固定到校验过的 IP，逐跳重验），上传走 core 的 `upload_logo`；
     /// 任一步失败返回 `None`（保留直链，不影响同步）。
-    async fn mirror_one_logo(&self, cfg: &iptv_core::S3Config, logo_url: &str) -> Option<String> {
+    async fn mirror_one_logo(cfg: &iptv_core::S3Config, logo_url: &str) -> Option<String> {
         // H-7：单张台标同样套总预算，慢滴流 logo 不挂住同步轮。
         let fetched = match fetch_capped_with_budget(
             reqwest::Method::GET,
@@ -1555,13 +1618,19 @@ async fn probe_sample_inner<R: ChannelRepository>(repo: &R, channels: &[iptv_dto
                 fetch_manifest_head_ok(&ep.url).await
             }
             Ok(Ok(resp)) => {
-                tracing::info!(
-                    "probe channel {} {} -> {}",
-                    ch.id,
-                    redact_url_for_log(&ep.url),
-                    resp.status()
-                );
-                false
+                // C32-L8：HEAD 不被支持（405/501）回退 GET
+                // 取头判定，不直接误标不可用。
+                if matches!(resp.status().as_u16(), 405 | 501) {
+                    fetch_manifest_head_ok(&ep.url).await
+                } else {
+                    tracing::info!(
+                        "probe channel {} {} -> {}",
+                        ch.id,
+                        redact_url_for_log(&ep.url),
+                        resp.status()
+                    );
+                    false
+                }
             }
         };
         if let Err(e) = repo.record_channel_probe(ch.id, available).await {
@@ -1603,10 +1672,15 @@ async fn fetch_manifest_head_inner(url: &str) -> bool {
         }
     }
     let text = String::from_utf8_lossy(&first_kb);
-    if url.contains(".m3u8") {
+    // C32-L8：.m3u8 判定看 URL path 后缀（query 里带
+    // .m3u8 不误判）；非清单 2xx 即算可达（空体不判死）。
+    let is_manifest = reqwest::Url::parse(url)
+        .map(|u| u.path().to_ascii_lowercase().ends_with(".m3u8"))
+        .unwrap_or(false);
+    if is_manifest {
         text.contains("#EXTM3U")
     } else {
-        !text.trim().is_empty()
+        true
     }
 }
 
@@ -1644,25 +1718,21 @@ async fn import_epg_source<E: EpgRepository>(
     // 纳入与匹配共用的总预算——旧版在 async 线程同步跑，
     // 64MB 解压+解析可冻住整个 Worker。超时记 failed；
     // blocking 任务本身不被杀（跑完自弃），Worker 继续。
-    let deadline = std::time::Instant::now() + EPG_MATCH_BUDGET;
     let raw = fetched.bytes;
-    // C-M4：blocking 信号量（僵尸占许可）+ gunzip/解析
-    // 循环内查 deadline 主动退出。
-    let permit = match tokio::time::timeout(
-        EPG_MATCH_BUDGET,
-        parse_blocking_semaphore().clone().acquire_owned(),
-    )
-    .await
-    {
-        Ok(Ok(p)) => p,
-        _ => {
+    // C32-M5：信号量等待与 parse deadline 分离——等待
+    // 有界快速失败，拿到许可后 deadline 才起算（旧版
+    // 排队吃掉同一 120 秒，许可到手即过期）。
+    let permit = match acquire_parse_permit().await {
+        Ok(p) => p,
+        Err(e) => {
             tracing::warn!(
-                "epg {} parse busy, marking failed",
+                "epg {} parse busy ({e}), marking failed",
                 redact_url_for_log(&source.url)
             );
             return Ok(false);
         }
     };
+    let deadline = std::time::Instant::now() + EPG_MATCH_BUDGET;
     let parse_task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let bytes = maybe_gunzip_capped(&raw, EPG_GUNZIP_MAX_BYTES, Some(deadline))?;
@@ -1700,6 +1770,23 @@ async fn import_epg_source<E: EpgRepository>(
             redact_url_for_log(&source.url)
         );
         return Ok(false);
+    }
+    // C32-L9：无效条目（坏时间/空 channel/无标题）计数
+    // 可见；占比过半判 failed（源数据大面积损坏）。
+    if data.invalid > 0 {
+        tracing::warn!(
+            "epg {} has {} invalid entries ({} valid programmes)",
+            redact_url_for_log(&source.url),
+            data.invalid,
+            data.programmes.len()
+        );
+        if data.invalid * 2 > data.programmes.len() + data.invalid {
+            tracing::warn!(
+                "epg {} invalid entries majority, marking failed",
+                redact_url_for_log(&source.url)
+            );
+            return Ok(false);
+        }
     }
     let mapped: std::collections::HashMap<String, i64> = epg
         .list_epg_channel_maps(Some(source.id), None)
@@ -1773,6 +1860,10 @@ async fn import_epg_source<E: EpgRepository>(
     }
     claim.maybe_heartbeat().await?;
     let dropped = data.dropped;
+    // C32-M5：入库段独立预算（匹配 deadline 不再约束
+    // 入库，入库也不无限跑）；超限记 failed，已入库
+    // 部分保留。
+    let import_deadline = std::time::Instant::now() + StdDuration::from_secs(600);
     let mut total: u64 = 0;
     // 中6：into_iter 分块，避免 drain(..500) 反复搬移尾部。
     let mut iter = inputs.into_iter();
@@ -1780,6 +1871,13 @@ async fn import_epg_source<E: EpgRepository>(
         let chunk: Vec<EpgProgramInput> = iter.by_ref().take(EPG_IMPORT_BATCH).collect();
         if chunk.is_empty() {
             break;
+        }
+        if std::time::Instant::now() > import_deadline {
+            tracing::warn!(
+                "epg {} import exceeded budget after {total} programmes, marking failed",
+                redact_url_for_log(&source.url)
+            );
+            return Ok(false);
         }
         total += epg.upsert_epg_programs(chunk).await?;
         claim.maybe_heartbeat().await?;
@@ -1999,7 +2097,7 @@ pub const FETCH_MAX_BYTES: usize = 20 * 1024 * 1024;
 /// 30 分钟内只需约 11KB/s，正常慢源不受影响。
 pub const FETCH_TOTAL_BUDGET: StdDuration = StdDuration::from_secs(30 * 60);
 /// 单张台标拉取总预算（logo 上限小，5 分钟足够宽松）。
-pub const LOGO_FETCH_BUDGET: StdDuration = StdDuration::from_secs(5 * 60);
+pub const LOGO_FETCH_BUDGET: StdDuration = StdDuration::from_secs(60);
 /// 健康探测（取前 1KB）总预算。
 pub const PROBE_FETCH_BUDGET: StdDuration = StdDuration::from_secs(60);
 
@@ -2028,10 +2126,26 @@ async fn fetch_capped_with_budget(
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(|v| v.to_string());
-        let bytes = if status.is_success() {
+        let content_encoding = resp
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.to_string());
+        let raw_bytes = if status.is_success() {
             read_capped(resp, limit).await?
         } else {
             Vec::new()
+        };
+        // C32-L8：Content-Encoding 解压（deflate/gzip
+        // 链）；br 明确失败（已声明只接受 gzip/deflate）。
+        let bytes = match content_encoding.as_deref() {
+            None => raw_bytes,
+            Some(enc) => {
+                let enc = enc.to_string();
+                tokio::task::spawn_blocking(move || decompress_content_encoding(raw_bytes, &enc))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("decompress task failed: {e}"))??
+            }
         };
         Ok::<Fetched, anyhow::Error>(Fetched {
             status,
@@ -2047,6 +2161,45 @@ async fn fetch_capped_with_budget(
             redact_url_for_log(url)
         ),
     }
+}
+
+/// C32-L8：按 Content-Encoding 逆序链式解压，解压后
+/// 上限 64MB（与 EPG gunzip 上限一致）。
+fn decompress_content_encoding(bytes: Vec<u8>, encoding: &str) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let tokens: Vec<String> = encoding
+        .split(',')
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty() && t != "identity")
+        .collect();
+    let mut cur = bytes;
+    for token in tokens.iter().rev() {
+        let mut out = Vec::new();
+        match token.as_str() {
+            "gzip" | "x-gzip" => {
+                flate2::read::MultiGzDecoder::new(&cur[..])
+                    .take((EPG_GUNZIP_MAX_BYTES + 1) as u64)
+                    .read_to_end(&mut out)?;
+            }
+            "deflate" => {
+                let zlib = flate2::read::ZlibDecoder::new(&cur[..])
+                    .take((EPG_GUNZIP_MAX_BYTES + 1) as u64)
+                    .read_to_end(&mut out);
+                if zlib.is_err() {
+                    out.clear();
+                    flate2::read::DeflateDecoder::new(&cur[..])
+                        .take((EPG_GUNZIP_MAX_BYTES + 1) as u64)
+                        .read_to_end(&mut out)?;
+                }
+            }
+            other => anyhow::bail!("unsupported content-encoding: {other}"),
+        }
+        if out.len() > EPG_GUNZIP_MAX_BYTES {
+            anyhow::bail!("decompressed payload too large");
+        }
+        cur = out;
+    }
+    Ok(cur)
 }
 
 /// 订阅/EPG 拉取：默认总预算 `FETCH_TOTAL_BUDGET`。

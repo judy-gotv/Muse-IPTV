@@ -37,31 +37,63 @@ release_secrets_lock() {
     rm -rf "$SECRETS_LOCK"
   fi
 }
+# L1: breaking a stale lock must not race a fresh holder.
+# The waiter records the owner token it first saw and only
+# breaks the lock when the SAME token has been observed for
+# >=10s of waiter time AND the lock mtime is >=30s old (a
+# shared-volume clock running fast cannot make a live lock
+# look stale on first sight). After the atomic rename, the
+# moved lock's owner is verified against the inspected token;
+# a mismatch means we moved a new holder's lock, so it is put
+# back. The 120s cap is never reset by a break.
 _lock_i=0
+_seen_token=""
+_seen_since=0
+_uptime_secs() {
+  _up="$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)"
+  case "$_up" in ''|*[!0-9]*) echo 0 ;; *) echo "$_up" ;; esac
+}
 while ! mkdir "$SECRETS_LOCK" 2>/dev/null; do
   _lock_i=$((_lock_i + 1))
   if [ "$_lock_i" -ge 120 ]; then
     echo "error: secrets lock $SECRETS_LOCK held for over 120s, refusing to start unlocked" >&2
     exit 1
   fi
-  if [ "$_lock_i" -ge 2 ]; then
-    # Holder may be slow, not dead: only break a lock whose mtime
-    # is at least 30s old (checked from the second wait, so an
-    # already-stale lock does not add a needless 30s boot delay),
-    # via atomic rename so exactly one waiter breaks it; everyone
-    # (breaker included) must still win mkdir.
+  _cur_token="$(cat "$SECRETS_LOCK/owner" 2>/dev/null || true)"
+  _now_up="$(_uptime_secs)"
+  if [ -z "$_cur_token" ] || [ "$_cur_token" != "$_seen_token" ]; then
+    _seen_token="$_cur_token"
+    _seen_since="$_now_up"
+  elif [ "$_now_up" != "0" ] && [ $((_now_up - _seen_since)) -ge 10 ]; then
     _lock_mtime="$(stat -c %Y "$SECRETS_LOCK" 2>/dev/null || stat -f %m "$SECRETS_LOCK" 2>/dev/null || echo 0)"
     _now="$(date +%s)"
     if [ "$_lock_mtime" != "0" ] && [ $((_now - _lock_mtime)) -ge 30 ]; then
-      echo "warning: stale secrets lock (age $((_now - _lock_mtime))s), breaking it"
-      mv "$SECRETS_LOCK" "$SECRETS_LOCK.stale.$$" 2>/dev/null || true
-      rm -rf "$SECRETS_LOCK.stale.$$" 2>/dev/null || true
-      _lock_i=0
+      echo "warning: stale secrets lock (same owner observed 10s+, age $((_now - _lock_mtime))s), breaking it"
+      _aside="$SECRETS_LOCK.stale.$$"
+      if mv "$SECRETS_LOCK" "$_aside" 2>/dev/null; then
+        _moved_token="$(cat "$_aside/owner" 2>/dev/null || true)"
+        if [ "$_moved_token" = "$_seen_token" ]; then
+          rm -rf "$_aside" 2>/dev/null || true
+        elif [ ! -e "$SECRETS_LOCK" ] && mv "$_aside" "$SECRETS_LOCK" 2>/dev/null; then
+          echo "warning: secrets lock changed owner while breaking; restored the new holder's lock and keep waiting"
+        else
+          echo "error: secrets lock state inconsistent ($_aside left in place), refusing to start unlocked" >&2
+          exit 1
+        fi
+      fi
+      _seen_token=""
+      _seen_since=0
     fi
   fi
   sleep 1
 done
 printf '%s\n' "$LOCK_TOKEN" > "$SECRETS_LOCK/owner"
+# L1: release the lock on TERM/INT/failure during secret init,
+# not only on the happy path (a killed init otherwise leaves a
+# lock the next boot must wait out).
+trap 'release_secrets_lock' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 ensure_secret() {
   _key="$1"
   case "$_key" in
@@ -69,8 +101,9 @@ ensure_secret() {
     ADMIN_SECRET) _val="${ADMIN_SECRET:-}" ;;
     *) echo "unknown secret key: $_key"; release_secrets_lock; exit 1 ;;
   esac
-  if [ -n "$_val" ]; then return 0; fi
-  if [ -f "$SECRETS_FILE" ]; then
+  _from_env=0
+  if [ -n "$_val" ]; then _from_env=1; fi
+  if [ "$_from_env" = "0" ] && [ -f "$SECRETS_FILE" ]; then
     chmod 600 "$SECRETS_FILE"
     _val="$(sed -n "s/^$_key=//p" "$SECRETS_FILE" | head -1)"
   fi
@@ -89,12 +122,22 @@ ensure_secret() {
     chmod 600 "$SECRETS_FILE"
     echo "generated persistent $_key (stored in $SECRETS_FILE, value not logged)"
   fi
+  # L2: the API refuses secrets under 32 bytes (A-L9); catch it
+  # here with an actionable message instead of a restart loop
+  # whose cause is buried in the api log. Applies to explicit
+  # env values and to a hand-shortened .secrets file alike.
+  _val_bytes="$(printf '%s' "$_val" | wc -c | tr -d ' ')"
+  if [ "$_val_bytes" -lt 32 ]; then
+    echo "error: $_key is only $_val_bytes bytes; at least 32 bytes are required. Set a longer $_key, or delete $SECRETS_FILE and restart to regenerate (all sessions are invalidated)." >&2
+    exit 1
+  fi
   # 赋值经 export 一次完成（不用 eval，避免值里的特殊字符被二次解析）。
   export "$_key=$_val"
 }
 ensure_secret PLAY_SECRET
 ensure_secret ADMIN_SECRET
 release_secrets_lock
+trap - EXIT TERM INT
 case "${MODE:-all}" in
   api) exec /usr/local/bin/iptv-api ;;
   worker) exec /usr/local/bin/iptv-worker ;;

@@ -222,6 +222,11 @@ body.no-scroll { overflow: hidden; }
 .nav-icon { width: 22px; text-align: center; flex-shrink: 0; }
 .mobile-nav-toggle { display: none; }
 .sidebar-overlay { display: none; }
+/* F-M7：移动导航纯 CSS 开关（checkbox hack）——wasm 加载
+   失败/JS 禁用时汉堡 label 仍可开抽屉；checkbox 本体
+   视觉隐藏但可聚焦，焦点环落在 label 上。 */
+.mobile-nav-checkbox { display: none; position: absolute; opacity: 0; width: 44px; height: 44px; margin: 0; pointer-events: none; }
+.sidebar-overlay-label { display: none; }
 
 /* ---------- TabBar（门户移动端底部导航） ---------- */
 .tabbar {
@@ -410,11 +415,21 @@ input.mono, textarea.mono, select.mono { font-size: 16px; }
     box-shadow: -8px 0 8px -8px rgb(0 0 0 / 25%);
   }
   .admin-table.sticky-actions tr:hover td:last-child { background: var(--c-bg); }
-  .toolbar { flex-wrap: wrap; }
+  /* F-L10：移动端顶栏不 sticky（语言切换+退出换行增高后
+     不长期占屏），语言 label 隐藏只留下拉+保存。 */
+  .toolbar { flex-wrap: wrap; position: static; }
   .toolbar-actions { flex-wrap: wrap; }
+  .toolbar .inline-form label { display: none; }
   .sidebar { display: none; }
-  .sidebar.mobile-open { display: flex; position: fixed; z-index: 40; top: 0; bottom: 0; left: 0; box-shadow: var(--shadow-l, 0 8px 32px rgb(0 0 0 / 24%)); overflow-y: auto; overscroll-behavior: contain; }
-  .mobile-nav-toggle { display: inline-flex; }
+  /* F-L10：抽屉宽随视口收缩，极窄屏不被裁。 */
+  .sidebar.mobile-open { display: flex; position: fixed; z-index: 40; top: 0; bottom: 0; left: 0; width: min(264px, 85vw); box-shadow: var(--shadow-l, 0 8px 32px rgb(0 0 0 / 24%)); overflow-y: auto; overscroll-behavior: contain; }
+  /* F-M7：checkbox 选中即展开抽屉（无 JS/wasm 亦可达）；
+     hydrate 后与 mobile_open 信号双向同步。 */
+  .app-shell:has(> .mobile-nav-checkbox:checked) .sidebar { display: flex; position: fixed; z-index: 40; top: 0; bottom: 0; left: 0; width: min(264px, 85vw); box-shadow: var(--shadow-l, 0 8px 32px rgb(0 0 0 / 24%)); overflow-y: auto; overscroll-behavior: contain; }
+  .app-shell:has(> .mobile-nav-checkbox:checked) .sidebar-overlay-label { display: block; position: fixed; inset: 0; z-index: 39; background: rgb(0 0 0 / 40%); cursor: pointer; }
+  .app-shell:has(> .mobile-nav-checkbox:focus-visible) .mobile-nav-toggle { outline: 2px solid var(--c-accent); outline-offset: 2px; }
+  .mobile-nav-checkbox { display: block; }
+  .mobile-nav-toggle { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; cursor: pointer; }
   .sidebar-overlay { display: block; position: fixed; inset: 0; z-index: 39; border: 0; padding: 0; background: rgb(0 0 0 / 40%); cursor: pointer; }
   /* F-L11：简写 padding 会覆盖 .page 的 safe-area 内边距，逐边写。 */
   .page { padding-top: var(--space-3); padding-bottom: max(var(--space-3), env(safe-area-inset-bottom)); padding-left: max(var(--space-3), env(safe-area-inset-left)); padding-right: max(var(--space-3), env(safe-area-inset-right)); }

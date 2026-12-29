@@ -109,28 +109,60 @@ impl Store {
     }
 
     pub async fn create_group(&self, req: &CreateGroupRequest) -> anyhow::Result<ChannelGroup> {
-        // B-L2：设默认与改名共用串行锁；跨进程/锁外竞态撞
-        // 默认唯一索引时整事务有界重试，不再 500。
-        let _guard = if req.is_default.unwrap_or(false) {
-            Some(self.group_rename_lock.lock().await)
-        } else {
-            None
-        };
+        // B32-M6：建组前持锁续跑 pending——pending 窗口
+        // 内新建 old 名组会让级联把新组频道误搬走。
+        let _guard = self.group_rename_lock.lock().await;
+        self.resume_pending_group_renames_locked().await?;
         let mut last_err = None;
+        // B32-L2：commit 不确定（非唯一/死锁错误后实际
+        // 已提交）才回查认成功；首试唯一冲突且同名组已
+        // 存在是真重复，必须报冲突不吞。
+        let mut saw_uncertain = false;
         for attempt in 0..3 {
             match self.create_group_once(req).await {
                 Ok(g) => return Ok(g),
-                Err(e)
-                    if attempt < 2 && (is_unique_violation_error(&e) || is_deadlock_error(&e)) =>
-                {
-                    last_err = Some(e);
-                    tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)))
+                Err(e) => {
+                    let unique = is_unique_violation_error(&e);
+                    if saw_uncertain || !unique {
+                        if let Some(g) = self.find_group_by_name(&req.name).await? {
+                            if g.sort_weight == req.sort_weight.unwrap_or(0)
+                                && g.icon == req.icon
+                                && g.is_default == req.is_default.unwrap_or(false)
+                            {
+                                return Ok(g);
+                            }
+                        }
+                    }
+                    if unique && self.find_group_by_name(&req.name).await?.is_some() {
+                        return Err(e);
+                    }
+                    if !unique && !is_deadlock_error(&e) {
+                        saw_uncertain = true;
+                    }
+                    if attempt < 2 && (unique || is_deadlock_error(&e) || saw_uncertain) {
+                        last_err = Some(e);
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            50 * (attempt as u64 + 1),
+                        ))
                         .await;
+                    } else {
+                        return Err(e);
+                    }
                 }
-                Err(e) => return Err(e),
             }
         }
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("create_group retry exhausted")))
+    }
+
+    async fn find_group_by_name(&self, name: &str) -> anyhow::Result<Option<ChannelGroup>> {
+        let row = sqlx::query(&ph(
+            &format!("SELECT {GROUP_COLS} FROM channel_group WHERE name = ?"),
+            self.dialect,
+        ))
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| row_to_group(&r)).transpose()
     }
 
     async fn create_group_once(&self, req: &CreateGroupRequest) -> anyhow::Result<ChannelGroup> {
@@ -179,6 +211,12 @@ impl Store {
     /// `sort_weight = MAX(sort_weight) + 1`）。`name` 有唯一约束，并发
     /// 重建时插入失败即回查一次（第二方已建好就直接返回它）。
     pub async fn ensure_group(&self, name: &str) -> anyhow::Result<ChannelGroup> {
+        // B32-M6：查/建前先续跑 pending（锁内），避免
+        // pending 窗口内按 old 名建组被级联误搬。
+        {
+            let _guard = self.group_rename_lock.lock().await;
+            self.resume_pending_group_renames_locked().await?;
+        }
         let existing = sqlx::query(&ph(
             &format!("SELECT {GROUP_COLS} FROM channel_group WHERE name = ?"),
             self.dialect,
@@ -380,21 +418,37 @@ impl Store {
         for attempt in 0..3 {
             match self.update_group_tx(id, req, &sets).await {
                 Ok(rename) => {
-                    if let Some((old_name, new_name)) = rename {
-                        self.run_group_rename_cascade(id, &old_name, &new_name)
-                            .await?;
-                        self.clear_group_rename_pending(id).await?;
+                    if rename.is_some() {
+                        // B32-M6：经 CAS 认领续跑本组 pending
+                        // （多进程互斥），不再直跑+无条件清。
+                        self.resume_pending_group_renames_locked().await?;
                     }
                     return self.get_group(id).await;
                 }
-                Err(e)
-                    if attempt < 2 && (is_unique_violation_error(&e) || is_deadlock_error(&e)) =>
-                {
-                    last_err = Some(e);
-                    tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)))
+                Err(e) => {
+                    // B32-L2：commit 不确定时组名可能已改、
+                    // pending 已落库——回查确认后续跑
+                    // pending 并报成功，不再误报失败留脱钩。
+                    if req.is_default != Some(true) {
+                        if let Some(want) = &req.name {
+                            if let Some(g) = self.get_group(id).await? {
+                                if &g.name == want {
+                                    self.resume_pending_group_renames_locked().await?;
+                                    return Ok(Some(g));
+                                }
+                            }
+                        }
+                    }
+                    if attempt < 2 && (is_unique_violation_error(&e) || is_deadlock_error(&e)) {
+                        last_err = Some(e);
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            50 * (attempt as u64 + 1),
+                        ))
                         .await;
+                    } else {
+                        return Err(e);
+                    }
                 }
-                Err(e) => return Err(e),
             }
         }
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("update_group retry exhausted")))
@@ -523,10 +577,13 @@ impl Store {
         Ok(())
     }
 
-    /// 分批级联频道 group_title：每批先选 id（BINARY 精确
-    /// 匹配旧名、排除已等于新名），再按 id 更新；进度以
-    /// 选出 id 为准，不看 rows_affected（MySQL ci 大小写
-    /// 改名同值更新计 0）。批间放锁，死锁整批重试。
+    /// 分批级联频道 group_title。B32-M3：MySQL 条件
+    /// `group_title = ? AND BINARY group_title = BINARY ?`
+    /// 让 ci 索引先缩小候选（旧版纯 BINARY 使索引不可用，
+    /// 495k 台每批全表扫描）；id 游标单趟分页 5000，
+    /// 结束后校验 sweep（级联期间新建 old 名频道再趟，
+    /// 上限 3 趟）。进度以选出 id 为准不看
+    /// rows_affected（ci 大小写改名同值更新计 0）。
     async fn run_group_rename_cascade(
         &self,
         group_id: i64,
@@ -537,67 +594,84 @@ impl Store {
         if old_name == new_name {
             return Ok(());
         }
-        // MySQL ci 排序下 = 不分大小写，须 BINARY 比较；
-        // PG/SQLite 默认即大小写敏感。
-        let (old_cmp, new_cmp) = if self.dialect == Dialect::MySql {
-            (
-                "BINARY group_title = BINARY ?",
-                "BINARY group_title <> BINARY ?",
-            )
+        let old_cond = if self.dialect == Dialect::MySql {
+            "group_title = ? AND BINARY group_title = BINARY ?"
         } else {
-            ("group_title = ?", "group_title <> ?")
+            "group_title = ?"
         };
-        loop {
-            let ids: Vec<i64> = sqlx::query_scalar(&ph(
-                &format!(
-                    "SELECT id FROM channel WHERE {old_cmp} AND {new_cmp} ORDER BY id ASC LIMIT 1000"
-                ),
-                self.dialect,
-            ))
-            .bind(old_name)
-            .bind(new_name)
-            .fetch_all(&self.pool)
-            .await?;
-            if ids.is_empty() {
-                return Ok(());
-            }
-            let marks = vec!["?"; ids.len()].join(",");
-            let mut attempt = 0;
+        let old_binds = if self.dialect == Dialect::MySql { 2 } else { 1 };
+        for _pass in 0..3 {
+            let mut last_id: i64 = 0;
             loop {
-                let raw = format!(
-                    "UPDATE channel SET group_title = ? WHERE id IN ({marks}) AND {old_cmp}"
+                let select_raw = format!(
+                    "SELECT id FROM channel WHERE {old_cond} AND id > ? ORDER BY id ASC LIMIT 5000"
                 );
-                let sql = ph(&raw, self.dialect);
-                let mut q = sqlx::query(&sql).bind(new_name);
-                for cid in &ids {
-                    q = q.bind(cid);
+                let select_sql = ph(&select_raw, self.dialect);
+                let mut q = sqlx::query_scalar::<_, i64>(&select_sql);
+                for _ in 0..old_binds {
+                    q = q.bind(old_name);
                 }
-                match q.bind(old_name).execute(&self.pool).await {
-                    Ok(_) => break,
-                    Err(e) => {
-                        let e = anyhow::Error::from(e);
-                        if is_deadlock_error(&e) && attempt < 3 {
-                            attempt += 1;
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                50 * attempt as u64,
-                            ))
-                            .await;
-                        } else {
-                            return Err(e);
+                let ids: Vec<i64> = q.bind(last_id).fetch_all(&self.pool).await?;
+                if ids.is_empty() {
+                    break;
+                }
+                last_id = *ids.last().unwrap();
+                let marks = vec!["?"; ids.len()].join(",");
+                let mut attempt = 0;
+                loop {
+                    let raw = format!(
+                        "UPDATE channel SET group_title = ? WHERE id IN ({marks}) AND {old_cond}"
+                    );
+                    let sql = ph(&raw, self.dialect);
+                    let mut q = sqlx::query(&sql).bind(new_name);
+                    for cid in &ids {
+                        q = q.bind(cid);
+                    }
+                    for _ in 0..old_binds {
+                        q = q.bind(old_name);
+                    }
+                    match q.execute(&self.pool).await {
+                        Ok(_) => break,
+                        Err(e) => {
+                            let e = anyhow::Error::from(e);
+                            if is_deadlock_error(&e) && attempt < 3 {
+                                attempt += 1;
+                                tokio::time::sleep(std::time::Duration::from_millis(
+                                    50 * attempt as u64,
+                                ))
+                                .await;
+                            } else {
+                                return Err(e);
+                            }
                         }
                     }
                 }
+                if ids.len() < 5000 {
+                    break;
+                }
+            }
+            // 校验 sweep：仍有 old 名行（级联期间新建）再趟。
+            let count_raw = format!("SELECT COUNT(*) FROM channel WHERE {old_cond}");
+            let count_sql = ph(&count_raw, self.dialect);
+            let mut q = sqlx::query_scalar::<_, i64>(&count_sql);
+            for _ in 0..old_binds {
+                q = q.bind(old_name);
+            }
+            let remaining: i64 = q.fetch_one(&self.pool).await?;
+            if remaining == 0 {
+                return Ok(());
             }
         }
+        Ok(())
     }
 
-    /// 续跑全部 pending 改名级联（调用方须已持串行锁，或
-    /// 启动期单线程调用）。目标名以组当前名为准（崩溃后
-    /// 又被改名时链式搬到现名）；组已删则按 pending 新名
-    /// 搬完后清记录。
+    /// 续跑全部 pending 改名级联（调用方须已持进程内
+    /// 串行锁，或启动期调用）。B32-M6：多进程互斥走
+    /// pending 行 CAS 认领（claim token+时刻写回
+    /// setting_value，鲜活认领 <600 秒他人跳过、过期
+    /// 可接管，清记录 CAS delete）；B32-L1：逐项隔离，
+    /// 单项毒丸不中断其余。
     async fn resume_pending_group_renames_locked(&self) -> anyhow::Result<()> {
-        // system_setting 可能尚不存在（极早期半装库）：无表
-        // 即无 pending，跳过不报错。
         let rows = sqlx::query(
             "SELECT setting_key, setting_value FROM system_setting WHERE substr(setting_key, 1, 25) = '__group_rename_pending__:' LIMIT 100",
         )
@@ -611,35 +685,93 @@ impl Store {
             }
         };
         for row in &rows {
-            let key = r_string(row, "setting_key")?;
-            let Some(group_id) = key
-                .strip_prefix("__group_rename_pending__:")
-                .and_then(|v| v.parse::<i64>().ok())
-            else {
-                continue;
-            };
-            let value = r_string(row, "setting_value")?;
-            let parsed: serde_json::Value =
-                serde_json::from_str(&value).unwrap_or(serde_json::Value::Null);
-            let (Some(old_name), Some(new_name)) = (
-                parsed.get("old").and_then(|v| v.as_str()),
-                parsed.get("new").and_then(|v| v.as_str()),
-            ) else {
-                tracing::warn!("group rename pending {key} malformed, clearing");
-                self.clear_group_rename_pending(group_id).await?;
-                continue;
-            };
-            let target = match self.get_group(group_id).await? {
-                Some(g) => g.name,
-                None => new_name.to_string(),
-            };
-            tracing::info!(
-                "resuming group rename cascade group={group_id} {old_name:?} -> {target:?}"
-            );
-            self.run_group_rename_cascade(group_id, old_name, &target)
-                .await?;
-            self.clear_group_rename_pending(group_id).await?;
+            if let Err(e) = self.resume_one_pending(row).await {
+                tracing::error!("resume group rename pending item failed: {e:#}");
+            }
         }
+        Ok(())
+    }
+
+    async fn resume_one_pending(&self, row: &AnyRow) -> anyhow::Result<()> {
+        let key = r_string(row, "setting_key")?;
+        let Some(group_id) = key
+            .strip_prefix("__group_rename_pending__:")
+            .and_then(|v| v.parse::<i64>().ok())
+        else {
+            return Ok(());
+        };
+        let value = r_string(row, "setting_value")?;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&value).unwrap_or(serde_json::Value::Null);
+        let (Some(old_name), Some(new_name)) = (
+            parsed.get("old").and_then(|v| v.as_str()),
+            parsed.get("new").and_then(|v| v.as_str()),
+        ) else {
+            tracing::warn!("group rename pending {key} malformed, clearing");
+            self.clear_group_rename_pending(group_id).await?;
+            return Ok(());
+        };
+        // B32-L1：毒丸记录（超长/同名）清除不续跑。
+        if old_name.chars().count() > 512 || new_name.chars().count() > 512 || old_name == new_name
+        {
+            tracing::warn!("group rename pending {key} invalid names, clearing");
+            self.clear_group_rename_pending(group_id).await?;
+            return Ok(());
+        }
+        let (old_name, new_name) = (old_name.to_string(), new_name.to_string());
+        // CAS 认领：鲜活认领跳过。
+        let now = epoch(Utc::now());
+        if let Some(claimed_at) = parsed.get("claimed_at").and_then(|v| v.as_i64()) {
+            if now - claimed_at < 600 {
+                return Ok(());
+            }
+        }
+        let claim = format!(
+            "{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(now)
+        );
+        let claimed_value = serde_json::json!({
+            "old": old_name, "new": new_name,
+            "claim": claim, "claimed_at": now,
+        })
+        .to_string();
+        let value_cmp = if self.dialect == Dialect::MySql {
+            "BINARY setting_value = BINARY ?"
+        } else {
+            "setting_value = ?"
+        };
+        let claim_raw = format!(
+            "UPDATE system_setting SET setting_value = ?, updated_at = ? WHERE setting_key = ? AND {value_cmp}"
+        );
+        let claim_sql = ph(&claim_raw, self.dialect);
+        let n = sqlx::query(&claim_sql)
+            .bind(&claimed_value)
+            .bind(now)
+            .bind(&key)
+            .bind(&value)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if n == 0 {
+            // 他进程已认领/已清。
+            return Ok(());
+        }
+        let target = match self.get_group(group_id).await? {
+            Some(g) => g.name,
+            None => new_name.clone(),
+        };
+        tracing::info!("resuming group rename cascade group={group_id} {old_name:?} -> {target:?}");
+        self.run_group_rename_cascade(group_id, &old_name, &target)
+            .await?;
+        // CAS delete：只清自己认领的记录。
+        let clear_raw = format!("DELETE FROM system_setting WHERE setting_key = ? AND {value_cmp}");
+        let clear_sql = ph(&clear_raw, self.dialect);
+        sqlx::query(&clear_sql)
+            .bind(&key)
+            .bind(&claimed_value)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

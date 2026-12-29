@@ -149,6 +149,11 @@ impl M3uParser {
             // 频道。扩展行（opts）超限不清，不误杀待配频道。
             let head = raw_line.trim_start();
             if !head.starts_with("#EXTVLCOPT:") && !head.starts_with("#KODIPROP:") {
+                // C32-L11：超限丢弃的频道计 dropped——调用方
+                // 据此跳过 missing 判定，不误判尾部消失。
+                if head.starts_with("#EXTINF:") || !head.starts_with('#') {
+                    self.dropped_channels += 1;
+                }
                 self.pending = None;
             }
             self.push_error(
@@ -180,6 +185,7 @@ impl M3uParser {
                 // C-L6：畸形 EXTINF 清 pending——后续 URL 行
                 // 不再错挂到上一频道。
                 self.pending = None;
+                self.dropped_channels += 1;
                 self.push_error(line_no, "EXTINF 缺少逗号后的频道标题".into());
                 return;
             };
@@ -187,6 +193,12 @@ impl M3uParser {
                 rest[..comma].to_string(),
                 rest[comma + 1..].trim().to_string(),
             );
+            if self.pending.is_some() {
+                // 上一 EXTINF 无 URL 被覆盖：计 dropped+报错，
+                // 不再静默丢失（C32-L10/L11）。
+                self.dropped_channels += 1;
+                self.push_error(line_no, "上一 #EXTINF 没有对应的播放地址".into());
+            }
             self.pending = Some(PendingChannel {
                 line_no,
                 attrs,
@@ -220,11 +232,13 @@ impl M3uParser {
         }
         // 播放地址行
         let Some(pending) = self.pending.take() else {
+            self.dropped_channels += 1;
             self.push_error(line_no, "播放地址前缺少 #EXTINF 行".into());
             return;
         };
         let _ = pending.line_no;
         if !is_playable_url(line) {
+            self.dropped_channels += 1;
             self.push_error(
                 line_no,
                 format!("非法播放地址: {}", truncate_for_error(line)),
@@ -290,7 +304,7 @@ impl M3uParser {
             self.out.errors.push(M3uLineError {
                 line: 0,
                 message: format!(
-                    "频道数超过 {MAX_CHANNELS} 上限，另有 {} 条已跳过",
+                    "另有 {} 条频道被丢弃（超上限/畸形/非法地址）",
                     self.dropped_channels
                 ),
             });
@@ -354,9 +368,19 @@ pub fn parse_m3u_reader<R: std::io::BufRead>(reader: R) -> std::io::Result<Parse
 pub const PROGRESS_EVERY_LINES: usize = 2000;
 
 pub fn parse_m3u_reader_progress<R: std::io::BufRead, F: FnMut(usize, usize, usize)>(
+    reader: R,
+    on_progress: F,
+) -> std::io::Result<ParseOutcome> {
+    parse_m3u_reader_progress_deadline(reader, on_progress, None).map(|o| o.expect("no deadline"))
+}
+
+/// C32-L13：带 deadline 的流式解析（上传任务用）——超时
+/// 返回 Ok(None) 主动退出，不留僵尸占 blocking 线程。
+pub fn parse_m3u_reader_progress_deadline<R: std::io::BufRead, F: FnMut(usize, usize, usize)>(
     mut reader: R,
     mut on_progress: F,
-) -> std::io::Result<ParseOutcome> {
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<Option<ParseOutcome>> {
     let mut p = M3uParser::new();
     let mut line_no = 0usize;
     loop {
@@ -402,6 +426,9 @@ pub fn parse_m3u_reader_progress<R: std::io::BufRead, F: FnMut(usize, usize, usi
             break;
         }
         line_no += 1;
+        if line_no % 8192 == 0 && deadline.is_some_and(|d| std::time::Instant::now() > d) {
+            return Ok(None);
+        }
         let text = String::from_utf8_lossy(&buf);
         let line = if line_no == 1 {
             text.strip_prefix('\u{feff}').unwrap_or(&text)
@@ -417,7 +444,7 @@ pub fn parse_m3u_reader_progress<R: std::io::BufRead, F: FnMut(usize, usize, usi
     }
     let out = p.finish();
     on_progress(out.total_lines, out.channels.len(), out.errors.len());
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// 引号外第一个逗号的位置（中31）：双引号内逗号不算分隔；
@@ -530,7 +557,8 @@ mod tests {
             Some("https://cdn/cctv5.png")
         );
         assert_eq!(out.channels[1].name, "CCTV-1"); // 无 tvg-name 时回退标题
-        assert_eq!(out.errors.len(), 1); // 仅非法 URL
+        assert_eq!(out.errors.len(), 2); // 非法 URL + dropped 汇总（C32-L11）
+        assert_eq!(out.dropped_channels, 1);
     }
 
     #[test]
@@ -581,8 +609,9 @@ mod tests {
             text.push_str(&format!("#EXTINF:-1,Bad{i}\nnot a url\n"));
         }
         let out = parse_m3u(&text);
-        assert_eq!(out.errors.len(), MAX_ERRORS + 1);
-        assert!(out.errors[MAX_ERRORS].message.contains("条错误已省略"));
+        // +1 错误省略汇总 +1 dropped 汇总（C32-L11）。
+        assert_eq!(out.errors.len(), MAX_ERRORS + 2);
+        assert!(out.errors[MAX_ERRORS + 1].message.contains("条错误已省略"));
     }
 
     #[test]
@@ -618,5 +647,18 @@ mod tests {
         assert_eq!(out.channels.len(), 1);
         assert_eq!(out.channels[0].name, "B");
         assert!(out.errors.iter().all(|e| e.message.len() < 1000));
+    }
+    #[test]
+    fn dropped_counts_malformed_and_orphan() {
+        // C32-L10/L11：畸形 EXTINF、缺 EXTINF 的 URL、
+        // 非法地址均计 dropped（missing 判定据此跳过）。
+        let text = "#EXTM3U\n#EXTINF:-1 no-comma\nhttp://example.com/a.m3u8\nhttp://example.com/orphan.m3u8\n#EXTINF:-1,Bad\nnot a url\n#EXTINF:-1,Good\nhttp://example.com/g.m3u8\n";
+        let out = parse_m3u(text);
+        assert_eq!(out.channels.len(), 1);
+        assert!(
+            out.dropped_channels >= 2,
+            "dropped={}",
+            out.dropped_channels
+        );
     }
 }

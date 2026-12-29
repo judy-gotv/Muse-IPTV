@@ -252,6 +252,11 @@ impl Store {
                 let fresh = lease.status == "active"
                     && epoch(now) - epoch(lease.last_activity_at) <= PLAYBACK_IDLE_WINDOW_SECS;
                 if fresh {
+                    // A32-L7：续接也查上限——存量超额（上限
+                    // 调低/历史超发）实例续接被拒直至回落到
+                    // 上限内，不再无限续命超额。
+                    self.ensure_instance_slot_tx(&mut conn, user_id, &key, now)
+                        .await?;
                     // 清单续接节流：30 秒内重复续接直接返回现有租约，
                     // 不写库（播放器每几秒刷一次清单时不再每刷一写）。
                     if epoch(now) - epoch(lease.last_activity_at) < 30 {
@@ -750,7 +755,13 @@ impl Store {
         let result = async {
             // 先按 instance_uid 对齐会话：选出本批 uid 再更新
             // 两表，同事务不留一半 expired。
-            let raw = format!("SELECT instance_uid FROM playback_lease WHERE id IN ({marks}) AND status = 'active' AND last_activity_at < ?");
+            // B32-M4：选 uid 时 FOR UPDATE 锁租约行——
+            // 续活事务（先锁租约行更新活动时间）与本批
+            // 串行，不再选出后被续活仍误过期会话。
+            let raw = format!(
+                "SELECT instance_uid FROM playback_lease WHERE id IN ({marks}) AND status = 'active' AND last_activity_at < ?{}",
+                for_update(self.dialect)
+            );
             let uid_sql = ph(&raw, self.dialect);
             let mut q = sqlx::query_scalar::<_, String>(&uid_sql);
             for id in ids {
@@ -772,13 +783,15 @@ impl Store {
                 .await?
                 .rows_affected();
             let uid_marks = vec!["?"; uids.len()].join(",");
-            let raw = format!("UPDATE playback_session SET status = 'expired', ended_at = ? WHERE session_uid IN ({uid_marks}) AND status = 'active'");
+            // B32-M4：会话更新带 heartbeat 复核（刚续活
+            // 的会话 last_heartbeat_at 已刷新，不误杀）。
+            let raw = format!("UPDATE playback_session SET status = 'expired', ended_at = ? WHERE session_uid IN ({uid_marks}) AND status = 'active' AND last_heartbeat_at < ?");
             let sess_sql = ph(&raw, self.dialect);
             let mut q = sqlx::query(&sess_sql).bind(epoch(cutoff));
             for uid in &uids {
                 q = q.bind(uid);
             }
-            q.execute(&mut *tx).await?;
+            q.bind(epoch(cutoff)).execute(&mut *tx).await?;
             Ok(leases)
         }
         .await;

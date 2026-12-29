@@ -180,12 +180,25 @@ fn parts_forwarded_proto() -> Option<String> {
 
 #[cfg(feature = "ssr")]
 fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        // 不跟随重定向：登录/注册的 Set-Cookie 必须原样转发给浏览器。
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    // F-L8：进程级复用（连接池），与 main.rs 同款；构建
+    // 失败直接退出，不静默降级丢超时/禁重定向。
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            match reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                // 不跟随重定向：登录/注册的 Set-Cookie 必须原样转发给浏览器。
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("portal: refusing to start: cannot build HTTP client: {e}");
+                    std::process::exit(1);
+                }
+            }
+        })
+        .clone()
 }
 
 /// GET 后端接口，返回 `Envelope<T>` 的 data；401 返回 `Ok(None)`（未登录）。
@@ -204,7 +217,7 @@ async fn api_get<T: DeserializeOwned>(
     if let Some(s) = sid {
         cookie.push_str(&format!("iptv_portal_sid={s}"));
     }
-    if let Some(l) = parts_cookie("iptv_locale") {
+    if let Some(l) = parts_cookie("iptv_locale").and_then(|l| iptv_i18n::normalize_locale(&l)) {
         if !cookie.is_empty() {
             cookie.push_str("; ");
         }
@@ -277,7 +290,7 @@ async fn api_post<B: Serialize, T: DeserializeOwned>(
         req = req.header("x-csrf-token", c);
     }
     // m22：语言转发（与 api_get 同款）。
-    if let Some(l) = parts_cookie("iptv_locale") {
+    if let Some(l) = parts_cookie("iptv_locale").and_then(|l| iptv_i18n::normalize_locale(&l)) {
         if !cookie.is_empty() {
             cookie.push_str("; ");
         }
@@ -745,6 +758,38 @@ fn ErrorNotice(
     }
 }
 
+/// flash 提示（F-L3）：只读服务端写的短时效 Cookie，
+/// URL `?error=`/`?saved=` 一律忽略（链接塞文案/假成功）。
+/// 值在组件创建时捕获（SSR/hydrate 一致），hydrate 后
+/// Effect 清 Cookie 防下次导航重复显示；无 JS 时 90 秒
+/// 过期自动消失。
+#[component]
+fn FlashNotice() -> impl IntoView {
+    let flash = parts_cookie("iptv_flash_portal").and_then(|v| iptv_ui::parse_flash_cookie(&v));
+    Effect::new(move |_| {
+        #[cfg(not(feature = "ssr"))]
+        {
+            use wasm_bindgen::JsCast;
+            if let Some(html) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.dyn_into::<web_sys::HtmlDocument>().ok())
+            {
+                let _ = html.set_cookie("iptv_flash_portal=; Path=/; Max-Age=0");
+            }
+        }
+    });
+    match flash {
+        Some((true, text)) => {
+            view! { <div class="notice notice-error" role="alert">{text}</div> }.into_any()
+        }
+        Some((false, _)) => view! {
+            <div class="notice notice-success" role="status">{t_or("common.saved", "Saved")}</div>
+        }
+        .into_any(),
+        None => view! { "" }.into_any(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // §4.4 门户页面
 // ---------------------------------------------------------------------------
@@ -752,8 +797,6 @@ fn ErrorNotice(
 /// `/` 落地页：用户名/邮箱 + 密码登录，及注册入口。
 #[component]
 fn LandingPage() -> impl IntoView {
-    let query = use_query_map();
-    let error = move || query.get().get("error").unwrap_or_default();
     // v0.1.10（问题 7）：注册入口只在开关开时显示。
     let reg_open =
         Resource::new_blocking(|| (), |_| async move { portal_registration_open().await });
@@ -765,12 +808,7 @@ fn LandingPage() -> impl IntoView {
             <div class="card glass" style="max-width:560px;margin:0 auto">
                 <h1 style="font-size:var(--text-title1);margin-top:0">{t_or("common.app-name", "IPTV Platform")}</h1>
                 <p style="color:var(--c-label-secondary)">{t_or("portal.landing-hint", "Sign in with your username or email and password.")}</p>
-                {move || {
-                    let e = error();
-                    if e.is_empty() { view! { "" }.into_any() } else {
-                        view! { <div class="notice notice-error" role="alert">{e}</div> }.into_any()
-                    }
-                }}
+                <FlashNotice/>
                 <form method="post" action="/login">
                     <TextField label=t_or("portal.identifier-label", "Username or email") name="identifier" required=true autocomplete="username"/>
                     <TextField label=t_or("portal.password-label", "Password") name="password" input_type="password" required=true autocomplete="current-password"/>
@@ -794,8 +832,6 @@ fn LandingPage() -> impl IntoView {
 /// 自助注册页：用户名与密码必填，显示名/邮箱/电话可选。
 #[component]
 fn RegisterPage() -> impl IntoView {
-    let query = use_query_map();
-    let error = move || query.get().get("error").unwrap_or_default();
     let reg_open =
         Resource::new_blocking(|| (), |_| async move { portal_registration_open().await });
     view! {
@@ -805,12 +841,7 @@ fn RegisterPage() -> impl IntoView {
         <div class="page">
             <div class="card glass" style="max-width:560px;margin:0 auto">
                 <h1 style="font-size:var(--text-title1);margin-top:0">{t_or("portal.register", "Register")}</h1>
-                {move || {
-                    let e = error();
-                    if e.is_empty() { view! { "" }.into_any() } else {
-                        view! { <div class="notice notice-error" role="alert">{e}</div> }.into_any()
-                    }
-                }}
+                <FlashNotice/>
                 <Suspense fallback=LoadingSkeleton>
                     {move || reg_open.get().map(|res| match res {
                         Ok(true) => view! {
@@ -931,6 +962,34 @@ fn copy_text(
     copy_failed: RwSignal<bool>,
 ) {
     copy_failed.set(false);
+    // F-L6：安全上下文且 Clipboard 可用时先走 API（无临时
+    // textarea 焦点/键盘闪烁）；write_text 在点击手势内
+    // 同步发起，reject 后再 execCommand 兜底。非安全
+    // 上下文（明文 HTTP）仍同步 execCommand 优先。
+    let secure = web_sys::window()
+        .and_then(|w| {
+            js_sys::Reflect::get(&w, &wasm_bindgen::JsValue::from_str("isSecureContext")).ok()
+        })
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if secure {
+        if let Some(clipboard) = navigator_clipboard() {
+            let promise = clipboard.write_text(&text);
+            leptos::task::spawn_local(async move {
+                match wasm_bindgen_futures::JsFuture::from(promise).await {
+                    Ok(_) => mark_copied(copied, seq),
+                    Err(_) => {
+                        if copy_via_exec_command(&text) {
+                            mark_copied(copied, seq);
+                        } else {
+                            copy_failed.set(true);
+                        }
+                    }
+                }
+            });
+            return;
+        }
+    }
     if copy_via_exec_command(&text) {
         mark_copied(copied, seq);
         return;
@@ -952,9 +1011,6 @@ fn copy_text(
 #[component]
 fn MePage() -> impl IntoView {
     let me = Resource::new_blocking(|| (), |_| async move { api_me().await });
-    let query = use_query_map();
-    let error = move || query.get().get("error").unwrap_or_default();
-    let saved = move || query.get().get("saved").is_some();
     // 订阅地址 / Token 复制（v0.1.18，F5；v0.1.19 残留修复）：
     // 优先 Clipboard API，失败时降级 execCommand，仍失败显示本地化
     // 错误提示；成功文案 2 秒后复位。两个按钮各用一套
@@ -975,15 +1031,7 @@ fn MePage() -> impl IntoView {
     let save_token_msg = t_or("portal.subscription-token-save-confirm", "Saving a new subscription token immediately invalidates the old subscription URL and issued playback URLs. Continue?");
     view! {
         <PortalLayout title=t_or("common.nav-me", "My Profile") active="me">
-            {move || {
-                let e = error();
-                if e.is_empty() { view! { "" }.into_any() } else {
-                    view! { <div class="notice notice-error" role="alert">{e}</div> }.into_any()
-                }
-            }}
-            {move || saved().then(|| view! {
-                <div class="notice notice-success" role="status">{t_or("common.saved", "Saved")}</div>
-            })}
+            <FlashNotice/>
             <Suspense fallback=LoadingSkeleton>
                 {move || me.get().map(|res| match res {
                     Ok(Some(m)) => {
@@ -1277,6 +1325,26 @@ fn WatchPage() -> impl IntoView {
     // F-L3：EPG 非 blocking 资源，SSR 不等它（播放器先出），
     // Suspense fallback 占位，数据到后填侧栏。
     let epg = Resource::new(channel_id, |id| async move { api_watch_epg(id).await });
+    // F-L11：EPG 60 秒轮询刷新，长播跨节目「正在播」不
+    // 停在旧节目；页面不可见时跳过，卸载清定时器。
+    Effect::new(move |_| {
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Ok(handle) = set_interval_with_handle(
+                move || {
+                    let hidden = web_sys::window()
+                        .and_then(|w| w.document())
+                        .is_some_and(|d| d.hidden());
+                    if !hidden {
+                        epg.refetch();
+                    }
+                },
+                std::time::Duration::from_secs(60),
+            ) {
+                on_cleanup(move || handle.clear());
+            }
+        }
+    });
     // 播放失败回调：真实调 POST /api/v1/playback/stop 释放会话（§4.6）。
     let stop_action = Action::new(|uid: &String| {
         let uid = uid.clone();
@@ -1405,13 +1473,9 @@ fn HistoryPage() -> impl IntoView {
 #[component]
 fn SettingsPage() -> impl IntoView {
     let me = Resource::new_blocking(|| (), |_| async move { api_me().await });
-    let query = use_query_map();
-    let saved = move || query.get().get("saved").is_some();
     view! {
         <PortalLayout title=t_or("common.nav-settings", "Settings") active="settings">
-            {move || saved().then(|| view! {
-                <div class="notice notice-success" role="status">{t_or("common.saved", "Saved")}</div>
-            })}
+            <FlashNotice/>
             <Suspense fallback=LoadingSkeleton>
                 {move || me.get().map(|res| match res {
                     Ok(Some(m)) => view! {

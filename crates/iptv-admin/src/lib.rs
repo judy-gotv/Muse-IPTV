@@ -103,10 +103,25 @@ fn parts_accept_language() -> Option<String> {
 
 #[cfg(feature = "ssr")]
 fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    // F-L8：进程级复用（连接池），与 main.rs 同款；构建
+    // 失败直接退出，不静默降级丢超时；禁重定向（与门户
+    // 一致，Set-Cookie/错误不被跟随吞掉）。
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            match reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("admin: refusing to start: cannot build HTTP client: {e}");
+                    std::process::exit(1);
+                }
+            }
+        })
+        .clone()
 }
 
 /// GET 后端接口；401 返回 `Ok(None)`（未登录）。
@@ -122,7 +137,7 @@ fn forwarded_headers() -> (String, Option<String>) {
     if let Some(s) = parts_cookie("iptv_admin_sid") {
         cookie.push_str(&format!("iptv_admin_sid={s}"));
     }
-    if let Some(l) = parts_cookie("iptv_locale") {
+    if let Some(l) = parts_cookie("iptv_locale").and_then(|l| iptv_i18n::normalize_locale(&l)) {
         if !cookie.is_empty() {
             cookie.push_str("; ");
         }
@@ -599,6 +614,21 @@ pub fn App() -> impl IntoView {
     // Routes（登录页不再等后端 15 秒超时），hydrate 后 Action
     // 拉新角色更新信号，徽标与写按钮（F-M5 Memo）随之更新。
     let role_action = Action::new(|_: &()| async move { admin_current_role().await });
+    // F-L12：角色刷新在飞起始时刻（毫秒）——fetch 无客户
+    // 端超时挂死时 pending 永不落，60 秒轮询一律跳过，
+    // 角色永久陈旧。超过 30 秒视为失效允许再 dispatch。
+    let role_dispatch_ms = RwSignal::new(0.0f64);
+    let dispatch_role = move || {
+        #[cfg(target_arch = "wasm32")]
+        {
+            role_dispatch_ms.set(js_sys::Date::now());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = role_dispatch_ms;
+        }
+        role_action.dispatch(());
+    };
     Effect::new(move |_| {
         if let Some(Ok(fresh)) = role_action.value().get() {
             if role.get_untracked() != fresh {
@@ -610,14 +640,24 @@ pub fn App() -> impl IntoView {
     // 在飞守卫：后端慢时不叠加请求，旧结果迟到不覆盖新角色。
     Effect::new(move |_| {
         if !role_action.pending().get_untracked() {
-            role_action.dispatch(());
+            dispatch_role();
         }
     });
     poll_every(
         60,
         move || {
-            if !role_action.pending().get_untracked() {
-                role_action.dispatch(());
+            let stale = {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    js_sys::Date::now() - role_dispatch_ms.get_untracked() > 30_000.0
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    false
+                }
+            };
+            if !role_action.pending().get_untracked() || stale {
+                dispatch_role();
             }
         },
         || false,
@@ -704,6 +744,17 @@ fn editing_in_progress() -> bool {
                 let _ = active.dyn_into::<web_sys::HtmlElement>();
                 return true;
             }
+            // F-M4：焦点停在表格内按钮/summary（Kick/同步/
+            // 删除/展开）时同样暂停轮询——整表重建丢焦点，
+            // 鼠标按下抬起间行移位可误点相邻行。长期不刷新
+            // 由 RefreshBar「轮询已暂停」明示平衡。
+            if matches!(tag.as_str(), "BUTTON" | "SUMMARY" | "A") {
+                if let Ok(el) = active.dyn_into::<web_sys::Element>() {
+                    if el.closest(".admin-table").ok().flatten().is_some() {
+                        return true;
+                    }
+                }
+            }
         }
         false
     }
@@ -743,11 +794,31 @@ fn now_label() -> String {
 /// 刷新按钮 + 数据时间戳（N3-F8）。
 #[component]
 fn RefreshBar(updated: RwSignal<String>, on_refresh: Callback<()>) -> impl IntoView {
+    // F-M4：轮询因编辑/焦点守卫暂停时明示，不再静默长期
+    // 不刷新。每 2 秒复查守卫状态（轻量 DOM 查询）。
+    let paused = RwSignal::new(false);
+    Effect::new(move |_| {
+        #[cfg(target_arch = "wasm32")]
+        {
+            paused.set(editing_in_progress());
+            if let Ok(handle) = set_interval_with_handle(
+                move || paused.set(editing_in_progress()),
+                std::time::Duration::from_secs(2),
+            ) {
+                on_cleanup(move || handle.clear());
+            }
+        }
+    });
     view! {
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
             <button class="btn btn-tinted" type="button" on:click=move |_| on_refresh.run(())>
                 {t_or("common.refresh", "Refresh")}
             </button>
+            {move || paused.get().then(|| view! {
+                <span style="font-size:var(--text-footnote);color:var(--c-warning,#b45309)">
+                    {t_or("common.polling-paused", "Auto-refresh paused while editing")}
+                </span>
+            })}
             {move || {
                 let at = updated.get();
                 if at.is_empty() {
@@ -792,7 +863,7 @@ fn AdminLayout(
     let collapsed = RwSignal::new(false);
     let mobile_open = RwSignal::new(false);
     // v0.1.17：汉堡按钮引用（Esc 关闭抽屉后焦点回此按钮）。
-    let nav_toggle = NodeRef::<leptos::html::Button>::new();
+    let nav_toggle = NodeRef::<leptos::html::Input>::new();
     // v0.1.17：抽屉行为——Esc 关闭、打开时锁定 body 滚动。
     // 监听挂在 window 上（焦点在 body 时外层 div 的 on:keydown 收不到
     // 冒泡）；Effect 只在浏览器端执行，SSR 渲染不受影响。
@@ -807,6 +878,11 @@ fn AdminLayout(
                 .and_then(|d| d.body())
             {
                 let _ = body.class_list().toggle_with_force("no-scroll", open);
+            }
+            // F-M7：checkbox 纯 CSS 开关与信号双向同步
+            // （Esc/点导航关抽屉时一并取消勾选）。
+            if let Some(cb) = nav_toggle.get() {
+                cb.set_checked(open);
             }
             if open {
                 if let Some(first) = web_sys::window()
@@ -975,13 +1051,30 @@ fn AdminLayout(
     };
     view! {
         <div class="app-shell" on:keydown=on_shell_keydown>
+            // F-M7：纯 CSS 导航开关——wasm 失败/JS 禁用时
+            // 汉堡 label 勾选本框即展开抽屉（design.css
+            // :has 规则）；hydrate 后 change 同步信号。
+            <input class="mobile-nav-checkbox" type="checkbox" id="admin-nav-toggle" node_ref=nav_toggle aria-label=t_or("common.open-navigation", "Open navigation menu") aria-controls="admin-sidebar" on:change=move |ev| {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    use wasm_bindgen::JsCast;
+                    if let Some(cb) = ev.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) {
+                        mobile_open.set(cb.checked());
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                let _ = ev;
+            }/>
+            <label class="sidebar-overlay-label" for="admin-nav-toggle" aria-label=t_or("common.close-navigation", "Close navigation menu")></label>
+            // 无 JS 兜底：侧栏默认展开为静态块，导航可达。
+            <noscript><style>"@media (max-width: 768px) { .app-shell { flex-direction: column; } .sidebar { display: flex; position: static; width: auto; height: auto; } .mobile-nav-toggle { display: none; } }"</style></noscript>
             {move || mobile_open.get().then(|| view! {
                 <button class="sidebar-overlay" type="button" aria-label=t_or("common.close-navigation", "Close navigation menu") on:click=move |_| mobile_open.set(false)></button>
             })}
             <Sidebar title=t_or("common.app-name", "IPTV Platform") items=items collapsed=collapsed mobile_open=mobile_open on_toggle=toggle on_navigate=close_mobile toggle_label=t_or("common.toggle-sidebar", "Toggle sidebar")/>
             <div class="app-main" inert=move || mobile_open.get()>
                 <Toolbar title=title>
-                    <button class="btn btn-plain mobile-nav-toggle" type="button" node_ref=nav_toggle aria-label=t_or("common.open-navigation", "Open navigation menu") aria-expanded=move || mobile_open.get().to_string() aria-controls="admin-sidebar" on:click=move |_| mobile_open.update(|v| *v = !*v)>"☰"</button>
+                    <label class="btn btn-plain mobile-nav-toggle" for="admin-nav-toggle" aria-label=t_or("common.open-navigation", "Open navigation menu")>"☰"</label>
                     {move || {
                         let role_text = role_ctx
                             .and_then(|c| c.0.get())
@@ -1033,22 +1126,34 @@ fn LoadingSkeleton() -> impl IntoView {
     view! { <p role="status">{t_or("common.loading", "Loading…")}</p> }
 }
 
-/// 操作结果提示（?saved=1 / ?error=…）。
+/// 操作结果提示（F-L3）：只读服务端写的短时效 flash
+/// Cookie，URL `?error=`/`?saved=` 一律忽略（链接塞任意
+/// 文案/假成功）。值创建时捕获（SSR/hydrate 一致），
+/// hydrate 后清 Cookie；无 JS 时 90 秒过期消失。
 #[component]
 fn OpNotice() -> impl IntoView {
-    let query = use_query_map();
-    let saved = move || query.get().get("saved").is_some();
-    let error = move || query.get().get("error").unwrap_or_default();
-    view! {
-        {move || saved().then(|| view! {
-            <div class="notice notice-success" role="status">{t_or("common.saved", "Saved")}</div>
-        })}
-        {move || {
-            let e = error();
-            if e.is_empty() { view! { "" }.into_any() } else {
-                view! { <div class="notice notice-error" role="alert">{e}</div> }.into_any()
+    let flash = parts_cookie("iptv_flash_admin").and_then(|v| iptv_ui::parse_flash_cookie(&v));
+    Effect::new(move |_| {
+        #[cfg(not(feature = "ssr"))]
+        {
+            use wasm_bindgen::JsCast;
+            if let Some(html) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.dyn_into::<web_sys::HtmlDocument>().ok())
+            {
+                let _ = html.set_cookie("iptv_flash_admin=; Path=/; Max-Age=0");
             }
-        }}
+        }
+    });
+    match flash {
+        Some((true, text)) => {
+            view! { <div class="notice notice-error" role="alert">{text}</div> }.into_any()
+        }
+        Some((false, _)) => view! {
+            <div class="notice notice-success" role="status">{t_or("common.saved", "Saved")}</div>
+        }
+        .into_any(),
+        None => view! { "" }.into_any(),
     }
 }
 
@@ -1122,18 +1227,11 @@ fn Pager(
 /// `/admin/login` 管理员登录（Argon2 + 强制 TOTP，服务端校验）。
 #[component]
 fn LoginPage() -> impl IntoView {
-    let query = use_query_map();
-    let error = move || query.get().get("error").unwrap_or_default();
     view! {
         <div class="page">
             <div class="card glass" style="max-width:480px;margin:0 auto">
                 <h1 style="font-size:var(--text-title1);margin-top:0">{t_or("admin.login-title", "Admin sign in")}</h1>
-                {move || {
-                    let e = error();
-                    if e.is_empty() { view! { "" }.into_any() } else {
-                        view! { <div class="notice notice-error" role="alert">{e}</div> }.into_any()
-                    }
-                }}
+                <OpNotice/>
                 <form method="post" action="/admin/login">
                     <TextField label=t_or("admin.username", "Username") name="username" required=true autocomplete="username"/>
                     <TextField label=t_or("admin.password", "Password") name="password" input_type="password" required=true autocomplete="current-password"/>
@@ -1417,6 +1515,29 @@ fn expires_submit_handler(ev: web_sys::SubmitEvent) {
     let _ = ev;
 }
 
+/// 读现有 DOM select 的当前值（F-L7）：次要资源到达/
+/// refetch 时局部闭包重建下拉，未保存选择会被按 current
+/// 重置——重建前先读旧 DOM 值作为 current 保留。元素
+/// 不存在（首渲/SSR）返回 None 用原 current；空串是
+/// 合法选择（无分组/无套餐）原样返回。
+fn dom_select_value(id: &str) -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        web_sys::window()?
+            .document()?
+            .get_element_by_id(id)?
+            .dyn_into::<web_sys::HtmlSelectElement>()
+            .ok()
+            .map(|el| el.value())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = id;
+        None
+    }
+}
+
 /// 分组下拉（问题 5）：从已建分组里选。`current` 是频道现有 group_title；
 /// 不在列表里时（订阅源带来的新分组名）额外保留该现值可选，不丢数据；
 /// 列表为空时只显示“无分组”空选项（新建分组请去「分组」页）。
@@ -1492,7 +1613,7 @@ fn ChannelEditForm(
                         <form method="post" action=format!("/admin/channels/{cid}/update")>
                             <div class="form-grid">
                                 <div class="field"><label for=format!("ch-name-{cid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("ch-name-{cid}") name="name" value=ch_name.clone()/></div>
-                                {let ch_group = ch_group.clone(); move || view! { <GroupSelect groups=groups.get().and_then(|r| r.ok()).flatten().unwrap_or_default() id=format!("group-select-{cid}") current=ch_group.clone()/> }}
+                                {let ch_group = ch_group.clone(); move || { let current = dom_select_value(&format!("group-select-{cid}")).unwrap_or_else(|| ch_group.clone()); view! { <GroupSelect groups=groups.get().and_then(|r| r.ok()).flatten().unwrap_or_default() id=format!("group-select-{cid}") current=current/> } }}
                                 <div class="field"><label for=format!("ch-play-{cid}")>{t_or("common.play-url", "Play URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("ch-play-{cid}") name="play_url" value=play/></div>
                                 <div class="field"><label for=format!("ch-backup-{cid}")>{t_or("common.backup-url", "Backup URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("ch-backup-{cid}") name="backup_url" value=backup/></div>
                                 <div class="field"><label for=format!("ch-status-{cid}")>{t_or("common.status", "Status")}</label>
@@ -1743,7 +1864,7 @@ fn UsersPage() -> impl IntoView {
                                                                                 <div class="field"><label for=format!("user-phone-{uid}")>{t_or("common.phone", "Phone")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-phone-{uid}") name="phone" value=phone.clone()/></div>
                                                                                 <div class="field"><label for=format!("user-remark-{uid}")>{t_or("common.remark", "Remark")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-remark-{uid}") name="remark" value=remark.clone()/></div>
                                                                                 <div class="field"><label for=format!("user-points-{uid}")>{t_or("admin.points-balance", "Points balance")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-points-{uid}") type="number" name="points_balance" value=points_balance.to_string()/></div>
-                                                                                {move || view! { <PlanSelect plans=plans.get().and_then(|r| r.ok()).flatten().unwrap_or_default() current=plan_id id=format!("plan-select-{uid}")/> }}
+                                                                                {move || { let current = dom_select_value(&format!("plan-select-{uid}")).map(|v| v.parse::<i64>().ok()).unwrap_or(plan_id); view! { <PlanSelect plans=plans.get().and_then(|r| r.ok()).flatten().unwrap_or_default() current=current id=format!("plan-select-{uid}")/> } }}
                                                                                 <div class="field"><label for=format!("user-status-{uid}")>{t_or("common.status", "Status")}</label><select id=format!("user-status-{uid}") name="status" class="textfield"><option value="active" selected=status == UserStatus::Active>{status_label("Active")}</option><option value="suspended" selected=status == UserStatus::Suspended>{status_label("Suspended")}</option><option value="expired" selected=status == UserStatus::Expired>{status_label("Expired")}</option></select></div>
                                                                                 <ExpiresAtField initial_rfc3339=expires_at.clone().unwrap_or_default() id=format!("expires-at-{uid}")/>
                                                                             </div>
@@ -2032,7 +2153,7 @@ fn ChannelsPage() -> impl IntoView {
                                                                                                 <td><label class="check-cell"><input autocapitalize="off" spellcheck="false" type="checkbox" name="group_indexes" value=i.to_string() aria-label=t_args_or("admin.select-group", &[("name", gname.clone())], format!("Select group {}", gname))/></label></td>
                                                                                                 <td>{g.group_title.clone()}<input autocapitalize="off" spellcheck="false" type="hidden" name="all_groups" value=gname/></td>
                                                                                                 <td>{g.count}</td>
-                                                                                                <td>{move || view! { <GroupSelect groups=groups.get().and_then(|r| r.ok()).flatten().unwrap_or_default() id=format!("import-target-{i}") current=g.group_title.clone() field_name="targets".to_string() hide_label=true/> }}</td>
+                                                                                                <td>{let fallback = g.group_title.clone(); move || { let current = dom_select_value(&format!("import-target-{i}")).unwrap_or_else(|| fallback.clone()); view! { <GroupSelect groups=groups.get().and_then(|r| r.ok()).flatten().unwrap_or_default() id=format!("import-target-{i}") current=current field_name="targets".to_string() hide_label=true/> } }}</td>
                                                                                             </tr>
                                                                                         }
                                                                                     }).collect_view()}
@@ -2262,7 +2383,7 @@ fn ChannelsPage() -> impl IntoView {
                                                                             <form method="post" action=format!("/admin/channels/{cid}/update")>
                                                                                 <div class="form-grid">
                                                                                     <div class="field"><label for=format!("ch-name-noscript-{cid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("ch-name-noscript-{cid}") name="name" value=ch_name_ns.clone()/></div>
-                                                                                    {let ch_group_ns = ch_group_ns.clone(); move || view! { <GroupSelect groups=groups.get().and_then(|r| r.ok()).flatten().unwrap_or_default() id=format!("group-select-noscript-{cid}") current=ch_group_ns.clone()/> }}
+                                                                                    {let ch_group_ns = ch_group_ns.clone(); move || { let current = dom_select_value(&format!("group-select-noscript-{cid}")).unwrap_or_else(|| ch_group_ns.clone()); view! { <GroupSelect groups=groups.get().and_then(|r| r.ok()).flatten().unwrap_or_default() id=format!("group-select-noscript-{cid}") current=current/> } }}
                                                                                     <div class="field"><label for=format!("ch-status-noscript-{cid}")>{t_or("common.status", "Status")}</label><select id=format!("ch-status-noscript-{cid}") name="status" class="textfield"><option value="active" selected=ch_status_ns.clone() == ChannelStatus::Active>{t_or("common.status-active", "Active")}</option><option value="disabled" selected=ch_status_ns.clone() != ChannelStatus::Active>{t_or("common.status-disabled", "Disabled")}</option></select></div>
                                                                                 </div>
                                                                                 <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
@@ -3095,10 +3216,10 @@ fn AdminsPage() -> impl IntoView {
                                                         <td>{totp_status}</td>
                                                         <td>{if required { "✓" } else { "" }}</td>
                                                         <td>
-                                                            {is_super.get().then(|| view! {
+                                                            {let admin_name = admin_name.clone(); let reset_totp_msg = reset_totp_msg.clone(); let delete_admin_msg = delete_admin_msg.clone(); move || is_super.get().then(|| view! {
                                                                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
                                                                     <form method="post" action=format!("/admin/admins/{id}/update") style="display:inline-flex;gap:6px;align-items:center" on:submit=confirm_submit(t_args_or("admin.confirm-admin-role-change", &[("name", admin_name.clone())], format!("Change role / TOTP requirement for admin {}?", admin_name.clone())))>
-                                                                        <select name="role">
+                                                                        <select name="role" class="textfield" aria-label=t_or("common.role", "Role")>
                                                                             <option value="super_admin" selected=is_super_admin>{t_or("common.role-super-admin", "Super admin")}</option>
                                                                             <option value="operator" selected=is_operator>{t_or("common.role-operator", "Operator")}</option>
                                                                             <option value="support" selected=is_support>{t_or("common.role-support", "Support")}</option>
@@ -3107,10 +3228,10 @@ fn AdminsPage() -> impl IntoView {
                                                                         <label><input autocapitalize="off" spellcheck="false" type="checkbox" name="totp_required" value="true" checked=required/>{t_or("admin.require-totp", "Require TOTP")}</label>
                                                                         <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
                                                                     </form>
-                                                                    <form method="post" action=format!("/admin/admins/{id}/reset-totp") style="display:inline" on:submit=confirm_submit(reset_totp_msg)>
+                                                                    <form method="post" action=format!("/admin/admins/{id}/reset-totp") style="display:inline" on:submit=confirm_submit(reset_totp_msg.clone())>
                                                                         <button class="btn" type="submit">{t_or("admin.reset-totp", "Provision / reset TOTP")}</button>
                                                                     </form>
-                                                                    <form method="post" action=format!("/admin/admins/{id}/delete") style="display:inline" on:submit=confirm_submit(delete_admin_msg)>
+                                                                    <form method="post" action=format!("/admin/admins/{id}/delete") style="display:inline" on:submit=confirm_submit(delete_admin_msg.clone())>
                                                                         <button class="btn btn-destructive" type="submit">{t_or("common.delete", "Delete")}</button>
                                                                     </form>
                                                                 </div>

@@ -107,6 +107,7 @@ common-disable = 비활성화
 common-on-missing = 누락 시 처리
 common-tv-remote-hint = TV 리모컨: 방향 키로 이동, 확인 키로 선택, 뒤로 키로 돌아가기.
 common-refresh = 새로고침
+common-polling-paused = 편집 중에는 자동 새로고침이 일시 중지됩니다
 common-updated-at = { $time } 업데이트됨
 common-status-syncing = 동기화 중
 common-status-ok = 성공

@@ -13,6 +13,16 @@ use std::collections::{HashMap, HashSet};
 /// 辅助函数以它为执行器类型。
 type AnyConn = <sqlx::Any as sqlx::Database>::Connection;
 
+/// A32-L8：端点补丁（与旧端点在同一事务内合并，消除
+/// handler 事务外读-改-写 lost-update）。`play_url=None`
+/// 保留旧主地址；`backup_url=None` 保留旧备地址，
+/// `Some(None)` 清除备地址，`Some(Some(u))` 设为 u。
+#[derive(Debug, Clone, Default)]
+pub struct EndpointPatch {
+    pub play_url: Option<String>,
+    pub backup_url: Option<Option<String>>,
+}
+
 pub(crate) fn row_to_channel(row: &AnyRow) -> anyhow::Result<Channel> {
     Ok(Channel {
         id: r_i64(row, "id")?,
@@ -292,24 +302,12 @@ enum BatchBind {
     S(String),
 }
 
-type AnyQuery<'q> = sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>>;
-
 type AnyScalarQuery<'q> = sqlx::query::QueryScalar<'q, sqlx::Any, i64, sqlx::any::AnyArguments<'q>>;
 
 fn bind_batch_filter_scalar<'q>(
     mut q: AnyScalarQuery<'q>,
     binds: Vec<BatchBind>,
 ) -> AnyScalarQuery<'q> {
-    for b in binds {
-        q = match b {
-            BatchBind::I(v) => q.bind(v),
-            BatchBind::S(v) => q.bind(v),
-        };
-    }
-    q
-}
-
-fn bind_batch_filter<'q>(mut q: AnyQuery<'q>, binds: Vec<BatchBind>) -> AnyQuery<'q> {
     for b in binds {
         q = match b {
             BatchBind::I(v) => q.bind(v),
@@ -592,7 +590,33 @@ impl Store {
         &self,
         id: i64,
         req: &UpdateChannelRequest,
-        endpoints: Option<(&str, Option<&str>)>,
+        endpoints: Option<EndpointPatch>,
+    ) -> anyhow::Result<Option<Channel>> {
+        // B32-M5：死锁有界重试（锁序统一 channel→endpoint，
+        // 见 delete_channel；极端交错仍可能死锁）。
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match self
+                .update_channel_with_endpoints_once(id, req, endpoints.clone())
+                .await
+            {
+                Ok(v) => return Ok(v),
+                Err(e) if attempt < 2 && is_deadlock_error(&e) => {
+                    last_err = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)))
+                        .await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("update_channel retry exhausted")))
+    }
+
+    async fn update_channel_with_endpoints_once(
+        &self,
+        id: i64,
+        req: &UpdateChannelRequest,
+        endpoints: Option<EndpointPatch>,
     ) -> anyhow::Result<Option<Channel>> {
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
@@ -666,7 +690,47 @@ impl Store {
                 }
                 q.bind(epoch(now)).bind(id).execute(&mut *tx).await?;
             }
-            if let Some((play_url, backup_url)) = endpoints {
+            if let Some(patch) = endpoints {
+                // A32-L8：旧端点在事务内（channel 行已锁）读
+                // 取合并，并发编辑不再互相覆盖；备地址与主
+                // 地址相同/无主地址时显式报错，不再静默不存。
+                let old_rows = sqlx::query(&ph(
+                    &format!(
+                        "SELECT {ENDPOINT_COLS} FROM channel_endpoint WHERE channel_id = ? ORDER BY priority ASC, id ASC LIMIT 100"
+                    ),
+                    self.dialect,
+                ))
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await?;
+                let old_eps: Vec<ChannelEndpoint> = old_rows
+                    .iter()
+                    .map(row_to_endpoint)
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let old_primary = old_eps
+                    .iter()
+                    .find(|e| e.is_primary)
+                    .or_else(|| old_eps.first())
+                    .map(|e| e.url.clone());
+                let old_backup = old_eps
+                    .iter()
+                    .find(|e| !e.is_primary)
+                    .map(|e| e.url.clone());
+                let play_url = patch
+                    .play_url
+                    .map(|u| u.trim().to_string())
+                    .filter(|u| !u.is_empty())
+                    .or(old_primary)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("validation: play_url required (channel has no primary endpoint)")
+                    })?;
+                let backup_url = match patch.backup_url {
+                    Some(b) => b.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()),
+                    None => old_backup,
+                };
+                if backup_url.as_deref() == Some(play_url.as_str()) {
+                    anyhow::bail!("validation: backup_url must differ from play_url");
+                }
                 sqlx::query(&ph(
                     "DELETE FROM channel_endpoint WHERE channel_id = ?",
                     self.dialect,
@@ -674,14 +738,12 @@ impl Store {
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
-                let proto = protocol_for(play_url, None);
-                insert_endpoint_tx(&mut tx, self.dialect, id, play_url, &proto, true, 0).await?;
-                if let Some(backup) = backup_url.filter(|b| !b.trim().is_empty()) {
-                    if backup != play_url {
-                        let bproto = protocol_for(backup, None);
-                        insert_endpoint_tx(&mut tx, self.dialect, id, backup, &bproto, false, 1)
-                            .await?;
-                    }
+                let proto = protocol_for(&play_url, None);
+                insert_endpoint_tx(&mut tx, self.dialect, id, &play_url, &proto, true, 0).await?;
+                if let Some(backup) = &backup_url {
+                    let bproto = protocol_for(backup, None);
+                    insert_endpoint_tx(&mut tx, self.dialect, id, backup, &bproto, false, 1)
+                        .await?;
                 }
             }
             Ok::<bool, anyhow::Error>(true)
@@ -704,9 +766,41 @@ impl Store {
     }
 
     pub async fn delete_channel(&self, id: i64) -> anyhow::Result<bool> {
-        // 中22：端点 + 频道同事务。
+        // B32-M5：死锁有界重试。
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match self.delete_channel_once(id).await {
+                Ok(v) => return Ok(v),
+                Err(e) if attempt < 2 && is_deadlock_error(&e) => {
+                    last_err = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)))
+                        .await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("delete_channel retry exhausted")))
+    }
+
+    async fn delete_channel_once(&self, id: i64) -> anyhow::Result<bool> {
+        // 中22：端点 + 频道同事务。B32-M5 锁序统一：
+        // 先锁 channel 行再删 endpoint（与编辑路径同序，
+        // 旧版 endpoint→channel 与编辑反序可死锁）。
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
+            let exists: Option<i64> = sqlx::query_scalar(&ph(
+                &format!(
+                    "SELECT id FROM channel WHERE id = ?{}",
+                    for_update(self.dialect)
+                ),
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if exists.is_none() {
+                return Ok::<bool, anyhow::Error>(false);
+            }
             sqlx::query(&ph(
                 "DELETE FROM channel_endpoint WHERE channel_id = ?",
                 self.dialect,
@@ -833,23 +927,61 @@ impl Store {
         source_id: &Option<i64>,
         q: &Option<String>,
     ) -> anyhow::Result<u64> {
+        // B32-L3：事务内 SELECT ... FOR UPDATE 锁住命中行
+        // 后按 id 更新，计数精确（旧版 COUNT 后 UPDATE，
+        // 间隙并发改组使计数与实际搬移不一致）。死锁重试。
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match self
+                .batch_move_chunk_once(req, ids, group_title, source_id, q)
+                .await
+            {
+                Ok(n) => return Ok(n),
+                Err(e) if attempt < 2 && is_deadlock_error(&e) => {
+                    last_err = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)))
+                        .await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("batch_move retry exhausted")))
+    }
+
+    async fn batch_move_chunk_once(
+        &self,
+        req: &BatchMoveChannelsRequest,
+        ids: &[i64],
+        group_title: &Option<String>,
+        source_id: &Option<i64>,
+        q: &Option<String>,
+    ) -> anyhow::Result<u64> {
         let (where_sql, binds) = batch_filter_sql(self.dialect, ids, group_title, source_id, q);
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
-            let count_raw = format!("SELECT COUNT(*) FROM channel WHERE {where_sql}");
-            let count_sql = ph(&count_raw, self.dialect);
-            let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
-            cq = bind_batch_filter_scalar(cq, binds.clone());
-            let matched: i64 = cq.fetch_one(&mut *tx).await?;
+            let select_raw = format!(
+                "SELECT id FROM channel WHERE {where_sql} ORDER BY id ASC{}",
+                for_update(self.dialect)
+            );
+            let select_sql = ph(&select_raw, self.dialect);
+            let mut sq = sqlx::query_scalar::<_, i64>(&select_sql);
+            sq = bind_batch_filter_scalar(sq, binds);
+            let matched: Vec<i64> = sq.fetch_all(&mut *tx).await?;
+            if matched.is_empty() {
+                return Ok::<u64, anyhow::Error>(0);
+            }
+            let marks = vec!["?"; matched.len()].join(",");
             let raw =
-                format!("UPDATE channel SET group_title = ?, updated_at = ? WHERE {where_sql}");
+                format!("UPDATE channel SET group_title = ?, updated_at = ? WHERE id IN ({marks})");
             let sql = ph(&raw, self.dialect);
             let mut uq = sqlx::query(&sql)
                 .bind(req.target_group.clone())
                 .bind(epoch(Utc::now()));
-            uq = bind_batch_filter(uq, binds);
+            for cid in &matched {
+                uq = uq.bind(cid);
+            }
             uq.execute(&mut *tx).await?;
-            Ok::<u64, anyhow::Error>(clamp_u64(matched))
+            Ok::<u64, anyhow::Error>(matched.len() as u64)
         }
         .await;
         match result {
@@ -922,39 +1054,78 @@ impl Store {
         }
         let mut affected: u64 = 0;
         for ids in target_ids.chunks(500) {
-            let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
-            let result = async {
-                let mut sql = String::from("DELETE FROM channel_endpoint WHERE channel_id IN (");
-                push_in_list(&mut sql, "", ids.len());
-                let sql = ph(&sql, self.dialect);
-                let mut q = sqlx::query(&sql);
-                for id in ids {
-                    q = q.bind(*id);
+            // B32-M5：每块死锁重试；部分块已提交后失败时
+            // 错误注明已删数，不假装整批未执行。
+            let mut attempt = 0;
+            let chunk_result = loop {
+                match self.batch_delete_chunk(ids).await {
+                    Ok(n) => break Ok(n),
+                    Err(e) if attempt < 2 && is_deadlock_error(&e) => {
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(50 * attempt as u64))
+                            .await;
+                    }
+                    Err(e) => break Err(e),
                 }
-                q.execute(&mut *tx).await?;
-                let mut sql = String::from("DELETE FROM channel WHERE id IN (");
-                push_in_list(&mut sql, "", ids.len());
-                let sql = ph(&sql, self.dialect);
-                let mut q = sqlx::query(&sql);
-                for id in ids {
-                    q = q.bind(*id);
-                }
-                let n = q.execute(&mut *tx).await?.rows_affected();
-                Ok::<u64, anyhow::Error>(n)
-            }
-            .await;
-            match result {
-                Ok(n) => {
-                    tx.commit().await?;
-                    affected += n;
-                }
+            };
+            match chunk_result {
+                Ok(n) => affected += n,
                 Err(e) => {
-                    let _ = tx.rollback().await;
+                    if affected > 0 {
+                        return Err(anyhow::anyhow!(
+                            "batch_delete partially applied: {affected} channels deleted before error: {e:#}"
+                        ));
+                    }
                     return Err(e);
                 }
             }
         }
         Ok(affected)
+    }
+
+    async fn batch_delete_chunk(&self, ids: &[i64]) -> anyhow::Result<u64> {
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            // B32-M5 锁序：先按 id 序锁 channel 行，再删
+            // endpoint、channel（与编辑路径同序）。
+            let mut lock_sql = String::from("SELECT id FROM channel WHERE id IN (");
+            push_in_list(&mut lock_sql, "", ids.len());
+            lock_sql.push_str(&format!(" ORDER BY id ASC{}", for_update(self.dialect)));
+            let lock_sql = ph(&lock_sql, self.dialect);
+            let mut lq = sqlx::query_scalar::<_, i64>(&lock_sql);
+            for id in ids {
+                lq = lq.bind(*id);
+            }
+            let _locked: Vec<i64> = lq.fetch_all(&mut *tx).await?;
+            let mut sql = String::from("DELETE FROM channel_endpoint WHERE channel_id IN (");
+            push_in_list(&mut sql, "", ids.len());
+            let sql = ph(&sql, self.dialect);
+            let mut q = sqlx::query(&sql);
+            for id in ids {
+                q = q.bind(*id);
+            }
+            q.execute(&mut *tx).await?;
+            let mut sql = String::from("DELETE FROM channel WHERE id IN (");
+            push_in_list(&mut sql, "", ids.len());
+            let sql = ph(&sql, self.dialect);
+            let mut q = sqlx::query(&sql);
+            for id in ids {
+                q = q.bind(*id);
+            }
+            let n = q.execute(&mut *tx).await?.rows_affected();
+            Ok::<u64, anyhow::Error>(n)
+        }
+        .await;
+        match result {
+            Ok(n) => {
+                tx.commit().await?;
+                Ok(n)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     /// v0.1.10（问题 5）：整组替换某频道的播放端点（行内编辑改主/备地址用）。
@@ -994,7 +1165,11 @@ impl Store {
             insert_endpoint_tx(&mut tx, self.dialect, channel_id, play_url, &proto, true, 0)
                 .await?;
             if let Some(backup) = backup_url.filter(|b| !b.trim().is_empty()) {
-                if backup != play_url {
+                // A32-L8：备=主显式报错，不再静默不存。
+                if backup == play_url {
+                    anyhow::bail!("validation: backup_url must differ from play_url");
+                }
+                {
                     let bproto = protocol_for(backup, None);
                     insert_endpoint_tx(
                         &mut tx,

@@ -97,11 +97,18 @@ jobs:
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          docker run -d --name muse-iptv-smoke -p 127.0.0.1:8081:8081 "ghcr.io/judy-gotv/muse-iptv@$DIGEST"
+          # L13: run with the compose hardening shape (read-only
+          # root, cap_drop ALL, tmpfs /tmp, no-new-privileges)
+          # and assert the in-container /healthcheck.sh itself,
+          # not only the gateway route from outside.
+          docker run -d --name muse-iptv-smoke --read-only --cap-drop ALL \
+            --security-opt no-new-privileges:true --tmpfs /tmp:size=1g \
+            --pids-limit 512 -p 127.0.0.1:8081:8081 "ghcr.io/judy-gotv/muse-iptv@$DIGEST"
           ok=0
           for i in $(seq 1 30); do
             if curl -fsS --max-time 3 http://127.0.0.1:8081/healthz > /tmp/health.json 2>/dev/null \
-               && grep -q '"status":"ok"' /tmp/health.json; then
+               && grep -q '"status":"ok"' /tmp/health.json \
+               && docker exec muse-iptv-smoke /healthcheck.sh; then
               ok=1; break
             fi
             sleep 2
@@ -109,7 +116,7 @@ jobs:
           docker logs muse-iptv-smoke || true
           cat /tmp/health.json 2>/dev/null || true
           docker rm -f muse-iptv-smoke || true
-          [ "$ok" = "1" ] || { echo "::error::image smoke failed: gateway healthz not ok"; exit 1; }
+          [ "$ok" = "1" ] || { echo "::error::image smoke failed: gateway healthz or /healthcheck.sh not ok"; exit 1; }
           echo "image smoke ok"
 
   build-arm64:
@@ -173,11 +180,18 @@ jobs:
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          docker run -d --name muse-iptv-smoke -p 127.0.0.1:8081:8081 "ghcr.io/judy-gotv/muse-iptv@$DIGEST"
+          # L13: run with the compose hardening shape (read-only
+          # root, cap_drop ALL, tmpfs /tmp, no-new-privileges)
+          # and assert the in-container /healthcheck.sh itself,
+          # not only the gateway route from outside.
+          docker run -d --name muse-iptv-smoke --read-only --cap-drop ALL \
+            --security-opt no-new-privileges:true --tmpfs /tmp:size=1g \
+            --pids-limit 512 -p 127.0.0.1:8081:8081 "ghcr.io/judy-gotv/muse-iptv@$DIGEST"
           ok=0
           for i in $(seq 1 30); do
             if curl -fsS --max-time 3 http://127.0.0.1:8081/healthz > /tmp/health.json 2>/dev/null \
-               && grep -q '"status":"ok"' /tmp/health.json; then
+               && grep -q '"status":"ok"' /tmp/health.json \
+               && docker exec muse-iptv-smoke /healthcheck.sh; then
               ok=1; break
             fi
             sleep 2
@@ -185,7 +199,7 @@ jobs:
           docker logs muse-iptv-smoke || true
           cat /tmp/health.json 2>/dev/null || true
           docker rm -f muse-iptv-smoke || true
-          [ "$ok" = "1" ] || { echo "::error::image smoke failed: gateway healthz not ok"; exit 1; }
+          [ "$ok" = "1" ] || { echo "::error::image smoke failed: gateway healthz or /healthcheck.sh not ok"; exit 1; }
           echo "image smoke ok"
 
   manifest:

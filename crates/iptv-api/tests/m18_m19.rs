@@ -293,7 +293,7 @@ async fn m18_paste_bad_lines_reported_per_line() {
     )
     .await;
     let (_, done) = poll_until_terminal(&state, &created.task_id, 30_000).await;
-    // 非法 URL + 重复地址各 1 条错误（进度接口只给 error_count，不再
+    // 非法 URL + 重复地址 + dropped 汇总各 1 条（C32-L11；进度接口只给 error_count，不再
     // 逐条列 message，与上传一致），有效频道仍入库，不整批失败。
     assert_eq!(
         done.status,
@@ -303,7 +303,7 @@ async fn m18_paste_bad_lines_reported_per_line() {
     );
     assert_eq!(done.channels_parsed, 1);
     assert_eq!(done.channels_imported, 1);
-    assert_eq!(done.error_count, 2);
+    assert_eq!(done.error_count, 3);
 }
 
 #[tokio::test]

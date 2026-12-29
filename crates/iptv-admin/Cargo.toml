@@ -27,7 +27,7 @@ js-sys = { workspace = true }
 # v0.1.10（问题 3）：`expires_submit_handler` 要操作表单/输入框
 #（HtmlFormElement / HtmlInputElement / SubmitEvent 等），在 workspace
 # 的 web-sys 特性之外追加（只影响本包）。
-web-sys = { workspace = true, features = ["HtmlFormElement", "HtmlInputElement", "HtmlElement", "Element", "Node", "Event", "SubmitEvent"] }
+web-sys = { workspace = true, features = ["HtmlFormElement", "HtmlInputElement", "HtmlSelectElement", "HtmlElement", "Element", "Node", "Event", "SubmitEvent"] }
 console_error_panic_hook = { workspace = true, optional = true }
 # B4：服务端专属依赖，只在 ssr 特性下启用。cargo-leptos 构建 WASM lib 时
 # 只开 hydrate（+ --no-default-features），这些依赖不参与 wasm32 编译，

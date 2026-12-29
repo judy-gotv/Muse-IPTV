@@ -107,6 +107,7 @@ common-disable = 停用
 common-on-missing = 缺失時處理
 common-tv-remote-hint = 電視遙控：方向鍵移動焦點，確認鍵選擇，返回鍵返回。
 common-refresh = 重新整理
+common-polling-paused = 編輯中，自動重新整理已暫停
 common-updated-at = 資料更新於 { $time }
 common-status-syncing = 同步中
 common-status-ok = 成功

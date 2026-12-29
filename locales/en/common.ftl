@@ -107,6 +107,7 @@ common-disable = Disable
 common-on-missing = On missing
 common-tv-remote-hint = TV remote: arrow keys to move, OK to confirm, Back to go back.
 common-refresh = Refresh
+common-polling-paused = Auto-refresh paused while editing
 common-updated-at = Updated { $time }
 common-status-syncing = Syncing
 common-status-ok = Succeeded

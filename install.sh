@@ -19,6 +19,7 @@
 #   --existing-db MODE  首装发现旧数据库时：backup=改名备份全新装 /
 #                       keep=保留旧库（默认 keep，非交互不静默改名）
 #   --skip-attestation  跳过 gh 构建溯源校验（默认 gh 已登录时校验）
+#   --skip-db-snapshot  跳过升级前 DB 快照（默认 SQLite 解析不到文件即中止，见 M6）
 #   --uninstall         卸载二进制/site/unit（保留 .env 与数据）
 #   --purge             必须与 --uninstall 同用：连 .env 与数据一并删除
 #                       （单独使用直接报错，不会误当安装/升级跑）
@@ -44,6 +45,7 @@ NO_SERVICE=0
 ALLOW_DOWNGRADE=0
 EXISTING_DB_REQ=""
 SKIP_ATTESTATION=0
+SKIP_DB_SNAPSHOT=0
 UNINSTALL=0
 PURGE=0
 # M3: whether the target version was explicitly requested
@@ -66,9 +68,10 @@ while [ $# -gt 0 ]; do
     --allow-downgrade) ALLOW_DOWNGRADE=1; shift ;;
     --existing-db) EXISTING_DB_REQ="$2"; shift 2 ;;
     --skip-attestation) SKIP_ATTESTATION=1; shift ;;
+    --skip-db-snapshot) SKIP_DB_SNAPSHOT=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --purge) PURGE=1; shift ;;
-    -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
     *) echo "未知参数: $1"; exit 1 ;;
   esac
 done
@@ -236,6 +239,54 @@ set_env_key() { # set_env_key 文件 KEY VALUE（没有则追加；可移植写�
   echo "错误：无法写入 $_f（权限不足，请用 sudo/root 重跑，或用 --prefix/用户目录安装）。" >&2
   return 1
 }
+# M4: the install lock lives only in CONF_DIR (see lock section);
+# releasing it must verify the pid file still names this process,
+# so a lock that was broken and re-acquired by someone else is
+# never deleted by the previous holder's exit trap.
+release_install_lock() {
+  [ "${LOCK_HELD:-0}" = "1" ] && [ -n "${LOCK_DIR:-}" ] || return 0
+  _lk_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+  if [ -z "$_lk_pid" ] && command -v sudo >/dev/null 2>&1; then
+    _lk_pid="$(sudo cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+  fi
+  if [ "$_lk_pid" = "$$" ]; then
+    rm -rf "$LOCK_DIR" 2>/dev/null || sudo rm -rf "$LOCK_DIR" 2>/dev/null || true
+  elif [ -n "$_lk_pid" ]; then
+    echo "注意：安装锁 $LOCK_DIR 已归 pid $_lk_pid 持有，未删除他人的锁。" >&2
+  fi
+  LOCK_HELD=0
+  return 0
+}
+# L16: bound gh calls so a hung network cannot hang the installer
+# forever (timeout is coreutils; macOS may only have gtimeout, and
+# with neither the call runs unbounded as before).
+run_with_timeout() { # run_with_timeout 秒 命令...
+  _rwt_secs="$1"; shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$_rwt_secs" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout "$_rwt_secs" "$@"
+  else
+    "$@"
+  fi
+}
+# M5: classify a failed `gh attestation verify`. Only gh's exact
+# known "cannot check" wordings warn-and-continue; bare substrings
+# like not found/403/404/eof also appear in real mismatch errors
+# and must not downgrade them. Any verification-failure wording
+# wins over a cannot-check phrase in the same output.
+attestation_cannot_check() { # attestation_cannot_check 输出 -> 0=查不了
+  _acc="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  case "$_acc" in
+    *"verification failed"*|*"failed to verify"*|*"does not match"*|*mismatch*|*"not trusted"*|*"invalid signature"*|*certificate*|*"policy"*|*"subject not found"*|*"no matching attestation"*)
+      return 1 ;;
+  esac
+  case "$_acc" in
+    *"no attestations found"*|*"no attestation found"*|*"unknown command"*|*"unknown flag"*|*"connection refused"*|*"connection reset"*|*"i/o timeout"*|*"tls handshake timeout"*|*"no such host"*|*"server misbehaving"*|*"temporary failure in name resolution"*|*"unexpected eof"*|*"api rate limit exceeded"*|*"rate limit exceeded"*|*"network is unreachable"*|*"dial tcp"*)
+      return 0 ;;
+  esac
+  return 1
+}
 write_version_file() { # B-L16: atomic version write (tmp + mv)
   _vf="$CONF_DIR/version"
   printf '%s\n' "$1" > "$_vf.tmp" 2>/dev/null || sudo sh -c "printf '%s\n' \"$1\" > \"$_vf.tmp\""
@@ -265,8 +316,69 @@ internal_health_port() { # internal_health_port KEY 默认端口 -> 端口（.en
 # the rest of the backup (keeps the newest 2).
 DB_SNAPSHOT_DIR=""
 DB_SNAPSHOT_DB=""
-db_path_from_env() { # -> sqlite file path, or empty if not sqlite
+# M6: resolve the SQLite file the services will actually open.
+# Relative paths resolve against DATA_DIR: the systemd units this
+# script writes set WorkingDirectory=$DATA_DIR, and an empty
+# DATABASE_URL defaults to sqlite://iptv.db in the API/worker.
+# Percent-escapes in the URL path are decoded; query parameters
+# (?mode=rwc etc.) are stripped. Prints the path, or empty when
+# DATABASE_URL is not a file-backed SQLite URL (non-SQLite, or
+# :memory:); snapshot_db distinguishes those for its message.
+db_url_kind() { # -> sqlite|memory|other
   _url="$(env_val "$CONF_DIR/.env" DATABASE_URL 2>/dev/null)"
+  case "$_url" in
+    ''|sqlite:*)
+      case "$_url" in
+        *':memory:'*) echo memory ;;
+        *) echo sqlite ;;
+      esac
+      ;;
+    *) echo other ;;
+  esac
+}
+percent_decode_path() {
+  printf '%s' "$1" | awk '
+    BEGIN { hex = "0123456789abcdef" }
+    {
+      out = ""
+      i = 1
+      while (i <= length($0)) {
+        c = substr($0, i, 1)
+        if (c == "%" && i + 2 <= length($0)) {
+          h = tolower(substr($0, i + 1, 2))
+          hi = index(hex, substr(h, 1, 1)); lo = index(hex, substr(h, 2, 1))
+          if (hi > 0 && lo > 0) {
+            out = out sprintf("%c", (hi - 1) * 16 + (lo - 1))
+            i += 3
+            continue
+          }
+        }
+        out = out c
+        i += 1
+      }
+      printf "%s", out
+    }'
+}
+normalize_lexical_path() { # resolve . and .. segments lexically
+  printf '%s' "$1" | awk -F/ '
+    {
+      n = 0
+      for (i = 1; i <= NF; i++) {
+        if ($i == "" || $i == ".") continue
+        if ($i == "..") { if (n > 0) n--; continue }
+        parts[++n] = $i
+      }
+      out = ""
+      for (i = 1; i <= n; i++) out = out "/" parts[i]
+      printf "%s", (out == "" ? "/" : out)
+    }'
+}
+db_path_from_env() { # -> sqlite file path, or empty if not file sqlite
+  _url="$(env_val "$CONF_DIR/.env" DATABASE_URL 2>/dev/null)"
+  if [ -z "$_url" ]; then
+    echo "$DATA_DIR/iptv.db"
+    return 0
+  fi
   case "$_url" in
     sqlite://*) _db="${_url#sqlite://}" ;;
     sqlite:*) _db="${_url#sqlite:}" ;;
@@ -274,26 +386,65 @@ db_path_from_env() { # -> sqlite file path, or empty if not sqlite
   esac
   _db="${_db%%\?*}"
   case "$_db" in
+    ':memory:'|'') echo ""; return 0 ;;
+  esac
+  _db="$(percent_decode_path "$_db")"
+  case "$_db" in
     /*) ;;
-    ./*) _db="$DATA_DIR/${_db#./}" ;;
     *) _db="$DATA_DIR/$_db" ;;
   esac
-  echo "$_db"
+  normalize_lexical_path "$_db"
+  echo ""
 }
 snapshot_db() { # snapshot_db 目标目录 [DB路径]；失败返回 1（调用方中止升级）
   _dest="$1"
+  if [ "${SKIP_DB_SNAPSHOT:-0}" = "1" ]; then
+    echo "警告：已按 --skip-db-snapshot 跳过升级前 DB 快照；新版迁移后回滚将无法恢复数据库。"
+    return 0
+  fi
   # 首装 keep 时 .env 尚不存在，DB 路径由调用方显式传入，
   # 否则 db_path_from_env 为空、快照被误跳过。
+  _explicit=0
+  if [ -n "${2:-}" ]; then _explicit=1; fi
   _db="${2:-$(db_path_from_env)}"
   if [ -z "$_db" ]; then
-    echo "注意：DATABASE_URL 不是 SQLite，未做升级前 DB 快照；请自行备份数据库后再升级/降级。"
+    if [ "$(db_url_kind)" = "memory" ]; then
+      echo "注意：DATABASE_URL 是 SQLite 内存库，无文件可快照，跳过 DB 快照。"
+    else
+      echo "注意：DATABASE_URL 不是 SQLite，未做升级前 DB 快照；请自行备份数据库后再升级/降级。"
+    fi
     return 0
   fi
   if [ ! -f "$_db" ]; then
-    echo "注意：数据库文件 $_db 不存在，跳过 DB 快照。"
-    return 0
+    # M6: a SQLite URL whose resolved file does not exist means
+    # the path resolution and the service disagree (relative
+    # path, percent-encoding, drive form); upgrading anyway
+    # would run the migration with no snapshot to roll back to.
+    # Hard-fail; --skip-db-snapshot is the explicit opt-out for
+    # a genuinely not-yet-created database.
+    echo "错误：DATABASE_URL 解析出的数据库文件 $_db 不存在，无法做升级前 DB 快照，已中止（未覆盖任何文件）。" >&2
+    echo "请核对 $CONF_DIR/.env 的 DATABASE_URL（相对路径按数据目录 $DATA_DIR 解析，服务 WorkingDirectory 与之一致）；数据库确实尚未创建时加 --skip-db-snapshot 重跑。" >&2
+    return 1
   fi
-  mkdir -p "$_dest" 2>/dev/null || sudo mkdir -p "$_dest" || return 1
+  _dest_existed=0
+  [ -d "$_dest" ] && _dest_existed=1
+  # L4: backup/snapshot dirs hold the DB trio; 700 from creation,
+  # not umask 755 with only the main file chmod 600.
+  (umask 077; mkdir -p "$_dest") 2>/dev/null || sudo mkdir -p "$_dest" || return 1
+  chmod 700 "$_dest" 2>/dev/null || sudo chmod 700 "$_dest" 2>/dev/null || true
+  # L9/L16: clear any stale trio in the destination first, so a
+  # leftover -wal from an earlier partial snapshot can never pair
+  # with this snapshot's main file on restore.
+  rm -f "$_dest/iptv.db" "$_dest/iptv.db-wal" "$_dest/iptv.db-shm" 2>/dev/null || sudo rm -f "$_dest/iptv.db" "$_dest/iptv.db-wal" "$_dest/iptv.db-shm" 2>/dev/null || true
+  _snap_fail() {
+    # L16: a failed snapshot must not leave a partial DB copy
+    # behind for nobody to clean up.
+    rm -f "$_dest/iptv.db" "$_dest/iptv.db-wal" "$_dest/iptv.db-shm" 2>/dev/null || sudo rm -f "$_dest/iptv.db" "$_dest/iptv.db-wal" "$_dest/iptv.db-shm" 2>/dev/null || true
+    if [ "$_dest_existed" = "0" ]; then
+      rmdir "$_dest" 2>/dev/null || sudo rmdir "$_dest" 2>/dev/null || true
+    fi
+    return 1
+  }
   case "$_dest" in
     *"'"*) _use_sqlite3=0 ;;
     *) _use_sqlite3=1 ;;
@@ -312,14 +463,19 @@ snapshot_db() { # snapshot_db 目标目录 [DB路径]；失败返回 1（调用�
     if [ "${NO_SERVICE:-0}" = "1" ]; then
       echo "警告：无 sqlite3 命令且为 --no-service，DB 快照为文件三件套拷贝；若旧进程仍在运行，快照可能不一致，请先手动停服。"
     fi
-    cp -a "$_db" "$_dest/iptv.db" 2>/dev/null || sudo cp -a "$_db" "$_dest/iptv.db" || return 1
+    cp -a "$_db" "$_dest/iptv.db" 2>/dev/null || sudo cp -a "$_db" "$_dest/iptv.db" || { _snap_fail; return 1; }
     for _sfx in -wal -shm; do
       if [ -e "$_db$_sfx" ]; then
-        cp -a "$_db$_sfx" "$_dest/iptv.db$_sfx" 2>/dev/null || sudo cp -a "$_db$_sfx" "$_dest/iptv.db$_sfx" || return 1
+        cp -a "$_db$_sfx" "$_dest/iptv.db$_sfx" 2>/dev/null || sudo cp -a "$_db$_sfx" "$_dest/iptv.db$_sfx" || { _snap_fail; return 1; }
       fi
     done
   fi
-  chmod 600 "$_dest/iptv.db" 2>/dev/null || sudo chmod 600 "$_dest/iptv.db" 2>/dev/null || true
+  # L4: wal/shm hold the most recent writes; 600 like the main file.
+  for _sfx in "" -wal -shm; do
+    if [ -e "$_dest/iptv.db$_sfx" ]; then
+      chmod 600 "$_dest/iptv.db$_sfx" 2>/dev/null || sudo chmod 600 "$_dest/iptv.db$_sfx" 2>/dev/null || true
+    fi
+  done
   DB_SNAPSHOT_DIR="$_dest"
   DB_SNAPSHOT_DB="$_db"
   echo "升级前 DB 快照：$_db -> $_dest/iptv.db"
@@ -347,7 +503,11 @@ check_health() { # check_health [期望版本 vX.Y.Z]：三路健康检查
   _expect="${1:-}"
   _expect="${_expect#v}"
   _i=0
+  # L3: one instantaneous pass can catch a crash-looping worker
+  # in its active moment; require two consecutive full passes.
+  _passes=0
   while [ "$_i" -lt 15 ]; do
+    _full=0
     _body="$(curl -fsS --connect-timeout 2 --max-time 3 "http://127.0.0.1:$PORT/healthz" 2>/dev/null || true)"
     case "$_body" in
       *'"status":"ok"'*)
@@ -366,13 +526,23 @@ check_health() { # check_health [期望版本 vX.Y.Z]：三路健康检查
               systemctl is-active --quiet muse-iptv-worker 2>/dev/null || _worker_ok=0
             fi
             if [ "$_worker_ok" = "1" ]; then
-              echo "健康检查通过：网关 http://127.0.0.1:$PORT/healthz${_expect:+（版本 $_expect）} + 门户 :$_pp + 后台 :$_ap + worker 任务运行中"
-              return 0
+              _full=1
+              _passes=$((_passes + 1))
+              if [ "$_passes" -ge 2 ]; then
+                echo "健康检查通过：网关 http://127.0.0.1:$PORT/healthz${_expect:+（版本 $_expect）} + 门户 :$_pp + 后台 :$_ap + worker 任务运行中（连续两次）"
+                return 0
+              fi
+            else
+              _passes=0
             fi
           fi
         fi
         ;;
     esac
+    # A pass that reached here without returning either needs its
+    # confirming second pass or failed a sub-check (which reset
+    # _passes above); gateway-level failure resets here.
+    [ "$_full" = "1" ] || _passes=0
     _i=$((_i + 1)); sleep 1
   done
   echo "健康检查未通过（端口 $PORT${_expect:+，期望版本 $_expect}，门户/后台直连与 worker 任务也须通过），请查看：systemctl status muse-iptv-gateway muse-iptv-worker --no-pager"
@@ -478,8 +648,32 @@ install_exit_trap() { # N-B1/N2-B1：停服务起任一步 set -e 失败
   fi
   if [ -n "${TMP:-}" ]; then rm -rf "$TMP"; fi
   if [ -n "${UNIT_TMP:-}" ]; then rm -rf "$UNIT_TMP"; fi
-  if [ "${LOCK_HELD:-0}" = "1" ] && [ -n "${LOCK_DIR:-}" ]; then rm -rf "$LOCK_DIR"; fi
+  # M4: pid-verified release (never delete a re-acquired lock).
+  release_install_lock
   exit "${_status:-0}"
+}
+stop_services_for_rollback() {
+  # M3: restoring binaries/.env/DB under a still-running new
+  # version lets it keep writing the restored snapshot (deleted
+  # inode WAL, or new code on the old schema) until the restart
+  # at the end. Stop first and wait for exit, like ps1
+  # Restore-UpgradeBackup. Best-effort: a stop failure warns and
+  # the restore still proceeds (it is the only way back).
+  if [ "${OS_ID:-}" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
+    echo "回滚前先停止五个服务，避免新版进程继续写已恢复的文件/数据库…"
+    systemctl stop muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || sudo systemctl stop muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || echo "警告：回滚前停止服务失败，继续还原；若进程仍在运行，恢复的数据库可能被继续写入。"
+    if ! wait_for_binaries_exit; then
+      echo "警告：停止后 10 秒内仍有 Muse-IPTV 进程在运行，继续还原；请在回滚后检查进程与数据库。"
+    fi
+  elif [ "${NO_SERVICE:-0}" = "1" ]; then
+    for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
+      if pgrep -x "$_b" >/dev/null 2>&1 || pidof "$_b" >/dev/null 2>&1; then
+        echo "警告：--no-service 且 $_b 进程仍在运行，回滚还原数据库时它可能继续写入；请先手动停掉手动启动的进程。"
+        break
+      fi
+    done
+  fi
+  return 0
 }
 rollback_upgrade() { # rollback_upgrade 原因：逐个文件还原备份、清理
   # 临时文件、重启服务、非零退出。
@@ -495,6 +689,7 @@ rollback_upgrade() { # rollback_upgrade 原因：逐个文件还原备份、清�
   ROLLBACK_ARMED=0
   echo "回滚范围：5 个二进制 + site/ + .env + systemd unit + 升级前 DB 快照（若有）。"
   if [ "${BACKUP_OK:-0}" = "1" ] && [ -n "${BACKUP_DIR:-}" ] && [ -d "$BACKUP_DIR" ]; then
+    stop_services_for_rollback
     echo "正在还原备份：$BACKUP_DIR -> $BIN_DIR（逐个文件，不删除 $BIN_DIR）…"
     # N3-B5：还原用 cp -a 不消费备份（旧 mv 还原后备份成空壳，
     # 回滚后服务仍起不来时无第二份可恢复）；二进制先拷到 .new
@@ -578,6 +773,11 @@ rollback_upgrade() { # rollback_upgrade 原因：逐个文件还原备份、清�
     fi
     rm -rf "$BIN_DIR/.old-site" 2>/dev/null || sudo rm -rf "$BIN_DIR/.old-site" 2>/dev/null || true
     [ "$_restore_failed" = "1" ] && echo "警告：部分文件还原失败，备份残留在 $BACKUP_DIR，请手动核对恢复。"
+    # L7: files missing from the backup have no old version to
+    # restore; say so instead of claiming a clean rollback.
+    if [ -n "${BACKUP_MISSING:-}" ]; then
+      echo "警告：以下文件升级前就缺失、备份里没有旧版可回，现保留新版或缺失状态（新旧混版），请手动核对：$BACKUP_MISSING"
+    fi
     echo "已回滚到升级前版本。"
   elif [ "${OVERWRITE_STARTED:-0}" != "1" ]; then
     # N2-B1：停服务/备份阶段失败，尚未覆盖任何文件——无须回滚，
@@ -602,6 +802,8 @@ rollback_upgrade() { # rollback_upgrade 原因：逐个文件还原备份、清�
         rm -f "/etc/systemd/system/$_u.service" 2>/dev/null || sudo rm -f "/etc/systemd/system/$_u.service" 2>/dev/null || true
       done
       systemctl daemon-reload 2>/dev/null || sudo systemctl daemon-reload 2>/dev/null || true
+      # M3: wait for exit before touching the DB below.
+      wait_for_binaries_exit || echo "警告：停止后仍有 Muse-IPTV 进程在运行，恢复数据库时可能被继续写入。"
     fi
     for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
       rm -f "$BIN_DIR/$_b" "$BIN_DIR/.new-$_b" 2>/dev/null || sudo rm -f "$BIN_DIR/$_b" "$BIN_DIR/.new-$_b" 2>/dev/null || true
@@ -714,8 +916,14 @@ migrate_internal_bindings() {
       sed -E 's/LEPTOS_SITE_ADDR=0\.0\.0\.0:([0-9]+)/LEPTOS_SITE_ADDR=127.0.0.1:\1/g' "$_unit" > "$_tmp" 2>/dev/null || { echo "错误：读取 $_unit 失败，内部端口迁移失败"; rm -f "$_tmp"; return 1; }
       if [ -w "$_unit" ]; then
         mv "$_tmp" "$_unit" || { echo "错误：无法写入 $_unit，内部端口迁移失败"; rm -f "$_tmp"; return 1; }
+        chmod 644 "$_unit" 2>/dev/null || true
       else
         sudo mv "$_tmp" "$_unit" || { echo "错误：无法写入 $_unit（sudo 失败），内部端口迁移失败"; rm -f "$_tmp"; return 1; }
+        # L16: mktemp is user-owned 600; a unit in
+        # /etc/systemd/system must end up root-owned 644, not
+        # retain the invoking user's owner/mode.
+        sudo chown root:root "$_unit" 2>/dev/null || sudo chown 0:0 "$_unit" 2>/dev/null || true
+        sudo chmod 644 "$_unit" 2>/dev/null || true
       fi
     fi
   done
@@ -726,13 +934,16 @@ change_port() { # change_port 新端口：改端口 + 同步默认形态
   # PORTAL_BASE_URL + 重启 + 健康检查；失败写回旧值并重启旧端口
   # （B-M10：旧实现先落盘再重启，失败时新端口已生效、服务却在
   # 旧端口或已停，订阅 origin 长期错位）。
+  # L5: callers use `change_port ... || exit 1`, which disables
+  # set -e for the whole function body; every step's status is
+  # therefore checked explicitly instead of relying on set -e.
   _new_port="$1"
   _old_port="$CURRENT_PORT"
   _old_base="$(env_val "$CONF_DIR/.env" PORTAL_BASE_URL)"
-  set_env_key "$CONF_DIR/.env" "GATEWAY_BIND_ADDR" "0.0.0.0:$_new_port"
+  set_env_key "$CONF_DIR/.env" "GATEWAY_BIND_ADDR" "0.0.0.0:$_new_port" || { echo "错误：写入新端口到 .env 失败，未改端口。"; return 1; }
   case "$_old_base" in
     http://127.0.0.1:*|http://localhost:*)
-      set_env_key "$CONF_DIR/.env" "PORTAL_BASE_URL" "http://127.0.0.1:$_new_port" ;;
+      set_env_key "$CONF_DIR/.env" "PORTAL_BASE_URL" "http://127.0.0.1:$_new_port" || { echo "警告：写入 PORTAL_BASE_URL 失败，订阅 origin 仍指向旧端口，请手动改 $CONF_DIR/.env。"; } ;;
   esac
   PORT="$_new_port"
   echo "端口已改成 $_new_port。"
@@ -744,9 +955,14 @@ change_port() { # change_port 新端口：改端口 + 同步默认形态
     return 0
   fi
   echo "警告：新端口健康检查未通过，正在写回旧端口 $_old_port 并重启…"
-  set_env_key "$CONF_DIR/.env" "GATEWAY_BIND_ADDR" "0.0.0.0:$_old_port"
+  _wb_failed=0
+  set_env_key "$CONF_DIR/.env" "GATEWAY_BIND_ADDR" "0.0.0.0:$_old_port" || _wb_failed=1
   if [ -n "$_old_base" ]; then
-    set_env_key "$CONF_DIR/.env" "PORTAL_BASE_URL" "$_old_base"
+    set_env_key "$CONF_DIR/.env" "PORTAL_BASE_URL" "$_old_base" || _wb_failed=1
+  fi
+  if [ "$_wb_failed" = "1" ]; then
+    echo "错误：写回旧端口失败，.env 可能仍指向新端口 $_new_port。请手动把 $CONF_DIR/.env 的 GATEWAY_BIND_ADDR 改回 0.0.0.0:$_old_port 后重启五个服务。"
+    return 1
   fi
   PORT="$_old_port"
   if restart_services "${INSTALLED_VERSION:-}"; then
@@ -792,25 +1008,51 @@ if [ ! -f "$CONF_DIR/.env" ] && [ -f "$_ALT_CONF_DIR/.env" ]; then
   DATA_DIR="$_ALT_DATA_DIR"
 fi
 
-# B-M9: serialize concurrent installs (mkdir is atomic and portable;
-# flock is absent on macOS).
-# L5: the lock used to live at a predictable /tmp path any local
-# user could pre-plant to DoS every install, and a SIGKILL/power
-# loss left it behind for manual removal. Prefer CONF_DIR (only
-# the installing user/root can write there); fall back to TMPDIR
-# only when CONF_DIR is not writable. A leftover lock whose pid
-# is dead (or pid-less and >60s old) is broken automatically via
-# atomic rename; a live pid still refuses.
-mkdir -p "$CONF_DIR" 2>/dev/null || true
-if [ -d "$CONF_DIR" ] && [ -w "$CONF_DIR" ]; then
-  LOCK_DIR="$CONF_DIR/.install.lock.d"
-else
-  LOCK_DIR="${TMPDIR:-/tmp}/muse-iptv-install.lock.d"
-fi
+# B-M9/M4: serialize concurrent installs (mkdir is atomic and
+# portable; flock is absent on macOS). The lock lives ONLY in
+# CONF_DIR: the old /tmp fallback was a predictable path any
+# local user could pre-plant with a live pid to DoS non-root
+# installs, and a root install (lock in CONF_DIR) and a non-root
+# rerun (lock in /tmp) never serialized against each other.
+# When CONF_DIR is root-owned, the lock is created via sudo
+# (the M5 sudo rerun path); without sudo we refuse up front
+# instead of falling back. A leftover lock whose pid is dead
+# (or pid-less and >60s old) is broken via atomic rename after
+# verifying the moved lock is the stale one we inspected.
+LOCK_DIR="$CONF_DIR/.install.lock.d"
 LOCK_HELD=0
+mkdir -p "$CONF_DIR" 2>/dev/null || true
+if [ ! -d "$CONF_DIR" ]; then
+  if command -v sudo >/dev/null 2>&1; then
+    sudo mkdir -p "$CONF_DIR" || { echo "错误：无法创建配置目录 $CONF_DIR，请用 root/sudo 重跑。"; exit 1; }
+  else
+    echo "错误：无法创建配置目录 $CONF_DIR 且无 sudo，请用 root 重跑或改用用户目录安装。"
+    exit 1
+  fi
+fi
+lock_try_mkdir() {
+  mkdir "$LOCK_DIR" 2>/dev/null && return 0
+  # Permission failure (root-owned CONF_DIR) vs already-exists:
+  # only escalate when the lock is actually absent.
+  if [ ! -e "$LOCK_DIR" ] && command -v sudo >/dev/null 2>&1; then
+    sudo mkdir "$LOCK_DIR" 2>/dev/null && return 0
+  fi
+  return 1
+}
+lock_read_pid() {
+  _lp="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+  if [ -z "$_lp" ] && command -v sudo >/dev/null 2>&1; then
+    _lp="$(sudo cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+  fi
+  printf '%s' "$_lp"
+}
 _lock_attempt=0
-while ! mkdir "$LOCK_DIR" 2>/dev/null; do
-  _lock_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+while ! lock_try_mkdir; do
+  if [ ! -e "$LOCK_DIR" ]; then
+    echo "错误：无法在 $CONF_DIR 创建安装锁（权限不足且 sudo 不可用）。请用 root/sudo 重跑，或改用用户目录安装；不再回退到 /tmp 锁（与 root 安装互不串行且可被预置占用）。"
+    exit 1
+  fi
+  _lock_pid="$(lock_read_pid)"
   _lock_stale=0
   case "$_lock_pid" in
     ''|*[!0-9]*)
@@ -824,16 +1066,41 @@ while ! mkdir "$LOCK_DIR" 2>/dev/null; do
       ;;
   esac
   _lock_attempt=$((_lock_attempt + 1))
-  if [ "$_lock_stale" = "1" ] && [ "$_lock_attempt" -le 2 ] && mv "$LOCK_DIR" "$LOCK_DIR.stale.$$" 2>/dev/null; then
-    echo "注意：发现残留安装锁（pid ${_lock_pid:-未知} 已不在运行），已自动清理。"
-    rm -rf "$LOCK_DIR.stale.$$" 2>/dev/null || true
-    continue
+  if [ "$_lock_stale" = "1" ] && [ "$_lock_attempt" -le 2 ]; then
+    _stale_aside="$LOCK_DIR.stale.$$"
+    if mv "$LOCK_DIR" "$_stale_aside" 2>/dev/null || sudo mv "$LOCK_DIR" "$_stale_aside" 2>/dev/null; then
+      _moved_pid="$(cat "$_stale_aside/pid" 2>/dev/null || sudo cat "$_stale_aside/pid" 2>/dev/null || true)"
+      _moved_stale=1
+      if [ -z "$_lock_pid" ]; then
+        _moved_mtime="$(stat -c %Y "$_stale_aside" 2>/dev/null || stat -f %m "$_stale_aside" 2>/dev/null || echo 0)"
+        if [ "$_moved_mtime" = "0" ] || [ $(($(date +%s) - _moved_mtime)) -le 60 ]; then
+          _moved_stale=0
+        fi
+      fi
+      if [ "$_moved_pid" = "$_lock_pid" ] && [ "$_moved_stale" = "1" ]; then
+        echo "注意：发现残留安装锁（pid ${_lock_pid:-未知} 已不在运行），已自动清理。"
+        rm -rf "$_stale_aside" 2>/dev/null || sudo rm -rf "$_stale_aside" 2>/dev/null || true
+        continue
+      fi
+      # We moved a different (live) holder's lock: put it back.
+      if [ ! -e "$LOCK_DIR" ] && { mv "$_stale_aside" "$LOCK_DIR" 2>/dev/null || sudo mv "$_stale_aside" "$LOCK_DIR" 2>/dev/null; }; then
+        echo "错误：另一个 install.sh 正在运行（锁 $LOCK_DIR，pid ${_moved_pid:-未知}）。请等它完成后再重试。"
+      else
+        echo "错误：安装锁状态异常（$LOCK_DIR 与 $_stale_aside 并存），请确认没有安装在跑后手动清理这两处再重试。"
+      fi
+      exit 1
+    fi
   fi
-  echo "错误：另一个 install.sh 正在运行（锁 $LOCK_DIR，pid ${_lock_pid:-未知}）。确认没有安装在跑后，可删除该目录重试：rm -rf $LOCK_DIR"
+  echo "错误：另一个 install.sh 正在运行（锁 $LOCK_DIR，pid ${_lock_pid:-未知}）。确认没有安装在跑后，可删除该目录重试：rm -rf $LOCK_DIR（root 锁需 sudo）"
   exit 1
 done
 LOCK_HELD=1
-printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
+printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || printf '%s\n' "$$" | sudo tee "$LOCK_DIR/pid" >/dev/null 2>&1 || {
+  echo "错误：无法写入安装锁 pid 文件 $LOCK_DIR/pid，已中止。"
+  rm -rf "$LOCK_DIR" 2>/dev/null || sudo rm -rf "$LOCK_DIR" 2>/dev/null || true
+  LOCK_HELD=0
+  exit 1
+}
 
 # --- 已安装检测 ---
 INSTALLED=0
@@ -876,20 +1143,35 @@ if [ "$UNINSTALL" = "1" ]; then
   for _d in "$BIN_DIR".bak-*; do
     [ -d "$_d" ] && _backups="$_backups $_d"
   done
+  _uninstall_failed=0
+  for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
+    [ -e "$BIN_DIR/$_b" ] && _uninstall_failed=1
+  done
+  [ -e "$BIN_DIR/site" ] && _uninstall_failed=1
+  [ -e "$CONF_DIR/version" ] && _uninstall_failed=1
   if [ "$PURGE" = "1" ]; then
     if ask_no "确认连配置 $CONF_DIR 与数据 $DATA_DIR 一并删除（不可恢复）？"; then
       rm -rf "$CONF_DIR" "$DATA_DIR" 2>/dev/null || sudo rm -rf "$CONF_DIR" "$DATA_DIR" || { echo "错误：删除配置/数据失败，请手动删除 $CONF_DIR 与 $DATA_DIR"; exit 1; }
       for _d in $_backups; do
         rm -rf "$_d" 2>/dev/null || sudo rm -rf "$_d" 2>/dev/null || echo "警告：无法删除旧备份 $_d（含旧密钥与 DB 快照），请手动删除"
       done
+      if [ -e "$CONF_DIR" ] || [ -e "$DATA_DIR" ]; then _uninstall_failed=1; fi
       echo "已卸载 Muse-IPTV（配置、数据与旧备份已删除）。"
     else
+      # L10: purge was requested but not confirmed (incl.
+      # non-interactive default No): exit nonzero so automation
+      # cannot mistake this for a completed purge.
       echo "已取消 purge；二进制/site/unit 已卸载，配置 $CONF_DIR 与数据 $DATA_DIR 保留。"
       [ -n "$_backups" ] && echo "注意：旧备份仍在磁盘（含旧 .env 密钥与 DB 快照）：$_backups"
+      exit 1
     fi
   else
     echo "已卸载 Muse-IPTV 二进制/site/unit；配置 $CONF_DIR 与数据 $DATA_DIR 保留（重装可继续用，彻底删除加 --uninstall --purge）。"
     [ -n "$_backups" ] && echo "注意：旧备份仍在磁盘（含旧 .env 密钥与 DB 快照）：$_backups"
+  fi
+  if [ "$_uninstall_failed" = "1" ]; then
+    echo "错误：卸载后仍有残留（二进制/site/版本文件或配置/数据目录未删干净，多为进程占用或权限不足），请手动检查 $BIN_DIR 与 $CONF_DIR。"
+    exit 1
   fi
   exit 0
 fi
@@ -906,8 +1188,10 @@ if [ "$INSTALLED" = "1" ] && [ ! -w "$CONF_DIR/.env" ]; then
     exit 1
   fi
 fi
-# v0.1.17：内部端口迁移只在这里调一次（幂等），任何分支之前；各分支不再重复调。
-migrate_internal_bindings
+# L5: internal-binding migration rewrites .env/units, so it runs
+# only once an action is actually decided (port change or
+# install/upgrade below) -- a downgrade refusal or an
+# already-latest exit must not modify the existing install.
 
 # --- 只改端口（已安装 + --port，不下载不升级） ---
 if [ "$INSTALLED" = "1" ] && [ -n "$REQ_PORT" ] && [ -z "$VERSION" ] && [ "$REINSTALL" = "0" ]; then
@@ -921,6 +1205,7 @@ if [ "$INSTALLED" = "1" ] && [ -n "$REQ_PORT" ] && [ -z "$VERSION" ] && [ "$REIN
       exit 1
     fi
   fi
+  migrate_internal_bindings || exit 1
   change_port "$REQ_PORT" || exit 1
   show_summary
   exit 0
@@ -946,6 +1231,7 @@ if [ "$INSTALLED" = "1" ] && [ "$VERSION" = "$INSTALLED_VERSION" ] && [ "$REINST
     # --version 与 --port 同时给了：版本相同，只改端口
     if [ "$REQ_PORT" != "$CURRENT_PORT" ]; then
       echo "已是最新版本 $VERSION。"
+      migrate_internal_bindings || exit 1
       change_port "$REQ_PORT" || exit 1
       show_summary
     else
@@ -957,6 +1243,7 @@ if [ "$INSTALLED" = "1" ] && [ "$VERSION" = "$INSTALLED_VERSION" ] && [ "$REINST
     ask_port "$CURRENT_PORT"
     if [ "$PORT" != "$CURRENT_PORT" ]; then
       echo "已是最新版本 $VERSION。"
+      migrate_internal_bindings || exit 1
       change_port "$PORT" || exit 1
       show_summary
       exit 0
@@ -990,6 +1277,10 @@ if [ "$INSTALLED" = "1" ] && [ "$ALLOW_DOWNGRADE" = "0" ]; then
     exit 1
   fi
 fi
+
+# L5: install/upgrade is decided (downgrade check passed);
+# now the internal-binding migration may rewrite .env/units.
+migrate_internal_bindings || exit 1
 
 # --- 确定本次安装的端口 / 账号 / 密码 ---
 if [ "$INSTALLED" = "1" ]; then
@@ -1104,35 +1395,29 @@ fi
 # manual command. --skip-attestation opts out explicitly.
 if [ "$SKIP_ATTESTATION" = "1" ]; then
   echo "已按 --skip-attestation 跳过构建溯源校验。"
-elif command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-  if ! gh attestation --help >/dev/null 2>&1; then
+elif command -v gh >/dev/null 2>&1 && run_with_timeout 30 gh auth status >/dev/null 2>&1; then
+  if ! run_with_timeout 30 gh attestation --help >/dev/null 2>&1; then
     # M4: old gh without the attestation subcommand is a tooling
     # gap, not evidence of tampering.
     echo "警告：本机 gh 版本不支持 attestation 子命令，跳过构建溯源校验（SHA-256 已校验）。升级 gh 后可手动校验：gh attestation verify <包文件> --repo $REPO"
   else
     echo "校验构建溯源（gh attestation verify）…"
-    _att_out="$(gh attestation verify "$TMP/$FILE" --repo "$REPO" 2>&1)" && _att_rc=0 || _att_rc=$?
+    _att_out="$(run_with_timeout 120 gh attestation verify "$TMP/$FILE" --repo "$REPO" 2>&1)" && _att_rc=0 || _att_rc=$?
     if [ "$_att_rc" = "0" ]; then
       echo "构建溯源校验通过。"
     else
-      # M4: distinguish "no attestation exists / cannot check"
-      # (pre-attestation releases -- exactly what partial-release
-      # notes tell users to fall back to with --version --,
-      # offline, rate-limited) from an actual verification
-      # mismatch. The former warns and continues on the SHA-256
-      # check; only the latter is fatal, and both name the
-      # explicit opt-out.
-      case "$(printf '%s' "$_att_out" | tr '[:upper:]' '[:lower:]')" in
-        *"no attestation"*|*"not found"*|*"unknown command"*|*"unknown flag"*|*connection*|*timeout*|*"timed out"*|*dial*|*dns*|*network*|*"rate limit"*|*"403"*|*"404"*|*eof*)
-          echo "警告：无法完成构建溯源校验（该版本可能没有 attestation，或当前离线/gh 受限），已按 SHA-256 校验继续。gh 输出：$_att_out"
-          echo "如需严格校验，请联网并升级 gh 后手动运行：gh attestation verify <包文件> --repo $REPO"
-          ;;
-        *)
-          echo "错误：构建溯源校验不通过，包来源不可信，已中止（未做任何修改）。gh 输出：$_att_out"
-          echo "确认包来自官方 Release 且要跳过此校验时，加 --skip-attestation 重跑。"
-          exit 1
-          ;;
-      esac
+      # M5: only gh's exact known cannot-check wordings warn
+      # and continue (attestation_cannot_check); anything else
+      # non-zero -- including mismatch errors that merely
+      # contain not found/403/404/eof -- is a hard failure.
+      if attestation_cannot_check "$_att_out"; then
+        echo "警告：无法完成构建溯源校验（该包可能没有构建溯源证明 attestation，或当前离线/gh 受限），仅凭 SHA-256 校验继续安装。gh 输出：$_att_out"
+        echo "如需严格校验，请联网并升级 gh 后手动运行：gh attestation verify <包文件> --repo $REPO"
+      else
+        echo "错误：构建溯源校验不通过，包来源不可信，已中止（未做任何修改）。gh 输出：$_att_out"
+        echo "确认包来自官方 Release 且要跳过此校验时，加 --skip-attestation 重跑。"
+        exit 1
+      fi
     fi
   fi
 else
@@ -1195,37 +1480,56 @@ if [ "$INSTALLED" = "1" ] && [ -d "$BIN_DIR" ]; then
   _stamp="${INSTALLED_VERSION:-$(date +%Y%m%d%H%M%S)}"
   BACKUP_DIR="$BIN_DIR.bak-$_stamp"
   [ -e "$BACKUP_DIR" ] && BACKUP_DIR="$BIN_DIR.bak-$_stamp-$(date +%Y%m%d%H%M%S)"
+  BACKUP_MISSING=""
   echo "升级：备份旧二进制 $BIN_DIR -> $BACKUP_DIR（只备 5 个二进制 + site/）…"
   # v0.1.18（B1）：只备份 5 个二进制 + site/，不再 `cp -a` 整个
   # $BIN_DIR（宿主 /usr/local/bin 下的无关工具会被一并拷走，
   # 回滚时也有被删的风险）；不存在的文件跳过（上次残缺安装时）。
   if [ "$NEED_SUDO" = "1" ]; then
     sudo mkdir -p "$BACKUP_DIR" || rollback_upgrade "创建备份目录 $BACKUP_DIR 失败"
+    # L4: backup holds env.bak secrets + DB snapshot; 700.
+    sudo chmod 700 "$BACKUP_DIR" 2>/dev/null || true
     for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
       if [ -e "$BIN_DIR/$_b" ]; then
         sudo cp -a "$BIN_DIR/$_b" "$BACKUP_DIR/" || rollback_upgrade "备份 $_b 到 $BACKUP_DIR 失败"
+      else
+        BACKUP_MISSING="$BACKUP_MISSING $_b"
       fi
     done
     if [ -d "$BIN_DIR/site" ]; then
       sudo cp -a "$BIN_DIR/site" "$BACKUP_DIR/" || rollback_upgrade "备份 site/ 到 $BACKUP_DIR 失败"
+    else
+      BACKUP_MISSING="$BACKUP_MISSING site/"
     fi
   else
-    mkdir -p "$BACKUP_DIR" || rollback_upgrade "创建备份目录 $BACKUP_DIR 失败"
+    (umask 077; mkdir -p "$BACKUP_DIR") || rollback_upgrade "创建备份目录 $BACKUP_DIR 失败"
+    chmod 700 "$BACKUP_DIR" 2>/dev/null || true
     for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
       if [ -e "$BIN_DIR/$_b" ]; then
         cp -a "$BIN_DIR/$_b" "$BACKUP_DIR/" || rollback_upgrade "备份 $_b 到 $BACKUP_DIR 失败"
+      else
+        BACKUP_MISSING="$BACKUP_MISSING $_b"
       fi
     done
     if [ -d "$BIN_DIR/site" ]; then
       cp -a "$BIN_DIR/site" "$BACKUP_DIR/" || rollback_upgrade "备份 site/ 到 $BACKUP_DIR 失败"
+    else
+      BACKUP_MISSING="$BACKUP_MISSING site/"
     fi
+  fi
+  if [ -n "$BACKUP_MISSING" ]; then
+    echo "警告：旧安装缺少以下文件，备份里没有旧版（回滚时这些文件将保留新版或缺失）：$BACKUP_MISSING"
   fi
   # N-B1：.env 与 systemd unit 一并备份（配置/unit 阶段失败或
   # 健康检查失败回滚时还原）；DB 快照见下（M9）。
   if [ -f "$CONF_DIR/.env" ]; then
     cp -a "$CONF_DIR/.env" "$BACKUP_DIR/env.bak" 2>/dev/null || sudo cp -a "$CONF_DIR/.env" "$BACKUP_DIR/env.bak" || rollback_upgrade "备份 .env 到 $BACKUP_DIR 失败"
+    chmod 600 "$BACKUP_DIR/env.bak" 2>/dev/null || sudo chmod 600 "$BACKUP_DIR/env.bak" 2>/dev/null || true
+  else
+    BACKUP_MISSING="$BACKUP_MISSING .env"
   fi
-  mkdir -p "$BACKUP_DIR/units" 2>/dev/null || sudo mkdir -p "$BACKUP_DIR/units" || rollback_upgrade "创建 unit 备份目录失败"
+  (umask 077; mkdir -p "$BACKUP_DIR/units") 2>/dev/null || sudo mkdir -p "$BACKUP_DIR/units" || rollback_upgrade "创建 unit 备份目录失败"
+  chmod 700 "$BACKUP_DIR/units" 2>/dev/null || sudo chmod 700 "$BACKUP_DIR/units" 2>/dev/null || true
   for _u in muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway; do
     if [ -f "/etc/systemd/system/$_u.service" ]; then
       cp -a "/etc/systemd/system/$_u.service" "$BACKUP_DIR/units/" 2>/dev/null || sudo cp -a "/etc/systemd/system/$_u.service" "$BACKUP_DIR/units/" || rollback_upgrade "备份 unit $_u.service 失败"
@@ -1441,6 +1745,9 @@ PrivateTmp=true" ;;
 PrivateTmp=true
 ProtectSystem=full" ;;
   esac
+  # M6: WorkingDirectory=$DATA_DIR in every unit, so a relative
+  # DATABASE_URL resolves where snapshot_db looks (DATA_DIR),
+  # not systemd's default /.
   UNIT="/etc/systemd/system/muse-iptv.service"
   cat > "$UNIT_TMP/muse-iptv.service" <<EOF
 [Unit]
@@ -1452,6 +1759,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 EnvironmentFile="$CONF_DIR/.env"
+WorkingDirectory="$DATA_DIR"
 ExecStartPre=/bin/sh -c 'mkdir -p "$DATA_DIR"'
 ExecStart="$BIN_DIR/iptv-api"
 Restart=always
@@ -1470,6 +1778,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 EnvironmentFile="$CONF_DIR/.env"
+WorkingDirectory="$DATA_DIR"
 ExecStart="$BIN_DIR/iptv-worker"
 Restart=always
 RestartSec=5
@@ -1487,6 +1796,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 EnvironmentFile="$CONF_DIR/.env"
+WorkingDirectory="$DATA_DIR"
 Environment=LEPTOS_SITE_ADDR=127.0.0.1:$PORTAL_PORT
 ExecStart="$BIN_DIR/iptv-portal"
 Restart=always
@@ -1505,6 +1815,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 EnvironmentFile="$CONF_DIR/.env"
+WorkingDirectory="$DATA_DIR"
 Environment=LEPTOS_SITE_ADDR=127.0.0.1:$ADMIN_PORT
 ExecStart="$BIN_DIR/iptv-admin"
 Restart=always
@@ -1523,6 +1834,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 EnvironmentFile="$CONF_DIR/.env"
+WorkingDirectory="$DATA_DIR"
 Environment=IPTV_API_BASE=http://127.0.0.1:$API_PORT
 Environment=IPTV_PORTAL_BASE=http://127.0.0.1:$PORTAL_PORT
 Environment=IPTV_ADMIN_BASE=http://127.0.0.1:$ADMIN_PORT
@@ -1543,7 +1855,7 @@ EOF
     # L8: enable only; restart_services below is the single
     # start (enable --now + restart started everything twice and
     # could interrupt the first-boot migration).
-    systemctl enable muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway || echo "警告：服务 enable 失败，见下面的健康检查。"
+    systemctl enable muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway || ENABLE_FAILED=1
   else
     sudo cp "$UNIT_TMP/muse-iptv.service" "$UNIT"
     sudo cp "$UNIT_TMP/muse-iptv-worker.service" /etc/systemd/system/muse-iptv-worker.service
@@ -1551,16 +1863,29 @@ EOF
     sudo cp "$UNIT_TMP/muse-iptv-admin.service" /etc/systemd/system/muse-iptv-admin.service
     sudo cp "$UNIT_TMP/muse-iptv-gateway.service" /etc/systemd/system/muse-iptv-gateway.service
     sudo systemctl daemon-reload
-    sudo systemctl enable muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway || echo "警告：服务 enable 失败，见下面的健康检查。"
+    sudo systemctl enable muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway || ENABLE_FAILED=1
   fi
   rm -rf "$UNIT_TMP"
   UNIT_TMP=""
+  # L6: enable failure used to warn and still report success;
+  # the services then never autostart after reboot. Retry once,
+  # then treat as install failure (rollback) instead.
+  if [ "${ENABLE_FAILED:-0}" = "1" ]; then
+    echo "警告：systemctl enable 失败，重试一次…"
+    if systemctl enable muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || sudo systemctl enable muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway; then
+      ENABLE_FAILED=0
+    else
+      rollback_upgrade "systemctl enable 五个服务失败（重启后不会自启），已回滚；请检查 systemctl status 后重跑脚本"
+    fi
+  fi
   SERVICES_STARTED=1
   if ! restart_services "$VERSION"; then
     rollback_upgrade "健康检查未通过，未写入版本号 $VERSION，请查看服务日志后重跑脚本"
   fi
-  write_version_file "$VERSION"
+  # L6: health already passed; a version-file write failure
+  # must not roll back the verified new version + DB snapshot.
   ROLLBACK_ARMED=0
+  write_version_file "$VERSION" || echo "警告：版本号写入 $CONF_DIR/version 失败，服务已健康运行 $VERSION；请手动记录：echo $VERSION > $CONF_DIR/version（否则下次重跑会按版本未知拒绝）"
   if [ "$INSTALLED" = "0" ] && [ -n "${DB_SNAPSHOT_DIR:-}" ]; then
     rm -rf "$DB_SNAPSHOT_DIR" 2>/dev/null || sudo rm -rf "$DB_SNAPSHOT_DIR" 2>/dev/null || echo "注意：安装前 DB 快照保留在 $DB_SNAPSHOT_DIR，确认无误后可删除。"
     DB_SNAPSHOT_DIR=""

@@ -44,6 +44,10 @@ pub struct XmltvData {
     pub programmes: Vec<XmltvProgramme>,
     /// 中6（v0.1.27）：超上限被丢弃的 channel/programme 条数。
     pub dropped: usize,
+    /// C32-L9：畸形被跳过的 programme 条数（坏时间/无
+    /// 标题/空 channel）——与截断 dropped 分开计，调用方
+    /// 据比例判定源健康，不再静默假 ok。
+    pub invalid: usize,
 }
 
 /// 中6（v0.1.27）：条目数与字段长度上限——64MB XMLTV 可含
@@ -223,15 +227,20 @@ pub fn parse_xmltv_with_deadline(
                                         && (*stop - *start).num_hours()
                                             <= MAX_PROGRAMME_DURATION_HOURS
                                 });
+                            if parsed.is_none() {
+                                data.invalid += 1;
+                            }
                             if let Some((start, stop)) = parsed {
                                 // 低7：无 title 节目不入库（空串
                                 // 标题只会污染节目单展示）。
                                 let has_title =
                                     cur_title.as_deref().is_some_and(|t| !t.trim().is_empty());
-                                if !channel.trim().is_empty()
-                                    && channel.chars().count() <= MAX_ID_CHARS
-                                    && has_title
+                                if channel.trim().is_empty()
+                                    || channel.chars().count() > MAX_ID_CHARS
+                                    || !has_title
                                 {
+                                    data.invalid += 1;
+                                } else {
                                     if data.programmes.len() >= MAX_PROGRAMMES {
                                         data.dropped += 1;
                                     } else {
@@ -509,5 +518,13 @@ mod tests {
             (d.programmes[0].stop - d.programmes[0].start).num_seconds(),
             3600
         );
+    }
+    #[test]
+    fn invalid_entries_counted_separately() {
+        // C32-L9：坏时间/无标题计 invalid，不混 dropped。
+        let xml = r#"<?xml version="1.0"?><tv><channel id="a"><display-name>A</display-name></channel><programme start="bad" stop="20261124090000 +0800" channel="a"><title>X</title></programme><programme start="20261124080000 +0800" stop="20261124090000 +0800" channel="a"></programme><programme start="20261124080000 +0800" stop="20261124090000 +0800" channel="a"><title>Good</title></programme></tv>"#;
+        let d = parse_xmltv(xml.as_bytes()).unwrap();
+        assert_eq!(d.programmes.len(), 1);
+        assert_eq!(d.invalid, 2);
     }
 }

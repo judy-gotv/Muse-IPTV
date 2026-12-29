@@ -53,10 +53,17 @@ impl Config {
     /// 不受影响；手工弱密钥须换强密钥后重启）。
     fn secret_from_env(name: &str) -> Option<String> {
         std::env::var(name).ok().filter(|s| {
-            if s.len() < 32 {
+            // A32-L3：只验长度挡不住 "aaaa…a"（32 字节）这类
+            // 低熵密钥——再验不同字节数（随机 hex/base64 远
+            // 超过 12，重复字符/短周期串远低于此）。
+            let distinct = s
+                .bytes()
+                .collect::<std::collections::HashSet<u8>>()
+                .len();
+            if s.len() < 32 || distinct < 12 {
                 if !s.is_empty() {
                     eprintln!(
-                        "{name} 过短（{} 字节，要求至少 32 字节随机密钥），拒绝以弱密钥启动",
+                        "{name} 过短或熵不足（{} 字节、{distinct} 种字节，要求至少 32 字节随机密钥），拒绝以弱密钥启动",
                         s.len()
                     );
                 }
@@ -74,18 +81,23 @@ impl Config {
         // 密钥并传入；裸跑本二进制请显式设置环境变量。
         let play_secret = Self::secret_from_env("PLAY_SECRET").unwrap_or_else(|| {
             panic!(
-                "PLAY_SECRET 未配置或为空：拒绝以空密钥启动。\
+                "PLAY_SECRET 未配置、为空、过短或熵不足：拒绝以弱密钥启动。\
                  请设置 PLAY_SECRET 环境变量，或由 deploy/entrypoint.sh \
                  在数据卷生成并持久化后启动"
             )
         });
         let admin_secret = Self::secret_from_env("ADMIN_SECRET").unwrap_or_else(|| {
             panic!(
-                "ADMIN_SECRET 未配置或为空：拒绝以空密钥启动。\
+                "ADMIN_SECRET 未配置、为空、过短或熵不足：拒绝以弱密钥启动。\
                  请设置 ADMIN_SECRET 环境变量，或由 deploy/entrypoint.sh \
                  在数据卷生成并持久化后启动"
             )
         });
+        // A32-L3：两把密钥同值时播放签名密钥泄漏即等同
+        // 管理员会话密钥，拒绝启动（生成式部署两把独立生成）。
+        if play_secret == admin_secret {
+            panic!("PLAY_SECRET 与 ADMIN_SECRET 不能相同：请分别生成两把独立的随机密钥后重启");
+        }
         Self {
             database_url: std::env::var("DATABASE_URL")
                 .unwrap_or_else(|_| "sqlite://iptv.db".to_string()),
@@ -200,6 +212,13 @@ pub struct AppState {
     /// 门、仍查 DB 鉴权，Token 撤销即时生效。
     pub sub_token_good_cache:
         std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// A32-M1：近期成功登录过的 (账号失败桶 key, IP) 哈希集
+    /// （sha256 → 过期时刻，7 天）。分布式刷满串行许可队列
+    /// 时，常用 IP 的合法登录走优先通道（不排队、不吃渐进
+    /// 延迟），不被 429 锁死；新 IP 仍走串行+延迟。只存
+    /// 哈希，不存标识/IP 明文。
+    pub login_known_good_ips:
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
 /// v0.1.26（H-4）：播放代理全局并发上限（清单+分片在途请求）。
@@ -235,6 +254,16 @@ impl AppState {
         >,
         key: &str,
     ) -> Arc<tokio::sync::Semaphore> {
+        Self::keyed_semaphore_with_permits(map, key, 1)
+    }
+
+    pub fn keyed_semaphore_with_permits(
+        map: &std::sync::Mutex<
+            std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>,
+        >,
+        key: &str,
+        permits: usize,
+    ) -> Arc<tokio::sync::Semaphore> {
         let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sem) = map.get(key).and_then(|w| w.upgrade()) {
             return sem;
@@ -242,7 +271,7 @@ impl AppState {
         if map.len() >= 10_000 {
             map.retain(|_, w| w.strong_count() > 0);
         }
-        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let sem = Arc::new(tokio::sync::Semaphore::new(permits.max(1)));
         map.insert(key.to_string(), Arc::downgrade(&sem));
         sem
     }
@@ -288,6 +317,7 @@ impl AppState {
             account_verify_semaphores: std::sync::Mutex::new(std::collections::HashMap::new()),
             charge_audit_semaphores: std::sync::Mutex::new(std::collections::HashMap::new()),
             sub_token_good_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            login_known_good_ips: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 }

@@ -33,20 +33,117 @@ pub fn locale() -> String {
 /// 语言切换的 redirect_to 若带上旧 ?error=/?saved=，切完语言
 /// 旧提示会原样再显示一遍。保留其余参数与顺序。
 pub fn strip_flash_params(url: &str) -> String {
-    let Some((path, query)) = url.split_once('?') else {
-        return url.to_string();
+    // F-L13：先拆出 #锚点再剥 query，锚点原样保留在末尾。
+    let (before_hash, hash) = match url.split_once('#') {
+        Some((b, h)) => (b, Some(h)),
+        None => (url, None),
     };
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|kv| {
-            let key = kv.split('=').next().unwrap_or("");
-            !matches!(key, "error" | "saved")
-        })
-        .collect();
-    if kept.is_empty() {
-        path.to_string()
+    let stripped = match before_hash.split_once('?') {
+        None => before_hash.to_string(),
+        Some((path, query)) => {
+            let kept: Vec<&str> = query
+                .split('&')
+                .filter(|kv| {
+                    let key = kv.split('=').next().unwrap_or("");
+                    !matches!(key, "error" | "saved")
+                })
+                .collect();
+            if kept.is_empty() {
+                path.to_string()
+            } else {
+                format!("{path}?{}", kept.join("&"))
+            }
+        }
+    };
+    match hash {
+        Some(h) => format!("{stripped}#{h}"),
+        None => stripped,
+    }
+}
+
+/// 站内跳转目标校验（门户/后台共用单份实现，G-L12/F-L2）：
+/// 只允许站内路径，`//evil.com`、`/\evil.com`（反斜杠形态
+/// 浏览器按 WHATWG 解析为协议相对地址）、路径段含反斜杠/
+/// 空白/控制字符一律回落默认页。query/fragment 部分放宽：
+/// 合法站内链接 query 里的字面反斜杠不再误拒；非 ASCII
+/// 字符（中文/emoji）与 query 里的空格百分号编码后返回，
+/// `Redirect::to` 构造 HeaderValue 不再 panic。
+pub fn safe_redirect(to: &str, fallback: &str) -> String {
+    let path_end = to.find(['?', '#']).unwrap_or(to.len());
+    let (path, rest) = to.split_at(path_end);
+    let ok = path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.starts_with("/\\")
+        && !path
+            .chars()
+            .any(|c| c == '\\' || c.is_control() || c == ' ')
+        && !rest.chars().any(|c| c.is_control());
+    if !ok {
+        return fallback.to_string();
+    }
+    // 全串 ASCII 化：非 ASCII 字节与空格百分号编码，其余原样。
+    let mut out = String::with_capacity(to.len());
+    for b in to.bytes() {
+        if b.is_ascii() && b != b' ' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// flash 提示 Cookie 值编码（F-L3）：操作结果不再经 `?error=`/
+/// `?saved=` 查询串回显——构造链接即可在可信域名页面塞任意
+/// 钓鱼文案/假成功条。改由服务端 POST 处理器写短时效
+/// Cookie（90 秒），页面只读 Cookie 展示；URL 里的旧参数
+/// 一律忽略。值形态 `e:<pct 编码文案>` / `s:1`，文案截断
+/// 300 字防撑页。子域投毒同名 Cookie 的残余与 locale
+/// Cookie 同级（需子域可控），链接钓鱼面已消除。
+pub fn flash_cookie_value(error: Option<&str>) -> String {
+    match error {
+        Some(msg) => {
+            let truncated: String = msg.chars().take(300).collect();
+            let mut out = String::from("e:");
+            for b in truncated.bytes() {
+                let c = b as char;
+                if c.is_ascii_alphanumeric() || "-_.~".contains(c) {
+                    out.push(c);
+                } else {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+            out
+        }
+        None => "s:1".to_string(),
+    }
+}
+
+/// 解析 flash Cookie 值：`Some((is_error, text))`；saved 时
+/// text 为空。非法形态返回 None（不展示）。
+pub fn parse_flash_cookie(value: &str) -> Option<(bool, String)> {
+    if value == "s:1" {
+        return Some((false, String::new()));
+    }
+    let encoded = value.strip_prefix("e:")?;
+    let bytes = encoded.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = encoded.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let text: String = String::from_utf8(out).ok()?.chars().take(300).collect();
+    if text.is_empty() {
+        None
     } else {
-        format!("{path}?{}", kept.join("&"))
+        Some((true, text))
     }
 }
 
@@ -162,7 +259,15 @@ pub fn ChannelCard(
         .unwrap_or_else(|| channel.name.clone());
     let group = channel.group_title.clone().unwrap_or_default();
     let now_title = current_program.map(|p| p.title);
-    let logo = channel.logo_url.clone();
+    // F-L14：logo 第三方直链——http 明文图在 https 站点被
+    // 混合内容拦截留空卡，先升级 https 尝试（不支持的源
+    // onerror 隐藏）；第三方主机仍可见用户 IP/UA，同源代理
+    // 需 API 侧端点，属延后项。
+    let logo = channel.logo_url.clone().map(|u| {
+        u.strip_prefix("http://")
+            .map(|rest| format!("https://{rest}"))
+            .unwrap_or(u)
+    });
     let initial = name
         .chars()
         .next()
@@ -322,7 +427,9 @@ pub fn LanguageSwitcher(
                 return;
             };
             let search = window.location().search().unwrap_or_default();
-            let current = strip_flash_params(&format!("{location}{search}"));
+            // F-L13：锚点一并保留，切语言跳回后定位不丢。
+            let hash = window.location().hash().unwrap_or_default();
+            let current = strip_flash_params(&format!("{location}{search}{hash}"));
             if let Some(input) = ev
                 .target()
                 .and_then(|t| t.dyn_into::<web_sys::HtmlFormElement>().ok())
@@ -536,6 +643,29 @@ pub fn install_submit_guard() {
         let _ = window
             .add_event_listener_with_callback("pageshow", on_pageshow.as_ref().unchecked_ref());
         on_pageshow.forget();
+        // F-L5：上传提交后网络中断/取消导航时按钮锁 30 分钟
+        // 无恢复入口——网络恢复（online 事件）即提前恢复全部
+        // submitting 表单，用户可直接重试，不必整页刷新丢
+        // 文件选择。正常上传中途 online 事件不触发（连接
+        // 未断过），不误放行重复提交。
+        let on_online = wasm_bindgen::closure::Closure::wrap(Box::new(move |_ev: web_sys::Event| {
+            let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+                return;
+            };
+            if let Ok(forms) = document.query_selector_all("form[data-submitting]") {
+                for i in 0..forms.length() {
+                    if let Some(node) = forms.item(i) {
+                        if let Ok(form) = node.dyn_into::<web_sys::HtmlFormElement>() {
+                            restore_form(&form);
+                        }
+                    }
+                }
+            }
+        })
+            as Box<dyn FnMut(web_sys::Event)>);
+        let _ =
+            window.add_event_listener_with_callback("online", on_online.as_ref().unchecked_ref());
+        on_online.forget();
     }
 }
 
@@ -1055,11 +1185,24 @@ pub fn Player(
             .or_else(|| qualities.first().cloned())
             .unwrap_or_else(|| "1080p".to_string()),
     );
-    // 用户暂停态（N3-F1：暂停时续签/重载不 autoplay 恢复播放）。
-    let paused = RwSignal::new(false);
+    // 元素实际暂停态（F-M5）：初值 true 与元素一致——直达/
+    // 刷新播放页时有声 autoplay 被浏览器拦截，元素实际
+    // paused 且不发 pause 事件，此前信号恒 false，stall
+    // 看门狗误判累积 attempts 直至 failed。play/pause 事件
+    // 同步本信号；stall 守卫以它（并复查元素）为准。
+    let paused = RwSignal::new(true);
+    // 播放意图（驱动 autoplay 属性）：初始想播；用户手动
+    // 暂停清、手动播放置。autoplay 被拦时意图仍在，重载
+    // 后继续尝试 autoplay，不因实际 paused 摘除属性。
+    let want_play = RwSignal::new(true);
     // 重试进行中（N3-F3：Retry 防连点，播放中反复 start_playback）。
     let retrying = RwSignal::new(false);
     let attempts = RwSignal::new(0u32);
+    // F-M6：退避定时器在飞标记——同一故障被 error+stall/
+    // hls 多个 fatal 双触发时只合并意图不重复计数；定时器
+    // 到时/手动重试/出画时清。
+    let retry_pending = RwSignal::new(false);
+    let retry_timer_token = RwSignal::new(0u32);
     let reload_nonce = RwSignal::new(0u32);
     let status = RwSignal::new(String::new());
     let failed = RwSignal::new(false);
@@ -1118,7 +1261,7 @@ pub fn Player(
         if hls_active.get_untracked() {
             hls_reload(&video_src());
         }
-        if paused.get_untracked() {
+        if !want_play.get_untracked() {
             if let Some(video) = video_ref.get() {
                 let _ = video.pause();
             }
@@ -1218,6 +1361,15 @@ pub fn Player(
     // 刷新失败则重载旧 URL 兜底，见下方 action 结果 Effect）。
     // 由 `on:error` 与 hls.js 致命 ERROR 共用。
     let schedule_retry = move || {
+        // F-M6 去重：已有退避定时器在飞、或重试刷新已在飞
+        // 时，同一故障的后续触发（stall 定时器到时、hls.js
+        // 连发 fatal）只合并意图，不再 attempts+1 另设定时
+        // 器——此前同一故障可快速烧满 5 次提前 failed。
+        if retry_pending.get_untracked()
+            || (awaiting_refresh.get_untracked() != 0 && refresh_for_retry.get_untracked())
+        {
+            return;
+        }
         // N3-F1：已有续签好的新 URL 待应用时出错，多半是旧签到期
         // 403——立即换新签重载，不走退避（仍计一次尝试防死循环：
         // 重载后 pending 已清，再出错走正常退避）。
@@ -1233,6 +1385,7 @@ pub fn Player(
         let n = attempts.get_untracked() + 1;
         attempts.set(n);
         if n > 5 {
+            retry_pending.set(false);
             failed.set(true);
             retrying.set(false);
             status.set(t_or("errors.e50301", "Channel source unavailable"));
@@ -1245,6 +1398,9 @@ pub fn Player(
             return;
         }
         mark_retrying();
+        retry_pending.set(true);
+        let tok = retry_timer_token.get_untracked() + 1;
+        retry_timer_token.set(tok);
         let delay = 1u64 << n.min(5);
         status.set(t_args_or(
             "portal.player-retrying",
@@ -1252,6 +1408,12 @@ pub fn Player(
             format!("Reconnecting… attempt {n}, retry in {delay}s"),
         ));
         player_timer(gen, Duration::from_secs(delay), move || {
+            // 出画/手动重试已清 pending 并换代次时，旧定时器
+            // 不再 dispatch 刷新重载打断正常播放。
+            if retry_timer_token.get_untracked() != tok || !retry_pending.get_untracked() {
+                return;
+            }
+            retry_pending.set(false);
             dispatch_refresh(true);
         });
     };
@@ -1332,7 +1494,17 @@ pub fn Player(
     // 走 schedule_retry：有 pending 新签立即换签重载，无则
     // 退避后刷新换签；attempts 上限防无限循环，playing 清零。
     let on_stall = move |_| {
-        if paused.get_untracked() || failed.get_untracked() || stall_active.get_untracked() {
+        // F-M5：守卫查信号并复查元素实际 paused（autoplay
+        // 被拦/用户暂停时 waiting 不武装看门狗）。
+        let element_paused = video_ref
+            .get_untracked()
+            .map(|v| v.paused())
+            .unwrap_or(false);
+        if paused.get_untracked()
+            || element_paused
+            || failed.get_untracked()
+            || stall_active.get_untracked()
+        {
             return;
         }
         stall_active.set(true);
@@ -1353,7 +1525,17 @@ pub fn Player(
             // 恢复播放后 on_stall 因 active 残留永久不武装，
             // 旧签过期只 stall 不 error 时无人换签（F-M2 残余）。
             stall_active.set(false);
-            if !paused.get_untracked() && !failed.get_untracked() {
+            let element_paused = video_ref
+                .get_untracked()
+                .map(|v| v.paused())
+                .unwrap_or(false);
+            if !paused.get_untracked() && !element_paused && !failed.get_untracked() {
+                // F-M6：退避/重试刷新已在飞时 stall 不重复计数
+                // （schedule_retry 内亦有去重，此处连 Retry
+                // 解锁一并跳过，防手动重试与在飞退避叠加）。
+                if retry_pending.get_untracked() || awaiting_refresh.get_untracked() != 0 {
+                    return;
+                }
                 // F-L2：stall 判定后解锁 Retry，用户可手动重试。
                 retrying.set(false);
                 schedule_retry();
@@ -1373,7 +1555,9 @@ pub fn Player(
         }
         attempts.set(0);
         failed.set(false);
-        paused.set(false);
+        want_play.set(true);
+        retry_pending.set(false);
+        retry_timer_token.update(|v| *v += 1);
         mark_retrying();
         status.set(String::new());
         dispatch_refresh(true);
@@ -1396,6 +1580,8 @@ pub fn Player(
         let on_levels = move |levels: Vec<(usize, u32, u64)>| {
             hls_levels.set(levels);
             attempts.set(0);
+            retry_pending.set(false);
+            retry_timer_token.update(|v| *v += 1);
             retrying.set(false);
             status.set(String::new());
             // N3-F3：重载后把用户选的档位重新应用到 hls.js，
@@ -1423,7 +1609,7 @@ pub fn Player(
                     controls
                     // N3-F1：暂停后摘除 autoplay，续签/重载换 src
                     // 不自行恢复播放。
-                    autoplay=move || !paused.get()
+                    autoplay=move || want_play.get()
                     playsinline
                     preload="auto"
                     src=move || if hls_active.get() { None } else { Some(video_src()) }
@@ -1435,10 +1621,47 @@ pub fn Player(
                         stall_active.set(false);
                         stall_token.update(|v| *v += 1);
                     }
-                    on:pause=move |_| paused.set(true)
+                    on:pause=move |ev| {
+                        paused.set(true);
+                        // 用户手动暂停才清播放意图；ended/退避
+                        // 重载触发的 pause 不清，否则重试重载
+                        // 不再 autoplay 卡在暂停帧（F-M5）。
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            use wasm_bindgen::JsCast;
+                            let ended = ev
+                                .target()
+                                .and_then(|t| t.dyn_into::<web_sys::HtmlVideoElement>().ok())
+                                .map(|v| v.ended())
+                                .unwrap_or(false);
+                            if !ended && !retrying.get_untracked() && !failed.get_untracked() {
+                                want_play.set(false);
+                            }
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let _ = ev;
+                            if !retrying.get_untracked() && !failed.get_untracked() {
+                                want_play.set(false);
+                            }
+                        }
+                    }
+                    on:ended=move |_| {
+                        // F-L11：直播源结束/ENDLIST 不再无处理
+                        // 停在最后一帧——走退避换签重连（计
+                        // attempts，上限后 failed 明示）。
+                        paused.set(true);
+                        if want_play.get_untracked() && !failed.get_untracked() {
+                            schedule_retry();
+                        }
+                    }
                     on:play=move |_| {
+                        // F-M5：was_paused 以实际态信号为准
+                        // （autoplay 被拦后手动点播放亦为 true，
+                        // 待应用新签临期时先换签再播）。
                         let was_paused = paused.get_untracked();
                         paused.set(false);
+                        want_play.set(true);
                         // 恢复播放重置 stall 看门狗状态：暂停期间
                         // 武装的看门狗若残留 active，恢复后 stall
                         // 永不再武装（与回调清 active 双保险）。
@@ -1459,7 +1682,7 @@ pub fn Player(
                         retrying.set(false);
                         // 暂停态重载后元数据就绪仍保持暂停（双保险，
                         // 防 autoplay 属性残留触发播放）。
-                        if paused.get_untracked() {
+                        if !want_play.get_untracked() {
                             #[cfg(target_arch = "wasm32")]
                             {
                                 use wasm_bindgen::JsCast;
@@ -1479,6 +1702,9 @@ pub fn Player(
                         //（此前只有 hls MANIFEST_PARSED 清零，
                         // Safari 累计 6 次瞬时错误即 failed）。
                         attempts.set(0);
+                        retry_pending.set(false);
+                        retry_timer_token.update(|v| *v += 1);
+                        paused.set(false);
                         retrying.set(false);
                         stall_active.set(false);
                         stall_token.update(|v| *v += 1);
@@ -1573,6 +1799,30 @@ mod tests {
     }
 
     #[test]
+    fn safe_redirect_ascii_and_query_backslash() {
+        assert_eq!(safe_redirect("/me", "/"), "/me");
+        assert_eq!(safe_redirect("//evil.com", "/"), "/");
+        assert_eq!(safe_redirect("/\\evil.com", "/"), "/");
+        // F-L2：非 ASCII 编码不 panic；query 反斜杠放行。
+        assert_eq!(safe_redirect("/me?x=中文", "/"), "/me?x=%E4%B8%AD%E6%96%87");
+        assert_eq!(safe_redirect("/me?x=a\\b c", "/"), "/me?x=a\\b%20c");
+        assert_eq!(safe_redirect("/me#锚点", "/"), "/me#%E9%94%9A%E7%82%B9");
+    }
+
+    #[test]
+    fn flash_cookie_roundtrip() {
+        let v = flash_cookie_value(Some("账号锁定，请重试"));
+        let (is_err, text) = parse_flash_cookie(&v).unwrap();
+        assert!(is_err);
+        assert_eq!(text, "账号锁定，请重试");
+        assert_eq!(
+            parse_flash_cookie(&flash_cookie_value(None)),
+            Some((false, String::new()))
+        );
+        assert_eq!(parse_flash_cookie("garbage"), None);
+    }
+
+    #[test]
     fn strip_flash_params_removes_error_and_saved() {
         assert_eq!(strip_flash_params("/me?error=x&saved=1"), "/me");
         assert_eq!(
@@ -1584,6 +1834,9 @@ mod tests {
             strip_flash_params("/admin/users?q=saved"),
             "/admin/users?q=saved"
         );
+        // F-L13：锚点保留。
+        assert_eq!(strip_flash_params("/me?error=x#sec"), "/me#sec");
+        assert_eq!(strip_flash_params("/me#sec"), "/me#sec");
     }
 
     #[test]

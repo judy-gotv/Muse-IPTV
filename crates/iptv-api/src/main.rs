@@ -59,6 +59,19 @@ async fn main() -> anyhow::Result<()> {
             std::env::var("IPTV_ADMIN_USER"),
             std::env::var("IPTV_ADMIN_PASSWORD"),
         ) {
+            // A32-L6：引导管理员与 create_admin 同校验——
+            // 用户名规范化 [a-z0-9._-]{3,64}、密码长度口径
+            // 一致，不再绕过建出无法登录/影子号。
+            let user = user.trim().to_ascii_lowercase();
+            let user_ok = (3..=64).contains(&user.chars().count())
+                && user.chars().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')
+                });
+            if !user_ok || !iptv_api::password_length_ok(&pass) {
+                anyhow::bail!(
+                    "IPTV_ADMIN_USER/IPTV_ADMIN_PASSWORD 不符合管理员校验（用户名小写 [a-z0-9._-] 3-64 位，密码至少 8 字符），拒绝创建引导管理员"
+                );
+            }
             let hash = iptv_auth::hash_password_async(&pass)
                 .await
                 .map_err(|e| anyhow::anyhow!("hash admin password: {e}"))?;

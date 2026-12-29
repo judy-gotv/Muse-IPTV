@@ -63,6 +63,20 @@ pub fn ip_is_blocked(ip: IpAddr) -> bool {
             if let Some(v4) = transition_embedded_ipv4(v6) {
                 return ip_is_blocked(IpAddr::V4(v4));
             }
+            // C32-L3：Teredo 服务端 IPv4（第 5-8 字节）落禁
+            // 段同样拦——连接实际先打服务端地址。
+            let seg = v6.segments();
+            if seg[0] == 0x2001 && seg[1] == 0x0000 {
+                let o = v6.octets();
+                if ip_is_blocked(IpAddr::V4(Ipv4Addr::new(o[4], o[5], o[6], o[7]))) {
+                    return true;
+                }
+            }
+            // C32-L3：自定义 NAT64 前缀（env 声明 /96 前缀，
+            // 逗号分隔，如 2001:db8:64::）内嵌 IPv4 判段。
+            if let Some(v4) = custom_nat64_embedded(v6) {
+                return ip_is_blocked(IpAddr::V4(v4));
+            }
             // 低1（v0.1.27）：ISATAP 接口标识 0000:5efe:a.b.c.d
             // 内嵌 IPv4 落禁段同样拦（任意前缀下都可能出现）。
             let seg = v6.segments();
@@ -128,6 +142,34 @@ fn transition_embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<Ipv4Addr> {
         return Some(Ipv4Addr::new(o[6], o[7], o[9], o[10]));
     }
     None
+}
+
+/// C32-L3：自定义 NAT64 /96 前缀（`IPTV_NAT64_PREFIXES`
+/// 逗号分隔 IPv6 前缀地址）内嵌 IPv4。进程内只解析一次。
+fn custom_nat64_embedded(v6: std::net::Ipv6Addr) -> Option<Ipv4Addr> {
+    static PREFIXES: std::sync::OnceLock<Vec<[u16; 6]>> = std::sync::OnceLock::new();
+    let prefixes = PREFIXES.get_or_init(|| {
+        std::env::var("IPTV_NAT64_PREFIXES")
+            .map(|list| {
+                list.split(',')
+                    .filter_map(|item| {
+                        let item = item.trim().trim_end_matches("/96");
+                        item.parse::<std::net::Ipv6Addr>().ok().map(|a| {
+                            let seg = a.segments();
+                            [seg[0], seg[1], seg[2], seg[3], seg[4], seg[5]]
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    let seg = v6.segments();
+    if prefixes.iter().any(|p| p == &seg[..6]) {
+        let o = v6.octets();
+        Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]))
+    } else {
+        None
+    }
 }
 
 pub fn is_private_host(host: &str) -> bool {
@@ -205,8 +247,12 @@ pub fn test_allow_private_upstreams() -> bool {
 /// 台标下载仍可打任意公网敏感端口（盲打 SSRF）。合法
 /// IPTV 源不会跑在 SSH/DB/缓存端口上。
 pub const BLOCKED_PORTS: &[u16] = &[
-    22, 23, 25, 53, 110, 143, 389, 445, 587, 993, 995, 1433, 2375, 2376, 3306, 3389, 5432, 5900,
-    6379, 9200, 9300, 11211, 27017,
+    // C32-L1：单份维护并补齐常见非 HTTP 服务端口（媒体
+    // 端口 554/1935/8000/8080/8888 等不在此列）。
+    21, 22, 23, 25, 53, 110, 111, 135, 139, 143, 161, 162, 179, 389, 427, 445, 512, 513, 514, 515,
+    587, 873, 993, 995, 1080, 1194, 1433, 1434, 1723, 2049, 2181, 2375, 2376, 2379, 2380, 3306,
+    3389, 4369, 5060, 5432, 5672, 5900, 6379, 7001, 7199, 9042, 9160, 9200, 9300, 11211, 15672,
+    27017, 27018, 27019,
 ];
 
 pub fn port_is_blocked(url: &url::Url) -> bool {
@@ -223,58 +269,138 @@ pub fn port_is_blocked(url: &url::Url) -> bool {
 /// 公网地址靠它声明）。60 秒缓存 + singleflight 刷新
 /// （C-M2：过期瞬间并发只刷新一次，失败保留旧表并缩短
 /// 重试间隔，不缓存残缺表满 60 秒）。
+struct SelfAddrCache {
+    at: std::time::Instant,
+    addrs: Vec<IpAddr>,
+    /// C32-M2：含部分失败并入的旧条目最迟此刻丢弃。
+    stale_deadline: Option<std::time::Instant>,
+    fail_streak: u32,
+    partial_cold: bool,
+}
+
+static SELF_CACHE: std::sync::Mutex<Option<SelfAddrCache>> = std::sync::Mutex::new(None);
+static SELF_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 async fn self_addresses() -> Vec<IpAddr> {
-    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
     use std::time::Instant;
-    static CACHE: Mutex<Option<(Instant, Vec<IpAddr>)>> = Mutex::new(None);
-    static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let fresh = |cache: &Option<(Instant, Vec<IpAddr>)>| -> Option<Vec<IpAddr>> {
-        cache.as_ref().and_then(|(at, addrs)| {
-            (at.elapsed() < StdDuration::from_secs(60)).then(|| addrs.clone())
-        })
-    };
+    let now = Instant::now();
     {
-        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(addrs) = fresh(&cache) {
-            return addrs;
+        let cache = SELF_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = cache.as_ref() {
+            let age = now.duration_since(c.at);
+            let fresh_ttl = if c.partial_cold {
+                StdDuration::from_secs(10)
+            } else if c.fail_streak > 0 {
+                // C32-M2：部分失败退避 10→20→40→60 秒封顶。
+                StdDuration::from_secs((10u64 << c.fail_streak.min(3)).min(60))
+            } else {
+                StdDuration::from_secs(60)
+            };
+            if age < fresh_ttl {
+                return c.addrs.clone();
+            }
+            // C32-M1：过期未超陈旧上限先用旧表+后台刷新，
+            // 调用方不排队、leader 取消不级联。
+            let within_stale = c
+                .stale_deadline
+                .map(|d| now < d)
+                .unwrap_or(age < StdDuration::from_secs(600));
+            if within_stale {
+                if SELF_REFRESHING
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    tokio::spawn(async {
+                        refresh_self_addresses().await;
+                        SELF_REFRESHING.store(false, Ordering::SeqCst);
+                    });
+                }
+                return c.addrs.clone();
+            }
         }
     }
-    // singleflight：只有一个任务刷新，其余等它刷完读缓存。
-    let _guard = REFRESH.lock().await;
-    let old = {
-        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(addrs) = fresh(&cache) {
-            return addrs;
+    // 冷启动/旧表超限：同步刷新；并发者轮询等缓存。
+    if SELF_REFRESHING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        let addrs = refresh_self_addresses().await;
+        SELF_REFRESHING.store(false, Ordering::SeqCst);
+        addrs
+    } else {
+        for _ in 0..50 {
+            tokio::time::sleep(StdDuration::from_millis(100)).await;
+            if let Some(c) = SELF_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                return c.addrs.clone();
+            }
+            if !SELF_REFRESHING.load(Ordering::SeqCst) {
+                break;
+            }
         }
-        cache.as_ref().map(|(_, a)| a.clone())
+        collect_self_addresses().await.0
+    }
+}
+
+async fn refresh_self_addresses() -> Vec<IpAddr> {
+    let (mut fresh, partial_failure) = collect_self_addresses().await;
+    let now = std::time::Instant::now();
+    let mut cache = SELF_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let old = cache.take();
+    let (addrs, stale_deadline, fail_streak, partial_cold) = match (partial_failure, old) {
+        (false, _) => (fresh, None, 0, false),
+        (true, Some(old)) => {
+            let deadline = old
+                .stale_deadline
+                .unwrap_or(old.at + StdDuration::from_secs(600));
+            if now < deadline {
+                fresh.extend(old.addrs);
+                fresh.sort();
+                fresh.dedup();
+            }
+            (fresh, Some(deadline), old.fail_streak + 1, false)
+        }
+        // C32-M2：冷启动残缺表只缓存 10 秒快速重试。
+        (true, None) => (fresh, None, 1, true),
     };
-    let (mut addrs, partial_failure) = collect_self_addresses().await;
-    if partial_failure {
-        if let Some(old) = &old {
-            // 刷新部分失败（DNS 瞬断）：旧表并入，不让黑
-            // 名单在残缺表上失效 60 秒；缓存时刻回拨使
-            // 10 秒后重试刷新。
-            addrs.extend(old.iter().copied());
-            addrs.sort();
-            addrs.dedup();
-            let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            let at = Instant::now()
-                .checked_sub(StdDuration::from_secs(50))
-                .unwrap_or_else(Instant::now);
-            *cache = Some((at, addrs.clone()));
-            return addrs;
-        }
-    }
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    *cache = Some((Instant::now(), addrs.clone()));
+    *cache = Some(SelfAddrCache {
+        at: now,
+        addrs: addrs.clone(),
+        stale_deadline,
+        fail_streak,
+        partial_cold,
+    });
     addrs
 }
 
 /// 收集自有地址；返回 (地址集, 是否有解析失败)。
 async fn collect_self_addresses() -> (Vec<IpAddr>, bool) {
     let mut addrs: Vec<IpAddr> = Vec::new();
-    // ① 全部接口地址（Linux）。
-    addrs.extend(interface_addresses());
+    // ① 全部接口地址（Linux）。C32-L2：同步 /proc 读取
+    // 移 spawn_blocking，不阻塞 async 运行时。
+    // C32-M3：默认网关/hosts 宿主条目一并枚举。
+    let local = tokio::task::spawn_blocking(|| {
+        let mut v = interface_addresses();
+        v.extend(host_side_addresses());
+        v
+    })
+    .await
+    .unwrap_or_default();
+    addrs.extend(local);
+    if std::env::var("IPTV_SELF_PUBLIC_ADDRESSES").is_err()
+        && std::path::Path::new("/.dockerenv").exists()
+    {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                "running in container without IPTV_SELF_PUBLIC_ADDRESSES; host public IP hairpin protection relies on gateway/hosts detection only"
+            );
+        });
+    }
     // ② 出口接口地址：UDP connect 只定路由不发包。
     for (bind, peer) in [
         ("0.0.0.0:0", "8.8.8.8:80"),
@@ -346,6 +472,38 @@ async fn collect_self_addresses() -> (Vec<IpAddr>, bool) {
     (addrs, partial_failure)
 }
 
+/// C32-M3：容器宿主侧地址——/proc/net/route 默认网关
+/// （小端 hex）+ /etc/hosts 的 host.docker.internal /
+/// host.containers.internal 条目。
+fn host_side_addresses() -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    if let Ok(route) = std::fs::read_to_string("/proc/net/route") {
+        for line in route.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 3 && cols[1] == "00000000" && cols[2] != "00000000" {
+                if let Ok(v) = u32::from_str_radix(cols[2], 16) {
+                    let o = v.to_le_bytes();
+                    out.push(IpAddr::V4(Ipv4Addr::new(o[0], o[1], o[2], o[3])));
+                }
+            }
+        }
+    }
+    if let Ok(hosts) = std::fs::read_to_string("/etc/hosts") {
+        for line in hosts.lines() {
+            let line = line.split('#').next().unwrap_or("");
+            let mut parts = line.split_whitespace();
+            if let Some(ip) = parts.next() {
+                if parts.any(|n| n == "host.docker.internal" || n == "host.containers.internal") {
+                    if let Ok(ip) = ip.parse::<IpAddr>() {
+                        out.push(ip);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 解析 env 条目：IP 返回 Ok(ip)，域名返回 Err(name)，
 /// 无效返回 None。容忍 `[ipv6]`、`ipv4:port`、`host:port`。
 fn parse_self_address_item(item: &str) -> Option<Result<IpAddr, String>> {
@@ -355,6 +513,16 @@ fn parse_self_address_item(item: &str) -> Option<Result<IpAddr, String>> {
     }
     if let Ok(ip) = strip_ip_brackets(item).parse::<IpAddr>() {
         return Some(Ok(ip));
+    }
+    // C32-L3：[ipv6]:port 形态（旧版静默无效）。
+    if let Some(rest) = item.strip_prefix('[') {
+        if let Some((inner, port)) = rest.split_once("]:") {
+            if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(ip) = inner.parse::<IpAddr>() {
+                    return Some(Ok(ip));
+                }
+            }
+        }
     }
     // host:port（单冒号且端口为数字）剥端口。
     let host = match item.rsplit_once(':') {
@@ -458,6 +626,14 @@ fn address_forms(ip: IpAddr) -> Vec<IpAddr> {
             forms.push(IpAddr::V4(Ipv4Addr::new(o[12], o[13], o[14], o[15])));
         }
         if let Some(v4) = transition_embedded_ipv4(v6) {
+            forms.push(IpAddr::V4(v4));
+        }
+        // C32-L3：Teredo 服务端形态 + 自定义 NAT64 内嵌。
+        if seg[0] == 0x2001 && seg[1] == 0x0000 {
+            let o = v6.octets();
+            forms.push(IpAddr::V4(Ipv4Addr::new(o[4], o[5], o[6], o[7])));
+        }
+        if let Some(v4) = custom_nat64_embedded(v6) {
             forms.push(IpAddr::V4(v4));
         }
         // ISATAP 0000:5efe:a.b.c.d。
@@ -581,8 +757,8 @@ pub async fn resolve_checked_ip(url: &str) -> anyhow::Result<IpAddr> {
 pub fn is_cross_origin_safe_header(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
+        // C32-L7：Referer 跨源不保留（泄漏源站地址/路径）。
         "user-agent"
-            | "referer"
             | "accept"
             | "accept-language"
             | "accept-encoding"

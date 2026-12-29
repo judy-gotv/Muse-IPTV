@@ -506,6 +506,10 @@ jobs:
         with:
           # N2-B5：files 任一 glob 无匹配直接失败。
           fail_on_unmatched_files: true
+          # L12: a prerelease tag (vX.Y.Z-rc1) must publish as a
+          # prerelease, or releases/latest selects it and install
+          # scripts auto-upgrade everyone to the rc.
+          prerelease: ${{ contains(github.ref_name, '-') }}
           tag_name: ${{ github.ref_name }}
           name: Muse-IPTV ${{ github.ref_name }}
           body: |
@@ -542,8 +546,17 @@ jobs:
             if printf '%s\n' "$ASSET_FILES" | grep -Fxq "$asset"; then
               echo "keep $asset"
             else
-              echo "deleting stale asset $asset"
-              gh release delete-asset "$REF_NAME" "$asset" --yes
+              # L12: prune only our own package/SHA256SUMS assets;
+              # manually uploaded notes/checksum files stay.
+              case "$asset" in
+                muse-iptv-*.tar.gz|muse-iptv-*.zip|SHA256SUMS)
+                  echo "deleting stale asset $asset"
+                  gh release delete-asset "$REF_NAME" "$asset" --yes
+                  ;;
+                *)
+                  echo "keep manual asset $asset (not a muse-iptv package)"
+                  ;;
+              esac
             fi
           done < existing-assets.txt
       # N3-B2：发布后断言资产集 == 清单集，残留/漏传当场红。
@@ -558,8 +571,23 @@ jobs:
           printf '%s\n' "$ASSET_FILES" | sed '/^$/d' | sort > expected-assets.txt
           echo "expected assets:"; cat expected-assets.txt
           echo "actual assets:"; cat actual-assets.txt
-          if ! diff -u expected-assets.txt actual-assets.txt; then
-            echo "::error::release assets do not match manifest"
-            exit 1
-          fi
-          echo "release assets match manifest"
+          # L12: every manifest asset must be present and no stale
+          # muse-iptv package/SHA256SUMS may remain; manual assets
+          # (kept by prune) are allowed and listed, not an error.
+          fail=0
+          while IFS= read -r asset; do
+            [ -n "$asset" ] || continue
+            grep -Fxq "$asset" actual-assets.txt || { echo "::error::manifest asset missing: $asset"; fail=1; }
+          done < expected-assets.txt
+          while IFS= read -r asset; do
+            [ -n "$asset" ] || continue
+            if grep -Fxq "$asset" expected-assets.txt; then continue; fi
+            case "$asset" in
+              muse-iptv-*.tar.gz|muse-iptv-*.zip|SHA256SUMS)
+                echo "::error::stale package asset remains: $asset"; fail=1 ;;
+              *)
+                echo "manual asset present (allowed): $asset" ;;
+            esac
+          done < actual-assets.txt
+          [ "$fail" = "0" ] || exit 1
+          echo "release assets match manifest (manual assets allowed)"

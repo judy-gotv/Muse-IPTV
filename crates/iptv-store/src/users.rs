@@ -893,6 +893,18 @@ impl Store {
                     .await?;
                 self.end_active_playback_leases_tx(&mut tx, user_id).await?;
             }
+            // A32-L4：补设审计与补设同事务——旧版 handler
+            // 事后写审计，写失败则 Token 24h 冷却永不生效
+            // （fail-open）。审计行即冷却判定依据，必须原子。
+            sqlx::query(&ph(
+                "INSERT INTO audit_log (actor, actor_role, action, object_type, object_id, before_json, after_json, ip_address, created_at) VALUES (?, 'portal', 'user.account_setup', 'user', ?, NULL, NULL, NULL, ?)",
+                self.dialect,
+            ))
+            .bind(format!("user:{user_id}"))
+            .bind(user_id.to_string())
+            .bind(epoch(Utc::now()))
+            .execute(&mut *tx)
+            .await?;
             Ok::<bool, anyhow::Error>(true)
         }
         .await;

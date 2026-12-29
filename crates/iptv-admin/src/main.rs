@@ -398,7 +398,13 @@ fn csrf_origin_rejected(headers: &HeaderMap, has_session: bool) -> bool {
                 None => true,
             }
         }
-        None => has_session && sec_fetch.is_none(),
+        // F-L1：无 Origin 时只放行 same-origin 与无会话的
+        // 两头皆缺失；Sec-Fetch-Site 为 none/未知值一律拒。
+        None => match sec_fetch.as_deref() {
+            Some("same-origin") => false,
+            None => has_session,
+            Some(_) => true,
+        },
     }
 }
 
@@ -515,7 +521,7 @@ async fn backend_json(
     // Cookie `iptv_locale` → Accept-Language → 默认的顺序协商）。
     let locale = cookie_header(headers)
         .and_then(|h| cookie_value(&h, "iptv_locale"))
-        .filter(|l| iptv_i18n::normalize_locale(l).is_some());
+        .and_then(|l| iptv_i18n::normalize_locale(&l));
     if let Some(l) = &locale {
         if !cookie.is_empty() {
             cookie.push_str("; ");
@@ -603,6 +609,18 @@ fn redirect_with_cookies(to: &str, cookies: &[String]) -> (HeaderMap, Redirect) 
     (h, Redirect::to(to))
 }
 
+/// flash 提示 Cookie（F-L3）：操作结果经短时效 Cookie 回显，
+/// 不再拼 `?error=`/`?saved=` 查询串（链接可塞任意文案）。
+fn flash_redirect(to: &str, error: Option<&str>) -> (HeaderMap, Redirect) {
+    redirect_with_cookies(
+        to,
+        &[format!(
+            "iptv_flash_admin={}; Path=/; SameSite=Lax; Max-Age=90",
+            iptv_ui::flash_cookie_value(error)
+        )],
+    )
+}
+
 fn pct_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.as_bytes() {
@@ -623,9 +641,9 @@ fn ok_redirect(base: &str, r: &BackendResult, headers: &HeaderMap) -> (HeaderMap
         Some(e) => {
             let locale = locale_from_headers(headers);
             let e = localize_backend_error(&locale, e);
-            redirect_with_cookies(&format!("{base}?error={}", pct_encode(&e)), &[])
+            flash_redirect(base, Some(&e))
         }
-        None => redirect_with_cookies(&format!("{base}?saved=1"), &[]),
+        None => flash_redirect(base, None),
     }
 }
 
@@ -722,10 +740,12 @@ fn parse_expires_at(s: &Option<String>) -> Option<String> {
 }
 
 /// 从请求头 Cookie 读 `iptv_locale`，非法/缺失时回退 `DEFAULT_LOCALE`（m13）。
+/// F-M1：返回规范化值而非 Cookie 原值——`en-…` 任意后缀都判
+/// Some，原值直拼订阅 Token 页 lang 属性可被子域投毒 XSS。
 fn locale_from_headers(headers: &HeaderMap) -> String {
     cookie_header(headers)
         .and_then(|h| cookie_value(&h, "iptv_locale"))
-        .filter(|l| iptv_i18n::normalize_locale(l).is_some())
+        .and_then(|l| iptv_i18n::normalize_locale(&l))
         .unwrap_or_else(|| iptv_i18n::DEFAULT_LOCALE.to_string())
 }
 
@@ -920,6 +940,8 @@ fn subscription_token_page(
     locale: &str,
 ) -> Html<String> {
     let title = html_escape(title);
+    // F-M1 纵深：locale 同样转义（调用方已规范化）。
+    let locale = html_escape(locale);
     let mut body = format!(
         "<!DOCTYPE html><html lang=\"{locale}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><link rel=\"stylesheet\" href=\"/design.css\"><title>{title}</title></head><body><div class=\"page\"><div class=\"card\"><h1>{title}</h1>"
     );
@@ -979,7 +1001,7 @@ async fn login(headers: HeaderMap, Form(form): Form<LoginForm>) -> (HeaderMap, R
                     "Sign-in failed",
                 )
             });
-        return redirect_with_cookies(&format!("/admin/login?error={}", pct_encode(&e)), &[]);
+        return flash_redirect("/admin/login", Some(&e));
     }
     let role = r
         .data
@@ -1018,20 +1040,9 @@ async fn logout() -> (HeaderMap, Redirect) {
     )
 }
 
+/// 站内跳转校验共用 iptv-ui 单份实现（G-L12/F-L2）。
 fn safe_redirect(to: &str, fallback: &str) -> String {
-    // 只允许站内路径：`//evil.com`、`\/evil.com`（反斜杠形态
-    // 浏览器按 WHATWG 解析为协议相对地址）、含反斜杠/空白/
-    // 控制字符（如 `/\t/evil.com` 剥 tab 后同理、换行会让
-    // Redirect::to 构造非法 HeaderValue panic）一律回落默认页。
-    let ok = to.starts_with('/')
-        && !to.starts_with("//")
-        && !to.starts_with("/\\")
-        && !to.chars().any(|c| c == '\\' || c.is_control() || c == ' ');
-    if ok {
-        to.to_string()
-    } else {
-        fallback.to_string()
-    }
+    iptv_ui::safe_redirect(to, fallback)
 }
 
 #[derive(Deserialize)]
@@ -1934,7 +1945,7 @@ async fn upload_m3u(headers: HeaderMap, mut multipart: Multipart) -> Html<String
     }
     if let Some(l) = cookie_header(&headers)
         .and_then(|h| cookie_value(&h, "iptv_locale"))
-        .filter(|l| iptv_i18n::normalize_locale(l).is_some())
+        .and_then(|l| iptv_i18n::normalize_locale(&l))
     {
         if !cookie.is_empty() {
             cookie.push_str("; ");
@@ -2097,18 +2108,44 @@ fn upload_progress_page(headers: &HeaderMap, task_id: &str) -> Html<String> {
     labels_json.push('}');
     // M16：进度页模板（__TOKEN__ 由下替换；JS 每秒轮询一次进度代理）。
     const PROGRESS_PAGE: &str = r##"<!DOCTYPE html><html lang="__LOCALE__"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/design.css"><title>__TITLE__</title></head><body><div class="page"><div class="card"><h1>__TITLE__</h1><div role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="border:1px solid #888;border-radius:6px;overflow:hidden"><div id="upload-bar" style="width:5%;height:12px;background:#2f7cf6"></div></div><p id="upload-status">__QUEUED__</p><p><a class="btn btn-filled" href="/admin/sources">__BACK__</a></p></div></div><script>const TASK_ID = __TASK_ID_JSON__; const L = __LABELS_JSON__; const bar = document.getElementById('upload-bar'); const statusEl = document.getElementById('upload-status'); function fmt(p) { return p.total_lines + ' ' + L.lines + ' · ' + p.channels_parsed + ' ' + L.channels + ' · ' + p.channels_imported + ' ' + L.imported + ' · ' + p.error_count + ' ' + L.errors; } async function poll() { let res; try { res = await fetch('/admin/upload-tasks/' + encodeURIComponent(TASK_ID)); } catch (e) { return; } let env; try { env = await res.json(); } catch (e) { return; } const p = env && env.data; if (!p) { statusEl.textContent = L.failed + ': ' + (env && env.message ? env.message : ''); clearInterval(timer); return; } if (p.status === 'done') { bar.style.width = '100%'; statusEl.textContent = L.done + ' — ' + fmt(p); clearInterval(timer); } else if (p.status === 'failed') { bar.style.width = '100%'; statusEl.textContent = L.failed + ': ' + (p.error || ''); clearInterval(timer); } else if (p.status === 'running') { bar.style.width = Math.min(90, 10 + Math.floor(p.total_lines / 2000)) + '%'; statusEl.textContent = L.running + ' ' + fmt(p); } else { bar.style.width = '5%'; statusEl.textContent = L.queued; } } const timer = setInterval(poll, 1000); poll();</script></body></html>"##;
-    Html(
-        PROGRESS_PAGE
-            .replace("__LOCALE__", &html_escape(&locale))
-            .replace("__TITLE__", &html_escape(&title))
-            .replace("__QUEUED__", &html_escape(&labels[0].1))
-            .replace("__BACK__", &html_escape(&back))
-            .replace(
-                "__TASK_ID_JSON__",
-                &json_for_script(&serde_json::to_string(task_id).unwrap_or_default()),
-            )
-            .replace("__LABELS_JSON__", &json_for_script(&labels_json)),
-    )
+    // F-L4：单次扫描替换——链式 replace 会把文案内容里字面
+    // 出现的占位符二次替换成 JSON 文本。替换值不再被扫描。
+    let replacements: [(&str, String); 6] = [
+        ("__LOCALE__", html_escape(&locale)),
+        ("__TITLE__", html_escape(&title)),
+        ("__QUEUED__", html_escape(&labels[0].1)),
+        ("__BACK__", html_escape(&back)),
+        (
+            "__TASK_ID_JSON__",
+            json_for_script(&serde_json::to_string(task_id).unwrap_or_default()),
+        ),
+        ("__LABELS_JSON__", json_for_script(&labels_json)),
+    ];
+    let mut out = String::with_capacity(PROGRESS_PAGE.len());
+    let mut rest = PROGRESS_PAGE;
+    while !rest.is_empty() {
+        // 找最早出现的任一占位符。
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, (token, _)) in replacements.iter().enumerate() {
+            if let Some(pos) = rest.find(token) {
+                if best.is_none_or(|(bp, _)| pos < bp) {
+                    best = Some((pos, idx));
+                }
+            }
+        }
+        match best {
+            Some((pos, idx)) => {
+                out.push_str(&rest[..pos]);
+                out.push_str(&replacements[idx].1);
+                rest = &rest[pos + replacements[idx].0.len()..];
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    Html(out)
 }
 
 /// GET /admin/upload-tasks/{id}（M16）：进度查询代理——把浏览器每秒轮询
@@ -2139,7 +2176,7 @@ async fn upload_task_status(headers: HeaderMap, Path(id): Path<String>) -> Json<
     }
     if let Some(l) = cookie_header(&headers)
         .and_then(|h| cookie_value(&h, "iptv_locale"))
-        .filter(|l| iptv_i18n::normalize_locale(l).is_some())
+        .and_then(|l| iptv_i18n::normalize_locale(&l))
     {
         if !cookie.is_empty() {
             cookie.push_str("; ");
@@ -3027,6 +3064,15 @@ mod tests {
         let mut h4 = h.clone();
         h4.insert(header::ORIGIN, "https://Example.COM.:443".parse().unwrap());
         assert!(!csrf_origin_rejected(&h4, true));
+        // F-L1：无 Origin + Sec-Fetch-Site none 拒、
+        // same-origin 放行。
+        let mut h6 = h.clone();
+        h6.insert("sec-fetch-site", "none".parse().unwrap());
+        assert!(csrf_origin_rejected(&h6, true));
+        assert!(csrf_origin_rejected(&h6, false));
+        let mut h7 = h.clone();
+        h7.insert("sec-fetch-site", "same-origin".parse().unwrap());
+        assert!(!csrf_origin_rejected(&h7, true));
         // 跨源拒。
         let mut h5 = h.clone();
         h5.insert(header::ORIGIN, "https://evil.com".parse().unwrap());

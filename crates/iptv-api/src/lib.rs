@@ -126,10 +126,18 @@ impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         // A-M3：活跃播放实例上限（store 事务内判定）映射
         // 429，清单/start 共用。
-        if e.to_string()
-            .contains(iptv_store::PLAYBACK_INSTANCE_LIMIT_MARKER)
-        {
+        // A32-L7：marker 只认错误链中以 marker 开头的条目，
+        // 不再子串匹配（DB 错误文本偶含该串不误映射 429）。
+        if e.chain().any(|c| {
+            c.to_string()
+                .starts_with(iptv_store::PLAYBACK_INSTANCE_LIMIT_MARKER)
+        }) {
             return ApiError::new(ErrorCode::RateLimited, "too many active playback instances");
+        }
+        // A32-L8：store 层显式校验错误（validation: 前缀）
+        // 映射 422，不再混成 500。
+        if let Some(msg) = e.to_string().strip_prefix("validation: ") {
+            return ApiError::new(ErrorCode::ValidationFailed, msg.to_string());
         }
         // M10：store 层唯一约束冲突（重名）不再是 500，映射为 40900。
         if iptv_store::is_unique_violation_error(&e) {
@@ -307,23 +315,20 @@ pub fn reset_login_limit(state: &AppState, key: &str) {
     state.login_limiter.reset(key);
 }
 
-/// 账号失败桶 key（标识维度）：未知标识记此桶，与真实账号
-/// 同口径渐进延迟，不留存在性预言机（中1，v0.1.27）。
-/// A-M1（v0.1.31 审计）：标识键与 id 键加不可碰撞域前缀
-/// （ident:/id:）——旧版以标识 `id:1` 登录失败记的桶与
-/// id=1 账号失败桶同钥匙，刷满后可时序映射管理员用户名
-/// 到 admin id、定向污染任一账号失败桶。
+/// 账号失败桶 key（标识维度）：未知标识与真实账号同口径
+/// 渐进延迟，不留存在性预言机（中1，v0.1.27）。
+/// A32-M2：失败桶/串行许可/延迟只按规范化标识记，不再
+/// 账号解析后切 id 桶——双桶下刷超长密码可顶 ident 桶
+/// 再正常探测，存在走 id 桶快回、不存在走 ident 桶慢回，
+/// 且可测用户名↔邮箱是否同账号。单 ident 桶后三条路径
+/// （超长/未知/已知）同桶同延迟；代价是用户名与邮箱各
+/// 一份猜测预算（每份仍串行+渐进延迟+IP 限流）。
 pub fn account_fail_key(kind: &str, identifier: &str) -> String {
     format!("{kind}-acct-fail:ident:{identifier}")
 }
 
-/// 账号失败桶 key（账号维度）：账号已解析时按 id 记——同一
-/// 用户以用户名/邮箱登录共用一桶，猜测预算不翻倍（中1）。
-pub fn account_fail_id_key(kind: &str, id: i64) -> String {
-    format!("{kind}-acct-fail:id:{id}")
-}
-
-/// TOTP 失败桶 key（A-M2：与密码失败分开计，延迟更陡）。
+/// TOTP 失败桶 key（A-M2：与密码失败分开计，延迟更陡；
+/// 只在密码验过后触达，按 id 记无存在性预言机）。
 pub fn totp_fail_id_key(id: i64) -> String {
     format!("admin-totp-fail:id:{id}")
 }
@@ -338,19 +343,64 @@ fn account_fail_delay(count: u32) -> std::time::Duration {
     }
 }
 
-/// A-M2（v0.1.31 审计）：验密前置——先取同账号串行许可
-/// （在途验密上限 1），再按失败桶计数渐进延迟，然后才
-/// 验密。旧版延迟在验密后 sleep 且许可已释放，分布式
-/// 并行连接可完全绕过、持续刷错占满 Argon2 许可致合法
-/// 登录 503。许可持有到调用方完成验密（含 TOTP）为止；
-/// 排队超 10 秒返回 None（调用方回 429，未知/已知标识
-/// 同口径）。
-pub async fn begin_account_attempt(
-    state: &AppState,
-    key: &str,
-) -> Option<tokio::sync::OwnedSemaphorePermit> {
-    let sem = AppState::keyed_semaphore(&state.account_verify_semaphores, key);
-    let permit = tokio::time::timeout(std::time::Duration::from_secs(10), sem.acquire_owned())
+/// A32-M1：登录尝试许可。已知 IP 优先通道不持串行许可
+/// （`None`），未知 IP 持许可到验密（含 TOTP）结束。
+pub struct AttemptPermit(
+    // RAII：持有到验密结束，字段本身不读。
+    #[allow(dead_code)] Option<tokio::sync::OwnedSemaphorePermit>,
+);
+
+fn known_good_key(key: &str, ip: &str) -> String {
+    sha256_hex(format!("{key}|{ip}").as_bytes())
+}
+
+fn login_ip_known_good(state: &AppState, key: &str, ip: &str) -> bool {
+    state
+        .login_known_good_ips
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&known_good_key(key, ip))
+        .is_some_and(|exp| *exp > std::time::Instant::now())
+}
+
+/// 登录成功后登记 (标识, IP) 为已知好 IP（7 天）：之后
+/// 该 IP 登录不排串行队列、不吃渐进延迟，分布式刷队列
+/// 锁不死常用 IP 的合法登录（A32-M1）。IP 限流桶
+/// （5/分钟复合 + 30/分钟聚合）仍在 handler 前置生效。
+pub fn mark_login_known_good(state: &AppState, key: &str, ip: &str) {
+    let mut cache = state
+        .login_known_good_ips
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 10_000 {
+        let now = std::time::Instant::now();
+        cache.retain(|_, exp| *exp > now);
+        if cache.len() >= 10_000 {
+            // 满表不清空已有条目（连带锁死全部常用 IP），
+            // 本次不登记，下次成功再试。
+            return;
+        }
+    }
+    cache.insert(
+        known_good_key(key, ip),
+        std::time::Instant::now() + std::time::Duration::from_secs(7 * 86400),
+    );
+}
+
+/// A-M2（v0.1.31 审计）：验密前置——先取同标识串行许可，
+/// 再按失败桶计数渐进延迟，然后才验密。许可持有到调用
+/// 方完成验密（含 TOTP）为止；排队超 15 秒返回 None
+/// （调用方回 429，未知/已知标识同口径）。
+/// A32-M1：并发许可 1→2 且已知好 IP 走优先通道——旧版
+/// 约 6 IP、0.5 req/s 即可刷满单许可队列让合法登录
+/// 长期 429，与「正确密码永远能登录」冲突；现在常用 IP
+/// 不排队，新 IP 需约两倍攻击速率才 saturate 队列。
+pub async fn begin_account_attempt(state: &AppState, key: &str, ip: &str) -> Option<AttemptPermit> {
+    if login_ip_known_good(state, key, ip) {
+        return Some(AttemptPermit(None));
+    }
+    let sem = AppState::keyed_semaphore_with_permits(&state.account_verify_semaphores, key, 2);
+    let permit = tokio::time::timeout(std::time::Duration::from_secs(15), sem.acquire_owned())
         .await
         .ok()?
         .ok()?;
@@ -358,16 +408,19 @@ pub async fn begin_account_attempt(
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
-    Some(permit)
+    Some(AttemptPermit(Some(permit)))
 }
 
 /// A-M2：TOTP 验码前置延迟（密码已验过才到这里，攻击者
 /// 已有密码时 TOTP 猜测速率须更低）：失败超 5 次后指数
-/// 延迟 1/2/4/…上限 30 秒，合法管理员等一次即清桶。
+/// 延迟 1/2/4/…上限 5 秒（A32-M1：旧上限 30 秒且持串
+/// 行许可，管理员错一次码即占许可约 32 秒；5 秒上限下
+/// 猜测速率 ≤0.2/s，6 位码窗口命中概率仍可忽略），
+/// 合法管理员等一次即清桶。
 pub async fn totp_fail_predelay(state: &AppState, key: &str) {
     let count = state.account_fail_limiter.failure_count(key);
     if count > 5 {
-        let secs = (1u64 << (count - 6).min(5)).min(30);
+        let secs = (1u64 << (count - 6).min(5)).min(5);
         tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
     }
 }
