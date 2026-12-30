@@ -317,7 +317,7 @@ set_env_key() { # set_env_key 文件 KEY VALUE（没有则追加；可移植写�
     fi
     # B-M2: drop every variant line (leading space / export /
     # spaces around =) so duplicates never accumulate.
-    printf '%s\n' "$_cur" | grep -vE "^[[:space:]]*(export[[:space:]]+)?$_k[[:space:]]*=" > "$_tmp" || true
+    printf '%s\n' "$_cur" | grep -vE "^[[:space:]]*(export[[:space:]]+)?${_k}[[:space:]]*=" > "$_tmp" || true
   fi
   echo "$_k=$_v" >> "$_tmp"
   if mv "$_tmp" "$_f" 2>/dev/null; then
