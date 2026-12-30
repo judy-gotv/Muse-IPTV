@@ -123,7 +123,12 @@ async fn argon2_overload_login_returns_503() {
         .unwrap_or(2);
     for _ in 0..5 {
         let mut holders = Vec::new();
-        for _ in 0..permits {
+        // A37-L10 起验密有界等待 1 秒：只占满许可不够，登录会
+        // 等到占位验密跑完拿到许可。须在登录前排入足够多验密
+        // 任务，让登录在公平队列里 1 秒内轮不到许可，才回 503。
+        // 排队任务只是异步等待（不占 blocking 池），1000 个无碍；
+        // 它们各自 1 秒超时后自行退出，不拖长测试。
+        for _ in 0..permits * 500 {
             // A35-M2：哈希有单许可门、占不满全局许可（这正是
             // 修复目的），占位改用验密任务占满许可。
             holders.push(tokio::spawn(iptv_auth::verify_password_async(
