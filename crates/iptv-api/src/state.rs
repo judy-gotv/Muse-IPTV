@@ -213,12 +213,32 @@ pub struct AppState {
     pub sub_token_good_cache:
         std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
     /// A32-M1：近期成功登录过的 (账号失败桶 key, IP) 哈希集
-    /// （sha256 → 过期时刻，7 天）。分布式刷满串行许可队列
-    /// 时，常用 IP 的合法登录走优先通道（不排队、不吃渐进
-    /// 延迟），不被 429 锁死；新 IP 仍走串行+延迟。只存
-    /// 哈希，不存标识/IP 明文。
+    /// （sha256 → (过期时刻, sha256(桶 key))，7 天）。分布式
+    /// 刷满串行许可队列时，常用 IP 的合法登录走优先通道
+    /// （不排队、不吃渐进延迟），不被 429 锁死；新 IP 仍走
+    /// 串行+延迟。只存哈希，不存标识/IP 明文。A35-L1：
+    /// 值带桶 key 哈希，改密时可按账号整表失效该账号的
+    /// 已知好 IP（旧 IP 不再绕队列）。
     pub login_known_good_ips:
-        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, String)>>,
+    /// A35-M2：改密/补设尝试桶（按 user 与按 IP 双 key，
+    /// 成功失败都计数）——已登录账号循环改密烧 Argon2
+    /// 此前不限速。user 5 次/分钟、IP 30 次/分钟共用一桶
+    /// 两种 key 前缀区分上限取小者不合适，故分两桶。
+    pub password_change_user_limiter: Arc<iptv_auth::RateLimiter>,
+    pub password_change_ip_limiter: Arc<iptv_auth::RateLimiter>,
+    /// A35-M3：订阅生成每用户限流（30 次/分钟，跨 IP
+    /// 聚合）——此前只有 IP+Token 桶，分布式 IP 可放大
+    /// 全量频道拉取+HMAC+M3U 生成。
+    pub sub_user_limiter: Arc<iptv_auth::RateLimiter>,
+    /// A35-M3：订阅生成每用户并发信号量表（key=user id，
+    /// 每用户 2 并发，Weak 可回收）。
+    pub sub_user_semaphores: std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>,
+    >,
+    /// A35-L14：登录失败审计写入限速（全局 120 次/分钟）
+    /// ——失败审计防灌表，超速只丢审计不影响登录判定。
+    pub login_fail_audit_limiter: Arc<iptv_auth::RateLimiter>,
 }
 
 /// v0.1.26（H-4）：播放代理全局并发上限（清单+分片在途请求）。
@@ -271,6 +291,16 @@ impl AppState {
         if map.len() >= 10_000 {
             map.retain(|_, w| w.strong_count() > 0);
         }
+        // A35-L12：满表且全是活条目时不再无界插入（洪泛
+        // 不同 key 可把表撑爆内存）——溢出 key 共用一只
+        // 全局单许可信号量（串行化更严，不放大并发）。
+        if map.len() >= 10_000 {
+            static OVERFLOW: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+                std::sync::OnceLock::new();
+            return OVERFLOW
+                .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
+                .clone();
+        }
         let sem = Arc::new(tokio::sync::Semaphore::new(permits.max(1)));
         map.insert(key.to_string(), Arc::downgrade(&sem));
         sem
@@ -318,6 +348,11 @@ impl AppState {
             charge_audit_semaphores: std::sync::Mutex::new(std::collections::HashMap::new()),
             sub_token_good_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             login_known_good_ips: std::sync::Mutex::new(std::collections::HashMap::new()),
+            password_change_user_limiter: Arc::new(iptv_auth::RateLimiter::new(5, 60)),
+            password_change_ip_limiter: Arc::new(iptv_auth::RateLimiter::new(30, 60)),
+            sub_user_limiter: Arc::new(iptv_auth::RateLimiter::new(30, 60)),
+            sub_user_semaphores: std::sync::Mutex::new(std::collections::HashMap::new()),
+            login_fail_audit_limiter: Arc::new(iptv_auth::RateLimiter::new(120, 60)),
         })
     }
 }

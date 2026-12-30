@@ -218,7 +218,7 @@ impl Store {
                 };
                 let row = sqlx::query(&ph(
                     &format!(
-                        "SELECT status, expires_at, {version_expr} AS play_credential_version FROM app_user WHERE id = ?{}",
+                        "SELECT status, expires_at, {version_expr} AS play_credential_version, COALESCE(subscription_token_version, 1) AS subscription_token_version FROM app_user WHERE id = ?{}",
                         for_update(self.dialect)
                     ),
                     self.dialect,
@@ -229,10 +229,14 @@ impl Store {
                 let Some(row) = row else {
                     return Ok(None);
                 };
+                // A35-L8：订阅版本同事务复核——验签与建租约
+                // 之间改 Token 已落入时旧版本在此被拒，不再
+                // 建/续出签旧版本分片的租约（分片逐个 401）。
                 if r_string(&row, "status")? != "active"
                     || r_opt_i64(&row, "expires_at")?
                         .is_some_and(|exp| exp <= epoch(now))
                     || r_i64(&row, "play_credential_version")? != expected
+                    || r_i64(&row, "subscription_token_version")? != subscription_token_version
                 {
                     return Ok(None);
                 }
@@ -259,7 +263,13 @@ impl Store {
                         .await?;
                     // 清单续接节流：30 秒内重复续接直接返回现有租约，
                     // 不写库（播放器每几秒刷一次清单时不再每刷一写）。
-                    if epoch(now) - epoch(lease.last_activity_at) < 30 {
+                    // A35-L8：版本已变（改 Token 后新订阅清单在
+                    // 30 秒内进来）不得节流返回旧版本租约——
+                    // 清单会签旧版本分片、逐个 401；落到下方
+                    // UPDATE 把租约版本刷到新版本再返回。
+                    if epoch(now) - epoch(lease.last_activity_at) < 30
+                        && lease.subscription_token_version == subscription_token_version
+                    {
                         return Ok(Some(lease));
                     }
                     sqlx::query(&ph(
@@ -590,8 +600,13 @@ impl Store {
         })
     }
 
-    /// heartbeat 只更新活动时间，不做并发限制；超过 120 秒无活动的
-    /// 实例不再被 heartbeat 复活，调用方应重新 start。
+    /// heartbeat 只更新会话心跳时间，不做并发限制；超过
+    /// 120 秒无清单/分片活动的实例不再被 heartbeat 续命，
+    /// 调用方应重新 start。
+    /// A35-L9：旧版 heartbeat 直接 touch 租约活动时间——
+    /// 已扣费实例靠心跳无限续命、暂停任意久回来仍免费
+    /// 续播，绕 120 秒空闲计费语义。现在租约活动只由
+    /// 清单/分片 touch 刷新，心跳只证明页面还开着。
     pub async fn heartbeat_session(
         &self,
         user_id: i64,
@@ -601,10 +616,54 @@ impl Store {
         let Some(lease) = self.get_playback_lease(session_uid).await? else {
             return Ok(false);
         };
-        if lease.user_id != user_id {
+        if lease.user_id != user_id || lease.status != "active" {
             return Ok(false);
         }
-        self.touch_playback_lease(session_uid, now).await
+        if epoch(now) - epoch(lease.last_activity_at) > PLAYBACK_IDLE_WINDOW_SECS {
+            return Ok(false);
+        }
+        let n = sqlx::query(&ph(
+            "UPDATE playback_session SET last_heartbeat_at = ? WHERE session_uid = ? AND user_id = ? AND status = 'active'",
+            self.dialect,
+        ))
+        .bind(epoch(now))
+        .bind(session_uid)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        // MySQL 同值更新计 0：会话行存在且 active 即算活着
+        // （租约判定已在上面通过），回查兜底。
+        if n > 0 {
+            return Ok(true);
+        }
+        let exists: i64 = sqlx::query_scalar(&ph(
+            "SELECT COUNT(*) FROM playback_session WHERE session_uid = ? AND user_id = ? AND status = 'active'",
+            self.dialect,
+        ))
+        .bind(session_uid)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(exists > 0)
+    }
+
+    /// A35-L11：按主键直查活跃播放会话（管理员踢会话用，
+    /// 不再逐页扫前 2000 条）。
+    pub async fn get_active_playback_session_by_id(
+        &self,
+        id: i64,
+    ) -> anyhow::Result<Option<PlaybackSession>> {
+        let row = sqlx::query(&ph(
+            &format!(
+                "SELECT {PLAYBACK_COLS} FROM playback_session WHERE id = ? AND status = 'active'"
+            ),
+            self.dialect,
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| row_to_playback(&r)).transpose()
     }
 
     /// stop 只结束本人实例；stop 后同一指纹再播会建新实例。
@@ -783,15 +842,19 @@ impl Store {
                 .await?
                 .rows_affected();
             let uid_marks = vec!["?"; uids.len()].join(",");
-            // B32-M4：会话更新带 heartbeat 复核（刚续活
-            // 的会话 last_heartbeat_at 已刷新，不误杀）。
-            let raw = format!("UPDATE playback_session SET status = 'expired', ended_at = ? WHERE session_uid IN ({uid_marks}) AND status = 'active' AND last_heartbeat_at < ?");
+            // B35-L3：会话随租约同判过期，不再带 heartbeat
+            // 复核——租约行已 FOR UPDATE 锁定且活动时间仍
+            // 过期（分片 touch 与本批串行，续活者已被上面
+            // 的 last_activity 复核排除）；心跳不再续租约
+            // （A35-L9），只刷心跳的会话留 active 是分叉
+            // 僵尸（看板可见、start 误判可续播）。
+            let raw = format!("UPDATE playback_session SET status = 'expired', ended_at = ? WHERE session_uid IN ({uid_marks}) AND status = 'active'");
             let sess_sql = ph(&raw, self.dialect);
             let mut q = sqlx::query(&sess_sql).bind(epoch(cutoff));
             for uid in &uids {
                 q = q.bind(uid);
             }
-            q.bind(epoch(cutoff)).execute(&mut *tx).await?;
+            q.execute(&mut *tx).await?;
             Ok(leases)
         }
         .await;
@@ -815,11 +878,18 @@ impl Store {
     ) -> anyhow::Result<u64> {
         let _ = now;
         let mut total: u64 = 0;
+        // B35-L3：尾段不清仍有新鲜活跃租约的会话——touch
+        // 的会话心跳更新失败（只记日志）时心跳陈旧但分片
+        // 还在播，旧版把会话误过期、租约却还活着（分叉）。
+        const NO_FRESH_LEASE: &str = "NOT EXISTS (SELECT 1 FROM playback_lease WHERE playback_lease.instance_uid = playback_session.session_uid AND playback_lease.status = 'active' AND playback_lease.last_activity_at >= ?)";
         loop {
             let ids: Vec<i64> = sqlx::query_scalar(&ph(
-                "SELECT id FROM playback_session WHERE status = 'active' AND last_heartbeat_at < ? ORDER BY id ASC LIMIT 1000",
+                &format!(
+                    "SELECT id FROM playback_session WHERE status = 'active' AND last_heartbeat_at < ? AND {NO_FRESH_LEASE} ORDER BY id ASC LIMIT 1000"
+                ),
                 self.dialect,
             ))
+            .bind(epoch(cutoff))
             .bind(epoch(cutoff))
             .fetch_all(&self.pool)
             .await?;
@@ -829,13 +899,18 @@ impl Store {
             let marks = vec!["?"; ids.len()].join(",");
             let mut attempt = 0;
             loop {
-                let raw = format!("UPDATE playback_session SET status = 'expired', ended_at = ? WHERE id IN ({marks}) AND status = 'active' AND last_heartbeat_at < ?");
+                let raw = format!("UPDATE playback_session SET status = 'expired', ended_at = ? WHERE id IN ({marks}) AND status = 'active' AND last_heartbeat_at < ? AND {NO_FRESH_LEASE}");
                 let sql = ph(&raw, self.dialect);
                 let mut q = sqlx::query(&sql).bind(epoch(cutoff));
                 for id in &ids {
                     q = q.bind(id);
                 }
-                match q.bind(epoch(cutoff)).execute(&self.pool).await {
+                match q
+                    .bind(epoch(cutoff))
+                    .bind(epoch(cutoff))
+                    .execute(&self.pool)
+                    .await
+                {
                     Ok(r) => {
                         total += r.rows_affected();
                         break;

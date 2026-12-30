@@ -51,7 +51,7 @@ mod sources;
 mod upload_tasks;
 mod users;
 
-pub use channels::EndpointPatch;
+pub use channels::{EndpointPatch, SubscriptionChannel};
 pub use playback::{MAX_ACTIVE_PLAYBACK_INSTANCES, PLAYBACK_INSTANCE_LIMIT_MARKER};
 pub use repositories::{
     ChannelRepository, EpgRepository, GroupRepository, PlanRepository, SourceRepository,
@@ -549,7 +549,10 @@ impl Store {
                             // 直接 bail 且 DDL 已提交，永久起
                             // 不来；或 V16 跳过即记版永久缺失。
                             match self.repair_schema_markers(conn, files).await {
-                                Ok(()) => match self.verify_schema_markers(conn).await {
+                                Ok((finish_recheck, v16_recheck)) => match self
+                                    .verify_schema_markers(conn, finish_recheck, v16_recheck)
+                                    .await
+                                {
                                     Ok(()) => r,
                                     Err(e) => Err(e),
                                 },
@@ -665,11 +668,15 @@ impl Store {
     ///   verify 永久挡在启动外）。
     /// - V16：任一 V16 索引/默认唯一缺失（且其表列在位）
     ///   时重跑幂等 apply_v16（跳过即记版的缺失由此补齐）。
+    ///
+    /// 返回 (finish 需 verify 复核, V16 需 verify 复核)：
+    /// B35-L7 repair 已确认完整的段 verify 不再重复全量
+    /// 扫描（finish 的 COUNT/JOIN、V16 索引逐项查）。
     async fn repair_schema_markers(
         &self,
         conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
         files: &[(i64, &str)],
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<(bool, bool)> {
         let v12_tables_present = self.table_exists(conn, "app_user").await?
             && self.table_exists(conn, "portal_session").await?
             && self.table_exists(conn, "playback_session").await?
@@ -725,12 +732,23 @@ impl Store {
             .await?;
         }
         // B32-M2：积分列非 BIGINT 跑 apply_v15（旧版
-        // verify 硬 bail）。
-        if self.dialect != Dialect::Sqlite {
+        // verify 硬 bail）。B35-L1：积分列整列缺失此前
+        // repair 跳过、verify 硬 bail 永久起不来——表在
+        // 位时直接补 BIGINT 列（默认 0）。
+        {
             let mut need_v15 = false;
             for (table, column) in [("app_user", "points_balance"), ("point_charge", "amount")] {
-                if self.table_exists(conn, table).await?
-                    && self.column_exists(conn, table, column).await?
+                if !self.table_exists(conn, table).await? {
+                    continue;
+                }
+                if !self.column_exists(conn, table, column).await? {
+                    tracing::warn!("repairing missing points column {table}.{column}");
+                    sqlx::query(&format!(
+                        "ALTER TABLE {table} ADD COLUMN {column} BIGINT NOT NULL DEFAULT 0"
+                    ))
+                    .execute(&mut **conn)
+                    .await?;
+                } else if self.dialect != Dialect::Sqlite
                     && self.column_data_type(conn, table, column).await?.as_deref()
                         != Some("bigint")
                 {
@@ -742,11 +760,14 @@ impl Store {
                 self.apply_v15(conn, "").await?;
             }
         }
-        if self.v16_markers_missing(conn).await? {
+        let v16_repaired = if self.v16_markers_missing(conn).await? {
             tracing::warn!("repairing missing V16 schema markers");
-            self.apply_v16(conn).await?;
-        }
-        Ok(())
+            self.repair_v16_indexes(conn).await?;
+            true
+        } else {
+            false
+        };
+        Ok((v12_missing && v12_tables_present, v16_repaired))
     }
 
     /// B32-M1：V12 finish 段是否不完整（任一命中即需
@@ -893,6 +914,30 @@ impl Store {
             if unique && actual == expected {
                 continue;
             }
+            // B35-L2：drop 前先查重复值——MySQL 先 drop 后
+            // 建非原子，重复值时建失败、索引已丢且每轮启动
+            // 重复失败。默认组重复可自动清（保留最小 id）；
+            // email 走 finish 去重；用户名/Token 重复须人工
+            // 处理，drop 前明确报错且保留原索引不 worsen。
+            if *name == "uq_channel_group_default" {
+                sqlx::query(
+                    "UPDATE channel_group SET is_default = 0 WHERE is_default <> 0 AND id NOT IN (SELECT MIN(id) FROM (SELECT id FROM channel_group WHERE is_default <> 0) AS d)",
+                )
+                .execute(&mut **conn)
+                .await?;
+            } else if *name != "uq_app_user_email_normalized" {
+                let col = cols[0];
+                let dup: i64 = sqlx::query_scalar(&format!(
+                    "SELECT COUNT(*) FROM (SELECT {col} FROM {table} WHERE {col} IS NOT NULL GROUP BY {col} HAVING COUNT(*) > 1) AS dup_groups"
+                ))
+                .fetch_one(&mut **conn)
+                .await?;
+                if dup > 0 {
+                    anyhow::bail!(
+                        "唯一索引 {name} 无法重建：{table}.{col} 有 {dup} 组重复值，请人工去重后重启（原索引未动）"
+                    );
+                }
+            }
             tracing::warn!(
                 "repairing unique index {name} on {table} (unique={unique}, cols={actual:?})"
             );
@@ -1028,7 +1073,17 @@ impl Store {
                     break;
                 }
             }
-            if cols_present && !self.index_exists(conn, name, Some(table)).await? {
+            if !cols_present {
+                continue;
+            }
+            if !self.index_exists(conn, name, Some(table)).await? {
+                return Ok(true);
+            }
+            // B35-L1：索引列集也验（同名错列索引旧版
+            // 只查存在即通过，查询计划/过期清理走不到）。
+            let actual = self.index_columns(conn, name, table).await?;
+            let expected: Vec<String> = cols.iter().map(|c| c.to_string()).collect();
+            if actual != expected {
                 return Ok(true);
             }
         }
@@ -1052,6 +1107,63 @@ impl Store {
             }
         }
         Ok(false)
+    }
+
+    /// B35-L1：V16 修复——同名错列索引先 drop 再
+    /// apply_v16 重建（apply 的 IF NOT EXISTS 对错列
+    /// 索引无能为力）。
+    async fn repair_v16_indexes(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+    ) -> anyhow::Result<()> {
+        const INDEXES: &[(&str, &str, &[&str])] = &[
+            ("idx_epg_program_stop", "epg_program", &["stop_at"]),
+            (
+                "idx_portal_session_expires",
+                "portal_session",
+                &["expires_at"],
+            ),
+            (
+                "idx_portal_session_revoked",
+                "portal_session",
+                &["revoked_at"],
+            ),
+            (
+                "idx_playback_event_created",
+                "playback_event",
+                &["created_at"],
+            ),
+            (
+                "idx_playback_session_status_ended",
+                "playback_session",
+                &["status", "ended_at"],
+            ),
+            (
+                "idx_playback_session_status_heartbeat",
+                "playback_session",
+                &["status", "last_heartbeat_at"],
+            ),
+        ];
+        for (name, table, cols) in INDEXES {
+            if !self.table_exists(conn, table).await?
+                || !self.index_exists(conn, name, Some(table)).await?
+            {
+                continue;
+            }
+            let actual = self.index_columns(conn, name, table).await?;
+            let expected: Vec<String> = cols.iter().map(|c| c.to_string()).collect();
+            if actual != expected {
+                tracing::warn!(
+                    "repairing V16 index {name} on {table} (cols={actual:?}, expected={expected:?})"
+                );
+                let drop_sql = match self.dialect {
+                    Dialect::MySql => format!("DROP INDEX {name} ON {table}"),
+                    _ => format!("DROP INDEX IF EXISTS {name}"),
+                };
+                sqlx::query(&drop_sql).execute(&mut **conn).await?;
+            }
+        }
+        self.apply_v16(conn).await
     }
 
     /// B-L3：索引是否唯一（verify 查定义不只查存在）。
@@ -1105,6 +1217,8 @@ impl Store {
     async fn verify_schema_markers(
         &self,
         conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        finish_recheck: bool,
+        v16_recheck: bool,
     ) -> anyhow::Result<()> {
         let mut missing: Vec<String> = Vec::new();
         if !self.table_exists(conn, "playback_lease").await? {
@@ -1148,7 +1262,8 @@ impl Store {
         }
         // B-M2：V16 标记纳入 verify（repair 后仍缺失才报错；
         // 表列不在位的项不查，见 v16_markers_missing）。
-        if self.v16_markers_missing(conn).await? {
+        // B35-L7：repair 已确认完整时不重复扫描。
+        if v16_recheck && self.v16_markers_missing(conn).await? {
             missing.push("V16 indexes/default-unique".to_string());
         }
         if self
@@ -1168,8 +1283,10 @@ impl Store {
             }
         }
         // B32-M1：finish 段完整性纳入 verify（repair 后
-        // 仍不完整才报错）。
-        if self.table_exists(conn, "app_user").await?
+        // 仍不完整才报错）。B35-L7：repair 已确认完整时
+        // 不重复 COUNT/JOIN 扫描。
+        if finish_recheck
+            && self.table_exists(conn, "app_user").await?
             && self.table_exists(conn, "portal_session").await?
             && self.table_exists(conn, "playback_session").await?
             && self.table_exists(conn, "playback_event").await?
@@ -2811,6 +2928,16 @@ pub(crate) fn like_pattern(q: &Option<String>) -> Option<String> {
 /// LIKE 的 ESCAPE 子句（`like_pattern` 用 `!` 转义）。
 pub(crate) fn like_escape(_dialect: Dialect) -> &'static str {
     " ESCAPE '!'"
+}
+
+/// B35-L5：关键词搜索大小写口径三方言统一不敏感——
+/// MySQL ci / SQLite LIKE 本就不敏感，PG LIKE 敏感，
+/// 故 PG 用 ILIKE。
+pub(crate) fn like_op(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Postgres => "ILIKE",
+        _ => "LIKE",
+    }
 }
 
 // ---------------------------------------------------------------------------

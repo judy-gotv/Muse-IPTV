@@ -23,6 +23,17 @@ pub struct EndpointPatch {
     pub backup_url: Option<Option<String>>,
 }
 
+/// A35-M3：订阅 M3U 生成用轻量频道投影（只含生成所需
+/// 列，495k 台时内存远小于全字段 Channel）。
+#[derive(Debug, Clone)]
+pub struct SubscriptionChannel {
+    pub id: i64,
+    pub tvg_id: Option<String>,
+    pub name: String,
+    pub display_name: Option<String>,
+    pub group_title: Option<String>,
+}
+
 pub(crate) fn row_to_channel(row: &AnyRow) -> anyhow::Result<Channel> {
     Ok(Channel {
         id: r_i64(row, "id")?,
@@ -350,7 +361,8 @@ fn batch_filter_sql(
     }
     if let Some(pat) = like_pattern(q) {
         sql.push_str(&format!(
-            " AND (name LIKE ?{esc} OR tvg_id LIKE ?{esc})",
+            " AND (name {op} ?{esc} OR tvg_id {op} ?{esc})",
+            op = like_op(dialect),
             esc = like_escape(dialect)
         ));
         binds.push(BatchBind::S(pat.clone()));
@@ -454,8 +466,9 @@ impl Store {
         }
         if pat.is_some() {
             let esc = like_escape(self.dialect);
-            count_sql.push_str(&format!(" AND (name LIKE ?{esc} OR tvg_id LIKE ?{esc})"));
-            list_sql.push_str(&format!(" AND (name LIKE ?{esc} OR tvg_id LIKE ?{esc})"));
+            let op = like_op(self.dialect);
+            count_sql.push_str(&format!(" AND (name {op} ?{esc} OR tvg_id {op} ?{esc})"));
+            list_sql.push_str(&format!(" AND (name {op} ?{esc} OR tvg_id {op} ?{esc})"));
         }
         let count_sql = ph(&count_sql, self.dialect);
         let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
@@ -1014,105 +1027,129 @@ impl Store {
                 "channel_ids exceeds limit {MAX_BATCH_CHANNEL_IDS}; use group/source/keyword selector"
             );
         }
-        // 中22：先物化目标 id 集（快照上限 max_id 封顶，执行
-        // 期间新建的匹配频道不被误删），再按 500 一块同事务
-        // 删端点+频道——旧版两条 DELETE 各自重求值选择器，
-        // 间隙新建频道会被第二条删掉并留孤儿端点（反之亦然）。
+        // B35-M4：照 batch_move 已修款——过滤器选择器按页
+        // 流式处理（旧版全量物化 id 集，长窗口内移出组的
+        // 频道仍被删、SQLite id 复用可误删新频道），每块
+        // 事务内带原选择器复核后只删命中行；max_id 封顶
+        // 防执行期间新建频道被卷入。显式 id 列表同样带
+        // 过滤器复核（若同时给出）。
         let max_id: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM channel")
             .fetch_one(&self.pool)
             .await?;
-        let mut target_ids: Vec<i64> = Vec::new();
+        let mut affected: u64 = 0;
+        // 单块执行 + 死锁重试 + 部分应用报错（B32-M5）。
+        macro_rules! delete_chunk {
+            ($ids:expr) => {{
+                let ids: &[i64] = $ids;
+                let mut attempt = 0;
+                let chunk_result = loop {
+                    match self
+                        .batch_delete_chunk(ids, &req.group_title, &req.source_id, &req.q)
+                        .await
+                    {
+                        Ok(n) => break Ok(n),
+                        Err(e) if attempt < 2 && is_deadlock_error(&e) => {
+                            attempt += 1;
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                50 * attempt as u64,
+                            ))
+                            .await;
+                        }
+                        Err(e) => break Err(e),
+                    }
+                };
+                match chunk_result {
+                    Ok(n) => affected += n,
+                    Err(e) => {
+                        if affected > 0 {
+                            return Err(anyhow::anyhow!(
+                                "batch_delete partially applied: {affected} channels deleted before error: {e:#}"
+                            ));
+                        }
+                        return Err(e);
+                    }
+                }
+            }};
+        }
         if !req.channel_ids.is_empty() {
-            target_ids = req
+            let ids: Vec<i64> = req
                 .channel_ids
                 .iter()
                 .copied()
                 .filter(|id| *id <= max_id)
                 .collect();
-        } else {
-            let (where_sql, binds) =
-                batch_filter_sql(self.dialect, &[], &req.group_title, &req.source_id, &req.q);
-            let mut after: i64 = 0;
-            loop {
-                let raw = format!(
-                    "SELECT id FROM channel WHERE {where_sql} AND id > ? AND id <= ? ORDER BY id ASC LIMIT 5000"
-                );
-                let sql = ph(&raw, self.dialect);
-                let mut q = sqlx::query_scalar::<_, i64>(&sql);
-                q = bind_batch_filter_scalar(q, binds.clone());
-                let ids: Vec<i64> = q.bind(after).bind(max_id).fetch_all(&self.pool).await?;
-                if ids.is_empty() {
-                    break;
-                }
-                after = *ids.last().unwrap();
-                let n = ids.len();
-                target_ids.extend(ids);
-                if n < 5000 {
-                    break;
-                }
+            for chunk in ids.chunks(BATCH_ID_CHUNK) {
+                delete_chunk!(chunk);
             }
+            return Ok(affected);
         }
-        let mut affected: u64 = 0;
-        for ids in target_ids.chunks(500) {
-            // B32-M5：每块死锁重试；部分块已提交后失败时
-            // 错误注明已删数，不假装整批未执行。
-            let mut attempt = 0;
-            let chunk_result = loop {
-                match self.batch_delete_chunk(ids).await {
-                    Ok(n) => break Ok(n),
-                    Err(e) if attempt < 2 && is_deadlock_error(&e) => {
-                        attempt += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(50 * attempt as u64))
-                            .await;
-                    }
-                    Err(e) => break Err(e),
-                }
-            };
-            match chunk_result {
-                Ok(n) => affected += n,
-                Err(e) => {
-                    if affected > 0 {
-                        return Err(anyhow::anyhow!(
-                            "batch_delete partially applied: {affected} channels deleted before error: {e:#}"
-                        ));
-                    }
-                    return Err(e);
-                }
+        let (where_sql, binds) =
+            batch_filter_sql(self.dialect, &[], &req.group_title, &req.source_id, &req.q);
+        let mut after: i64 = 0;
+        loop {
+            let raw = format!(
+                "SELECT id FROM channel WHERE {where_sql} AND id > ? AND id <= ? ORDER BY id ASC LIMIT 5000"
+            );
+            let sql = ph(&raw, self.dialect);
+            let mut q = sqlx::query_scalar::<_, i64>(&sql);
+            q = bind_batch_filter_scalar(q, binds.clone());
+            let page: Vec<i64> = q.bind(after).bind(max_id).fetch_all(&self.pool).await?;
+            if page.is_empty() {
+                break;
+            }
+            after = *page.last().unwrap();
+            let page_len = page.len();
+            for chunk in page.chunks(BATCH_ID_CHUNK) {
+                delete_chunk!(chunk);
+            }
+            if page_len < 5000 {
+                break;
             }
         }
         Ok(affected)
     }
 
-    async fn batch_delete_chunk(&self, ids: &[i64]) -> anyhow::Result<u64> {
+    async fn batch_delete_chunk(
+        &self,
+        ids: &[i64],
+        group_title: &Option<String>,
+        source_id: &Option<i64>,
+        q: &Option<String>,
+    ) -> anyhow::Result<u64> {
+        // B35-M4：事务内按 id 序锁行并复核选择器，只删
+        // 复核命中的频道（物化后移出组/改名的不再误删）。
+        let (where_sql, binds) = batch_filter_sql(self.dialect, ids, group_title, source_id, q);
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
-            // B32-M5 锁序：先按 id 序锁 channel 行，再删
+            let select_raw = format!(
+                "SELECT id FROM channel WHERE {where_sql} ORDER BY id ASC{}",
+                for_update(self.dialect)
+            );
+            let select_sql = ph(&select_raw, self.dialect);
+            let mut sq = sqlx::query_scalar::<_, i64>(&select_sql);
+            sq = bind_batch_filter_scalar(sq, binds);
+            let matched: Vec<i64> = sq.fetch_all(&mut *tx).await?;
+            if matched.is_empty() {
+                return Ok::<u64, anyhow::Error>(0);
+            }
+            // B32-M5 锁序：channel 行已按 id 序锁定，再删
             // endpoint、channel（与编辑路径同序）。
-            let mut lock_sql = String::from("SELECT id FROM channel WHERE id IN (");
-            push_in_list(&mut lock_sql, "", ids.len());
-            lock_sql.push_str(&format!(" ORDER BY id ASC{}", for_update(self.dialect)));
-            let lock_sql = ph(&lock_sql, self.dialect);
-            let mut lq = sqlx::query_scalar::<_, i64>(&lock_sql);
-            for id in ids {
-                lq = lq.bind(*id);
-            }
-            let _locked: Vec<i64> = lq.fetch_all(&mut *tx).await?;
             let mut sql = String::from("DELETE FROM channel_endpoint WHERE channel_id IN (");
-            push_in_list(&mut sql, "", ids.len());
+            push_in_list(&mut sql, "", matched.len());
             let sql = ph(&sql, self.dialect);
-            let mut q = sqlx::query(&sql);
-            for id in ids {
-                q = q.bind(*id);
+            let mut dq = sqlx::query(&sql);
+            for id in &matched {
+                dq = dq.bind(*id);
             }
-            q.execute(&mut *tx).await?;
+            dq.execute(&mut *tx).await?;
             let mut sql = String::from("DELETE FROM channel WHERE id IN (");
-            push_in_list(&mut sql, "", ids.len());
+            push_in_list(&mut sql, "", matched.len());
             let sql = ph(&sql, self.dialect);
-            let mut q = sqlx::query(&sql);
-            for id in ids {
-                q = q.bind(*id);
+            let mut dq = sqlx::query(&sql);
+            for id in &matched {
+                dq = dq.bind(*id);
             }
-            let n = q.execute(&mut *tx).await?.rows_affected();
+            let n = dq.execute(&mut *tx).await?.rows_affected();
             Ok::<u64, anyhow::Error>(n)
         }
         .await;
@@ -1303,11 +1340,12 @@ impl Store {
         }
         if pat.is_some() {
             let esc = like_escape(self.dialect);
+            let op = like_op(self.dialect);
             count_sql.push_str(&format!(
-                " AND (name LIKE ?{esc} OR tvg_id LIKE ?{esc} OR id IN (SELECT channel_id FROM channel_i18n WHERE name LIKE ?{esc}))"
+                " AND (name {op} ?{esc} OR tvg_id {op} ?{esc} OR id IN (SELECT channel_id FROM channel_i18n WHERE name {op} ?{esc}))"
             ));
             list_sql.push_str(&format!(
-                " AND (name LIKE ?{esc} OR tvg_id LIKE ?{esc} OR id IN (SELECT channel_id FROM channel_i18n WHERE name LIKE ?{esc}))"
+                " AND (name {op} ?{esc} OR tvg_id {op} ?{esc} OR id IN (SELECT channel_id FROM channel_i18n WHERE name {op} ?{esc}))"
             ));
         }
         let count_sql = ph(&count_sql, self.dialect);
@@ -1380,6 +1418,56 @@ impl Store {
                 let raw_weight = r_i64(r, "sort_weight")?;
                 let ch = row_to_channel(r)?;
                 cursor = Some((raw_weight, ch.id));
+                out.push(ch);
+            }
+            if rows.len() < 5000 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// A35-M3：订阅生成轻量版（同排序/游标分页，只取
+    /// id/tvg_id/name/display_name/group_title）。
+    pub async fn list_subscription_channels(&self) -> anyhow::Result<Vec<SubscriptionChannel>> {
+        const COLS: &str = "id, tvg_id, name, display_name, group_title, sort_weight";
+        let mut out = Vec::new();
+        let mut cursor: Option<(i64, i64)> = None;
+        loop {
+            let rows = match cursor {
+                None => {
+                    sqlx::query(&format!(
+                        "SELECT {COLS} FROM channel WHERE status = 'active' AND visibility = 'public' ORDER BY sort_weight DESC, id ASC LIMIT 5000"
+                    ))
+                    .fetch_all(&self.pool)
+                    .await?
+                }
+                Some((w, id)) => {
+                    sqlx::query(&ph(
+                        &format!(
+                            "SELECT {COLS} FROM channel WHERE status = 'active' AND visibility = 'public' AND (sort_weight < ? OR (sort_weight = ? AND id > ?)) ORDER BY sort_weight DESC, id ASC LIMIT 5000"
+                        ),
+                        self.dialect,
+                    ))
+                    .bind(w)
+                    .bind(w)
+                    .bind(id)
+                    .fetch_all(&self.pool)
+                    .await?
+                }
+            };
+            if rows.is_empty() {
+                break;
+            }
+            for r in &rows {
+                let ch = SubscriptionChannel {
+                    id: r_i64(r, "id")?,
+                    tvg_id: r_opt_string(r, "tvg_id")?,
+                    name: r_string(r, "name")?,
+                    display_name: r_opt_string(r, "display_name")?,
+                    group_title: r_opt_string(r, "group_title")?,
+                };
+                cursor = Some((r_i64(r, "sort_weight")?, ch.id));
                 out.push(ch);
             }
             if rows.len() < 5000 {
@@ -1813,6 +1901,42 @@ impl Store {
         conn: &mut AnyConn,
     ) -> anyhow::Result<()> {
         let source_id = source.id;
+        // B35-M3：批前按 id 升序预锁本批将更新的已有频道
+        // 行——旧版按清单顺序逐行 UPDATE 取锁，与管理员
+        // batch_move/delete（id 序）及另一同步重叠时锁序
+        // 交叉死锁、整批回滚。预锁后清单序处理不再新取
+        // channel 行锁（端点写在 channel 锁之后，与编辑
+        // 路径同序）。SQLite BEGIN IMMEDIATE 已串行写者，
+        // FOR UPDATE 为空操作。
+        {
+            let mut lock_ids: Vec<i64> = Vec::new();
+            for item in chunk {
+                let tvg = item.tvg_id.as_deref().filter(|s| !s.trim().is_empty());
+                let key = match tvg {
+                    Some(t) => format!("tvg:{t}"),
+                    None => format!("url:{}", normalize_play_url(&item.url)),
+                };
+                if let Some(idx) = snap.by_key.get(key.as_str()).copied() {
+                    let cur = &snap.channels[idx];
+                    if cur.source_id == Some(source_id) {
+                        lock_ids.push(cur.id);
+                    }
+                }
+            }
+            lock_ids.sort_unstable();
+            lock_ids.dedup();
+            for ids in lock_ids.chunks(500) {
+                let mut sql = String::from("SELECT id FROM channel WHERE id IN (");
+                push_in_list(&mut sql, "", ids.len());
+                sql.push_str(&format!(" ORDER BY id ASC{}", for_update(self.dialect)));
+                let sql = ph(&sql, self.dialect);
+                let mut q = sqlx::query_scalar::<_, i64>(&sql);
+                for id in ids {
+                    q = q.bind(*id);
+                }
+                let _locked: Vec<i64> = q.fetch_all(&mut *conn).await?;
+            }
+        }
         // 中21：跨源/手工频道命中计数（批末一条 warn，不逐条刷日志）。
         let mut skipped_cross_source: u64 = 0;
         let mut skipped_sample: Option<String> = None;
@@ -2191,58 +2315,97 @@ impl Store {
         }
         // 注意：OnMissing 未派生 Copy，用 == 比较，不移出字段。
         let delete = source.on_missing == iptv_dto::OnMissing::Delete;
-        let dialect = self.dialect;
+        // B35-M3：missing id 按升序处理（快照序即 id 序，
+        // 仍显式排序保证锁序），每块死锁有界重试（块事务
+        // 回滚后重跑不重复删/禁）。
+        missing_ids.sort_unstable();
         for chunk in missing_ids.chunks(500) {
             let ids: Vec<i64> = chunk.to_vec();
-            // 每块一个短事务（SQLite BEGIN IMMEDIATE / 其余 pool.begin），
-            // 块间释放写锁；端点删 + 频道删/禁在同一事务内。
-            if dialect == Dialect::Sqlite {
-                let mut conn = WriteTx::begin(&self.pool, dialect).await?;
-                let r = self
-                    .apply_missing_chunk_tx(&ids, delete, now, &mut conn)
-                    .await;
-                match r {
-                    Ok(()) => {
-                        conn.commit().await?;
+            let mut attempt = 0;
+            loop {
+                match self.apply_missing_chunk(source.id, &ids, delete, now).await {
+                    Ok(()) => break,
+                    Err(e) if is_deadlock_error(&e) && attempt < 3 => {
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(50 * attempt as u64))
+                            .await;
                     }
-                    Err(e) => {
-                        let _ = conn.rollback().await;
-                        return Err(e);
-                    }
+                    Err(e) => return Err(e),
                 }
-            } else {
-                let mut tx = self.pool.begin().await?;
-                let conn: &mut AnyConn = &mut tx;
-                self.apply_missing_chunk_tx(&ids, delete, now, conn).await?;
-                tx.commit().await?;
             }
         }
         Ok(())
     }
 
-    /// `apply_missing` 的单块写入（事务内本体）：端点删 + 频道删/禁在
-    /// 同一事务内，任何 `?` 返回即由调用方回滚本块。
+    /// `apply_missing` 单块：开短事务（SQLite BEGIN
+    /// IMMEDIATE / 其余 pool.begin）执行 chunk_tx。
+    async fn apply_missing_chunk(
+        &self,
+        source_id: i64,
+        ids: &[i64],
+        delete: bool,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        if self.dialect == Dialect::Sqlite {
+            let mut conn = WriteTx::begin(&self.pool, self.dialect).await?;
+            let r = self
+                .apply_missing_chunk_tx(source_id, ids, delete, now, &mut conn)
+                .await;
+            match r {
+                Ok(()) => conn.commit().await,
+                Err(e) => {
+                    let _ = conn.rollback().await;
+                    Err(e)
+                }
+            }
+        } else {
+            let mut tx = self.pool.begin().await?;
+            let conn: &mut AnyConn = &mut tx;
+            self.apply_missing_chunk_tx(source_id, ids, delete, now, conn)
+                .await?;
+            tx.commit().await?;
+            Ok(())
+        }
+    }
+
+    /// `apply_missing` 的单块写入（事务内本体）：先按 id
+    /// 序锁 channel 行并复核 source_id（B35-M3：旧版先删
+    /// endpoint 与统一锁序反序、且快照后频道被改源仍删），
+    /// 再端点删 + 频道删/禁，任何 `?` 返回即回滚本块。
     async fn apply_missing_chunk_tx(
         &self,
+        source_id: i64,
         ids: &[i64],
         delete: bool,
         now: DateTime<Utc>,
         conn: &mut AnyConn,
     ) -> anyhow::Result<()> {
+        let mut lock_sql = String::from("SELECT id FROM channel WHERE source_id = ? AND id IN (");
+        push_in_list(&mut lock_sql, "", ids.len());
+        lock_sql.push_str(&format!(" ORDER BY id ASC{}", for_update(self.dialect)));
+        let lock_sql = ph(&lock_sql, self.dialect);
+        let mut lq = sqlx::query_scalar::<_, i64>(&lock_sql).bind(source_id);
+        for id in ids {
+            lq = lq.bind(*id);
+        }
+        let matched: Vec<i64> = lq.fetch_all(&mut *conn).await?;
+        if matched.is_empty() {
+            return Ok(());
+        }
         if delete {
             let mut sql = String::from("DELETE FROM channel_endpoint WHERE channel_id IN (");
-            push_in_list(&mut sql, "", ids.len());
+            push_in_list(&mut sql, "", matched.len());
             let sql = ph(&sql, self.dialect);
             let mut q = sqlx::query(&sql);
-            for id in ids {
+            for id in &matched {
                 q = q.bind(*id);
             }
             q.execute(&mut *conn).await?;
             let mut sql = String::from("DELETE FROM channel WHERE id IN (");
-            push_in_list(&mut sql, "", ids.len());
+            push_in_list(&mut sql, "", matched.len());
             let sql = ph(&sql, self.dialect);
             let mut q = sqlx::query(&sql);
-            for id in ids {
+            for id in &matched {
                 q = q.bind(*id);
             }
             q.execute(&mut *conn).await?;
@@ -2250,11 +2413,11 @@ impl Store {
             let mut sql = String::from(
                 "UPDATE channel SET status = 'disabled', updated_at = ? WHERE id IN (",
             );
-            push_in_list(&mut sql, "", ids.len());
+            push_in_list(&mut sql, "", matched.len());
             sql.push_str(" AND status = 'active'");
             let sql = ph(&sql, self.dialect);
             let mut q = sqlx::query(&sql).bind(epoch(now));
-            for id in ids {
+            for id in &matched {
                 q = q.bind(*id);
             }
             q.execute(&mut *conn).await?;

@@ -1,4 +1,4 @@
-# Muse-IPTV — 全 Rust IPTV 播放平台（v0.1.35）
+# Muse-IPTV — 全 Rust IPTV 播放平台（v0.1.36）
 
 > 基础架构源自开发文档 v1.2（`~/workspace/user/files/IPTV____________Rust.md`）；
 > v0.1.14 的账号、订阅 Token 与积分播放语义以本文件及 `docs/` 为准，
@@ -104,6 +104,15 @@ GATEWAY_TRUSTED_PROXIES=127.0.0.1
 X-Forwarded-For $proxy_add_x_forwarded_for` + `X-Forwarded-Proto $scheme`，
 Caddy `reverse_proxy` 默认即如此）；没有这层可信反代时不要开此开关，
 开等于放弃按 IP 限流。设置后 API 的限流与播放 IP 统计看到的是真实客户端 IP。
+
+同机反代时 healthz 探针口径：探针与反代同为 `127.0.0.1` 时，网关按
+转发头区分——反代转发来的请求带 `X-Forwarded-For`/`X-Forwarded-Proto`
+走普通 healthz 池，本机探针直连网关 loopback 且**不带转发头**走预留
+子池，不会被外部流量占满。连接级预留同理：可信 loopback（反代）最多
+吃预留一半，探针改用 `127.0.0.2` 直连（Linux 回环段，网关绑
+`0.0.0.0` 时可达；可信名单写 `127.0.0.1` 精确 IP、不要写
+`127.0.0.0/8`）可独占另一半。替代口径：直接探 API 本机端口
+`http://127.0.0.1:8080/healthz`（绕过网关，只验 API 本身）。
 
 ### Docker Compose
 

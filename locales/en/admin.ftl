@@ -125,6 +125,7 @@ admin-upload-task-lines = lines read
 admin-upload-task-channels = channels parsed
 admin-upload-task-imported = imported
 admin-upload-task-errors = line errors
+admin-upload-task-noscript = JavaScript is disabled: this page refreshes every 5 seconds; the final result is on the Sources page.
 admin-onetime-error-backend-unreachable = Backend unreachable
 admin-onetime-error-login-failed = Sign-in failed
 admin-onetime-error-reset-totp-failed = Failed to reset TOTP

@@ -125,6 +125,7 @@ admin-upload-task-lines = 行読み込み済み
 admin-upload-task-channels = チャンネル解析済み
 admin-upload-task-imported = インポート済み
 admin-upload-task-errors = 行エラー
+admin-upload-task-noscript = JavaScript が無効です。このページは5秒ごとに再読み込みされます。最終結果はソースページで確認できます。
 admin-onetime-error-backend-unreachable = バックエンドに接続できません
 admin-onetime-error-login-failed = サインインに失敗しました
 admin-onetime-error-reset-totp-failed = TOTP のリセットに失敗しました

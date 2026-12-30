@@ -323,8 +323,92 @@ pub fn reset_login_limit(state: &AppState, key: &str) {
 /// 且可测用户名↔邮箱是否同账号。单 ident 桶后三条路径
 /// （超长/未知/已知）同桶同延迟；代价是用户名与邮箱各
 /// 一份猜测预算（每份仍串行+渐进延迟+IP 限流）。
+/// A35-M1：登录标识折叠——MySQL `utf8mb4_unicode_ci`
+/// 等值重音/全角不敏感（`admín`/`àdmin`/`ａｄｍｉｎ`
+/// 都能命中 `admin` 行），桶键若按原始标识记，变体各
+/// 占一份串行许可+失败桶，分布式猜测钳制失效。桶键
+/// 先折叠：Unicode 小写、去组合重音、拉丁预组合字母
+/// 归基字母（æ→ae、ß→ss、œ→oe、þ→th 等）、全角归
+/// 半角、希腊/西里尔重音归基字母。只影响限流桶键，
+/// DB 查询与单 ident 桶语义不变；折叠后同桶的近似
+/// 标识共享延迟（上限 2 秒 + 已知好 IP 优先通道）。
+pub fn fold_login_identifier(identifier: &str) -> String {
+    let mut out = String::with_capacity(identifier.len());
+    for ch in identifier.trim().chars() {
+        // 组合重音符号直接丢弃（e + U+0301 与 é 同桶）。
+        if ('\u{0300}'..='\u{036f}').contains(&ch) {
+            continue;
+        }
+        for lower in ch.to_lowercase() {
+            match lower {
+                // 全角 ASCII 归半角，全角空格归空格。
+                '\u{ff01}'..='\u{ff5e}' => {
+                    out.push(char::from_u32(lower as u32 - 0xfee0).unwrap_or(lower))
+                }
+                '\u{3000}' => out.push(' '),
+                // 拉丁-1 预组合字母。
+                'à'..='å' => out.push('a'),
+                'æ' => out.push_str("ae"),
+                'ç' => out.push('c'),
+                'è'..='ë' => out.push('e'),
+                'ì'..='ï' => out.push('i'),
+                'ð' => out.push('d'),
+                'ñ' => out.push('n'),
+                'ò'..='ö' | 'ø' => out.push('o'),
+                'ù'..='ü' => out.push('u'),
+                'ý' | 'ÿ' => out.push('y'),
+                'þ' => out.push_str("th"),
+                'ß' => out.push_str("ss"),
+                // 拉丁扩展-A（按码点区间归基字母）。
+                '\u{0100}'..='\u{0105}' => out.push('a'),
+                '\u{0106}'..='\u{010d}' => out.push('c'),
+                '\u{010e}'..='\u{0111}' => out.push('d'),
+                '\u{0112}'..='\u{011b}' => out.push('e'),
+                '\u{011c}'..='\u{0123}' => out.push('g'),
+                '\u{0124}'..='\u{0127}' => out.push('h'),
+                '\u{0128}'..='\u{0131}' => out.push('i'),
+                '\u{0132}'..='\u{0133}' => out.push_str("ij"),
+                '\u{0134}'..='\u{0135}' => out.push('j'),
+                '\u{0136}'..='\u{0138}' => out.push('k'),
+                '\u{0139}'..='\u{0142}' => out.push('l'),
+                '\u{0143}'..='\u{014b}' => out.push('n'),
+                '\u{014c}'..='\u{0151}' => out.push('o'),
+                '\u{0152}'..='\u{0153}' => out.push_str("oe"),
+                '\u{0154}'..='\u{0159}' => out.push('r'),
+                '\u{015a}'..='\u{0161}' => out.push('s'),
+                '\u{0162}'..='\u{0167}' => out.push('t'),
+                '\u{0168}'..='\u{0173}' => out.push('u'),
+                '\u{0174}'..='\u{0175}' => out.push('w'),
+                '\u{0176}'..='\u{0178}' => out.push('y'),
+                '\u{0179}'..='\u{017e}' => out.push('z'),
+                '\u{017f}' => out.push('s'),
+                // 希腊带调字母 / 西里尔 ё 归基字母。
+                'ά' => out.push('α'),
+                'έ' => out.push('ε'),
+                'ή' => out.push('η'),
+                'ί' | 'ΐ' => out.push('ι'),
+                'ό' => out.push('ο'),
+                'ύ' | 'ΰ' => out.push('υ'),
+                'ώ' => out.push('ω'),
+                'ё' => out.push('е'),
+                // 连字。
+                '\u{fb00}' => out.push_str("ff"),
+                '\u{fb01}' => out.push_str("fi"),
+                '\u{fb02}' => out.push_str("fl"),
+                '\u{fb03}' => out.push_str("ffi"),
+                '\u{fb04}' => out.push_str("ffl"),
+                other => out.push(other),
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
 pub fn account_fail_key(kind: &str, identifier: &str) -> String {
-    format!("{kind}-acct-fail:ident:{identifier}")
+    format!(
+        "{kind}-acct-fail:ident:{}",
+        fold_login_identifier(identifier)
+    )
 }
 
 /// TOTP 失败桶 key（A-M2：与密码失败分开计，延迟更陡；
@@ -360,7 +444,7 @@ fn login_ip_known_good(state: &AppState, key: &str, ip: &str) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&known_good_key(key, ip))
-        .is_some_and(|exp| *exp > std::time::Instant::now())
+        .is_some_and(|(exp, _)| *exp > std::time::Instant::now())
 }
 
 /// 登录成功后登记 (标识, IP) 为已知好 IP（7 天）：之后
@@ -372,9 +456,12 @@ pub fn mark_login_known_good(state: &AppState, key: &str, ip: &str) {
         .login_known_good_ips
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= 10_000 {
+    let entry_key = known_good_key(key, ip);
+    // A35-L3：已登记条目满表时也刷新过期（旧版满表直接
+    // 返回，常用 IP 条目到期后永不续登、优先通道失效）。
+    if cache.len() >= 10_000 && !cache.contains_key(&entry_key) {
         let now = std::time::Instant::now();
-        cache.retain(|_, exp| *exp > now);
+        cache.retain(|_, (exp, _)| *exp > now);
         if cache.len() >= 10_000 {
             // 满表不清空已有条目（连带锁死全部常用 IP），
             // 本次不登记，下次成功再试。
@@ -382,9 +469,24 @@ pub fn mark_login_known_good(state: &AppState, key: &str, ip: &str) {
         }
     }
     cache.insert(
-        known_good_key(key, ip),
-        std::time::Instant::now() + std::time::Duration::from_secs(7 * 86400),
+        entry_key,
+        (
+            std::time::Instant::now() + std::time::Duration::from_secs(7 * 86400),
+            sha256_hex(key.as_bytes()),
+        ),
     );
+}
+
+/// A35-L1：改密/补设/管理员重置后失效该账号全部已知好
+/// IP——旧密码时代登记的 IP（可能是窃密者常用 IP）不再
+/// 绕串行队列+渐进延迟。key 为 account_fail_key 结果。
+pub fn forget_login_known_good(state: &AppState, key: &str) {
+    let key_hash = sha256_hex(key.as_bytes());
+    state
+        .login_known_good_ips
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, (_, owner)| *owner != key_hash);
 }
 
 /// A-M2（v0.1.31 审计）：验密前置——先取同标识串行许可，
@@ -463,6 +565,35 @@ pub async fn write_audit_logged(state: &AppState, log: &iptv_store::NewAuditLog)
             false
         }
     }
+}
+
+/// A35-L14：登录失败写审计（此前只有成功审计，撞库/
+/// 猜密在审计表里无痕）。全局限速 120 次/分钟防灌表；
+/// 标识截断 64 字符并剔控制字符（攻击者可控文本进审计
+/// 前清洗），不记密码/TOTP 码。
+pub async fn audit_login_failure(state: &AppState, kind: &str, identifier: &str, ip: &str) {
+    if !state.login_fail_audit_limiter.check("login-fail-audit") {
+        return;
+    }
+    let ident: String = identifier
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    write_audit_logged(
+        state,
+        &iptv_store::NewAuditLog {
+            actor: format!("{kind}:{ident}"),
+            actor_role: Some(kind.to_string()),
+            action: format!("{kind}.login_failed"),
+            object_type: "account".to_string(),
+            object_id: ident,
+            before_json: None,
+            after_json: None,
+            ip_address: Some(ip.to_string()),
+        },
+    )
+    .await;
 }
 
 /// v0.1.17：Argon2 信号量满时返回的 503（`ErrorCode::SourceUnavailable`，
@@ -880,7 +1011,10 @@ impl FromRequestParts<Arc<AppState>> for PortalAuth {
             + chrono::Duration::try_days(slide_days.max(1)).ok_or_else(|| {
                 ApiError::new(ErrorCode::Internal, "portal_session_ttl_days out of range")
             })?)
-        .min(cap);
+        .min(cap)
+        // A35-L10：滑动续期只延长不缩短——记住设备会话
+        // 初始 90 天，旧版首次鉴权就被压到 now+7 天。
+        .max(session.expires_at.min(cap));
         // v0.1.17 写放大节流：60 秒内已 touch 过直接跳过，不写库；
         // 滑动续期最多延迟 60 秒，会话有效期（默认 7 天）不受影响。
         if now
@@ -1833,5 +1967,35 @@ mod csrf_tests {
         assert!(!tokens_equal("abc", "abd"));
         assert!(!tokens_equal("abc", "abcd"));
         assert!(!tokens_equal("", "abc"));
+    }
+
+    #[test]
+    fn fold_login_identifier_merges_mysql_ci_variants() {
+        // A35-M1：重音/组合符/全角/大小写变体同桶。
+        for variant in [
+            "admin",
+            "Admin",
+            "admín",
+            "àdmin",
+            "admi\u{0301}n",
+            "ａｄｍｉｎ",
+            "  admin  ",
+        ] {
+            assert_eq!(fold_login_identifier(variant), "admin", "{variant}");
+            assert_eq!(
+                account_fail_key("admin", variant),
+                account_fail_key("admin", "admin")
+            );
+        }
+        assert_eq!(fold_login_identifier("straße"), "strasse");
+        assert_eq!(fold_login_identifier("Æsop"), "aesop");
+        assert_eq!(
+            fold_login_identifier("user@Example.com"),
+            "user@example.com"
+        );
+        assert_ne!(
+            account_fail_key("user", "alice"),
+            account_fail_key("user", "bob")
+        );
     }
 }

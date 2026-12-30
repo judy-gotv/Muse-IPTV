@@ -434,34 +434,37 @@ impl Store {
     }
 
     /// 低2（v0.1.27）：该实例是否已有 points.charge 审计
-    /// （after_json 含 instance_uid）。LIKE 通配符转义，
-    /// ESCAPE 显式指定（三方言一致）。
+    /// （after_json 含 instance_uid）。
+    /// B35-L4/L5：改子串精确匹配，不再 LIKE——旧版转义符
+    /// `\` 与 ESCAPE '!' 不一致（uid 含 `_` 时通配符未
+    /// 转义、误判已有审计），且 LIKE 大小写三方言不一致
+    /// （PG 敏感、MySQL/SQLite 不敏感）。instr/strpos
+    /// 三方言均为字节精确子串。
     pub async fn has_points_charge_audit(
         &self,
         instance_uid: &str,
         user_id: i64,
         since_epoch: i64,
     ) -> anyhow::Result<bool> {
-        let escaped = instance_uid
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("%\"instance_uid\":\"{escaped}\"%");
-        // B-M1（v0.1.31 审计）：ESCAPE 必须走 like_escape(dialect)
-        // ——硬编码 ESCAPE '\\' 在 MySQL 默认 sql_mode 下是未
-        // 闭合字符串（1064 语法错误），重启后已扣费分片全 500。
-        // A-L2：再加 object/created_at 窗口走 idx_audit_action
-        // 范围，不再对全部 points.charge 审计 LIKE 全表扫。
+        let needle = format!("\"instance_uid\":\"{instance_uid}\"");
+        // A-L2：object/created_at 窗口走 idx_audit_action
+        // 范围，不再对全部 points.charge 审计全表扫。
+        let contains = match self.dialect {
+            Dialect::Postgres => "strpos(after_json, ?) > 0",
+            // MySQL INSTR 随列排序规则大小写不敏感，BINARY
+            // 强制字节精确；SQLite instr 本就精确。
+            Dialect::MySql => "instr(BINARY after_json, BINARY ?) > 0",
+            Dialect::Sqlite => "instr(after_json, ?) > 0",
+        };
         let sql = format!(
             "SELECT COUNT(*) FROM audit_log WHERE action = 'points.charge' \
              AND object_type = 'user' AND object_id = ? AND created_at >= ? \
-             AND after_json LIKE ?{}",
-            like_escape(self.dialect)
+             AND {contains}"
         );
         let count: i64 = sqlx::query_scalar(&ph(&sql, self.dialect))
             .bind(user_id.to_string())
             .bind(since_epoch)
-            .bind(pattern)
+            .bind(needle)
             .fetch_one(&self.pool)
             .await?;
         Ok(count > 0)
@@ -472,25 +475,42 @@ impl Store {
             anyhow::bail!("distribute amount out of range: {amount}");
         }
         let balance_cap = i64::MAX - amount;
-        let over: i64 = sqlx::query_scalar(&ph(
-            "SELECT COUNT(*) FROM app_user WHERE points_balance > ?",
-            self.dialect,
-        ))
-        .bind(balance_cap)
-        .fetch_one(&self.pool)
-        .await?;
-        if over > 0 {
-            anyhow::bail!("distribute refused: {over} user(s) balance near i64 max");
+        // B35-L9：死锁/BUSY 有界重试——单语句 UPDATE 死锁
+        // 即整句回滚未落库，重试不重复分发；非死锁错误
+        // （含连接中断、提交不确定）不重试防双发。
+        let mut attempt = 0;
+        loop {
+            let result = async {
+                let over: i64 = sqlx::query_scalar(&ph(
+                    "SELECT COUNT(*) FROM app_user WHERE points_balance > ?",
+                    self.dialect,
+                ))
+                .bind(balance_cap)
+                .fetch_one(&self.pool)
+                .await?;
+                if over > 0 {
+                    anyhow::bail!("distribute refused: {over} user(s) balance near i64 max");
+                }
+                let n = sqlx::query(&ph(
+                    "UPDATE app_user SET points_balance = points_balance + ? WHERE points_balance <= ?",
+                    self.dialect,
+                ))
+                .bind(amount)
+                .bind(balance_cap)
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
+                Ok::<u64, anyhow::Error>(n)
+            }
+            .await;
+            match result {
+                Ok(n) => return Ok(n),
+                Err(e) if is_deadlock_error(&e) && attempt < 3 => {
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(50 * attempt as u64)).await;
+                }
+                Err(e) => return Err(e),
+            }
         }
-        let n = sqlx::query(&ph(
-            "UPDATE app_user SET points_balance = points_balance + ? WHERE points_balance <= ?",
-            self.dialect,
-        ))
-        .bind(amount)
-        .bind(balance_cap)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(n)
     }
 }

@@ -124,7 +124,10 @@ async fn argon2_overload_login_returns_503() {
     for _ in 0..5 {
         let mut holders = Vec::new();
         for _ in 0..permits {
-            holders.push(tokio::spawn(iptv_auth::hash_password_async(
+            // A35-M2：哈希有单许可门、占不满全局许可（这正是
+            // 修复目的），占位改用验密任务占满许可。
+            holders.push(tokio::spawn(iptv_auth::verify_password_async(
+                iptv_auth::DUMMY_PASSWORD_HASH,
                 "overload-holder",
             )));
         }
@@ -157,7 +160,9 @@ async fn argon2_overload_login_returns_503() {
     panic!("argon2 overload never observed in 5 attempts");
 }
 
-/// v0.1.17：`/sub/{token}.m3u` 按 IP+Token 限流 60/分钟，第 61 次 42903。
+/// v0.1.17：`/sub/{token}.m3u` 限流 42903。A35-M3：
+/// 每用户 30/分钟（跨 IP）比 IP+Token 60/分钟更紧，
+/// 第 31 次即 429。
 #[tokio::test]
 async fn sub_rate_limit_returns_429() {
     let _guard = argon2_test_guard().await;
@@ -171,7 +176,7 @@ async fn sub_rate_limit_returns_429() {
         .unwrap()
         .expect("account");
     let rest = format!("{}.m3u", account.subscription_token);
-    for i in 1..=60 {
+    for i in 1..=30 {
         let res = me::subscription_m3u(
             State(fx.state.clone()),
             ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
@@ -188,7 +193,7 @@ async fn sub_rate_limit_returns_429() {
         headers(),
     )
     .await
-    .expect_err("61st call must be rate limited");
+    .expect_err("31st call must be rate limited");
     assert_eq!(err.code, ErrorCode::RateLimited);
     assert_eq!(err.code.http_status(), 429);
 }

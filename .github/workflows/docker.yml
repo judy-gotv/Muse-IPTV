@@ -31,7 +31,29 @@ concurrency:
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
+  # B-M4: version consistency preflight (shared script with
+  # CI/Release); tag builds also assert tag == version here,
+  # before any leg pushes a digest.
+  preflight:
+    name: version preflight
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: version consistency (seven places)
+        run: python3 .github/workflows/version_check.py
+      - name: tag matches version
+        if: github.ref_type == 'tag'
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: python3 .github/workflows/version_check.py --tag "$REF_NAME"
+
   build-amd64:
+    needs: preflight
     permissions:
       contents: read
       packages: write
@@ -70,17 +92,22 @@ jobs:
         run: |
           echo "version=$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)" >> "$GITHUB_OUTPUT"
           echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+      # B-L12: build + load locally and smoke BEFORE pushing
+      # anything; a broken image never reaches the registry.
+      # The push build below then hits the same cache.
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        id: build
         with:
           context: .
           platforms: linux/amd64
-          outputs: type=image,name=ghcr.io/judy-gotv/muse-iptv,push-by-digest=true,name-canonical=true,push=true
+          load: true
+          tags: muse-iptv-smoke:local
+          provenance: false
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
             org.opencontainers.image.created=${{ steps.meta.outputs.created }}
+          # cache write-back main-only (see B-M5 note below)
           # B-M5 honest note: tag builds DO restore the main-written
           # cache (scope shared); only write-back is main-only, so a
           # tag build cannot poison the cache, but main cache content
@@ -89,13 +116,10 @@ jobs:
           # cargo layer hashes still verify inputs.
           cache-from: type=gha,scope=amd64
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=amd64' || '' }}
-      # L11: smoke the just-pushed digest on this native runner
-      # before it can enter the manifest -- entrypoint
-      # supervision and the health probe previously had no CI
-      # coverage at all.
-      - name: smoke image by digest
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+      # L11/B-L12: smoke the locally built image on this
+      # native runner before pushing -- entrypoint supervision
+      # and the health probe previously had no CI coverage.
+      - name: smoke image before push
         run: |
           # L13: run with the compose hardening shape (read-only
           # root, cap_drop ALL, tmpfs /tmp, no-new-privileges)
@@ -103,7 +127,7 @@ jobs:
           # not only the gateway route from outside.
           docker run -d --name muse-iptv-smoke --read-only --cap-drop ALL \
             --security-opt no-new-privileges:true --tmpfs /tmp:size=1g \
-            --pids-limit 512 -p 127.0.0.1:8081:8081 "ghcr.io/judy-gotv/muse-iptv@$DIGEST"
+            --pids-limit 512 -p 127.0.0.1:8081:8081 "muse-iptv-smoke:local"
           ok=0
           for i in $(seq 1 30); do
             if curl -fsS --max-time 3 http://127.0.0.1:8081/healthz > /tmp/health.json 2>/dev/null \
@@ -119,7 +143,25 @@ jobs:
           [ "$ok" = "1" ] || { echo "::error::image smoke failed: gateway healthz or /healthcheck.sh not ok"; exit 1; }
           echo "image smoke ok"
 
+      # B-L12: push by digest only after smoke passed, with
+      # provenance + SBOM attestations attached to the image.
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        id: build
+        with:
+          context: .
+          platforms: linux/amd64
+          outputs: type=image,name=ghcr.io/judy-gotv/muse-iptv,push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.created=${{ steps.meta.outputs.created }}
+          cache-from: type=gha,scope=amd64
+
   build-arm64:
+    needs: preflight
     permissions:
       contents: read
       packages: write
@@ -158,27 +200,29 @@ jobs:
         run: |
           echo "version=$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)" >> "$GITHUB_OUTPUT"
           echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+      # B-L12: build + load locally and smoke BEFORE pushing
+      # anything; a broken image never reaches the registry.
+      # The push build below then hits the same cache.
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        id: build
         with:
           context: .
           platforms: linux/arm64
-          outputs: type=image,name=ghcr.io/judy-gotv/muse-iptv,push-by-digest=true,name-canonical=true,push=true
+          load: true
+          tags: muse-iptv-smoke:local
+          provenance: false
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
             org.opencontainers.image.created=${{ steps.meta.outputs.created }}
+          # cache write-back main-only (see B-M5 note below)
           # B-M5: same as amd64 leg (restore shared, write main-only).
           cache-from: type=gha,scope=arm64
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=arm64' || '' }}
-      # L11: smoke the just-pushed digest on this native runner
-      # before it can enter the manifest -- entrypoint
-      # supervision and the health probe previously had no CI
-      # coverage at all.
-      - name: smoke image by digest
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+      # L11/B-L12: smoke the locally built image on this
+      # native runner before pushing -- entrypoint supervision
+      # and the health probe previously had no CI coverage.
+      - name: smoke image before push
         run: |
           # L13: run with the compose hardening shape (read-only
           # root, cap_drop ALL, tmpfs /tmp, no-new-privileges)
@@ -186,7 +230,7 @@ jobs:
           # not only the gateway route from outside.
           docker run -d --name muse-iptv-smoke --read-only --cap-drop ALL \
             --security-opt no-new-privileges:true --tmpfs /tmp:size=1g \
-            --pids-limit 512 -p 127.0.0.1:8081:8081 "ghcr.io/judy-gotv/muse-iptv@$DIGEST"
+            --pids-limit 512 -p 127.0.0.1:8081:8081 "muse-iptv-smoke:local"
           ok=0
           for i in $(seq 1 30); do
             if curl -fsS --max-time 3 http://127.0.0.1:8081/healthz > /tmp/health.json 2>/dev/null \
@@ -201,6 +245,23 @@ jobs:
           docker rm -f muse-iptv-smoke || true
           [ "$ok" = "1" ] || { echo "::error::image smoke failed: gateway healthz or /healthcheck.sh not ok"; exit 1; }
           echo "image smoke ok"
+
+      # B-L12: push by digest only after smoke passed, with
+      # provenance + SBOM attestations attached to the image.
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        id: build
+        with:
+          context: .
+          platforms: linux/arm64
+          outputs: type=image,name=ghcr.io/judy-gotv/muse-iptv,push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.created=${{ steps.meta.outputs.created }}
+          cache-from: type=gha,scope=arm64
 
   manifest:
     permissions:

@@ -113,32 +113,56 @@ async fn mirror_channel_logos(state: &Arc<AppState>, channels: &mut [Channel]) {
     // C32-M6：并发 4 + 整批总预算 120 秒——旧版串行逐张
     // （单张最长约 110 秒）200 张可占上传许可数小时。
     // 超预算未完成的保留直链，下轮同步再转。
-    let mut seen = std::collections::HashSet::new();
-    let mut jobs: Vec<(i64, String)> = Vec::new();
+    // C35-M6（admin 部分）：① 同 URL 多频道只转存一次、
+    // 结果回写全部频道（旧版只更新首频道，其余永久直链）；
+    // ② 轮转游标——每批从上批结束位置继续选，尾部不再
+    // 永远排在 200 上限之后；③ 单张 30 秒超时——前 4 张
+    // 慢台标（单张上限 60 秒）不再吃光整批预算饿死尾部。
+    let mut by_url: std::collections::HashMap<String, Vec<i64>> = std::collections::HashMap::new();
+    let mut ordered_urls: Vec<String> = Vec::new();
     for ch in channels.iter() {
         let Some(logo_url) = ch.logo_url.clone() else {
             continue;
         };
-        if logo_url.trim().is_empty() || !seen.insert(logo_url.clone()) {
+        if logo_url.trim().is_empty() {
             continue;
         }
-        if jobs.len() >= LOGO_MIRROR_PER_SYNC {
-            break;
+        let entry = by_url.entry(logo_url.clone()).or_default();
+        if entry.is_empty() {
+            ordered_urls.push(logo_url);
         }
-        jobs.push((ch.id, logo_url));
+        entry.push(ch.id);
     }
-    if jobs.is_empty() {
+    if ordered_urls.is_empty() {
         return;
     }
+    static LOGO_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let start = LOGO_CURSOR.load(std::sync::atomic::Ordering::Relaxed) % ordered_urls.len();
+    let take = LOGO_MIRROR_PER_SYNC.min(ordered_urls.len());
+    let mut jobs: Vec<(String, Vec<i64>)> = Vec::with_capacity(take);
+    for i in 0..take {
+        let url = ordered_urls[(start + i) % ordered_urls.len()].clone();
+        let ids = by_url.get(&url).cloned().unwrap_or_default();
+        jobs.push((url, ids));
+    }
+    LOGO_CURSOR.store(start + take, std::sync::atomic::Ordering::Relaxed);
     let sem = Arc::new(tokio::sync::Semaphore::new(4));
     let mut set = tokio::task::JoinSet::new();
-    for (id, logo_url) in jobs {
+    for (logo_url, ids) in jobs {
         let cfg = cfg.clone();
         let sem = sem.clone();
         set.spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
-            let result = mirror_logo_if_configured(Some(&cfg), &logo_url).await;
-            (id, result)
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                mirror_logo_if_configured(Some(&cfg), &logo_url),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                tracing::warn!("logo mirror single-logo budget exceeded, kept direct");
+                Ok(None)
+            });
+            (ids, result)
         });
     }
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
@@ -151,14 +175,14 @@ async fn mirror_channel_logos(state: &Arc<AppState>, channels: &mut [Channel]) {
             break;
         }
         match tokio::time::timeout(remaining, set.join_next()).await {
-            Ok(Some(Ok((id, Ok(Some(new_url)))))) => {
-                done.insert(id, new_url);
+            Ok(Some(Ok((ids, Ok(Some(new_url)))))) => {
+                for id in ids {
+                    done.insert(id, new_url.clone());
+                }
             }
-            Ok(Some(Ok((id, Ok(None))))) => {
-                let _ = id;
-            }
-            Ok(Some(Ok((id, Err(e))))) => {
-                tracing::warn!("logo mirror channel {id} failed: {e:#}");
+            Ok(Some(Ok((_, Ok(None))))) => {}
+            Ok(Some(Ok((ids, Err(e))))) => {
+                tracing::warn!("logo mirror channels {ids:?} failed: {e:#}");
             }
             Ok(Some(Err(e))) => {
                 tracing::warn!("logo mirror task failed: {e}");
@@ -171,8 +195,15 @@ async fn mirror_channel_logos(state: &Arc<AppState>, channels: &mut [Channel]) {
             }
         }
     }
+    // C35-M6：写回段 30 秒预算——DB 慢时不无限拖住上传
+    // 任务，未写回的保留直链下轮再转。
+    let write_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     for ch in channels.iter_mut() {
         if let Some(new_url) = done.get(&ch.id) {
+            if tokio::time::Instant::now() >= write_deadline {
+                tracing::warn!("logo mirror writeback budget exceeded, remaining kept direct");
+                break;
+            }
             if let Err(e) = state.store.update_channel_logo_url(ch.id, new_url).await {
                 tracing::warn!("update logo url channel {} failed: {e:#}", ch.id);
             } else {
@@ -390,7 +421,10 @@ pub async fn login(
         &state,
         &state.admin_login_ip_limiter,
         &ip,
-        &format!("admin-login:{normalized_username}:{ip}"),
+        &format!(
+            "admin-login:{}:{ip}",
+            crate::fold_login_identifier(&normalized_username)
+        ),
     ) {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     }
@@ -400,6 +434,7 @@ pub async fn login(
         };
         iptv_auth::verify_dummy_password_async(&req.password).await;
         crate::record_account_failure(&state, &acct_key).await;
+        crate::audit_login_failure(&state, "admin", &normalized_username, &ip).await;
         return Err(ApiError::new(
             ErrorCode::AdminAuthFailed,
             "invalid username or password",
@@ -431,6 +466,7 @@ pub async fn login(
         iptv_auth::verify_dummy_password_async(&req.password).await;
         // 中1：未知管理员同记失败桶同延迟。
         crate::record_account_failure(&state, &acct_key).await;
+        crate::audit_login_failure(&state, "admin", &normalized_username, &ip).await;
         return Err(ApiError::new(
             ErrorCode::AdminAuthFailed,
             "invalid username or password",
@@ -446,6 +482,7 @@ pub async fn login(
         Argon2Outcome::Ok(true) => {}
         Argon2Outcome::Ok(false) => {
             crate::record_account_failure(&state, &acct_key).await;
+            crate::audit_login_failure(&state, "admin", &normalized_username, &ip).await;
             return Err(ApiError::new(
                 ErrorCode::AdminAuthFailed,
                 "invalid username or password",
@@ -476,6 +513,7 @@ pub async fn login(
         if !totp.verify_once_for(&format!("admin:{}", admin.id), code, iptv_auth::now_unix()) {
             crate::record_account_failure(&state, &totp_key).await;
             crate::record_account_failure(&state, &acct_key).await;
+            crate::audit_login_failure(&state, "admin", &normalized_username, &ip).await;
             return Err(ApiError::new(
                 ErrorCode::AdminAuthFailed,
                 "invalid username or password",
@@ -494,31 +532,31 @@ pub async fn login(
                     ApiError::new(ErrorCode::AdminAuthFailed, "invalid username or password")
                 })?;
                 crate::totp_fail_predelay(&state, &totp_key).await;
-                // A32-L9：先只验不消费——旧版 verify_once 先
-                // 消费码、启用写库失败回 500 后同码重试被判
-                // 重放并记失败。启用成功后再消费记账。
-                if !totp.verify(code, iptv_auth::now_unix()) {
+                // A35-L5：先消费码再启用——旧版先验不消费，
+                // 并发两请求同码都过验、双双启用登录（重放
+                // 竞态）。启用写库失败时码已消费，但待验证态
+                // 可不带码登录或等下一码，不锁死（A32-L9 的
+                // 重试便利让位于防重放）。
+                if !totp.verify_once_for(
+                    &format!("admin:{}", admin.id),
+                    code,
+                    iptv_auth::now_unix(),
+                ) {
                     crate::record_account_failure(&state, &totp_key).await;
                     crate::record_account_failure(&state, &acct_key).await;
+                    crate::audit_login_failure(&state, "admin", &normalized_username, &ip).await;
                     return Err(ApiError::new(
                         ErrorCode::AdminAuthFailed,
                         "invalid username or password",
                     ));
                 }
                 // A-L8：启用写库失败不再假成功放行——回 500
-                // 让管理员重试（密码+码都对，不锁死）。
+                // 让管理员重试（不带码或下一码，不锁死）。
                 state
                     .store
                     .set_admin_totp(admin.id, secret)
                     .await
                     .map_err(ApiError::from)?;
-                // 启用后消费该码防重放；并发下已被消费也无妨
-                // （启用已落库，本次登录密码+码均已验过）。
-                let _ = totp.verify_once_for(
-                    &format!("admin:{}", admin.id),
-                    code,
-                    iptv_auth::now_unix(),
-                );
             }
             _ => {
                 crate::write_audit_logged(
@@ -543,7 +581,13 @@ pub async fn login(
     let exp = Utc::now() + Duration::hours(12);
     let cookie = crate::sign_admin_cookie(&state.config.admin_secret, admin.id, exp.timestamp());
     // m25：登录成功，重置该复合 key 的计数——成功登录不占限流桶。
-    crate::reset_login_limit(&state, &format!("admin-login:{normalized_username}:{ip}"));
+    crate::reset_login_limit(
+        &state,
+        &format!(
+            "admin-login:{}:{ip}",
+            crate::fold_login_identifier(&normalized_username)
+        ),
+    );
     crate::reset_account_fail(&state, &acct_key);
     crate::mark_login_known_good(&state, &acct_key, &ip);
     crate::reset_account_fail(&state, &totp_key);
@@ -963,15 +1007,9 @@ pub async fn reset_user_password(
             vec![],
         ));
     }
-    if state
-        .store
-        .get_user(id)
-        .await
-        .map_err(ApiError::from)?
-        .is_none()
-    {
+    let Some(target_user) = state.store.get_user(id).await.map_err(ApiError::from)? else {
         return Err(ApiError::new(ErrorCode::NotFound, "user not found"));
-    }
+    };
     let password_hash = hash_password_async(&req.password)
         .await
         .map_err(crate::argon2_error)?;
@@ -982,6 +1020,13 @@ pub async fn reset_user_password(
         .set_user_password_hash_and_revoke(id, &password_hash, None)
         .await
         .map_err(ApiError::from)?;
+    // A35-L1：重置后失效该用户已知好 IP。
+    if let Some(username) = &target_user.username {
+        crate::forget_login_known_good(&state, &crate::account_fail_key("user", username));
+    }
+    if let Some(email) = &target_user.email {
+        crate::forget_login_known_good(&state, &crate::account_fail_key("user", email));
+    }
     audit(
         &state,
         &admin,
@@ -2865,27 +2910,15 @@ pub async fn kick_session(
     if !admin.role.can_kick_session() {
         return Err(ApiError::new(ErrorCode::Forbidden, "cannot kick sessions"));
     }
-    // id 在这里是 playback_session 的主键；逐页扫描活跃会话直到找到。
-    let mut found = None;
-    for page_no in 1..=20u32 {
-        let page = state
-            .store
-            .list_active_playback_sessions(&PageQuery {
-                page: page_no,
-                page_size: 100,
-                q: None,
-            })
-            .await
-            .map_err(ApiError::from)?;
-        if page.items.is_empty() {
-            break;
-        }
-        if let Some(s) = page.items.into_iter().find(|s| s.id == id) {
-            found = Some(s);
-            break;
-        }
-    }
-    let Some(session) = found else {
+    // id 在这里是 playback_session 的主键。A35-L11：
+    // 按 id 直查（旧版逐页扫前 2000 条，超出的活跃会话
+    // 不可见也踢不掉）。
+    let Some(session) = state
+        .store
+        .get_active_playback_session_by_id(id)
+        .await
+        .map_err(ApiError::from)?
+    else {
         return Err(ApiError::new(ErrorCode::NotFound, "session not found"));
     };
     // M20：踢会话是写操作，写审计（before 为踢前的会话快照）。

@@ -425,11 +425,12 @@ impl Store {
         }
         if pat.is_some() {
             let esc = like_escape(self.dialect);
+            let op = like_op(self.dialect);
             count_sql.push_str(&format!(
-                " AND (display_name LIKE ?{esc} OR email LIKE ?{esc} OR username LIKE ?{esc})"
+                " AND (display_name {op} ?{esc} OR email {op} ?{esc} OR username {op} ?{esc})"
             ));
             list_sql.push_str(&format!(
-                " AND (display_name LIKE ?{esc} OR email LIKE ?{esc} OR username LIKE ?{esc})"
+                " AND (display_name {op} ?{esc} OR email {op} ?{esc} OR username {op} ?{esc})"
             ));
         }
         let count_sql = ph(&count_sql, self.dialect);

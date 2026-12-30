@@ -73,14 +73,32 @@ fn argon2_semaphore() -> &'static tokio::sync::Semaphore {
     SEM.get_or_init(|| tokio::sync::Semaphore::new(argon2_permits()))
 }
 
-/// 异步哈希密码：信号量满时立即 `Err(anyhow!("argon2 overloaded"))`。
+/// A35-M2：哈希专用单许可门——改密/补设/注册的哈希最多
+/// 占 1 个 Argon2 全局许可，2 个已登录账号循环改密也
+/// 占不满全部许可，登录验密始终至少剩 1 个许可可用。
+/// 并发哈希在门外有界等待（5 秒）而非立即 503，合法
+/// 并发注册/改密不误伤；等待者不占全局许可。
+fn argon2_hash_gate() -> &'static tokio::sync::Semaphore {
+    static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    &GATE
+}
+
+/// 异步哈希密码：门/信号量有界等待 5 秒仍满时
+/// `Err(anyhow!("argon2 overloaded"))`。
 pub async fn hash_password_async(password: &str) -> anyhow::Result<String> {
-    let permit = argon2_semaphore()
-        .try_acquire()
+    let wait = std::time::Duration::from_secs(5);
+    let hash_permit = tokio::time::timeout(wait, argon2_hash_gate().acquire())
+        .await
+        .map_err(|_| anyhow::anyhow!("argon2 overloaded"))?
+        .map_err(|_| anyhow::anyhow!("argon2 overloaded"))?;
+    let permit = tokio::time::timeout(wait, argon2_semaphore().acquire())
+        .await
+        .map_err(|_| anyhow::anyhow!("argon2 overloaded"))?
         .map_err(|_| anyhow::anyhow!("argon2 overloaded"))?;
     let password = password.to_string();
     tokio::task::spawn_blocking(move || {
         // permit 带进阻塞线程：哈希跑完才释放，限流覆盖整段 CPU 活。
+        let _hash_permit = hash_permit;
         let _permit = permit;
         hash_password(&password).map_err(|e| anyhow::anyhow!("argon2 hash failed: {e}"))
     })
@@ -320,7 +338,7 @@ impl Totp {
 
     /// 低2（v0.1.26）TOTP 重放防护：同一 secret 的同一时间步码
     /// 只接受一次。90 秒窗口（前后 1 步）内截获的码不能二次登录。
-    /// 状态为进程内最小实现：`sha256(secret) -> 已接受的最大计数器`，
+    /// 状态为进程内最小实现：`sha256(账号+secret) -> 已接受计数器集`，
     /// 只记哈希不记 secret 本身；表有界（超上限清掉旧计数器条目）。
     /// 多实例部署时各实例独立记账（单端口单 API 进程为默认形态，
     /// 跨实例重放窗口仍受 90 秒有效期约束）。
@@ -332,6 +350,9 @@ impl Totp {
     /// 只按 secret，共用同一 secret 的两个管理员互相封堵
     /// （一人登录后另一人同码被判重放）。account_key 传
     /// 管理员 id 等稳定标识。
+    /// A35-L5：记账改精确计数器集（不再记最大值）——未来
+    /// 步码也记账防其步内重放，且不封堵当前步合法码
+    /// （旧版未来码不记账可重放；记最大值又会封堵当前码）。
     pub fn verify_once_for(&self, account_key: &str, code: &str, now_unix: u64) -> bool {
         let Some(counter) = self.verify_counter(code, now_unix) else {
             return false;
@@ -342,27 +363,26 @@ impl Totp {
         hasher.update([0u8]);
         hasher.update(&self.secret);
         let key = hex::encode(hasher.finalize());
-        static ACCEPTED: std::sync::OnceLock<Mutex<HashMap<String, u64>>> =
+        static ACCEPTED: std::sync::OnceLock<Mutex<HashMap<String, Vec<u64>>>> =
             std::sync::OnceLock::new();
         let table = ACCEPTED.get_or_init(|| Mutex::new(HashMap::new()));
-        // 低7（v0.1.27）：+1 步未来码接受但不记账——旧版
-        // 记下未来计数器后，合法用户当前步/下一步的码都
-        // <= 已记值被拒，截获未来码可封堵合法登录约 60 秒。
-        // 取舍：未来码在其步内被重放的窗口保留（≤30 秒且
-        // 需先截获），换合法登录不被封堵。
-        if counter > now_unix / self.step {
-            return true;
-        }
         let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.get(&key).is_some_and(|&last| counter <= last) {
-            return false;
-        }
+        let now_counter = now_unix / self.step;
         // 有界：条目过多时清掉计数器明显过期的（当前步 -10 以前）。
         if guard.len() >= 4096 {
-            let floor = counter.saturating_sub(10);
-            guard.retain(|_, &mut last| last >= floor);
+            let floor = now_counter.saturating_sub(10);
+            guard.retain(|_, used| {
+                used.retain(|c| *c >= floor);
+                !used.is_empty()
+            });
         }
-        guard.insert(key, counter);
+        let used = guard.entry(key).or_default();
+        // 只保留窗口附近计数器（前后 1 步 + 未来步提前接受）。
+        used.retain(|c| *c + 2 >= now_counter);
+        if used.contains(&counter) {
+            return false;
+        }
+        used.push(counter);
         true
     }
 
@@ -608,29 +628,19 @@ mod tests {
     #[tokio::test]
     async fn argon2_semaphore_overload() {
         let _guard = argon2_test_lock().lock().await;
-        // v0.1.17：占满全部许可后，下一次 verify 立即 Overloaded（不排队）。
-        // 并行单测可能偷占许可：占满失败就重试，最多 5 轮。
-        let permits = std::env::var("IPTV_ARGON2_CONCURRENCY")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|n| (1..=8).contains(n))
-            .unwrap_or(2);
-        for _ in 0..5 {
-            let mut holders = Vec::new();
-            for _ in 0..permits {
-                holders.push(tokio::spawn(hash_password_async("overload-holder")));
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            let outcome = verify_password_async(DUMMY_PASSWORD_HASH, "x").await;
-            // 回收占位任务（无论成败都 join，避免泄漏到下一轮）。
-            for h in holders {
-                let _ = h.await;
-            }
-            if outcome == Argon2Outcome::Overloaded {
-                return;
-            }
-        }
-        panic!("argon2 semaphore never reported Overloaded with {permits} permits held");
+        // v0.1.17：占满全部许可后，下一次 verify 立即
+        // Overloaded（不排队）。A35-M2：哈希有单许可门，
+        // 不能再用多路 hash 占满全局许可，直接持信号量。
+        let permits = argon2_permits() as u32;
+        let _held = argon2_semaphore()
+            .acquire_many(permits)
+            .await
+            .expect("acquire all argon2 permits");
+        assert_eq!(
+            verify_password_async(DUMMY_PASSWORD_HASH, "x").await,
+            Argon2Outcome::Overloaded
+        );
+        assert!(argon2_is_overloaded());
     }
 
     #[test]
@@ -661,6 +671,23 @@ mod tests {
         if next != code {
             assert!(totp.verify_once(&next, now + 30));
         }
+    }
+
+    #[test]
+    fn totp_future_code_recorded_without_blocking_current() {
+        // A35-L5：未来步码提前接受后记账——其步内重放被拒，
+        // 且当前步合法码不被未来计数器封堵。
+        let totp = Totp::new(&generate_totp_secret()).unwrap();
+        let base = (now_unix() / 30) * 30;
+        let current = totp.code_at(base);
+        let future = totp.code_at(base + 30);
+        if current == future {
+            return; // 极小概率同码，跳过本轮断言
+        }
+        assert!(totp.verify_once_for("future-test", &future, base));
+        assert!(totp.verify_once_for("future-test", &current, base));
+        assert!(!totp.verify_once_for("future-test", &future, base + 30));
+        assert!(!totp.verify_once_for("future-test", &current, base));
     }
 
     #[test]

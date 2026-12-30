@@ -101,37 +101,54 @@ pub fn safe_redirect(to: &str, fallback: &str) -> String {
 /// 300 字防撑页。子域投毒同名 Cookie 的残余与 locale
 /// Cookie 同级（需子域可控），链接钓鱼面已消除。
 pub fn flash_cookie_value(error: Option<&str>) -> String {
+    flash_cookie_value_for(error, "")
+}
+
+/// flash Cookie 值（带目标路径，F-L1）：形态
+/// `e:<pct 目标路径>:<pct 文案>` / `s:<pct 目标路径>`；
+/// 目标为空时退回旧形态。页面只在当前路径与目标一致时
+/// 展示，90 秒内串到其他页面不再误报（无 JS 时 Cookie
+/// 不会被清，此前任意页面都会显示上一页的操作结果）。
+pub fn flash_cookie_value_for(error: Option<&str>, target_path: &str) -> String {
+    fn pct(s: &str) -> String {
+        let mut out = String::new();
+        for b in s.bytes() {
+            let c = b as char;
+            if c.is_ascii_alphanumeric() || "-_.~".contains(c) {
+                out.push(c);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+    let target = target_path.split(['?', '#']).next().unwrap_or("");
     match error {
         Some(msg) => {
             let truncated: String = msg.chars().take(300).collect();
-            let mut out = String::from("e:");
-            for b in truncated.bytes() {
-                let c = b as char;
-                if c.is_ascii_alphanumeric() || "-_.~".contains(c) {
-                    out.push(c);
-                } else {
-                    out.push_str(&format!("%{b:02X}"));
-                }
+            if target.is_empty() {
+                format!("e:{}", pct(&truncated))
+            } else {
+                format!("e:{}:{}", pct(target), pct(&truncated))
             }
-            out
         }
-        None => "s:1".to_string(),
+        None => {
+            if target.is_empty() {
+                "s:1".to_string()
+            } else {
+                format!("s:{}", pct(target))
+            }
+        }
     }
 }
 
-/// 解析 flash Cookie 值：`Some((is_error, text))`；saved 时
-/// text 为空。非法形态返回 None（不展示）。
-pub fn parse_flash_cookie(value: &str) -> Option<(bool, String)> {
-    if value == "s:1" {
-        return Some((false, String::new()));
-    }
-    let encoded = value.strip_prefix("e:")?;
-    let bytes = encoded.as_bytes();
+fn pct_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            let hex = encoded.get(i + 1..i + 3)?;
+            let hex = s.get(i + 1..i + 3)?;
             out.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
         } else {
@@ -139,7 +156,51 @@ pub fn parse_flash_cookie(value: &str) -> Option<(bool, String)> {
             i += 1;
         }
     }
-    let text: String = String::from_utf8(out).ok()?.chars().take(300).collect();
+    String::from_utf8(out).ok()
+}
+
+/// 解析 flash Cookie 值：`Some((is_error, text))`；saved 时
+/// text 为空。非法形态返回 None（不展示）。带目标路径的
+/// 新形态在此只取文案，目标校验用 `parse_flash_cookie_for`。
+pub fn parse_flash_cookie(value: &str) -> Option<(bool, String)> {
+    parse_flash_cookie_for(value, None)
+}
+
+/// 解析并校验目标路径（F-L1）：Cookie 带目标且与
+/// `current_path` 不一致时返回 None（不展示也不清，
+/// 90 秒内回到目标页仍可看到）；旧形态无目标照常展示。
+pub fn parse_flash_cookie_for(value: &str, current_path: Option<&str>) -> Option<(bool, String)> {
+    if let Some(rest) = value.strip_prefix("s:") {
+        if rest == "1" {
+            return Some((false, String::new()));
+        }
+        let target = pct_decode(rest)?;
+        if let Some(cur) = current_path {
+            if target != cur {
+                return None;
+            }
+        }
+        return Some((false, String::new()));
+    }
+    let encoded = value.strip_prefix("e:")?;
+    // 新形态 e:<target>:<text>，pct 编码不含裸 ':'，首个
+    // ':' 即分隔；旧形态文案里的 ':' 已编码为 %3A。
+    let text_encoded = match encoded.split_once(':') {
+        Some((target_enc, text_enc)) => {
+            let target = pct_decode(target_enc)?;
+            if !target.starts_with('/') {
+                return None;
+            }
+            if let Some(cur) = current_path {
+                if target != cur {
+                    return None;
+                }
+            }
+            text_enc
+        }
+        None => encoded,
+    };
+    let text: String = pct_decode(text_encoded)?.chars().take(300).collect();
     if text.is_empty() {
         None
     } else {
@@ -264,9 +325,12 @@ pub fn ChannelCard(
     // onerror 隐藏）；第三方主机仍可见用户 IP/UA，同源代理
     // 需 API 侧端点，属延后项。
     let logo = channel.logo_url.clone().map(|u| {
-        u.strip_prefix("http://")
-            .map(|rest| format!("https://{rest}"))
-            .unwrap_or(u)
+        // F-L11：scheme 大小写不敏感，HTTP:// 同样升级。
+        if u.len() >= 7 && u[..7].eq_ignore_ascii_case("http://") {
+            format!("https://{}", &u[7..])
+        } else {
+            u
+        }
     });
     let initial = name
         .chars()
@@ -644,10 +708,11 @@ pub fn install_submit_guard() {
             .add_event_listener_with_callback("pageshow", on_pageshow.as_ref().unchecked_ref());
         on_pageshow.forget();
         // F-L5：上传提交后网络中断/取消导航时按钮锁 30 分钟
-        // 无恢复入口——网络恢复（online 事件）即提前恢复全部
-        // submitting 表单，用户可直接重试，不必整页刷新丢
-        // 文件选择。正常上传中途 online 事件不触发（连接
-        // 未断过），不误放行重复提交。
+        // 无恢复入口——网络恢复（online 事件）即提前恢复含
+        // 文件输入的 submitting 表单，用户可直接重试，不必
+        // 整页刷新丢文件选择。F-M3：只恢复文件表单——普通
+        // POST（积分分发/批量操作等）在飞时 online 恢复会
+        // 放行重复提交，请求可能已到达服务端。
         let on_online = wasm_bindgen::closure::Closure::wrap(Box::new(move |_ev: web_sys::Event| {
             let Some(document) = web_sys::window().and_then(|w| w.document()) else {
                 return;
@@ -656,7 +721,15 @@ pub fn install_submit_guard() {
                 for i in 0..forms.length() {
                     if let Some(node) = forms.item(i) {
                         if let Ok(form) = node.dyn_into::<web_sys::HtmlFormElement>() {
-                            restore_form(&form);
+                            // F-M3：仅文件表单（见上）。
+                            let has_file = form
+                                .query_selector("input[type=\"file\"]")
+                                .ok()
+                                .flatten()
+                                .is_some();
+                            if has_file {
+                                restore_form(&form);
+                            }
                         }
                     }
                 }
@@ -1202,6 +1275,16 @@ pub fn Player(
     // hls 多个 fatal 双触发时只合并意图不重复计数；定时器
     // 到时/手动重试/出画时清。
     let retry_pending = RwSignal::new(false);
+    // F-M2：稳定播放窗口——playing/MANIFEST_PARSED 不再立即
+    // 清零 attempts，连续稳定播放满 30 秒才清；ended/抖动源
+    // 短暂出画再失败时 attempts 累计到上限转 failed，不再
+    // 无限重连。token 取消旧窗口（pause/ended/error 时递增）。
+    let stable_token = RwSignal::new(0u64);
+    // F-L5：重载触发的 pause 抑制窗口（毫秒时刻）——窗口内
+    // 的 pause 视为重载副作用不清除播放意图，窗口外（含
+    // 退避等待期间）的 pause 是用户手动暂停，清除意图，
+    // 退避到时不再自动恢复播放。
+    let suppress_pause_until_ms = RwSignal::new(0.0f64);
     let retry_timer_token = RwSignal::new(0u32);
     let reload_nonce = RwSignal::new(0u32);
     let status = RwSignal::new(String::new());
@@ -1254,6 +1337,7 @@ pub fn Player(
     // loadSource）。暂停态重载后立即再 pause，不靠 autoplay 恢复
     // （N3-F1；autoplay 属性亦随 paused 动态摘除，见视图）。
     let reload_current = move || {
+        suppress_pause_until_ms.set(now_ms() + 2_000.0);
         loaded_url.set(play_url.get_untracked());
         pending_url.set(false);
         loaded_deadline_ms.set(play_deadline_ms.get_untracked());
@@ -1370,20 +1454,20 @@ pub fn Player(
         {
             return;
         }
+        // F-M2：故障即取消稳定播放窗口，attempts 不被清零。
+        stable_token.update(|v| *v += 1);
+        // F-L6：一次故障只计一次 attempts——旧 pending 分支
+        // 先 +1、超限落入下方再 +1，同一故障双计。
+        let n = attempts.get_untracked() + 1;
+        attempts.set(n);
         // N3-F1：已有续签好的新 URL 待应用时出错，多半是旧签到期
         // 403——立即换新签重载，不走退避（仍计一次尝试防死循环：
         // 重载后 pending 已清，再出错走正常退避）。
-        if pending_url.get_untracked() && !failed.get_untracked() {
-            let n = attempts.get_untracked() + 1;
-            attempts.set(n);
-            if n <= 5 {
-                mark_retrying();
-                reload_current();
-                return;
-            }
+        if pending_url.get_untracked() && !failed.get_untracked() && n <= 5 {
+            mark_retrying();
+            reload_current();
+            return;
         }
-        let n = attempts.get_untracked() + 1;
-        attempts.set(n);
         if n > 5 {
             retry_pending.set(false);
             failed.set(true);
@@ -1414,7 +1498,14 @@ pub fn Player(
                 return;
             }
             retry_pending.set(false);
-            dispatch_refresh(true);
+            // F-L5：退避期间用户手动暂停（want_play 已清）则
+            // 不再自动重连恢复；用户点播放/Retry 时再走。
+            if want_play.get_untracked() {
+                dispatch_refresh(true);
+            } else {
+                retrying.set(false);
+                status.set(String::new());
+            }
         });
     };
     // 刷新结果处理：成功换新 play_url/session 并重载、重新武装
@@ -1554,6 +1645,7 @@ pub fn Player(
             return;
         }
         attempts.set(0);
+        stable_token.update(|v| *v += 1);
         failed.set(false);
         want_play.set(true);
         retry_pending.set(false);
@@ -1579,7 +1671,8 @@ pub fn Player(
         let set_active = move |active: bool| hls_active.set(active);
         let on_levels = move |levels: Vec<(usize, u32, u64)>| {
             hls_levels.set(levels);
-            attempts.set(0);
+            // F-M2：MANIFEST_PARSED 只说明清单可达，不清零
+            // attempts；稳定播放满 30 秒（playing 窗口）才清。
             retry_pending.set(false);
             retry_timer_token.update(|v| *v += 1);
             retrying.set(false);
@@ -1623,9 +1716,15 @@ pub fn Player(
                     }
                     on:pause=move |ev| {
                         paused.set(true);
-                        // 用户手动暂停才清播放意图；ended/退避
-                        // 重载触发的 pause 不清，否则重试重载
-                        // 不再 autoplay 卡在暂停帧（F-M5）。
+                        // F-M2：暂停取消稳定播放窗口。
+                        stable_token.update(|v| *v += 1);
+                        // 用户手动暂停才清播放意图；ended/重载
+                        // 触发的 pause 不清，否则重试重载不再
+                        // autoplay 卡在暂停帧（F-M5）。F-L5：
+                        // 只抑制重载后 2 秒内的 pause，退避等待
+                        // 期间的手动暂停照常清意图，不再被退避
+                        // 到时的重连自动恢复。
+                        let reload_pause = now_ms() < suppress_pause_until_ms.get_untracked();
                         #[cfg(target_arch = "wasm32")]
                         {
                             use wasm_bindgen::JsCast;
@@ -1634,14 +1733,14 @@ pub fn Player(
                                 .and_then(|t| t.dyn_into::<web_sys::HtmlVideoElement>().ok())
                                 .map(|v| v.ended())
                                 .unwrap_or(false);
-                            if !ended && !retrying.get_untracked() && !failed.get_untracked() {
+                            if !ended && !reload_pause && !failed.get_untracked() {
                                 want_play.set(false);
                             }
                         }
                         #[cfg(not(target_arch = "wasm32"))]
                         {
                             let _ = ev;
-                            if !retrying.get_untracked() && !failed.get_untracked() {
+                            if !reload_pause && !failed.get_untracked() {
                                 want_play.set(false);
                             }
                         }
@@ -1698,10 +1797,20 @@ pub fn Player(
                         }
                     }
                     on:playing=move |_| {
-                        // N-F4：原生模式实际出画即清退避计数
-                        //（此前只有 hls MANIFEST_PARSED 清零，
-                        // Safari 累计 6 次瞬时错误即 failed）。
-                        attempts.set(0);
+                        // F-M2：出画只武装稳定窗口，连续播放满
+                        // 30 秒才清退避计数（此前 playing 立即
+                        // 清零，ended/抖动源无限重连永不 failed）。
+                        // 缓冲恢复再 playing 会重置窗口。
+                        let tok = stable_token.get_untracked() + 1;
+                        stable_token.set(tok);
+                        player_timer(gen, Duration::from_secs(30), move || {
+                            if stable_token.get_untracked() == tok
+                                && !paused.get_untracked()
+                                && !failed.get_untracked()
+                            {
+                                attempts.set(0);
+                            }
+                        });
                         retry_pending.set(false);
                         retry_timer_token.update(|v| *v += 1);
                         paused.set(false);
@@ -1820,6 +1929,19 @@ mod tests {
             Some((false, String::new()))
         );
         assert_eq!(parse_flash_cookie("garbage"), None);
+        // F-L1：带目标路径时只在目标页展示，串页不误报。
+        let v = flash_cookie_value_for(Some("出错了"), "/me/devices?x=1");
+        assert_eq!(
+            parse_flash_cookie_for(&v, Some("/me/devices")),
+            Some((true, "出错了".to_string()))
+        );
+        assert_eq!(parse_flash_cookie_for(&v, Some("/channels")), None);
+        let s = flash_cookie_value_for(None, "/settings");
+        assert_eq!(
+            parse_flash_cookie_for(&s, Some("/settings")),
+            Some((false, String::new()))
+        );
+        assert_eq!(parse_flash_cookie_for(&s, Some("/me")), None);
     }
 
     #[test]

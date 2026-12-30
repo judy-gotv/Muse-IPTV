@@ -217,14 +217,55 @@ pub async fn get_me(
     })
 }
 
+/// A35-M2：改密/补设尝试限流——user 5 次/分钟 + IP
+/// 30 次/分钟，成功失败都计数（循环正确改密烧 Argon2
+/// 此前不限速，2 账号即可占满全局许可饿死登录）。
+fn check_password_change_limit(
+    state: &Arc<AppState>,
+    user_id: i64,
+    headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+) -> Result<(), ApiError> {
+    if !state
+        .password_change_user_limiter
+        .check(&format!("pw-change-user:{user_id}"))
+    {
+        return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+    }
+    // IP 桶只在能确定客户端 IP 时计（无网关头/peer 时不
+    // 落全站共享 unknown 桶连带锁死）。
+    if let Some(ip) = crate::client_ip(headers, peer) {
+        if !state
+            .password_change_ip_limiter
+            .check(&format!("pw-change-ip:{ip}"))
+        {
+            return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+        }
+    }
+    Ok(())
+}
+
+/// A35-L1：密码变更后失效该账号已知好 IP（用户名/邮箱
+/// 两种标识桶都清）。
+fn forget_known_good_for_account(state: &Arc<AppState>, account: &UserAccount) {
+    if let Some(username) = &account.user.username {
+        crate::forget_login_known_good(state, &crate::account_fail_key("user", username));
+    }
+    if let Some(email) = &account.user.email {
+        crate::forget_login_known_good(state, &crate::account_fail_key("user", email));
+    }
+}
+
 /// POST /api/v1/me/account/setup：存量已登录用户补设用户名/密码。
 #[utoipa::path(post, path = "/api/v1/me/account/setup", tag = "me", request_body = SetupAccountRequest, responses((status = 200, description = "补设成功")))]
 pub async fn setup_account(
     State(state): State<Arc<AppState>>,
     auth: PortalAuth,
-    _headers: HeaderMap,
+    headers: HeaderMap,
     Json(req): Json<SetupAccountRequest>,
 ) -> ApiResult<serde_json::Value> {
+    // A35-M2：补设尝试限流（成功失败都计数，进 Argon2 前）。
+    check_password_change_limit(&state, auth.user_id, &headers, None)?;
     let account = load_account(&state, auth.user_id).await?;
     if !account.user.account_setup_required {
         return Err(ApiError::new(
@@ -280,6 +321,7 @@ pub async fn setup_account(
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "user not found"))?;
     // A32-L4：补设审计已在 store 事务内写入（冷却判定
     // 依据），此处不再重复写。
+    forget_known_good_for_account(&state, &updated);
     ok(serde_json::json!({
         "username": updated.user.username,
         "account_setup_required": updated.user.account_setup_required,
@@ -295,6 +337,8 @@ pub async fn change_password(
     headers: HeaderMap,
     Json(req): Json<ChangePasswordRequest>,
 ) -> ApiResult<serde_json::Value> {
+    // A35-M2：改密尝试限流（成功失败都计数，进 Argon2 前）。
+    check_password_change_limit(&state, auth.user_id, &headers, Some(peer))?;
     let account = load_account(&state, auth.user_id).await?;
     // A-L4：无密码账号只能走补设入口（写 account_setup
     // 审计供 Token 冷却判定），不再经改密绕过。
@@ -358,6 +402,7 @@ pub async fn change_password(
         .await
         .map_err(ApiError::from)?;
     audit_user(&state, auth.user_id, "user.password_change", &headers).await;
+    forget_known_good_for_account(&state, &account);
     ok(serde_json::json!({ "updated": true }))
 }
 
@@ -598,32 +643,53 @@ pub async fn subscription_m3u(
         // 不同错误码成有效 Token 预言机。
         return Err(not_found(&state));
     }
+    // A35-M3：每用户订阅生成限流（跨 IP 聚合 30 次/分钟）
+    // + 每用户并发 2——分布式 IP 用同一 Token 此前可不限
+    // 速放大全量频道拉取/HMAC/M3U 内存生成。合法播放器
+    // 刷新订阅远低于此。许可持有到生成结束。
+    crate::check_playback_limit(
+        &state.sub_user_limiter,
+        &format!("sub-user:{}", account.user.id),
+    )?;
+    let sub_sem = AppState::keyed_semaphore_with_permits(
+        &state.sub_user_semaphores,
+        &format!("sub-user:{}", account.user.id),
+        2,
+    );
+    let _sub_permit = sub_sem
+        .try_acquire_owned()
+        .map_err(|_| ApiError::new(ErrorCode::RateLimited, "too many requests"))?;
     {
         let mut cache = state
             .sub_token_good_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if cache.len() >= 10_000 {
+        // A35-L3：已登记 Token 满表时也刷新过期。
+        if cache.len() >= 10_000 && !cache.contains_key(&token_hash) {
             let now = std::time::Instant::now();
             cache.retain(|_, exp| *exp > now);
         }
         // A32-L2：满表不 clear 连带全部合法 token 被 429，
         // 本次不登记即可。
-        if cache.len() < 10_000 {
+        if cache.len() < 10_000 || cache.contains_key(&token_hash) {
             cache.insert(
                 token_hash,
                 std::time::Instant::now() + std::time::Duration::from_secs(3600),
             );
         }
     }
+    // A35-M3：轻量投影（只取生成 M3U 需要的列），不再
+    // 全字段 Channel 物化。
     let channels = state
         .store
-        .list_all_public_channels()
+        .list_subscription_channels()
         .await
         .map_err(ApiError::from)?;
     let origin = public_origin(&state, &headers);
     let exp = Utc::now().timestamp() + 7 * 86400;
-    let mut out = String::from("#EXTM3U\n");
+    // 预分配避免大订阅反复扩容的内存峰值。
+    let mut out = String::with_capacity(16 + channels.len() * 192);
+    out.push_str("#EXTM3U\n");
     for ch in channels {
         let name = ch.display_name.clone().unwrap_or_else(|| ch.name.clone());
         let url = format!(
@@ -665,15 +731,31 @@ fn m3u_title(s: &str) -> String {
     s.replace(['\r', '\n'], "")
 }
 
+#[derive(Debug, Deserialize, Default, utoipa::IntoParams)]
+pub struct DeviceListQuery {
+    #[serde(default = "default_page")]
+    pub page: u32,
+    /// A35-L11：默认 1000 与旧版一致；会话超 1000 时可
+    /// 翻页管理更旧会话（此前截断后不可见不可下线）。
+    #[serde(default = "default_device_page_size")]
+    pub page_size: u32,
+}
+fn default_device_page_size() -> u32 {
+    1000
+}
+
 /// GET /api/v1/me/devices：在线会话（IP 脱敏；只是会话列表，不做设备限制）。
-#[utoipa::path(get, path = "/api/v1/me/devices", tag = "me", responses((status = 200, description = "在线会话，DeviceView[]")))]
+#[utoipa::path(get, path = "/api/v1/me/devices", tag = "me", params(DeviceListQuery), responses((status = 200, description = "在线会话，DeviceView[]")))]
 pub async fn list_devices(
     State(state): State<Arc<AppState>>,
     auth: PortalAuth,
+    Query(query): Query<DeviceListQuery>,
 ) -> ApiResult<Vec<DeviceView>> {
+    let page_size = query.page_size.clamp(1, 1000);
+    let offset = (query.page.max(1) - 1) as i64 * page_size as i64;
     let sessions = state
         .store
-        .list_portal_sessions(auth.user_id)
+        .list_portal_sessions_page(auth.user_id, page_size as i64, offset)
         .await
         .map_err(ApiError::from)?;
     let devices = sessions

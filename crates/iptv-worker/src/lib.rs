@@ -15,7 +15,7 @@
 use chrono::{Duration, Utc};
 use iptv_core::{
     is_cross_origin_safe_header, is_sensitive_header, pin_target, redact_url_for_log,
-    redirect_allowed, resolve_checked_ip, same_origin,
+    redirect_allowed, same_origin,
 };
 use iptv_epg::parse_xmltv_with_deadline;
 use iptv_m3u::parse_m3u_with_deadline;
@@ -133,12 +133,21 @@ async fn acquire_parse_permit() -> anyhow::Result<tokio::sync::OwnedSemaphorePer
         WAITERS.fetch_sub(1, Ordering::SeqCst);
         anyhow::bail!("parse busy (too many waiters)");
     }
+    // C35-L9：等待计数 RAII 复位——等待 future 被外层取消
+    // （fetch 总预算 timeout）时旧版 fetch_sub 不执行，
+    // WAITERS 泄漏至上限后解析永久 busy。
+    struct WaiterGuard;
+    impl Drop for WaiterGuard {
+        fn drop(&mut self) {
+            WAITERS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let _waiter = WaiterGuard;
     let result = tokio::time::timeout(
         StdDuration::from_secs(30),
         parse_blocking_semaphore().clone().acquire_owned(),
     )
     .await;
-    WAITERS.fetch_sub(1, Ordering::SeqCst);
     match result {
         Ok(Ok(p)) => Ok(p),
         Ok(Err(_)) => anyhow::bail!("parse semaphore closed"),
@@ -573,13 +582,10 @@ impl Worker {
 
     /// 失败退避档位（§7.3）：1m → 5m → 30m → 2h（按连续失败次数进档）。
     async fn backoff_for(&self, source_id: i64) -> i64 {
-        let n = self.load_failures(source_id).await;
-        match n {
-            0 => 60,
-            1 => 300,
-            2 => 1800,
-            _ => 7200,
-        }
+        // C35-L1：record_failure 已把本次计入，n=1 是首次
+        // 失败应退避 60 秒——旧版映射使首败即 300 秒，与
+        // 记录的 1m→5m→30m→2h 档位不符。
+        backoff_secs(self.load_failures(source_id).await)
     }
 
     /// 连续失败次数：内存有即用；没有（worker 刚重启）就按 `sync_log`
@@ -651,13 +657,11 @@ impl Worker {
         // X-Custom-Token 等自定义凭证跨源泄漏）。
         let mut strip_custom = false;
         for _ in 0..=3 {
-            let ip = resolve_checked_ip(&current).await?;
+            // C35-L4：全部已校验 IP，连接失败逐个回退。
+            let ips = iptv_core::resolve_checked_ips(&current).await?;
             let parsed = reqwest::Url::parse(&current)?;
-            let client = pinned_client(&parsed, ip);
-            // C32-L8：声明只接受可解编码。
-            let mut req = client
-                .request(method.clone(), &current)
-                .header(reqwest::header::ACCEPT_ENCODING, "gzip, deflate");
+            // 转发头先收集（回退重试需重建请求）。
+            let mut hop_headers: Vec<(String, String)> = Vec::new();
             if let Some(headers) = headers {
                 // 中29 转发侧校验：数量/长度/CRLF/hop-by-hop
                 // 不合法的头直接跳过（入库校验归 handler，这里
@@ -679,7 +683,7 @@ impl Worker {
                         continue;
                     }
                     if let Some(v) = v.as_str() {
-                        req = req.header(k.as_str(), v);
+                        hop_headers.push((k.clone(), v.to_string()));
                     }
                 }
                 if skipped_headers > 0 {
@@ -688,7 +692,35 @@ impl Worker {
                     );
                 }
             }
-            let resp = req.send().await?;
+            let mut resp = None;
+            let mut last_err: Option<anyhow::Error> = None;
+            for (i, ip) in ips.iter().enumerate() {
+                let client = pinned_client(&parsed, *ip);
+                // C32-L8：声明只接受可解编码。
+                let mut req = client
+                    .request(method.clone(), &current)
+                    .header(reqwest::header::ACCEPT_ENCODING, "gzip, deflate");
+                for (k, v) in &hop_headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                match req.send().await {
+                    Ok(r) => {
+                        resp = Some(r);
+                        break;
+                    }
+                    Err(e) => {
+                        let retryable = e.is_connect() && i + 1 < ips.len();
+                        last_err = Some(e.into());
+                        if !retryable {
+                            break;
+                        }
+                    }
+                }
+            }
+            let resp = match resp {
+                Some(r) => r,
+                None => return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("fetch failed"))),
+            };
             if resp.status().is_redirection() {
                 let Some(loc) = resp
                     .headers()
@@ -955,48 +987,39 @@ impl Worker {
         // v0.1.17：五步各自独立捕获错误记 error 日志继续，不再用 `?`
         // 串联——一步失败（DB 瞬断、单源异常）不再连累整轮；只有五步
         // 全失败才返回 Err（调度器才认为本轮失败）。
-        let mut failures: Vec<String> = Vec::new();
-        if let Err(e) = self
-            .run_step(
+        // C35-M5：五步并发跑——旧版整轮串行，单源 30 分钟
+        // 拉取预算拖住 EPG/会话过期/清理。清理类靠节流槽
+        // CAS 防重入，同步类靠 DB 认领，并发安全。
+        let (r_sources, r_epg, r_expire, r_audit, r_expired) = tokio::join!(
+            self.run_step(
                 "sync_due_sources",
                 STEP_SYNC_SOURCES,
                 self.sync_due_sources(),
-            )
-            .await
-        {
-            failures.push(format!("sync_due_sources: {e:#}"));
-        }
-        if let Err(e) = self
-            .run_step("sync_due_epg", STEP_SYNC_EPG, self.sync_due_epg())
-            .await
-        {
-            failures.push(format!("sync_due_epg: {e:#}"));
-        }
-        if let Err(e) = self
-            .run_step(
+            ),
+            self.run_step("sync_due_epg", STEP_SYNC_EPG, self.sync_due_epg()),
+            self.run_step(
                 "expire_stale_sessions",
                 STEP_EXPIRE_SESSIONS,
                 self.expire_stale_sessions(),
-            )
-            .await
-        {
-            failures.push(format!("expire_stale_sessions: {e:#}"));
-        }
-        if let Err(e) = self
-            .run_step("cleanup_audit", STEP_CLEANUP_AUDIT, self.cleanup_audit())
-            .await
-        {
-            failures.push(format!("cleanup_audit: {e:#}"));
-        }
-        if let Err(e) = self
-            .run_step(
+            ),
+            self.run_step("cleanup_audit", STEP_CLEANUP_AUDIT, self.cleanup_audit()),
+            self.run_step(
                 "cleanup_expired_records",
                 STEP_CLEANUP_EXPIRED,
                 self.cleanup_expired_records(),
-            )
-            .await
-        {
-            failures.push(format!("cleanup_expired_records: {e:#}"));
+            ),
+        );
+        let mut failures: Vec<String> = Vec::new();
+        for (name, r) in [
+            ("sync_due_sources", r_sources),
+            ("sync_due_epg", r_epg),
+            ("expire_stale_sessions", r_expire),
+            ("cleanup_audit", r_audit),
+            ("cleanup_expired_records", r_expired),
+        ] {
+            if let Err(e) = r {
+                failures.push(format!("{name}: {e:#}"));
+            }
         }
         for f in &failures {
             tracing::error!("worker step failed: {f}");
@@ -1012,6 +1035,7 @@ impl Worker {
     pub async fn sync_due_sources(&self) -> anyhow::Result<()> {
         let sources = self.store.list_sources().await?;
         let now = Utc::now();
+        let mut due_sources = Vec::new();
         for source in sources {
             if !source.enabled {
                 continue;
@@ -1031,8 +1055,26 @@ impl Worker {
             if !due {
                 continue;
             }
-            if let Err(e) = self.sync_source(&source).await {
-                tracing::error!("sync source {} failed: {e:#}", source.id);
+            due_sources.push(source);
+        }
+        // C35-M5：到期源并发同步（上限 4）——单源慢拉取
+        // 不再串行拖住其余源；认领 token 防同源双跑，解析
+        // 许可（2）仍钳 CPU/内存峰值。
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut set = tokio::task::JoinSet::new();
+        for source in due_sources {
+            let worker = self.clone();
+            let sem = sem.clone();
+            set.spawn(async move {
+                let _permit = sem.acquire_owned().await.ok();
+                if let Err(e) = worker.sync_source(&source).await {
+                    tracing::error!("sync source {} failed: {e:#}", source.id);
+                }
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Err(e) = joined {
+                tracing::error!("sync source task failed: {e}");
             }
         }
         Ok(())
@@ -1293,58 +1335,121 @@ impl Worker {
         let Some(cfg) = iptv_core::S3Config::from_env() else {
             return Ok(());
         };
-        let mut seen = std::collections::HashSet::new();
-        let candidates: Vec<&iptv_dto::Channel> = sync
+        // C35-L6：同 logo_url 分组——转存一次、成功写回全部
+        // 同图频道（旧版去重后只更新首频道，其余永久直链）。
+        let mut groups: Vec<(String, Vec<i64>)> = Vec::new();
+        let mut group_idx: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for ch in sync
             .added_channels
             .iter()
             .chain(sync.metadata_changed.iter())
             .chain(sync.url_changed.iter())
-            .filter(|ch| {
-                ch.logo_url
-                    .as_deref()
-                    .is_some_and(|u| !u.trim().is_empty() && seen.insert(u.to_string()))
-            })
-            .take(iptv_core::logo_store::LOGO_MIRROR_PER_SYNC)
-            .collect();
-        if candidates.is_empty() {
+        {
+            let Some(url) = ch
+                .logo_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            else {
+                continue;
+            };
+            match group_idx.get(url) {
+                Some(&i) => groups[i].1.push(ch.id),
+                None => {
+                    group_idx.insert(url.to_string(), groups.len());
+                    groups.push((url.to_string(), vec![ch.id]));
+                }
+            }
+        }
+        if groups.is_empty() {
             return Ok(());
         }
-        // C32-M6：并发 4 + 整批 120 秒预算（旧版串行
-        // 200 张 × 5 分钟可钉住整轮 Worker 数小时）。
-        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        // C35-M6：轮转游标——每批从上批结束位置继续取
+        // LOGO_MIRROR_PER_SYNC 组（环绕），超额/尾部不再
+        // 永久排在队尾饿死；游标跨源/跨轮共享。
+        static LOGO_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let total = groups.len();
+        let take = total.min(iptv_core::logo_store::LOGO_MIRROR_PER_SYNC);
+        let start_at = LOGO_CURSOR.fetch_add(take, Ordering::SeqCst) % total;
+        let candidates: Vec<(String, Vec<i64>)> = (0..take)
+            .map(|i| groups[(start_at + i) % total].clone())
+            .collect();
+        if total > take {
+            tracing::info!(
+                "logo mirror: {total} groups, taking {take} from cursor {start_at} (rest next rounds)"
+            );
+        }
+        // C32-M6/C35-M6/L6：全局并发 4（跨源共享信号量，
+        // 源并发后不放大）+ 整批 120 秒预算。批预算到点后
+        // 未启动者直接跳过（下轮轮转再试），已启动者优雅
+        // 跑完（宽限 90 秒）不再 abort_all——abort 在上传
+        // 段会留 S3 孤儿对象且 DB 不写回（C35-L7）。
+        static LOGO_SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+            std::sync::OnceLock::new();
+        let sem = LOGO_SEM
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4)))
+            .clone();
+        let deadline = tokio::time::Instant::now() + StdDuration::from_secs(120);
         let mut set = tokio::task::JoinSet::new();
-        for ch in candidates {
-            let logo_url = ch.logo_url.clone().unwrap_or_default();
+        for (logo_url, ids) in candidates {
             let cfg = cfg.clone();
             let sem = sem.clone();
-            let id = ch.id;
             set.spawn(async move {
                 let _permit = sem.acquire_owned().await.ok();
+                if tokio::time::Instant::now() >= deadline {
+                    return (ids, logo_url, None, false);
+                }
                 let new_url = Self::mirror_one_logo(&cfg, &logo_url).await;
-                (id, logo_url, new_url)
+                (ids, logo_url, new_url, true)
             });
         }
-        let deadline = tokio::time::Instant::now() + StdDuration::from_secs(120);
+        // 宽限上限：批预算 + 单张最长（拉取 30 + 上传 60）。
+        let hard_deadline = deadline + StdDuration::from_secs(90);
         loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = hard_deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                tracing::warn!("logo mirror batch budget exceeded, keeping direct links");
+                tracing::warn!("logo mirror grace exceeded, aborting remaining tasks");
                 set.abort_all();
                 break;
             }
             match tokio::time::timeout(remaining, set.join_next()).await {
-                Ok(Some(Ok((id, logo_url, new_url)))) => {
-                    match new_url {
-                        Some(new_url) => {
-                            if let Err(e) = self.store.update_channel_logo_url(id, &new_url).await {
-                                tracing::warn!("update logo url channel {id} failed: {e:#}");
+                Ok(Some(Ok((ids, logo_url, new_url, attempted)))) => {
+                    if !attempted {
+                        tracing::info!(
+                            "logo mirror deferred (batch budget) for {} channel(s): {}",
+                            ids.len(),
+                            redact_url_for_log(&logo_url)
+                        );
+                    } else {
+                        match new_url {
+                            Some(new_url) => {
+                                for id in &ids {
+                                    // C35-L7：批后 DB 写回带 deadline，
+                                    // 单行卡住不拖整批收尾。
+                                    match tokio::time::timeout(
+                                        StdDuration::from_secs(10),
+                                        self.store.update_channel_logo_url(*id, &new_url),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(e)) => tracing::warn!(
+                                            "update logo url channel {id} failed: {e:#}"
+                                        ),
+                                        Err(_) => {
+                                            tracing::warn!("update logo url channel {id} timed out")
+                                        }
+                                    }
+                                }
                             }
-                        }
-                        None => {
-                            tracing::info!(
-                                "logo kept direct for channel {id}: {}",
-                                redact_url_for_log(&logo_url)
-                            );
+                            None => {
+                                tracing::info!(
+                                    "logo kept direct for {} channel(s): {}",
+                                    ids.len(),
+                                    redact_url_for_log(&logo_url)
+                                );
+                            }
                         }
                     }
                     claim.maybe_heartbeat().await?;
@@ -1354,7 +1459,7 @@ impl Worker {
                 }
                 Ok(None) => break,
                 Err(_) => {
-                    tracing::warn!("logo mirror batch budget exceeded, keeping direct links");
+                    tracing::warn!("logo mirror grace exceeded, aborting remaining tasks");
                     set.abort_all();
                     break;
                 }
@@ -1429,33 +1534,48 @@ impl Worker {
         // （tvg 精确 + 规范化名/tvg 精确），匹配 O(1) 查表，
         // 不再每节目全表子串扫描。
         let match_keys = self.store.list_channel_match_keys().await?;
-        let index = EpgChannelIndex::build(&match_keys);
+        let index = Arc::new(EpgChannelIndex::build(&match_keys));
+        // C35-M5：EPG 源并发导入（上限 2，解析许可同钳）——
+        // 单源慢拉取不再串行拖住其余 EPG 源。
+        let sem = Arc::new(tokio::sync::Semaphore::new(2));
+        let mut set = tokio::task::JoinSet::new();
         for source in sources {
-            // v0.1.17：认领失败（另一实例正在同步该源）或认领本身出错
-            // 都跳过该源、继续下一个；认领成功才导入，导入结束带 token
-            // 条件回写（`EpgSyncClaim::finish`）。
-            let (claimed, token) = match self.store.claim_epg_source_sync(source.id).await {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::error!("epg claim source {} failed: {e:#}", source.id);
-                    continue;
+            let store = self.store.clone();
+            let index = index.clone();
+            let sem = sem.clone();
+            set.spawn(async move {
+                let _permit = sem.acquire_owned().await.ok();
+                // v0.1.17：认领失败（另一实例正在同步该源）或认领本身出错
+                // 都跳过该源、继续下一个；认领成功才导入，导入结束带 token
+                // 条件回写（`EpgSyncClaim::finish`）。
+                let (claimed, token) = match store.claim_epg_source_sync(source.id).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::error!("epg claim source {} failed: {e:#}", source.id);
+                        return;
+                    }
+                };
+                if !claimed {
+                    return;
                 }
-            };
-            if !claimed {
-                continue;
-            }
-            let Some(token) = token else {
-                tracing::warn!("epg source {} claimed without token", source.id);
-                continue;
-            };
-            let mut claim = EpgSyncClaim::new(self.store.clone(), source.id, token);
-            match import_epg_source(&*self.store, &source, &index, &mut claim).await {
-                Ok(true) => claim.finish("ok").await,
-                Ok(false) => claim.finish("failed").await,
-                Err(e) => {
-                    tracing::error!("epg source {} failed: {e:#}", source.id);
-                    claim.finish("failed").await;
+                let Some(token) = token else {
+                    tracing::warn!("epg source {} claimed without token", source.id);
+                    return;
+                };
+                let mut claim = EpgSyncClaim::new(store.clone(), source.id, token);
+                match import_epg_source(&*store, &source, &index, &mut claim).await {
+                    Ok(true) => claim.finish("ok").await,
+                    Ok(false) => claim.finish("failed").await,
+                    Err(e) => {
+                        tracing::error!("epg source {} failed: {e:#}", source.id);
+                        claim.finish("failed").await;
+                    }
                 }
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Err(e) = joined {
+                tracing::error!("epg sync task failed: {e}");
             }
         }
         Ok(())
@@ -1600,36 +1720,44 @@ async fn probe_sample_inner<R: ChannelRepository>(repo: &R, channels: &[iptv_dto
         if url.scheme() != "http" && url.scheme() != "https" {
             continue;
         }
-        // 低29：HEAD 本身套单台总预算（旧版只有 manifest
-        // 取数有预算，HEAD 慢滴流可无限挂）。
-        let head = tokio::time::timeout(
-            PROBE_FETCH_BUDGET,
-            Worker::fetch_checked(reqwest::Method::HEAD, &ep.url, None),
-        )
-        .await;
-        let available = match head {
-            Err(_) => false,
-            Ok(Err(e)) => {
-                tracing::warn!("probe channel {} failed: {e}", ch.id);
-                false
-            }
-            Ok(Ok(resp)) if resp.status().is_success() => {
-                // 再取 manifest 前 1 KB：HEAD 成功不代表清单可解析。
-                fetch_manifest_head_ok(&ep.url).await
-            }
-            Ok(Ok(resp)) => {
-                // C32-L8：HEAD 不被支持（405/501）回退 GET
-                // 取头判定，不直接误标不可用。
-                if matches!(resp.status().as_u16(), 405 | 501) {
-                    fetch_manifest_head_ok(&ep.url).await
-                } else {
-                    tracing::info!(
-                        "probe channel {} {} -> {}",
-                        ch.id,
-                        redact_url_for_log(&ep.url),
-                        resp.status()
-                    );
+        // C35-L11：单台一个总预算罩 HEAD+GET 两段（旧版各
+        // 60 秒叠加、双拉取喂 H1 类取消面）；清单地址免 HEAD
+        // 直接 GET 取头判定，只拉一次。
+        let channel_deadline = tokio::time::Instant::now() + PROBE_FETCH_BUDGET;
+        let is_manifest_url = url.path().to_ascii_lowercase().ends_with(".m3u8")
+            || url.path().to_ascii_lowercase().ends_with(".m3u");
+        let available = if is_manifest_url {
+            fetch_manifest_head_ok(&ep.url, channel_deadline).await
+        } else {
+            let remaining = channel_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let head = tokio::time::timeout(
+                remaining,
+                Worker::fetch_checked(reqwest::Method::HEAD, &ep.url, None),
+            )
+            .await;
+            match head {
+                Err(_) => false,
+                Ok(Err(e)) => {
+                    tracing::warn!("probe channel {} failed: {e}", ch.id);
                     false
+                }
+                Ok(Ok(resp)) if resp.status().is_success() => {
+                    fetch_manifest_head_ok(&ep.url, channel_deadline).await
+                }
+                Ok(Ok(resp)) => {
+                    // C32-L8：HEAD 不被支持（405/501）回退 GET
+                    // 取头判定，不直接误标不可用。
+                    if matches!(resp.status().as_u16(), 405 | 501) {
+                        fetch_manifest_head_ok(&ep.url, channel_deadline).await
+                    } else {
+                        tracing::info!(
+                            "probe channel {} {} -> {}",
+                            ch.id,
+                            redact_url_for_log(&ep.url),
+                            resp.status()
+                        );
+                        false
+                    }
                 }
             }
         };
@@ -1642,9 +1770,14 @@ async fn probe_sample_inner<R: ChannelRepository>(repo: &R, channels: &[iptv_dto
 /// 取上游前 1 KB：清单地址（.m3u8）须含 `#EXTM3U` 才算可解析；
 /// 其他地址只要返回非空体即算可达。同样走 `fetch_checked`，
 /// 重定向目标逐跳重校验（M17①）。
-async fn fetch_manifest_head_ok(url: &str) -> bool {
-    // H-7：探测同样套总预算，慢滴流上游不挂住抽样探测。
-    tokio::time::timeout(PROBE_FETCH_BUDGET, fetch_manifest_head_inner(url))
+async fn fetch_manifest_head_ok(url: &str, deadline: tokio::time::Instant) -> bool {
+    // H-7/C35-L11：与 HEAD 共用单台 deadline，不再另给
+    // 一份 60 秒叠加。
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
+    tokio::time::timeout(remaining, fetch_manifest_head_inner(url))
         .await
         .unwrap_or_default()
 }
@@ -1818,7 +1951,7 @@ async fn import_epg_source<E: EpgRepository>(
     let mut memo: std::collections::HashMap<String, Option<i64>> = std::collections::HashMap::new();
     let mut inputs = Vec::new();
     for (i, prog) in data.programmes.into_iter().enumerate() {
-        if i % 4096 == 4095 && std::time::Instant::now() > deadline {
+        if i % 1024 == 1023 && std::time::Instant::now() > deadline {
             tracing::warn!(
                 "epg {} matching exceeded budget, marking failed",
                 redact_url_for_log(&source.url)
@@ -2086,6 +2219,16 @@ pub fn resolve_epg_channel(
 /// 为准持久化，内存只是缓存（M18）。
 pub const BACKOFF_STEPS_SEC: [i64; 4] = [60, 300, 1800, 7200];
 
+/// C35-L1：连续失败次数（含本次）→ 退避秒数，首败 60 秒。
+fn backoff_secs(failures: u32) -> i64 {
+    match failures {
+        0 | 1 => BACKOFF_STEPS_SEC[0],
+        2 => BACKOFF_STEPS_SEC[1],
+        3 => BACKOFF_STEPS_SEC[2],
+        _ => BACKOFF_STEPS_SEC[3],
+    }
+}
+
 /// 远程拉取的单响应上限（§7.1：订阅与 EPG 均为 20 MB；本地上传不限大小，
 /// 不走这条路）。边读边累计，超限立即断流（M4）。
 pub const FETCH_MAX_BYTES: usize = 20 * 1024 * 1024;
@@ -2096,8 +2239,9 @@ pub const FETCH_MAX_BYTES: usize = 20 * 1024 * 1024;
 /// 既有失败退避、EPG 标 failed、logo 保留直链。20MB 上限在
 /// 30 分钟内只需约 11KB/s，正常慢源不受影响。
 pub const FETCH_TOTAL_BUDGET: StdDuration = StdDuration::from_secs(30 * 60);
-/// 单张台标拉取总预算（logo 上限小，5 分钟足够宽松）。
-pub const LOGO_FETCH_BUDGET: StdDuration = StdDuration::from_secs(60);
+/// 单张台标拉取总预算。C35-M6：60→30 秒——前 4 张慢台标
+/// 不再吃光 120 秒批预算，批内至少轮转多波。
+pub const LOGO_FETCH_BUDGET: StdDuration = StdDuration::from_secs(30);
 /// 健康探测（取前 1KB）总预算。
 pub const PROBE_FETCH_BUDGET: StdDuration = StdDuration::from_secs(60);
 
@@ -2118,7 +2262,8 @@ async fn fetch_capped_with_budget(
     limit: usize,
     budget: StdDuration,
 ) -> anyhow::Result<Fetched> {
-    let fetch = async {
+    let fetch_deadline = std::time::Instant::now() + budget;
+    let fetch = async move {
         let resp = Worker::fetch_checked(method, url, headers).await?;
         let status = resp.status();
         let content_type = resp
@@ -2138,13 +2283,20 @@ async fn fetch_capped_with_budget(
         };
         // C32-L8：Content-Encoding 解压（deflate/gzip
         // 链）；br 明确失败（已声明只接受 gzip/deflate）。
+        // C35-M4：解压占解析许可且带 deadline 自检——外层
+        // 总预算 timeout 弃任务后不留僵尸占线程/许可。
         let bytes = match content_encoding.as_deref() {
             None => raw_bytes,
             Some(enc) => {
                 let enc = enc.to_string();
-                tokio::task::spawn_blocking(move || decompress_content_encoding(raw_bytes, &enc))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("decompress task failed: {e}"))??
+                let permit = acquire_parse_permit().await?;
+                let deadline = fetch_deadline;
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    decompress_content_encoding(raw_bytes, &enc, Some(deadline))
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("decompress task failed: {e}"))??
             }
         };
         Ok::<Fetched, anyhow::Error>(Fetched {
@@ -2165,38 +2317,71 @@ async fn fetch_capped_with_budget(
 
 /// C32-L8：按 Content-Encoding 逆序链式解压，解压后
 /// 上限 64MB（与 EPG gunzip 上限一致）。
-fn decompress_content_encoding(bytes: Vec<u8>, encoding: &str) -> anyhow::Result<Vec<u8>> {
+fn decompress_content_encoding(
+    bytes: Vec<u8>,
+    encoding: &str,
+    deadline: Option<std::time::Instant>,
+) -> anyhow::Result<Vec<u8>> {
     use std::io::Read as _;
     let tokens: Vec<String> = encoding
         .split(',')
         .map(|t| t.trim().to_ascii_lowercase())
         .filter(|t| !t.is_empty() && t != "identity")
         .collect();
+    // C35-M4：编码链层数上限 3，嵌套解压不再无界放大。
+    if tokens.len() > 3 {
+        anyhow::bail!("content-encoding chain too deep ({} layers)", tokens.len());
+    }
+    // C35-M4：分块解压查 deadline，弃任务后主动退出。
+    fn read_capped_deadline(
+        mut r: Box<dyn std::io::Read + '_>,
+        deadline: Option<std::time::Instant>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            if deadline.is_some_and(|d| std::time::Instant::now() > d) {
+                anyhow::bail!("decompress deadline exceeded");
+            }
+            let n = r.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if out.len() + n > EPG_GUNZIP_MAX_BYTES {
+                anyhow::bail!("decompressed payload too large");
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        Ok(out)
+    }
     let mut cur = bytes;
     for token in tokens.iter().rev() {
-        let mut out = Vec::new();
-        match token.as_str() {
-            "gzip" | "x-gzip" => {
-                flate2::read::MultiGzDecoder::new(&cur[..])
-                    .take((EPG_GUNZIP_MAX_BYTES + 1) as u64)
-                    .read_to_end(&mut out)?;
-            }
+        let out = match token.as_str() {
+            "gzip" | "x-gzip" => read_capped_deadline(
+                Box::new(flate2::read::MultiGzDecoder::new(&cur[..])),
+                deadline,
+            )?,
             "deflate" => {
-                let zlib = flate2::read::ZlibDecoder::new(&cur[..])
-                    .take((EPG_GUNZIP_MAX_BYTES + 1) as u64)
-                    .read_to_end(&mut out);
-                if zlib.is_err() {
-                    out.clear();
-                    flate2::read::DeflateDecoder::new(&cur[..])
-                        .take((EPG_GUNZIP_MAX_BYTES + 1) as u64)
-                        .read_to_end(&mut out)?;
+                // zlib 包装优先，失败回退 raw deflate；deadline
+                // 超限不回退重试。
+                match read_capped_deadline(
+                    Box::new(flate2::read::ZlibDecoder::new(&cur[..])),
+                    deadline,
+                ) {
+                    Ok(out) => out,
+                    Err(e) => {
+                        if deadline.is_some_and(|d| std::time::Instant::now() > d) {
+                            return Err(e);
+                        }
+                        read_capped_deadline(
+                            Box::new(flate2::read::DeflateDecoder::new(&cur[..])),
+                            deadline,
+                        )?
+                    }
                 }
             }
             other => anyhow::bail!("unsupported content-encoding: {other}"),
-        }
-        if out.len() > EPG_GUNZIP_MAX_BYTES {
-            anyhow::bail!("decompressed payload too large");
-        }
+        };
         cur = out;
     }
     Ok(cur)
@@ -3367,5 +3552,24 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn backoff_and_encoding_chain_limits() {
+        // C35-L1：首败 60 秒起档。
+        assert_eq!(backoff_secs(1), 60);
+        assert_eq!(backoff_secs(2), 300);
+        assert_eq!(backoff_secs(3), 1800);
+        assert_eq!(backoff_secs(6), 7200);
+        // C35-M4：编码链超 3 层拒绝；过期 deadline 立即退出。
+        assert!(
+            decompress_content_encoding(vec![1, 2, 3], "gzip, gzip, gzip, gzip", None).is_err()
+        );
+        assert!(decompress_content_encoding(
+            vec![1, 2, 3],
+            "gzip",
+            Some(std::time::Instant::now() - StdDuration::from_secs(1)),
+        )
+        .is_err());
     }
 }

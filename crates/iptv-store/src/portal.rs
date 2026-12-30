@@ -168,11 +168,24 @@ impl Store {
     }
 
     pub async fn list_portal_sessions(&self, user_id: i64) -> anyhow::Result<Vec<PortalSession>> {
+        self.list_portal_sessions_page(user_id, 1000, 0).await
+    }
+
+    /// A35-L11：分页版——会话超 1000 时更旧的也可列出/
+    /// 下线（旧版截断后不可管理）。limit 钳 1..=1000。
+    pub async fn list_portal_sessions_page(
+        &self,
+        user_id: i64,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<Vec<PortalSession>> {
         let rows = sqlx::query(&ph(&format!(
-            "SELECT {PORTAL_COLS} FROM portal_session WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY last_seen_at DESC LIMIT 1000"
+            "SELECT {PORTAL_COLS} FROM portal_session WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY last_seen_at DESC, id DESC LIMIT ? OFFSET ?"
         ), self.dialect))
         .bind(user_id)
         .bind(epoch(Utc::now()))
+        .bind(limit.clamp(1, 1000))
+        .bind(offset.max(0))
         .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());

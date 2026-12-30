@@ -125,6 +125,7 @@ admin-upload-task-lines = 읽은 줄
 admin-upload-task-channels = 파싱된 채널
 admin-upload-task-imported = 가져옴
 admin-upload-task-errors = 줄 오류
+admin-upload-task-noscript = JavaScript가 비활성화되어 있습니다. 이 페이지는 5초마다 새로고침되며, 최종 결과는 소스 페이지에서 확인할 수 있습니다.
 admin-onetime-error-backend-unreachable = 백엔드에 연결할 수 없습니다
 admin-onetime-error-login-failed = 로그인에 실패했습니다
 admin-onetime-error-reset-totp-failed = TOTP 초기화에 실패했습니다

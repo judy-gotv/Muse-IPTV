@@ -422,6 +422,15 @@ async fn csrf_middleware(req: Request, next: Next) -> Response {
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     ) {
         if let Some(token) = headers.get("x-csrf-token").and_then(|v| v.to_str().ok()) {
+            // F-M1：带 token 头也不能跳过 Origin/Sec-Fetch 校验
+            // ——子域 cookie tossing 可投毒已知 iptv_csrf 值，
+            // 双提交比对随之失效；cross-site/same-site 请求
+            // 一律拒（与 API 侧中间件同口径）。同源 fetch 带
+            // Origin/same-origin 不受影响。
+            let has_session = admin_sid(&headers).is_some_and(|v| !v.trim().is_empty());
+            if csrf_origin_rejected(&headers, has_session) {
+                return (StatusCode::FORBIDDEN, "cross-site write rejected").into_response();
+            }
             let ok = csrf_token(&headers).is_some_and(|c| {
                 !token.is_empty() && {
                     let (a, b) = (token.as_bytes(), c.as_bytes());
@@ -616,7 +625,7 @@ fn flash_redirect(to: &str, error: Option<&str>) -> (HeaderMap, Redirect) {
         to,
         &[format!(
             "iptv_flash_admin={}; Path=/; SameSite=Lax; Max-Age=90",
-            iptv_ui::flash_cookie_value(error)
+            iptv_ui::flash_cookie_value_for(error, to)
         )],
     )
 }
@@ -743,10 +752,12 @@ fn parse_expires_at(s: &Option<String>) -> Option<String> {
 /// F-M1：返回规范化值而非 Cookie 原值——`en-…` 任意后缀都判
 /// Some，原值直拼订阅 Token 页 lang 属性可被子域投毒 XSS。
 fn locale_from_headers(headers: &HeaderMap) -> String {
-    cookie_header(headers)
-        .and_then(|h| cookie_value(&h, "iptv_locale"))
-        .and_then(|l| iptv_i18n::normalize_locale(&l))
-        .unwrap_or_else(|| iptv_i18n::DEFAULT_LOCALE.to_string())
+    // F-L8：Cookie 缺失时按 Accept-Language 协商（同门户）。
+    let cookie = cookie_header(headers).and_then(|h| cookie_value(&h, "iptv_locale"));
+    let accept = headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok());
+    iptv_i18n::I18n::negotiate(None, cookie.as_deref(), accept)
 }
 
 /// N1：main.rs 内的文案走 FTL（与 lib.rs 的 `t_or` 同 key 体系；此处无
@@ -2095,6 +2106,14 @@ fn upload_progress_page(headers: &HeaderMap, task_id: &str) -> Html<String> {
             "errors",
             t_or(&locale, "admin.upload-task-errors", "line errors"),
         ),
+        (
+            "noscript",
+            t_or(
+                &locale,
+                "admin.upload-task-noscript",
+                "JavaScript is disabled: this page refreshes every 5 seconds; the final result is on the Sources page.",
+            ),
+        ),
     ];
     let mut labels_json = String::from("{");
     for (i, (k, v)) in labels.iter().enumerate() {
@@ -2107,10 +2126,13 @@ fn upload_progress_page(headers: &HeaderMap, task_id: &str) -> Html<String> {
     }
     labels_json.push('}');
     // M16：进度页模板（__TOKEN__ 由下替换；JS 每秒轮询一次进度代理）。
-    const PROGRESS_PAGE: &str = r##"<!DOCTYPE html><html lang="__LOCALE__"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/design.css"><title>__TITLE__</title></head><body><div class="page"><div class="card"><h1>__TITLE__</h1><div role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="border:1px solid #888;border-radius:6px;overflow:hidden"><div id="upload-bar" style="width:5%;height:12px;background:#2f7cf6"></div></div><p id="upload-status">__QUEUED__</p><p><a class="btn btn-filled" href="/admin/sources">__BACK__</a></p></div></div><script>const TASK_ID = __TASK_ID_JSON__; const L = __LABELS_JSON__; const bar = document.getElementById('upload-bar'); const statusEl = document.getElementById('upload-status'); function fmt(p) { return p.total_lines + ' ' + L.lines + ' · ' + p.channels_parsed + ' ' + L.channels + ' · ' + p.channels_imported + ' ' + L.imported + ' · ' + p.error_count + ' ' + L.errors; } async function poll() { let res; try { res = await fetch('/admin/upload-tasks/' + encodeURIComponent(TASK_ID)); } catch (e) { return; } let env; try { env = await res.json(); } catch (e) { return; } const p = env && env.data; if (!p) { statusEl.textContent = L.failed + ': ' + (env && env.message ? env.message : ''); clearInterval(timer); return; } if (p.status === 'done') { bar.style.width = '100%'; statusEl.textContent = L.done + ' — ' + fmt(p); clearInterval(timer); } else if (p.status === 'failed') { bar.style.width = '100%'; statusEl.textContent = L.failed + ': ' + (p.error || ''); clearInterval(timer); } else if (p.status === 'running') { bar.style.width = Math.min(90, 10 + Math.floor(p.total_lines / 2000)) + '%'; statusEl.textContent = L.running + ' ' + fmt(p); } else { bar.style.width = '5%'; statusEl.textContent = L.queued; } } const timer = setInterval(poll, 1000); poll();</script></body></html>"##;
+    // F-L10：轮询串行化——上一次完成才排下一次（setTimeout
+    // 链），慢响应不再重叠乱序覆盖新进度；无 JS 时 noscript
+    // meta refresh 每 5 秒整页刷新并明示结果去向。
+    const PROGRESS_PAGE: &str = r##"<!DOCTYPE html><html lang="__LOCALE__"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><noscript><meta http-equiv="refresh" content="5"></noscript><link rel="stylesheet" href="/design.css"><title>__TITLE__</title></head><body><div class="page"><div class="card"><h1>__TITLE__</h1><div role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="border:1px solid #888;border-radius:6px;overflow:hidden"><div id="upload-bar" style="width:5%;height:12px;background:#2f7cf6"></div></div><p id="upload-status">__QUEUED__</p><noscript><p>__NOSCRIPT__</p></noscript><p><a class="btn btn-filled" href="/admin/sources">__BACK__</a></p></div></div><script>const TASK_ID = __TASK_ID_JSON__; const L = __LABELS_JSON__; const bar = document.getElementById('upload-bar'); const statusEl = document.getElementById('upload-status'); let stopped = false; function fmt(p) { return p.total_lines + ' ' + L.lines + ' · ' + p.channels_parsed + ' ' + L.channels + ' · ' + p.channels_imported + ' ' + L.imported + ' · ' + p.error_count + ' ' + L.errors; } async function poll() { if (stopped) { return; } let res; try { res = await fetch('/admin/upload-tasks/' + encodeURIComponent(TASK_ID)); } catch (e) { setTimeout(poll, 1000); return; } let env; try { env = await res.json(); } catch (e) { setTimeout(poll, 1000); return; } const p = env && env.data; if (!p) { statusEl.textContent = L.failed + ': ' + (env && env.message ? env.message : ''); stopped = true; return; } if (p.status === 'done') { bar.style.width = '100%'; statusEl.textContent = L.done + ' — ' + fmt(p); stopped = true; return; } if (p.status === 'failed') { bar.style.width = '100%'; statusEl.textContent = L.failed + ': ' + (p.error || ''); stopped = true; return; } if (p.status === 'running') { bar.style.width = Math.min(90, 10 + Math.floor(p.total_lines / 2000)) + '%'; statusEl.textContent = L.running + ' ' + fmt(p); } else { bar.style.width = '5%'; statusEl.textContent = L.queued; } setTimeout(poll, 1000); } poll();</script></body></html>"##;
     // F-L4：单次扫描替换——链式 replace 会把文案内容里字面
     // 出现的占位符二次替换成 JSON 文本。替换值不再被扫描。
-    let replacements: [(&str, String); 6] = [
+    let replacements: [(&str, String); 7] = [
         ("__LOCALE__", html_escape(&locale)),
         ("__TITLE__", html_escape(&title)),
         ("__QUEUED__", html_escape(&labels[0].1)),
@@ -2120,6 +2142,7 @@ fn upload_progress_page(headers: &HeaderMap, task_id: &str) -> Html<String> {
             json_for_script(&serde_json::to_string(task_id).unwrap_or_default()),
         ),
         ("__LABELS_JSON__", json_for_script(&labels_json)),
+        ("__NOSCRIPT__", html_escape(&labels[8].1)),
     ];
     let mut out = String::with_capacity(PROGRESS_PAGE.len());
     let mut rest = PROGRESS_PAGE;
@@ -3077,5 +3100,22 @@ mod tests {
         let mut h5 = h.clone();
         h5.insert(header::ORIGIN, "https://evil.com".parse().unwrap());
         assert!(csrf_origin_rejected(&h5, true));
+    }
+    #[test]
+    fn cookie_value_rejects_conflicting_duplicates() {
+        // F-M1: tossed duplicate with a different value -> None;
+        // same-value duplicates (Path=/ + Path=/admin) pass.
+        assert_eq!(
+            cookie_value("iptv_csrf=abc; iptv_csrf=evil", "iptv_csrf"),
+            None
+        );
+        assert_eq!(
+            cookie_value("iptv_csrf=abc; iptv_csrf=abc", "iptv_csrf").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            cookie_value("a=1; iptv_csrf=abc", "iptv_csrf").as_deref(),
+            Some("abc")
+        );
     }
 }

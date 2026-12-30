@@ -48,6 +48,14 @@ services:
       GATEWAY_DRAIN_SECS: ${GATEWAY_DRAIN_SECS:-}
       IPTV_CORS_ORIGINS: ${IPTV_CORS_ORIGINS:-}
       IPTV_SELF_PUBLIC_ADDRESSES: ${IPTV_SELF_PUBLIC_ADDRESSES:-}
+      # B-L3: S3 storage variables pass through (were documented
+      # in .env.example but swallowed by this whitelist).
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_REGION: ${S3_REGION:-}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-}
+      S3_PUBLIC_BASE_URL: ${S3_PUBLIC_BASE_URL:-}
     volumes:
       - iptv-data:/app/data
     # N3-B12 容器加固：根文件系统只读（数据只写 iptv-data 卷，

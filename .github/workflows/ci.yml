@@ -83,14 +83,16 @@ jobs:
               version = ""
           else:
               version = m.group(1)
+          # B-M4/B-L10: exact seven-place version check lives
+          # in version_check.py (shared with release/docker
+          # preflight); substring checks here are gone.
           if version:
-              for name in ["README.md", ".env.example", "docs/ACCEPTANCE.md"]:
-                  head = (root / name).read_text(encoding="utf-8").splitlines()[0]
-                  if ("v" + version) not in head:
-                      bad.append(name + " title version != v" + version)
-              tauri = (root / "deploy/tauri-shell/tauri.conf.json").read_text(encoding="utf-8")
-              if ('"version":"' + version + '"') not in tauri.replace(" ", ""):
-                  bad.append("deploy/tauri-shell/tauri.conf.json version != " + version)
+              import subprocess
+              r = subprocess.run(
+                  ["python3", ".github/workflows/version_check.py"],
+                  capture_output=True, text=True)
+              if r.returncode != 0:
+                  bad.append("version_check.py failed:\n" + r.stdout + r.stderr)
           rel = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
           pairs = re.findall(r"pkg_os:\s*(\w+)\s*\n\s*pkg_arch:\s*(\w+)", rel)
           if len(pairs) != 6:
@@ -119,7 +121,11 @@ jobs:
           # variables through and docs must point at deploy/.env.
           compose = (root / "deploy/docker-compose.yml").read_text(encoding="utf-8")
           for var in ["GATEWAY_MAX_CONN_PER_IP", "GATEWAY_MAX_CONNECTIONS",
-                      "GATEWAY_HEADER_TIMEOUT_SECS"]:
+                      "GATEWAY_HEADER_TIMEOUT_SECS",
+                      # B-L3: S3 variables must pass through compose.
+                      "S3_ENDPOINT", "S3_BUCKET", "S3_REGION",
+                      "S3_ACCESS_KEY", "S3_SECRET_KEY",
+                      "S3_PUBLIC_BASE_URL"]:
               if var not in compose:
                   bad.append("deploy/docker-compose.yml missing " + var)
           readme = (root / "README.md").read_text(encoding="utf-8")
@@ -281,11 +287,16 @@ jobs:
         run: cargo test --locked -p iptv-store --test contract
 
   dependabot-docker:
-    # M7: dependabot PRs only ran CI before; a docker base-image
-    # or docker/release-only action bump was first exercised on
-    # main/tag. On dependabot PRs, build the image single-arch
-    # (no push) when Dockerfile/compose changed; workflow YAML
-    # syntax + action pins are checked in the check job above.
+    # M7/B-M3: dependabot PRs only ran CI before; a docker
+    # base-image or docker/release-only action bump was first
+    # exercised on main/tag. On dependabot PRs, build the image
+    # single-arch (no push) when Dockerfile/compose OR any
+    # workflow changed (docker action bumps live in workflow
+    # files), and exercise the release-side artifact/metadata
+    # actions with dummy data. login-action (needs packages
+    # write; dependabot token is read-only), attest-build-
+    # provenance (PR OIDC) and softprops/action-gh-release (no
+    # dry-run, would really publish) cannot run here.
     name: dependabot PR docker build (no push)
     if: github.event_name == 'pull_request' && github.actor == 'dependabot[bot]'
     runs-on: ubuntu-22.04
@@ -305,11 +316,16 @@ jobs:
         run: |
           files="$(gh api "repos/${{ github.repository }}/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename' 2>/dev/null || echo unknown)"
           echo "changed files:"; echo "$files"
-          if echo "$files" | grep -Eq '^(Dockerfile|deploy/|unknown)$'; then
+          if echo "$files" | grep -Eq '^(Dockerfile|deploy/|\.github/workflows/|unknown)'; then
             echo "build=true" >> "$GITHUB_OUTPUT"
           else
             echo "build=false" >> "$GITHUB_OUTPUT"
             echo "no docker inputs changed; image build skipped"
+          fi
+          if echo "$files" | grep -Eq '^(\.github/workflows/|unknown)'; then
+            echo "workflows=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "workflows=false" >> "$GITHUB_OUTPUT"
           fi
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         if: steps.changed.outputs.build == 'true'
@@ -320,3 +336,22 @@ jobs:
           platforms: linux/amd64
           push: false
           cache-from: type=gha,scope=amd64
+      # B-M3: exercise release-side actions on workflow bumps.
+      - name: exercise artifact actions (dummy)
+        if: steps.changed.outputs.workflows == 'true'
+        run: echo dummy > /tmp/dependabot-dummy.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.changed.outputs.workflows == 'true'
+        with:
+          name: dependabot-dummy
+          path: /tmp/dependabot-dummy.txt
+          retention-days: 1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: steps.changed.outputs.workflows == 'true'
+        with:
+          name: dependabot-dummy
+          path: /tmp/dependabot-dummy-dl
+      - uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        if: steps.changed.outputs.workflows == 'true'
+        with:
+          images: ghcr.io/example/dependabot-dummy

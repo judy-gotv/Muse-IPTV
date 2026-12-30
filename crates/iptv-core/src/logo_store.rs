@@ -26,7 +26,7 @@
 //!   的路径不走环境代理。
 // 作者: Passwd Word
 
-use crate::ssrf::{pin_target, redirect_allowed, resolve_checked_ip};
+use crate::ssrf::{pin_target, redirect_allowed};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
@@ -317,12 +317,16 @@ pub async fn mirror_logo_if_configured(
     if logo_url.is_empty() {
         return Ok(None);
     }
+    // C35-L6：全局台标转存并发上限 8——调用方（admin 批
+    // 处理等）并发无上限时不在此放大下载/解码/上传；
+    // 等待计入下方 60 秒总预算，忙时超时保留直链。
+    static MIRROR_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
     // C32-L12：单张总预算 60 秒（下载 30+解码排队/解码
     // 20+PUT×3 曾最长约 110 秒）。
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        mirror_logo(cfg, logo_url),
-    )
+    match tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let _permit = MIRROR_SEM.acquire().await.ok();
+        mirror_logo(cfg, logo_url).await
+    })
     .await
     {
         Ok(r) => match r {
@@ -467,15 +471,38 @@ async fn fetch_logo_checked(url: &str) -> anyhow::Result<(Vec<u8>, Option<String
         if remaining.is_zero() {
             anyhow::bail!("logo fetch timed out");
         }
-        let ip = tokio::time::timeout(remaining, resolve_checked_ip(&current))
+        // C35-L4：全部已校验 IP，连接失败逐个回退。
+        let ips = tokio::time::timeout(remaining, crate::ssrf::resolve_checked_ips(&current))
             .await
             .map_err(|_| anyhow::anyhow!("logo fetch timed out"))??;
         let parsed = reqwest::Url::parse(&current)?;
-        let client = pinned_client(&parsed, ip);
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let mut resp = tokio::time::timeout(remaining, client.get(&current).send())
-            .await
-            .map_err(|_| anyhow::anyhow!("logo fetch timed out"))??;
+        let mut resp = None;
+        let mut last_err: Option<anyhow::Error> = None;
+        for (i, ip) in ips.iter().enumerate() {
+            let client = pinned_client(&parsed, *ip);
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!("logo fetch timed out");
+            }
+            match tokio::time::timeout(remaining, client.get(&current).send()).await {
+                Ok(Ok(r)) => {
+                    resp = Some(r);
+                    break;
+                }
+                Ok(Err(e)) => {
+                    let retryable = e.is_connect() && i + 1 < ips.len();
+                    last_err = Some(e.into());
+                    if !retryable {
+                        break;
+                    }
+                }
+                Err(_) => anyhow::bail!("logo fetch timed out"),
+            }
+        }
+        let mut resp = match resp {
+            Some(r) => r,
+            None => return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("logo fetch failed"))),
+        };
         if resp.status().is_redirection() {
             let Some(loc) = resp
                 .headers()

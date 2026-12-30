@@ -20,7 +20,28 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # B-M4: version consistency preflight. A tag pushed before CI
+  # goes red must not ship stale-version docs/packages; build
+  # needs this job, so a mismatch publishes nothing. Partial
+  # release (mac runner) is unaffected: preflight is about
+  # version agreement, not package completeness.
+  preflight:
+    name: version preflight
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: version consistency (seven places + tag)
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: python3 .github/workflows/version_check.py --tag "$REF_NAME"
+
   build:
+    needs: preflight
     name: build ${{ matrix.target }} (${{ matrix.os }})
     # B-M4: provenance is attested in the build job that produced the
     # package (not only re-hashed in the release job); contents stays
@@ -501,6 +522,33 @@ jobs:
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: SHA256SUMS
+      # B-L7: make_latest is explicit. Publishing an older tag
+      # (hotfix backport / rerun) or a prerelease must not steal
+      # releases/latest from a newer stable release; install
+      # scripts follow latest.
+      - name: decide make_latest
+        id: latest
+        env:
+          GH_TOKEN: <redacted>
+          GH_REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          current="$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>/dev/null || echo '')"
+          echo "current latest: ${current:-none}; publishing: $REF_NAME"
+          python3 - "$REF_NAME" "$current" >> "$GITHUB_OUTPUT" <<'PY'
+          import re, sys
+          def parse(tag):
+              m = re.match(r"^v(\d+)\.(\d+)\.(\d+)(-(.*))?$", tag or "")
+              if not m:
+                  return None
+              return (int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                      0 if m.group(5) else 1)
+          new, cur = parse(sys.argv[1]), parse(sys.argv[2])
+          # Prerelease never becomes latest; older-or-equal stable
+          # only when it is not behind the current latest.
+          make = bool(new) and new[3] == 1 and (cur is None or new >= cur)
+          print("make_latest=" + ("true" if make else "false"))
+          PY
       - name: create release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
@@ -510,6 +558,7 @@ jobs:
           # prerelease, or releases/latest selects it and install
           # scripts auto-upgrade everyone to the rc.
           prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ steps.latest.outputs.make_latest }}
           tag_name: ${{ github.ref_name }}
           name: Muse-IPTV ${{ github.ref_name }}
           body: |

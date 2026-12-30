@@ -71,7 +71,42 @@ while [ $# -gt 0 ]; do
     --skip-db-snapshot) SKIP_DB_SNAPSHOT=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --purge) PURGE=1; shift ;;
-    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+    -h|--help)
+      # B-L9: embedded help text -- `curl | sh -s -- --help`
+      # has no script file for sed to read ($0 is "sh").
+      cat <<'EOF_HELP'
+Muse-IPTV 一键安装脚本（Linux / macOS）
+用法：
+  curl -fsSL https://raw.githubusercontent.com/judy-gotv/Muse-IPTV/main/install.sh | sh
+  # 或下载后：sh install.sh [选项]
+选项：
+  --version vX.Y.Z    指定版本（默认查最新 Release）
+  --prefix DIR        安装目录前缀（默认 /usr/local）
+  --port N            对外端口（首次安装时用；已安装时=只改端口并自动重启，不下载）
+  --admin-user NAME   管理员账号（只在首次安装时生效，默认 admin）
+  --admin-pass PASS   管理员密码（只在首次安装时生效；不给则交互式问，留空随机生成）
+  --reinstall         已是最新版也强制重新下载安装
+  --no-service        不装服务，只装二进制并打印手动启动命令
+                      （未做健康检查前不写版本号，手动验证后按提示写）
+  --allow-downgrade   允许降级到旧版本（默认拒绝，DB 迁移不可逆；
+                      已装版本未知时也须加此参数确认）
+  --existing-db MODE  首装发现旧数据库时：backup=改名备份全新装 /
+                      keep=保留旧库（默认 keep，非交互不静默改名）
+  --skip-attestation  跳过 gh 构建溯源校验（默认 gh 已登录时校验）
+  --skip-db-snapshot  跳过升级前 DB 快照（默认 SQLite 解析不到文件即中止）
+  --uninstall         卸载二进制/site/unit（保留 .env 与数据）
+  --purge             必须与 --uninstall 同用：连 .env 与数据一并删除
+                      （单独使用直接报错，不会误当安装/升级跑）
+  -h / --help         显示本帮助
+行为：
+  全新安装：交互式问端口 / 账号 / 密码（明文显示，核对后确认），再下载安装。
+  重跑脚本：已是最新版则直接提示（交互式可改端口）；有新版则在线升级
+    （换二进制、保留 .env 与数据、重启服务）。
+  改端口：sh install.sh --port <新端口>，只改 .env 并自动重启服务生效。
+对外只暴露网关一个端口（默认 :8081）：门户 /、后台 /admin、API /api/* 与
+/healthz 全走它；API :8080 与门户/后台 :18081/:18082 只绑本机。
+EOF_HELP
+      exit 0 ;;
     *) echo "未知参数: $1"; exit 1 ;;
   esac
 done
@@ -197,13 +232,69 @@ ask_port() { # ask_port 默认值 -> $PORT（交互式会循环问到合法为�
 rand_hex() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 
 # --- .env 读写 ---
+# B-M2: .env parsing must match how the value will really be
+# read (dotenvy / systemd EnvironmentFile / shell source):
+# leading whitespace, optional "export " prefix, spaces around
+# "=", paired single/double quotes, trailing comment on
+# unquoted values. Previously `DATABASE_URL="sqlite:..."` or
+# ` export DATABASE_URL=...` was misread as non-SQLite and the
+# pre-upgrade DB snapshot was silently skipped. Duplicate keys:
+# last line wins (systemd/source semantics); snapshot_db
+# hard-fails on duplicate DATABASE_URL instead of guessing.
+env_parse() { # env_parse KEY (stdin=.env) -> last value or empty
+  awk -v key="$1" '
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      sub(/^[ \t]+/, "", line)
+      if (line ~ /^export[ \t]+/) sub(/^export[ \t]+/, "", line)
+      eq = index(line, "=")
+      if (eq == 0) next
+      k = substr(line, 1, eq - 1)
+      gsub(/^[ \t]+|[ \t]+$/, "", k)
+      if (k != key) next
+      v = substr(line, eq + 1)
+      sub(/^[ \t]+/, "", v)
+      if (v ~ /^".*"[ \t]*$/) {
+        sub(/^"/, "", v); sub(/"[ \t]*$/, "", v)
+      } else if (v ~ /^'"'"'.*'"'"'[ \t]*$/) {
+        sub(/^'"'"'/, "", v); sub(/'"'"'[ \t]*$/, "", v)
+      } else {
+        sub(/[ \t]+#.*$/, "", v)
+        sub(/[ \t]+$/, "", v)
+      }
+      val = v; found = 1
+    }
+    END { if (found) print val }
+  '
+}
+env_key_count() { # env_key_count 文件 KEY -> 出现次数
+  _src=""
+  if [ -r "$1" ]; then _src="$(cat "$1" 2>/dev/null)"
+  elif [ -f "$1" ] && command -v sudo >/dev/null 2>&1; then _src="$(sudo cat "$1" 2>/dev/null)"
+  fi
+  printf '%s\n' "$_src" | awk -v key="$2" '
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      sub(/^[ \t]+/, "", line)
+      if (line ~ /^export[ \t]+/) sub(/^export[ \t]+/, "", line)
+      eq = index(line, "=")
+      if (eq == 0) next
+      k = substr(line, 1, eq - 1)
+      gsub(/^[ \t]+|[ \t]+$/, "", k)
+      if (k == key) n++
+    }
+    END { print n + 0 }
+  '
+}
 env_val() { # env_val 文件 KEY -> 值（没有则空）
   # M5: a root-owned .env (600) is unreadable to a non-root rerun;
   # read it via sudo instead of silently seeing an empty config.
   if [ -r "$1" ]; then
-    sed -n "s/^$2=//p" "$1" 2>/dev/null | head -1
+    env_parse "$2" < "$1" 2>/dev/null
   elif [ -f "$1" ] && command -v sudo >/dev/null 2>&1; then
-    sudo cat "$1" 2>/dev/null | sed -n "s/^$2=//p" | head -1
+    sudo cat "$1" 2>/dev/null | env_parse "$2"
   fi
 }
 set_env_key() { # set_env_key 文件 KEY VALUE（没有则追加；可移植写法，不用 sed -i）
@@ -224,7 +315,9 @@ set_env_key() { # set_env_key 文件 KEY VALUE（没有则追加；可移植写�
       echo "错误：$_f 不可读且无 sudo，请用 root/sudo 重跑或改用用户目录安装。" >&2
       return 1
     fi
-    printf '%s\n' "$_cur" | grep -v "^$_k=" > "$_tmp" || true
+    # B-M2: drop every variant line (leading space / export /
+    # spaces around =) so duplicates never accumulate.
+    printf '%s\n' "$_cur" | grep -vE "^[[:space:]]*(export[[:space:]]+)?$_k[[:space:]]*=" > "$_tmp" || true
   fi
   echo "$_k=$_v" >> "$_tmp"
   if mv "$_tmp" "$_f" 2>/dev/null; then
@@ -401,6 +494,14 @@ snapshot_db() { # snapshot_db 目标目录 [DB路径]；失败返回 1（调用�
   if [ "${SKIP_DB_SNAPSHOT:-0}" = "1" ]; then
     echo "警告：已按 --skip-db-snapshot 跳过升级前 DB 快照；新版迁移后回滚将无法恢复数据库。"
     return 0
+  fi
+  # B-M2: duplicate DATABASE_URL lines -- dotenvy takes the
+  # first, systemd/source take the last; guessing which file
+  # to snapshot could snapshot the wrong database. Hard-fail
+  # unless the user explicitly skips the snapshot.
+  if [ -f "$CONF_DIR/.env" ] && [ "$(env_key_count "$CONF_DIR/.env" DATABASE_URL)" -gt 1 ]; then
+    echo "错误：$CONF_DIR/.env 里 DATABASE_URL 出现多次，不同读取方式取行不一致，无法确定要快照哪个数据库，已中止（未覆盖任何文件）。请删到只剩一行后重跑，或加 --skip-db-snapshot 自行备份。" >&2
+    return 1
   fi
   # 首装 keep 时 .env 尚不存在，DB 路径由调用方显式传入，
   # 否则 db_path_from_env 为空、快照被误跳过。
@@ -665,10 +766,14 @@ stop_services_for_rollback() {
     if ! wait_for_binaries_exit; then
       echo "警告：停止后 10 秒内仍有 Muse-IPTV 进程在运行，继续还原；请在回滚后检查进程与数据库。"
     fi
-  elif [ "${NO_SERVICE:-0}" = "1" ]; then
+  else
+    # B-L8: non-systemd hosts (macOS, no systemctl, --no-service)
+    # get the same still-running warning; previously only the
+    # --no-service branch warned and other hosts restored the
+    # DB under a live process silently.
     for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
       if pgrep -x "$_b" >/dev/null 2>&1 || pidof "$_b" >/dev/null 2>&1; then
-        echo "警告：--no-service 且 $_b 进程仍在运行，回滚还原数据库时它可能继续写入；请先手动停掉手动启动的进程。"
+        echo "警告：$_b 进程仍在运行（无 systemd 停服），回滚还原数据库时它可能继续写入；请先手动停掉 Muse-IPTV 进程。"
         break
       fi
     done
@@ -1139,9 +1244,11 @@ if [ "$UNINSTALL" = "1" ]; then
   # L2: upgrade backups ($BIN_DIR.bak-*) hold env.bak with the
   # full secret set and now a DB snapshot; purge must remove
   # them too, and a plain uninstall must say they remain.
-  _backups=""
+  # B-L9: iterate the glob directly; a space-joined list
+  # splits apart when PREFIX contains spaces.
+  _has_backups=0
   for _d in "$BIN_DIR".bak-*; do
-    [ -d "$_d" ] && _backups="$_backups $_d"
+    [ -d "$_d" ] && _has_backups=1
   done
   _uninstall_failed=0
   for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
@@ -1152,7 +1259,8 @@ if [ "$UNINSTALL" = "1" ]; then
   if [ "$PURGE" = "1" ]; then
     if ask_no "确认连配置 $CONF_DIR 与数据 $DATA_DIR 一并删除（不可恢复）？"; then
       rm -rf "$CONF_DIR" "$DATA_DIR" 2>/dev/null || sudo rm -rf "$CONF_DIR" "$DATA_DIR" || { echo "错误：删除配置/数据失败，请手动删除 $CONF_DIR 与 $DATA_DIR"; exit 1; }
-      for _d in $_backups; do
+      for _d in "$BIN_DIR".bak-*; do
+        [ -d "$_d" ] || continue
         rm -rf "$_d" 2>/dev/null || sudo rm -rf "$_d" 2>/dev/null || echo "警告：无法删除旧备份 $_d（含旧密钥与 DB 快照），请手动删除"
       done
       if [ -e "$CONF_DIR" ] || [ -e "$DATA_DIR" ]; then _uninstall_failed=1; fi
@@ -1162,12 +1270,18 @@ if [ "$UNINSTALL" = "1" ]; then
       # non-interactive default No): exit nonzero so automation
       # cannot mistake this for a completed purge.
       echo "已取消 purge；二进制/site/unit 已卸载，配置 $CONF_DIR 与数据 $DATA_DIR 保留。"
-      [ -n "$_backups" ] && echo "注意：旧备份仍在磁盘（含旧 .env 密钥与 DB 快照）：$_backups"
+      if [ "$_has_backups" = "1" ]; then
+        echo "注意：旧备份仍在磁盘（含旧 .env 密钥与 DB 快照）："
+        for _d in "$BIN_DIR".bak-*; do [ -d "$_d" ] && echo "  $_d"; done
+      fi
       exit 1
     fi
   else
     echo "已卸载 Muse-IPTV 二进制/site/unit；配置 $CONF_DIR 与数据 $DATA_DIR 保留（重装可继续用，彻底删除加 --uninstall --purge）。"
-    [ -n "$_backups" ] && echo "注意：旧备份仍在磁盘（含旧 .env 密钥与 DB 快照）：$_backups"
+    if [ "$_has_backups" = "1" ]; then
+      echo "注意：旧备份仍在磁盘（含旧 .env 密钥与 DB 快照）："
+      for _d in "$BIN_DIR".bak-*; do [ -d "$_d" ] && echo "  $_d"; done
+    fi
   fi
   if [ "$_uninstall_failed" = "1" ]; then
     echo "错误：卸载后仍有残留（二进制/site/版本文件或配置/数据目录未删干净，多为进程占用或权限不足），请手动检查 $BIN_DIR 与 $CONF_DIR。"
@@ -1410,7 +1524,10 @@ elif command -v gh >/dev/null 2>&1 && run_with_timeout 30 gh auth status >/dev/n
       # and continue (attestation_cannot_check); anything else
       # non-zero -- including mismatch errors that merely
       # contain not found/403/404/eof -- is a hard failure.
-      if attestation_cannot_check "$_att_out"; then
+      # B-L4: a verify timeout (rc 124 from timeout/gtimeout,
+      # empty output) is cannot-check, same as install.ps1 --
+      # not evidence of tampering.
+      if [ "$_att_rc" = "124" ] || attestation_cannot_check "$_att_out"; then
         echo "警告：无法完成构建溯源校验（该包可能没有构建溯源证明 attestation，或当前离线/gh 受限），仅凭 SHA-256 校验继续安装。gh 输出：$_att_out"
         echo "如需严格校验，请联网并升级 gh 后手动运行：gh attestation verify <包文件> --repo $REPO"
       else
@@ -1476,7 +1593,11 @@ if [ "$INSTALLED" = "1" ] && [ "$NO_SERVICE" = "0" ] && [ "$OS_ID" = "linux" ] &
   fi
   echo "五个服务进程已全部退出。"
 fi
-if [ "$INSTALLED" = "1" ] && [ -d "$BIN_DIR" ]; then
+# B-L8: backup + DB snapshot run whenever an install exists,
+# even if BIN_DIR itself is missing (partially deleted install):
+# binaries record as BACKUP_MISSING, .env/units/DB snapshot
+# still happen. Previously the whole block was skipped.
+if [ "$INSTALLED" = "1" ]; then
   _stamp="${INSTALLED_VERSION:-$(date +%Y%m%d%H%M%S)}"
   BACKUP_DIR="$BIN_DIR.bak-$_stamp"
   [ -e "$BACKUP_DIR" ] && BACKUP_DIR="$BIN_DIR.bak-$_stamp-$(date +%Y%m%d%H%M%S)"

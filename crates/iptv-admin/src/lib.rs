@@ -50,15 +50,27 @@ pub fn api_base() -> String {
     std::env::var("IPTV_API_BASE").unwrap_or_else(|_| "http://127.0.0.1:8080".to_string())
 }
 
-/// 从 `Cookie:` 头取值。
+/// 从 `Cookie:` 头取值（F-M1）：同名多值且值不一致时返回
+/// `None`——子域以 `Domain=父域` + 长 Path 投毒同名
+/// `iptv_csrf`/会话 Cookie 时，浏览器会把投毒值与真值一并
+/// 发来，取首个匹配等于让投毒者决定会话/token；值相同的
+/// 重复（后台会话 Path=/ 与 Path=/admin 双份同值）照常放行。
 pub fn cookie_value(header: &str, name: &str) -> Option<String> {
-    header.split(';').find_map(|kv| {
+    let mut found: Option<String> = None;
+    for kv in header.split(';') {
         let mut it = kv.splitn(2, '=');
-        match (it.next(), it.next()) {
-            (Some(k), Some(v)) if k.trim() == name => Some(v.trim().to_string()),
-            _ => None,
+        if let (Some(k), Some(v)) = (it.next(), it.next()) {
+            if k.trim() == name {
+                let v = v.trim().to_string();
+                match &found {
+                    None => found = Some(v),
+                    Some(prev) if *prev == v => {}
+                    Some(_) => return None,
+                }
+            }
         }
-    })
+    }
+    found
 }
 
 #[cfg(feature = "ssr")]
@@ -618,6 +630,13 @@ pub fn App() -> impl IntoView {
     // 端超时挂死时 pending 永不落，60 秒轮询一律跳过，
     // 角色永久陈旧。超过 30 秒视为失效允许再 dispatch。
     let role_dispatch_ms = RwSignal::new(0.0f64);
+    // F-L7：在飞角色请求的 abort 句柄——超时允许再 dispatch
+    // 前先 abort 旧请求，迟到旧结果不再覆盖新角色。
+    thread_local! {
+        static ROLE_ABORT: std::cell::RefCell<
+            Option<leptos::reactive::actions::ActionAbortHandle>,
+        > = const { std::cell::RefCell::new(None) };
+    }
     let dispatch_role = move || {
         #[cfg(target_arch = "wasm32")]
         {
@@ -627,7 +646,13 @@ pub fn App() -> impl IntoView {
         {
             let _ = role_dispatch_ms;
         }
-        role_action.dispatch(());
+        ROLE_ABORT.with(|slot| {
+            if let Some(handle) = slot.borrow_mut().take() {
+                handle.abort();
+            }
+        });
+        let handle = role_action.dispatch(());
+        ROLE_ABORT.with(|slot| *slot.borrow_mut() = Some(handle));
     };
     Effect::new(move |_| {
         if let Some(Ok(fresh)) = role_action.value().get() {
@@ -862,6 +887,10 @@ fn AdminLayout(
 ) -> impl IntoView {
     let collapsed = RwSignal::new(false);
     let mobile_open = RwSignal::new(false);
+    // F-L4：hydrate 前用户已用纯 CSS checkbox 打开抽屉时，
+    // 首个 Effect 把 checkbox 状态同步进信号，而不是用
+    // 信号初值 false 把抽屉关掉。
+    let _drawer_synced = RwSignal::new(false);
     // v0.1.17：汉堡按钮引用（Esc 关闭抽屉后焦点回此按钮）。
     let nav_toggle = NodeRef::<leptos::html::Input>::new();
     // v0.1.17：抽屉行为——Esc 关闭、打开时锁定 body 滚动。
@@ -880,8 +909,16 @@ fn AdminLayout(
                 let _ = body.class_list().toggle_with_force("no-scroll", open);
             }
             // F-M7：checkbox 纯 CSS 开关与信号双向同步
-            // （Esc/点导航关抽屉时一并取消勾选）。
+            // （Esc/点导航关抽屉时一并取消勾选）。F-L4：
+            // 首次同步反向读 checkbox（hydrate 前已打开）。
             if let Some(cb) = nav_toggle.get() {
+                if !_drawer_synced.get_untracked() {
+                    _drawer_synced.set(true);
+                    if cb.checked() && !open {
+                        mobile_open.set(true);
+                        return;
+                    }
+                }
                 cb.set_checked(open);
             }
             if open {
@@ -1132,16 +1169,22 @@ fn LoadingSkeleton() -> impl IntoView {
 /// hydrate 后清 Cookie；无 JS 时 90 秒过期消失。
 #[component]
 fn OpNotice() -> impl IntoView {
-    let flash = parts_cookie("iptv_flash_admin").and_then(|v| iptv_ui::parse_flash_cookie(&v));
+    // F-L1：只在 Cookie 绑定的目标路径展示（同门户）。
+    let pathname = use_location().pathname.get_untracked();
+    let flash = parts_cookie("iptv_flash_admin")
+        .and_then(|v| iptv_ui::parse_flash_cookie_for(&v, Some(&pathname)));
+    let shown = flash.is_some();
     Effect::new(move |_| {
-        #[cfg(not(feature = "ssr"))]
-        {
-            use wasm_bindgen::JsCast;
-            if let Some(html) = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.dyn_into::<web_sys::HtmlDocument>().ok())
+        if shown {
+            #[cfg(not(feature = "ssr"))]
             {
-                let _ = html.set_cookie("iptv_flash_admin=; Path=/; Max-Age=0");
+                use wasm_bindgen::JsCast;
+                if let Some(html) = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.dyn_into::<web_sys::HtmlDocument>().ok())
+                {
+                    let _ = html.set_cookie("iptv_flash_admin=; Path=/; Max-Age=0");
+                }
             }
         }
     });
@@ -1369,6 +1412,7 @@ fn ExpiresAtField(
                 id=id
                 class="textfield expires-local"
                 type="datetime-local"
+                step="1"
                 name="expires_at"
                 value=value
                 data-utc=data_utc
@@ -1385,7 +1429,11 @@ fn fmt_datetime_local(rfc3339: &str) -> String {
         return String::new();
     };
     let tz = iptv_i18n::I18n::parse_timezone(iptv_i18n::DEFAULT_TIMEZONE);
-    dt.with_timezone(&tz).format("%Y-%m-%dT%H:%M").to_string()
+    // F-L9：保留秒——此前截断到分钟，未改动保存也会把
+    // 到期提前至多 59 秒。
+    dt.with_timezone(&tz)
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string()
 }
 
 /// UTC 的 RFC3339 → 浏览器本地时间的 `YYYY-MM-DDTHH:MM`（仅浏览器端）。
@@ -1396,12 +1444,13 @@ fn utc_to_local_datetime(utc: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}",
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
         d.get_full_year() as i32,
         d.get_month() + 1,
         d.get_date(),
         d.get_hours(),
         d.get_minutes(),
+        d.get_seconds(),
     ))
 }
 

@@ -114,7 +114,10 @@ pub async fn login(
         ));
     };
     let identifier = req.identifier.trim().to_ascii_lowercase();
-    let limit_key = format!("user-login:{identifier}:{ip}");
+    let limit_key = format!(
+        "user-login:{}:{ip}",
+        crate::fold_login_identifier(&identifier)
+    );
     // 中1（v0.1.27）：账号失败桶不再验密前硬拦截（存在性
     // 预言机+锁死账号），只作失败渐进延迟依据，见 lib.rs。
     let acct_key = crate::account_fail_key("user", &identifier);
@@ -130,6 +133,7 @@ pub async fn login(
         };
         verify_dummy_password_async(&req.password).await;
         crate::record_account_failure(&state, &acct_key).await;
+        crate::audit_login_failure(&state, "user", &identifier, &ip).await;
         return Err(ApiError::with_key(
             ErrorCode::Unauthorized,
             "errors.invalid-credentials",
@@ -165,6 +169,7 @@ pub async fn login(
         verify_dummy_password_async(&req.password).await;
         // 中1：未知标识同记失败桶同延迟，无存在性预言机。
         crate::record_account_failure(&state, &acct_key).await;
+        crate::audit_login_failure(&state, "user", &identifier, &ip).await;
         return Err(ApiError::with_key(
             ErrorCode::Unauthorized,
             "errors.invalid-credentials",
@@ -183,6 +188,7 @@ pub async fn login(
         }
         verify_dummy_password_async(&req.password).await;
         crate::record_account_failure(&state, &acct_key).await;
+        crate::audit_login_failure(&state, "user", &identifier, &ip).await;
         return Err(ApiError::with_key(
             ErrorCode::Unauthorized,
             "errors.invalid-credentials",
@@ -194,6 +200,7 @@ pub async fn login(
         Argon2Outcome::Ok(true) => {}
         Argon2Outcome::Ok(false) => {
             crate::record_account_failure(&state, &acct_key).await;
+            crate::audit_login_failure(&state, "user", &identifier, &ip).await;
             return Err(ApiError::with_key(
                 ErrorCode::Unauthorized,
                 "errors.invalid-credentials",

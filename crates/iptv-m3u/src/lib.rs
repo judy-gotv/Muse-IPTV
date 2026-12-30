@@ -333,21 +333,28 @@ pub fn parse_m3u_with_deadline(
     input: &str,
     deadline: Option<std::time::Instant>,
 ) -> Option<ParseOutcome> {
+    // C35-L12：入口先查——排队等 blocking 线程期间
+    // deadline 已过时不再开工（旧版首查在 8192 行后，
+    // 小文件超限也照常解析完）。
+    if deadline.is_some_and(|d| std::time::Instant::now() > d) {
+        return None;
+    }
     // §7.2：BOM 必须剥离，否则首行 `#EXTM3U` 认不出来（同类教训：BOM 致 0 频道）。
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut p = M3uParser::new();
     // 低8（v0.1.27）：仅 CR 分隔（老 Mac 换行）整文件
     // 此前被当一行解析出 0 频道；无 LF 时按 CR 切行。
+    // C35-L12：检查间隔 8192→1024 行（与 EPG L8 同口径）。
     if !input.contains('\n') && input.contains('\r') {
         for (idx, raw_line) in input.split('\r').enumerate() {
-            if idx % 8192 == 8191 && deadline.is_some_and(|d| std::time::Instant::now() > d) {
+            if idx % 1024 == 1023 && deadline.is_some_and(|d| std::time::Instant::now() > d) {
                 return None;
             }
             p.feed_line(idx + 1, raw_line);
         }
     } else {
         for (idx, raw_line) in input.lines().enumerate() {
-            if idx % 8192 == 8191 && deadline.is_some_and(|d| std::time::Instant::now() > d) {
+            if idx % 1024 == 1023 && deadline.is_some_and(|d| std::time::Instant::now() > d) {
                 return None;
             }
             p.feed_line(idx + 1, raw_line);
@@ -381,8 +388,16 @@ pub fn parse_m3u_reader_progress_deadline<R: std::io::BufRead, F: FnMut(usize, u
     mut on_progress: F,
     deadline: Option<std::time::Instant>,
 ) -> std::io::Result<Option<ParseOutcome>> {
+    // C35-L12：入口先查（同 parse_m3u_with_deadline）。
+    if deadline.is_some_and(|d| std::time::Instant::now() > d) {
+        return Ok(None);
+    }
     let mut p = M3uParser::new();
     let mut line_no = 0usize;
+    // C35-L12：距上次 deadline 检查已消费字节数——超长
+    // 单行的丢弃段按字节查（见内层循环），不再等整行
+    // 读完才查（GB 级单行旧版可越过 deadline 数分钟）。
+    let mut bytes_since_check = 0usize;
     loop {
         // 中31：有界读行——最多读 MAX_LINE_BYTES+1 字节判定
         // 超限，超限行剩余部分分块丢弃到行尾，GB 级单行不再
@@ -411,6 +426,17 @@ pub fn parse_m3u_reader_progress_deadline<R: std::io::BufRead, F: FnMut(usize, u
                 }
             }
             reader.consume(take);
+            // C35-L12：每消费 1MiB 查一次 deadline——
+            // 超长行丢弃/慢速读入都在此覆盖；正常行
+            // （≤64KiB）由下方行级检查兜底，此处至多
+            // 每 1MiB 多一次时钟读。
+            bytes_since_check += take;
+            if bytes_since_check >= 1024 * 1024 {
+                bytes_since_check = 0;
+                if deadline.is_some_and(|d| std::time::Instant::now() > d) {
+                    return Ok(None);
+                }
+            }
             if done {
                 if cr_terminated {
                     // CRLF 的 LF 一并吃掉，不多记空行。
@@ -426,7 +452,8 @@ pub fn parse_m3u_reader_progress_deadline<R: std::io::BufRead, F: FnMut(usize, u
             break;
         }
         line_no += 1;
-        if line_no % 8192 == 0 && deadline.is_some_and(|d| std::time::Instant::now() > d) {
+        // C35-L12：8192→1024 行一查（与 EPG L8 同口径）。
+        if line_no % 1024 == 0 && deadline.is_some_and(|d| std::time::Instant::now() > d) {
             return Ok(None);
         }
         let text = String::from_utf8_lossy(&buf);
@@ -648,6 +675,66 @@ mod tests {
         assert_eq!(out.channels[0].name, "B");
         assert!(out.errors.iter().all(|e| e.message.len() < 1000));
     }
+    /// C35-L12：超长单行丢弃段也查 deadline——慢速
+    /// 读入的无换行大行在 deadline 后主动退出，不等
+    /// 整行读完；已过期 deadline 入口即拒。
+    #[test]
+    fn reader_deadline_covers_oversized_line_discard() {
+        struct SlowReader {
+            remaining: usize,
+            chunk: Vec<u8>,
+            consumed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl std::io::Read for SlowReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let inner = <Self as std::io::BufRead>::fill_buf(self)?;
+                let n = inner.len().min(buf.len());
+                buf[..n].copy_from_slice(&inner[..n]);
+                <Self as std::io::BufRead>::consume(self, n);
+                Ok(n)
+            }
+        }
+        impl std::io::BufRead for SlowReader {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                if self.remaining == 0 {
+                    return Ok(&[]);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                let n = self.remaining.min(8192);
+                Ok(&self.chunk[..n])
+            }
+            fn consume(&mut self, amt: usize) {
+                self.remaining = self.remaining.saturating_sub(amt);
+                self.consumed
+                    .fetch_add(amt, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let consumed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let total = 8 * 1024 * 1024;
+        let reader = SlowReader {
+            remaining: total,
+            chunk: vec![b'x'; 8192],
+            consumed: consumed.clone(),
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        let out = parse_m3u_reader_progress_deadline(reader, |_, _, _| {}, Some(deadline)).unwrap();
+        assert!(out.is_none(), "deadline 后应主动退出");
+        assert!(
+            consumed.load(std::sync::atomic::Ordering::SeqCst) < total,
+            "不应把整行读完才退出"
+        );
+        // 入口已过期：小文件也不开工。
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let out = parse_m3u_reader_progress_deadline(
+            std::io::Cursor::new(SAMPLE.as_bytes()),
+            |_, _, _| {},
+            Some(past),
+        )
+        .unwrap();
+        assert!(out.is_none());
+        assert!(parse_m3u_with_deadline(SAMPLE, Some(past)).is_none());
+    }
+
     #[test]
     fn dropped_counts_malformed_and_orphan() {
         // C32-L10/L11：畸形 EXTINF、缺 EXTINF 的 URL、

@@ -24,6 +24,12 @@ port_of() { # port_of 地址 默认端口
 fetch() { wget -q --timeout=3 --tries=1 -O - "$1" 2>/dev/null; }
 check_gateway() {
   _gw_port="$(port_of "${GATEWAY_BIND_ADDR:-0.0.0.0:8081}" 8081)"
+  # G-M3: probe via 127.0.0.2 first (Linux loopback /8) so the
+  # probe peer differs from a same-host reverse proxy on
+  # 127.0.0.1 and can use the gateway reserve pools even when
+  # 127.0.0.1 is a trusted proxy; fall back to 127.0.0.1 when
+  # the gateway binds that exact address only.
+  fetch "http://127.0.0.2:$_gw_port/healthz" | grep -q '"status":"ok"' && return 0
   fetch "http://127.0.0.1:$_gw_port/healthz" | grep -q '"status":"ok"'
 }
 check_exact_ok() { [ "$(fetch "$1")" = "ok" ]; }

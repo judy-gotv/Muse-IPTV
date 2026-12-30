@@ -211,20 +211,33 @@ impl I18n {
             }
         }
         if let Some(header) = accept {
-            for part in header.split(',') {
-                let tag = part.split(';').next().unwrap_or("").trim();
+            // F-L8：按 q 值降序协商（同 q 保持原序），q=0
+            // 表示明确不要该语言，跳过；此前只按出现顺序，
+            // `en;q=0.1,ja;q=0.9` 会误选 en。
+            let mut entries: Vec<(usize, f32, &str)> = header
+                .split(',')
+                .enumerate()
+                .map(|(idx, part)| {
+                    let mut segs = part.split(';');
+                    let tag = segs.next().unwrap_or("").trim();
+                    let mut q = 1.0f32;
+                    for seg in segs {
+                        if let Some(v) = seg.trim().strip_prefix("q=") {
+                            q = v.trim().parse::<f32>().unwrap_or(0.0);
+                        }
+                    }
+                    (idx, q, tag)
+                })
+                .filter(|(_, q, tag)| *q > 0.0 && !tag.is_empty() && *tag != "*")
+                .collect();
+            entries.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.0.cmp(&b.0))
+            });
+            for (_, _, tag) in entries {
                 if let Some(c) = normalize_locale(tag) {
                     return c;
-                }
-                // `zh-TW` / `zh-HK` 无脚本时按地区猜测
-                if tag.eq_ignore_ascii_case("zh-tw")
-                    || tag.eq_ignore_ascii_case("zh-hk")
-                    || tag.eq_ignore_ascii_case("zh-mo")
-                {
-                    return "zh-Hant-TW".to_string();
-                }
-                if tag.eq_ignore_ascii_case("zh-cn") || tag.eq_ignore_ascii_case("zh-sg") {
-                    return "zh-Hans-CN".to_string();
                 }
                 if tag.eq_ignore_ascii_case("zh") {
                     return default.to_string();
@@ -582,12 +595,24 @@ pub fn normalize_locale(tag: &str) -> Option<String> {
             return Some(loc.to_string());
         }
     }
-    // 带地区变体：en-US -> en, ja-JP -> ja, ko-KR -> ko
-    let lang = lower.split('-').next().unwrap_or("");
-    match lang {
+    // 带地区变体：en-US -> en, ja-JP -> ja, ko-KR -> ko。
+    // F-L8：zh 按脚本/地区判定——zh-Hant（无地区）、
+    // zh-TW/HK/MO -> 繁体；zh-Hans、zh-CN/SG -> 简体；
+    // 此前 zh-Hant 无地区被忽略落到默认简体。
+    let parts: Vec<&str> = lower.split('-').collect();
+    match parts.first().copied().unwrap_or("") {
         "en" => Some("en".to_string()),
         "ja" => Some("ja".to_string()),
         "ko" => Some("ko".to_string()),
+        "zh" => {
+            if parts.contains(&"hant") || parts.iter().any(|p| matches!(*p, "tw" | "hk" | "mo")) {
+                Some("zh-Hant-TW".to_string())
+            } else if parts.contains(&"hans") || parts.iter().any(|p| matches!(*p, "cn" | "sg")) {
+                Some("zh-Hans-CN".to_string())
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -663,6 +688,13 @@ mod tests {
         assert_eq!(I18n::negotiate(None, None, Some("zh-TW")), "zh-Hant-TW");
         assert_eq!(I18n::negotiate(None, None, None), "zh-Hans-CN");
         assert_eq!(I18n::negotiate(None, None, Some("fr-FR")), "zh-Hans-CN");
+        // F-L8：zh 脚本变体与 q 值排序。
+        assert_eq!(I18n::negotiate(None, None, Some("zh-Hant")), "zh-Hant-TW");
+        assert_eq!(I18n::negotiate(None, None, Some("zh-Hans")), "zh-Hans-CN");
+        assert_eq!(I18n::negotiate(None, None, Some("zh-HK")), "zh-Hant-TW");
+        assert_eq!(I18n::negotiate(None, None, Some("en;q=0.1,ja;q=0.9")), "ja");
+        assert_eq!(I18n::negotiate(None, None, Some("ja;q=0,en;q=0.5")), "en");
+        assert_eq!(normalize_locale("zh-Hant").as_deref(), Some("zh-Hant-TW"));
     }
 
     #[test]

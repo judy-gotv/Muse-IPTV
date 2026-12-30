@@ -354,6 +354,15 @@ async fn csrf_middleware(req: Request, next: Next) -> Response {
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     ) {
         if let Some(token) = headers.get("x-csrf-token").and_then(|v| v.to_str().ok()) {
+            // F-M1：带 token 头也不能跳过 Origin/Sec-Fetch 校验
+            // ——子域 cookie tossing 可投毒已知 iptv_csrf 值，
+            // 双提交比对随之失效；cross-site/same-site 请求
+            // 一律拒（与 API 侧中间件同口径）。同源 fetch 带
+            // Origin/same-origin 不受影响。
+            let has_session = portal_sid(&headers).is_some_and(|v| !v.trim().is_empty());
+            if csrf_origin_rejected(&headers, has_session) {
+                return (StatusCode::FORBIDDEN, "cross-site write rejected").into_response();
+            }
             let ok = csrf_token(&headers).is_some_and(|c| {
                 !token.is_empty() && {
                     let (a, b) = (token.as_bytes(), c.as_bytes());
@@ -542,7 +551,10 @@ async fn backend_request(
     (status, data, set_cookie)
 }
 
-async fn backend_delete(path: &str, headers: &HeaderMap) -> bool {
+/// DELETE 后端接口：`Ok(())` 成功，`Err(message)` 为 API
+/// 信封错误文案（F-L3：此前只看 HTTP 状态且调用方丢弃，
+/// 下线设备失败静默）。信封 code!=0 即失败，哪怕 HTTP 200。
+async fn backend_delete(path: &str, headers: &HeaderMap) -> Result<(), String> {
     let url = format!("{}{path}", api_base());
     let mut req = client().delete(&url);
     let sid = portal_sid(headers);
@@ -610,10 +622,21 @@ async fn backend_delete(path: &str, headers: &HeaderMap) -> bool {
     if !cookie.is_empty() {
         req = req.header("Cookie", cookie);
     }
-    req.send()
-        .await
-        .map(|r| r.status().is_success())
-        .unwrap_or(false)
+    let Ok(res) = req.send().await else {
+        return Err("backend unreachable".to_string());
+    };
+    let status = res.status();
+    let env: serde_json::Value = res.json().await.unwrap_or(serde_json::Value::Null);
+    let code = env.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
+    if status.is_success() && code == 0 {
+        Ok(())
+    } else {
+        Err(env
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("error")
+            .to_string())
+    }
 }
 
 fn redirect_with_cookies(to: &str, cookies: &[String]) -> (HeaderMap, Redirect) {
@@ -646,17 +669,18 @@ fn safe_redirect(to: &str, fallback: &str) -> String {
 
 /// flash 提示 Cookie（F-L3）：操作结果经短时效 Cookie 回显，
 /// 不再拼 `?error=`/`?saved=` 查询串（链接可塞任意文案）。
-fn flash_cookie(error: Option<&str>) -> String {
+fn flash_cookie(error: Option<&str>, target: &str) -> String {
     format!(
         "iptv_flash_portal={}; Path=/; SameSite=Lax; Max-Age=90",
-        iptv_ui::flash_cookie_value(error)
+        iptv_ui::flash_cookie_value_for(error, target)
     )
 }
 
 /// 带 flash 提示跳转：error 为 None 时显示「已保存」。
+/// F-L1：Cookie 绑定目标路径，只在目标页展示不串页。
 fn flash_redirect(to: &str, error: Option<&str>, cookies: &[String]) -> (HeaderMap, Redirect) {
     let mut all: Vec<String> = cookies.to_vec();
-    all.push(flash_cookie(error));
+    all.push(flash_cookie(error, to));
     redirect_with_cookies(to, &all)
 }
 
@@ -664,10 +688,13 @@ fn flash_redirect(to: &str, error: Option<&str>, cookies: &[String]) -> (HeaderM
 /// F-M1：返回规范化值而非 Cookie 原值——`en-…` 任意后缀都判
 /// Some，原值直拼 HTML lang 属性可被子域投毒 XSS。
 fn locale_from_headers(headers: &HeaderMap) -> String {
-    cookie_header(headers)
-        .and_then(|h| cookie_value(&h, "iptv_locale"))
-        .and_then(|l| iptv_i18n::normalize_locale(&l))
-        .unwrap_or_else(|| iptv_i18n::DEFAULT_LOCALE.to_string())
+    // F-L8：Cookie 缺失时按 Accept-Language 协商（注册写库
+    // locale 与错误文案此前忽略浏览器语言恒回默认简体）。
+    let cookie = cookie_header(headers).and_then(|h| cookie_value(&h, "iptv_locale"));
+    let accept = headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok());
+    iptv_i18n::I18n::negotiate(None, cookie.as_deref(), accept)
 }
 
 /// m22：main.rs 内的文案走 FTL（与后台 main.rs 的 `t_or` 同 key 体系；
@@ -971,9 +998,16 @@ async fn set_locale(headers: HeaderMap, Form(form): Form<LocaleForm>) -> (Header
 }
 
 /// POST /me/devices/{id}/kick：下线自己的会话（服务端只认本用户会话）。
-async fn kick_device(headers: HeaderMap, Path(session_id): Path<i64>) -> Redirect {
-    let _ = backend_delete(&format!("/api/v1/me/devices/{session_id}"), &headers).await;
-    Redirect::to("/me/devices")
+async fn kick_device(headers: HeaderMap, Path(session_id): Path<i64>) -> (HeaderMap, Redirect) {
+    // F-L3：失败明示，不再静默跳回设备页假装已下线。
+    match backend_delete(&format!("/api/v1/me/devices/{session_id}"), &headers).await {
+        Ok(()) => flash_redirect("/me/devices", None, &[]),
+        Err(msg) => {
+            let locale = locale_from_headers(&headers);
+            let e = localize_login_error(&locale, &msg);
+            flash_redirect("/me/devices", Some(&e), &[])
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -991,22 +1025,36 @@ async fn save_settings(
     let sid = portal_sid(&headers);
     let mut body = serde_json::Map::new();
     if let Some(d) = &form.display_name {
-        if !d.trim().is_empty() {
-            body.insert("display_name".to_string(), serde_json::json!(d));
-        }
+        // F-L2：清空显示名也要落库（此前空值不发送却报
+        // 已保存，假成功）；API 接受空串。
+        body.insert("display_name".to_string(), serde_json::json!(d.trim()));
     }
     if let Some(l) = &form.locale {
         if iptv_i18n::I18n::supported_locales().contains(&l.as_str()) {
             body.insert("locale".to_string(), serde_json::json!(l));
         }
     }
+    // F-L2：theme 先校验再送 API（此前任意值直送，API
+    // 静默过滤、门户仍报已保存）。
+    let mut invalid_theme = false;
     if let Some(t) = &form.theme {
-        body.insert("theme".to_string(), serde_json::json!(t));
+        if ["light", "dark", "system"].contains(&t.as_str()) {
+            body.insert("theme".to_string(), serde_json::json!(t));
+        } else {
+            invalid_theme = true;
+        }
     }
     // F-M2：PATCH 调后端并看结果——失败回 flash 错误，
     // 不再无条件报「已保存」（显示名从不落库还假成功）。
     let mut save_error: Option<String> = None;
-    if sid.is_none() {
+    if invalid_theme {
+        let locale = locale_from_headers(&headers);
+        save_error = Some(t_or(
+            &locale,
+            "errors.request-failed",
+            "Request failed, please try again",
+        ));
+    } else if sid.is_none() {
         let locale = locale_from_headers(&headers);
         save_error = Some(t_or(
             &locale,
@@ -1020,7 +1068,15 @@ async fn save_settings(
             &headers,
         )
         .await;
-        if !status.is_success() {
+        // F-L2：成功判定同时看 data.error（信封 code!=0
+        // 时 backend_request 把 message 放进 data.error，
+        // HTTP 状态可能是 200）。
+        let data_error = data
+            .as_ref()
+            .and_then(|d| d.get("error"))
+            .and_then(|e| e.as_str())
+            .map(|e| e.to_string());
+        if !status.is_success() || data_error.is_some() {
             let locale = locale_from_headers(&headers);
             let msg = data
                 .as_ref()
@@ -1230,5 +1286,22 @@ mod tests {
         let mut h5 = h.clone();
         h5.insert(header::ORIGIN, "https://evil.com".parse().unwrap());
         assert!(csrf_origin_rejected(&h5, true));
+    }
+    #[test]
+    fn cookie_value_rejects_conflicting_duplicates() {
+        // F-M1: tossed duplicate with a different value -> None;
+        // same-value duplicates (Path=/ + Path=/admin) pass.
+        assert_eq!(
+            cookie_value("iptv_csrf=abc; iptv_csrf=evil", "iptv_csrf"),
+            None
+        );
+        assert_eq!(
+            cookie_value("iptv_csrf=abc; iptv_csrf=abc", "iptv_csrf").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            cookie_value("a=1; iptv_csrf=abc", "iptv_csrf").as_deref(),
+            Some("abc")
+        );
     }
 }

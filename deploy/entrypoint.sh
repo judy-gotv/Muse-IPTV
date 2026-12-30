@@ -61,7 +61,12 @@ while ! mkdir "$SECRETS_LOCK" 2>/dev/null; do
   fi
   _cur_token="$(cat "$SECRETS_LOCK/owner" 2>/dev/null || true)"
   _now_up="$(_uptime_secs)"
-  if [ -z "$_cur_token" ] || [ "$_cur_token" != "$_seen_token" ]; then
+  # B-L2: owner file missing (holder crashed between mkdir
+  # and writing owner) used to reset the observation timer
+  # every round and never break. Empty token gets a sentinel
+  # so the same-token observation can complete.
+  if [ -z "$_cur_token" ]; then _cur_token="__empty__"; fi
+  if [ "$_cur_token" != "$_seen_token" ]; then
     _seen_token="$_cur_token"
     _seen_since="$_now_up"
   elif [ "$_now_up" != "0" ] && [ $((_now_up - _seen_since)) -ge 10 ]; then
@@ -72,6 +77,7 @@ while ! mkdir "$SECRETS_LOCK" 2>/dev/null; do
       _aside="$SECRETS_LOCK.stale.$$"
       if mv "$SECRETS_LOCK" "$_aside" 2>/dev/null; then
         _moved_token="$(cat "$_aside/owner" 2>/dev/null || true)"
+        if [ -z "$_moved_token" ]; then _moved_token="__empty__"; fi
         if [ "$_moved_token" = "$_seen_token" ]; then
           rm -rf "$_aside" 2>/dev/null || true
         elif [ ! -e "$SECRETS_LOCK" ] && mv "$_aside" "$SECRETS_LOCK" 2>/dev/null; then
@@ -131,18 +137,37 @@ ensure_secret() {
     echo "error: $_key is only $_val_bytes bytes; at least 32 bytes are required. Set a longer $_key, or delete $SECRETS_FILE and restart to regenerate (all sessions are invalidated)." >&2
     exit 1
   fi
+  # B-L1: length alone is not entropy -- a repeated-character
+  # secret ("aaaa...") passes 32 bytes but is guessable.
+  # Require at least 8 distinct characters (generated hex
+  # secrets have 16; values are never logged).
+  _distinct="$(printf '%s' "$_val" | fold -w1 | sort -u | wc -l | tr -d ' ')"
+  if [ "$_distinct" -lt 8 ]; then
+    echo "error: $_key has too little entropy (only $_distinct distinct characters); set a random $_key of at least 32 bytes, or delete $SECRETS_FILE and restart to regenerate (all sessions are invalidated)." >&2
+    exit 1
+  fi
   # 赋值经 export 一次完成（不用 eval，避免值里的特殊字符被二次解析）。
   export "$_key=$_val"
 }
 ensure_secret PLAY_SECRET
 ensure_secret ADMIN_SECRET
+# B-L1: the two secrets must differ -- identical values would
+# let a play-token leak forge admin sessions.
+if [ "$PLAY_SECRET" = "$ADMIN_SECRET" ]; then
+  echo "error: PLAY_SECRET and ADMIN_SECRET must not be identical; set two different random secrets, or delete $SECRETS_FILE and restart to regenerate (all sessions are invalidated)." >&2
+  exit 1
+fi
 release_secrets_lock
 trap - EXIT TERM INT
 case "${MODE:-all}" in
   api) exec /usr/local/bin/iptv-api ;;
   worker) exec /usr/local/bin/iptv-worker ;;
-  portal) LEPTOS_SITE_ADDR=0.0.0.0:8081 exec /usr/local/bin/iptv-portal ;;
-  admin) LEPTOS_SITE_ADDR=0.0.0.0:8082 exec /usr/local/bin/iptv-admin ;;
+  # B-L11: single-service portal/admin honor LEPTOS_SITE_ADDR
+  # (healthcheck reads the same variable; previously the
+  # entrypoint hardcoded 8081/8082 while the probe followed
+  # the env, so a custom port probed the wrong place).
+  portal) LEPTOS_SITE_ADDR="${LEPTOS_SITE_ADDR:-0.0.0.0:8081}" exec /usr/local/bin/iptv-portal ;;
+  admin) LEPTOS_SITE_ADDR="${LEPTOS_SITE_ADDR:-0.0.0.0:8082}" exec /usr/local/bin/iptv-admin ;;
   gateway) exec /usr/local/bin/iptv-gateway ;;
   all)
     # B-M12: supervise all five. Previously gateway was exec'd and

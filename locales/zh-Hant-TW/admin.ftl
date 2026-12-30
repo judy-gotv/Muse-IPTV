@@ -125,6 +125,7 @@ admin-upload-task-lines = 已讀行
 admin-upload-task-channels = 已解析頻道
 admin-upload-task-imported = 已匯入
 admin-upload-task-errors = 行錯誤
+admin-upload-task-noscript = 未啟用 JavaScript：本頁每 5 秒自動重新整理；最終結果見「訂閱源」頁。
 admin-onetime-error-backend-unreachable = 後端無法連線
 admin-onetime-error-login-failed = 登入失敗
 admin-onetime-error-reset-totp-failed = 重設 TOTP 失敗

@@ -425,9 +425,12 @@ input.mono, textarea.mono, select.mono { font-size: 16px; }
   .sidebar.mobile-open { display: flex; position: fixed; z-index: 40; top: 0; bottom: 0; left: 0; width: min(264px, 85vw); box-shadow: var(--shadow-l, 0 8px 32px rgb(0 0 0 / 24%)); overflow-y: auto; overscroll-behavior: contain; }
   /* F-M7：checkbox 选中即展开抽屉（无 JS/wasm 亦可达）；
      hydrate 后与 mobile_open 信号双向同步。 */
-  .app-shell:has(> .mobile-nav-checkbox:checked) .sidebar { display: flex; position: fixed; z-index: 40; top: 0; bottom: 0; left: 0; width: min(264px, 85vw); box-shadow: var(--shadow-l, 0 8px 32px rgb(0 0 0 / 24%)); overflow-y: auto; overscroll-behavior: contain; }
-  .app-shell:has(> .mobile-nav-checkbox:checked) .sidebar-overlay-label { display: block; position: fixed; inset: 0; z-index: 39; background: rgb(0 0 0 / 40%); cursor: pointer; }
-  .app-shell:has(> .mobile-nav-checkbox:focus-visible) .mobile-nav-toggle { outline: 2px solid var(--c-accent); outline-offset: 2px; }
+  /* F-L4：兄弟选择器替代 :has，老浏览器（无 :has）无 JS
+     时抽屉同样可开；checkbox 是 .app-shell 首子元素，
+     sidebar/overlay/app-main 均为其后续兄弟。 */
+  .mobile-nav-checkbox:checked ~ .sidebar { display: flex; position: fixed; z-index: 40; top: 0; bottom: 0; left: 0; width: min(264px, 85vw); box-shadow: var(--shadow-l, 0 8px 32px rgb(0 0 0 / 24%)); overflow-y: auto; overscroll-behavior: contain; }
+  .mobile-nav-checkbox:checked ~ .sidebar-overlay-label { display: block; position: fixed; inset: 0; z-index: 39; background: rgb(0 0 0 / 40%); cursor: pointer; }
+  .mobile-nav-checkbox:focus-visible ~ .app-main .mobile-nav-toggle { outline: 2px solid var(--c-accent); outline-offset: 2px; }
   .mobile-nav-checkbox { display: block; }
   .mobile-nav-toggle { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; cursor: pointer; }
   .sidebar-overlay { display: block; position: fixed; inset: 0; z-index: 39; border: 0; padding: 0; background: rgb(0 0 0 / 40%); cursor: pointer; }

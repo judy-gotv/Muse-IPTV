@@ -525,7 +525,8 @@ async fn change_password_verify_is_rate_limited() {
         device_id: "dev".to_string(),
         locale: "zh-Hans-CN".to_string(),
     };
-    for i in 0..10 {
+    // v0.1.36 A35-M2：改密尝试限流 user 5/分钟，先于验密失败桶触发。
+    for i in 0..5 {
         let err = me::change_password(
             State(state.clone()),
             auth(),

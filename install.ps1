@@ -107,8 +107,13 @@ function Release-InstallMutex {
     $script:MutexHeld = $false
   }
 }
-# (No trap: a trap-break could mask the failure exit code for
-# automation; every top-level throw/exit below releases first.)
+# B-L6: everything below runs in try/finally so every throw
+# path releases the mutex (several throws previously skipped
+# Release-InstallMutex; under irm|iex the host stays alive and
+# the next run saw a bogus "already running"). Explicit
+# releases before exit stay (exit does not run finally);
+# Release-InstallMutex is idempotent via $script:MutexHeld.
+try {
 $Repo = "judy-gotv/Muse-IPTV"
 $TaskNames = @("Muse-IPTV API", "Muse-IPTV Worker", "Muse-IPTV Portal", "Muse-IPTV Admin", "Muse-IPTV Gateway")
 
@@ -125,6 +130,16 @@ function Write-Utf8NoBom($File, $Lines) {
   $tmp = Join-Path $dir (".tmp-" + [guid]::NewGuid().ToString("N"))
   try {
     [System.IO.File]::WriteAllLines($tmp, [string[]]$Lines, $enc)
+    # B-M1: Move-Item keeps the temp file ACL, which inherits
+    # Users RX from the install dir. Replacing a restricted
+    # .env (change-port path, no later Protect) silently made
+    # every secret readable by all local users. Copy the
+    # existing target ACL onto the temp file before the move;
+    # fail closed if that cannot be done.
+    if (Test-Path $File) {
+      $existingAcl = Get-Acl -Path $File
+      Set-Acl -Path $tmp -AclObject $existingAcl
+    }
     Move-Item $tmp $File -Force
   } catch {
     Remove-Item $tmp -Force -ErrorAction SilentlyContinue
@@ -154,16 +169,49 @@ function Read-TextLines($File) {
   }
   return $lines
 }
+# B-M2: .env parsing matches how the value will really be read
+# (dotenvy / shell source): leading whitespace, optional
+# "export " prefix, spaces around "=", paired quotes, trailing
+# comment on unquoted values. A quoted or export-prefixed
+# DATABASE_URL used to be misread as non-SQLite and the
+# pre-upgrade DB snapshot was silently skipped. Duplicate keys:
+# last line wins; Snapshot-Db hard-fails on duplicate
+# DATABASE_URL instead of guessing which file to snapshot.
+function ConvertFrom-EnvLine($Line, $Key) {
+  $s = $Line -replace '^\s+', ''
+  $s = $s -replace '^export\s+', ''
+  $eq = $s.IndexOf('=')
+  if ($eq -lt 0) { return $null }
+  $k = $s.Substring(0, $eq).Trim()
+  if ($k -ne $Key) { return $null }
+  $v = $s.Substring($eq + 1) -replace '^\s+', ''
+  if ($v -match '^"(.*)"\s*$') { return $Matches[1] }
+  if ($v -match "^'(.*)'\s*$") { return $Matches[1] }
+  $v = $v -replace '\s+#.*$', ''
+  return $v.TrimEnd()
+}
 function Get-EnvValue($File, $Key) {
   if (-not (Test-Path $File)) { return "" }
-  $line = Select-String -Path $File -Pattern "^$Key=" -Encoding UTF8 | Select-Object -First 1
-  if ($null -eq $line) { return "" }
-  return $line.Line.Substring($Key.Length + 1)
+  $val = ""
+  foreach ($line in @(Read-TextLines $File)) {
+    $parsed = ConvertFrom-EnvLine $line $Key
+    if ($null -ne $parsed) { $val = $parsed }
+  }
+  return $val
+}
+function Get-EnvKeyCount($File, $Key) {
+  if (-not (Test-Path $File)) { return 0 }
+  $n = 0
+  foreach ($line in @(Read-TextLines $File)) {
+    if ($null -ne (ConvertFrom-EnvLine $line $Key)) { $n++ }
+  }
+  return $n
 }
 function Set-EnvValue($File, $Key, $Value) {
   $lines = @()
   if (Test-Path $File) {
-    $lines = @(Read-TextLines $File | Where-Object { $_ -notmatch "^$Key=" })
+    # Drop every variant line so duplicates never accumulate.
+    $lines = @(Read-TextLines $File | Where-Object { $_ -notmatch "^\s*(export\s+)?$Key\s*=" })
   }
   $lines += "$Key=$Value"
   Write-Utf8NoBom $File $lines
@@ -566,6 +614,12 @@ function Snapshot-Db($DestDir, $DbPathOverride = "") {
     Write-Host "警告：已按 -SkipDbSnapshot 跳过升级前 DB 快照；新版迁移后回滚将无法恢复数据库。"
     return
   }
+  # B-M2: duplicate DATABASE_URL lines -- dotenvy takes the
+  # first, shell source takes the last; guessing could
+  # snapshot the wrong database. Hard-fail (ASCII output).
+  if ((Test-Path $EnvFile) -and (Get-EnvKeyCount $EnvFile "DATABASE_URL") -gt 1) {
+    throw "DATABASE_URL appears more than once in $EnvFile; cannot tell which database to snapshot. Remove the duplicate lines and rerun, or pass -SkipDbSnapshot after backing up manually."
+  }
   $db = $DbPathOverride
   if (-not $db) { $db = Get-DbPath }
   if (-not $db) {
@@ -701,7 +755,14 @@ function Set-RestrictedAcl($Path, $AllowUsersRx) {
   $adminSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
   $systemSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")
   $usersSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-545")
-  $isDir = (Get-Item $Path).PSIsContainer
+  # B-L5: never follow a reparse point target -- Set-Acl
+  # through a junction/symlink would rewrite ACLs outside
+  # the install dir. Fail closed.
+  $targetItem = Get-Item $Path -Force
+  if ($targetItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+    throw "Refusing to set ACL through reparse point $Path; remove the junction/symlink and rerun."
+  }
+  $isDir = $targetItem.PSIsContainer
   if ($isDir) {
     $acl = New-Object System.Security.AccessControl.DirectorySecurity
     $inherit = [System.Security.AccessControl.InheritanceFlags]"ContainerInherit, ObjectInherit"
@@ -730,7 +791,9 @@ function Set-RestrictedAcl($Path, $AllowUsersRx) {
     $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
     if ($sid -eq "S-1-5-18" -or $sid -eq "S-1-5-32-544") { continue }
     if ($AllowUsersRx -and $sid -eq "S-1-5-32-545" -and $rule.AccessControlType -eq "Allow") {
-      $writeBits = [System.Security.AccessControl.FileSystemRights]"Write, Delete, ChangePermissions, TakeOwnership"
+      # B-L5: DeleteSubdirectoriesAndFiles is a separate bit
+      # not covered by Write/Delete; AppendData likewise.
+      $writeBits = [System.Security.AccessControl.FileSystemRights]"Write, AppendData, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership"
       if (($rule.FileSystemRights -band $writeBits) -eq 0) { continue }
     }
     throw "收紧 $Path ACL 后回读仍有其他主体可访问（$sid $($rule.FileSystemRights)），已中止，未注册 SYSTEM 计划任务。"
@@ -746,9 +809,13 @@ function Get-ChildItemsNoReparse($Root) {
     $dir = $stack[-1]
     if ($stack.Count -eq 1) { $stack = @() } else { $stack = @($stack[0..($stack.Count - 2)]) }
     foreach ($item in @(Get-ChildItem -Path $dir -Force -ErrorAction SilentlyContinue)) {
-      if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+      # B-L5: reparse children are included (not descended
+      # into) so Set-RestrictedAcl fails closed on them
+      # instead of silently leaving a junction in place.
       $result += $item
-      if ($item.PSIsContainer) { $stack += $item.FullName }
+      if ($item.PSIsContainer -and -not ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        $stack += $item.FullName
+      }
     }
   }
   return $result
@@ -1380,3 +1447,6 @@ Show-Summary $Port
 if ($installed) { Write-Host "升级完成：Muse-IPTV $Version" } else { Write-Host "安装完成：Muse-IPTV $Version" }
 Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 Release-InstallMutex
+} finally {
+  Release-InstallMutex
+}

@@ -47,15 +47,27 @@ pub fn api_base() -> String {
     std::env::var("IPTV_API_BASE").unwrap_or_else(|_| "http://127.0.0.1:8080".to_string())
 }
 
-/// 从 `Cookie:` 头取值。
+/// 从 `Cookie:` 头取值（F-M1）：同名多值且值不一致时返回
+/// `None`——子域以 `Domain=父域` + 长 Path 投毒同名
+/// `iptv_csrf`/会话 Cookie 时，浏览器会把投毒值与真值一并
+/// 发来，取首个匹配等于让投毒者决定会话/token；值相同的
+/// 重复（后台会话 Path=/ 与 Path=/admin 双份同值）照常放行。
 pub fn cookie_value(header: &str, name: &str) -> Option<String> {
-    header.split(';').find_map(|kv| {
+    let mut found: Option<String> = None;
+    for kv in header.split(';') {
         let mut it = kv.splitn(2, '=');
-        match (it.next(), it.next()) {
-            (Some(k), Some(v)) if k.trim() == name => Some(v.trim().to_string()),
-            _ => None,
+        if let (Some(k), Some(v)) = (it.next(), it.next()) {
+            if k.trim() == name {
+                let v = v.trim().to_string();
+                match &found {
+                    None => found = Some(v),
+                    Some(prev) if *prev == v => {}
+                    Some(_) => return None,
+                }
+            }
         }
-    })
+    }
+    found
 }
 
 /// 请求上下文里的 Cookie 头（server fn 内使用）。
@@ -707,7 +719,13 @@ fn PortalLayout(
                 <button class="btn btn-plain" type="submit">{t_or("common.logout", "Sign out")}</button>
             </form>
         </Toolbar>
-        <div class="page">{children()}</div>
+        <div class="page">
+            // F-L1：flash 提示提至布局层，全部布局页可见
+            // （此前只有 /me 与 /settings 有，跳到其他页
+            // 操作结果无声消失或串页误报）。
+            <FlashNotice/>
+            {children()}
+        </div>
         <TabBar items=tabs aria_label=t_or("common.navigation", "Navigation")/>
     }
 }
@@ -765,16 +783,23 @@ fn ErrorNotice(
 /// 过期自动消失。
 #[component]
 fn FlashNotice() -> impl IntoView {
-    let flash = parts_cookie("iptv_flash_portal").and_then(|v| iptv_ui::parse_flash_cookie(&v));
+    // F-L1：只在 Cookie 绑定的目标路径展示；串页时不展示
+    // 也不清，回到目标页（90 秒内）仍能看到。
+    let pathname = use_location().pathname.get_untracked();
+    let flash = parts_cookie("iptv_flash_portal")
+        .and_then(|v| iptv_ui::parse_flash_cookie_for(&v, Some(&pathname)));
+    let shown = flash.is_some();
     Effect::new(move |_| {
-        #[cfg(not(feature = "ssr"))]
-        {
-            use wasm_bindgen::JsCast;
-            if let Some(html) = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.dyn_into::<web_sys::HtmlDocument>().ok())
+        if shown {
+            #[cfg(not(feature = "ssr"))]
             {
-                let _ = html.set_cookie("iptv_flash_portal=; Path=/; Max-Age=0");
+                use wasm_bindgen::JsCast;
+                if let Some(html) = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.dyn_into::<web_sys::HtmlDocument>().ok())
+                {
+                    let _ = html.set_cookie("iptv_flash_portal=; Path=/; Max-Age=0");
+                }
             }
         }
     });
@@ -1031,7 +1056,6 @@ fn MePage() -> impl IntoView {
     let save_token_msg = t_or("portal.subscription-token-save-confirm", "Saving a new subscription token immediately invalidates the old subscription URL and issued playback URLs. Continue?");
     view! {
         <PortalLayout title=t_or("common.nav-me", "My Profile") active="me">
-            <FlashNotice/>
             <Suspense fallback=LoadingSkeleton>
                 {move || me.get().map(|res| match res {
                     Ok(Some(m)) => {
@@ -1475,7 +1499,6 @@ fn SettingsPage() -> impl IntoView {
     let me = Resource::new_blocking(|| (), |_| async move { api_me().await });
     view! {
         <PortalLayout title=t_or("common.nav-settings", "Settings") active="settings">
-            <FlashNotice/>
             <Suspense fallback=LoadingSkeleton>
                 {move || me.get().map(|res| match res {
                     Ok(Some(m)) => view! {

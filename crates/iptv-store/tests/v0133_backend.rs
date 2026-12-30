@@ -198,7 +198,10 @@ async fn endpoint_patch_backup_equals_play_rejected() {
     assert!(err.to_string().contains("validation:"), "{err}");
 }
 
-/// B32-M4：租约过期但会话刚续活（heartbeat 新）不误过期。
+/// B35-L3（取代 B32-M4 口径）：租约活动过期时会话随
+/// 租约同判过期——心跳不再续租约（A35-L9），只刷心跳
+/// 的会话留 active 是分叉僵尸。分片 touch 与过期批的
+/// 竞态由租约行锁+活动复核串行，不靠心跳复核。
 #[tokio::test]
 async fn expire_keeps_fresh_heartbeat_session() {
     let fx = setup().await;
@@ -231,7 +234,7 @@ async fn expire_keeps_fresh_heartbeat_session() {
             .fetch_one(store.pool())
             .await
             .unwrap();
-    assert_eq!(status, "active");
+    assert_eq!(status, "expired");
 }
 
 /// B32-M2：同名非唯一索引 migrate 自愈为唯一。
