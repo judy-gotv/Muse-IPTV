@@ -185,3 +185,4 @@ admin-confirm-sync-source = ソース { $name } を今すぐ同期しますか�
 admin-confirm-import-groups = 選択したグループをインポートしますか？対象グループの既存チャンネルが更新される場合があります。
 admin-confirm-registration-toggle = 公開登録の設定を変更しますか？
 admin-confirm-admin-role-change = 管理者 { $name } の役割 / TOTP 要件を変更しますか？
+admin-logout-stateless-note = サインアウトはこのブラウザの cookie のみを消去します。セッション cookie は期限まで有効です

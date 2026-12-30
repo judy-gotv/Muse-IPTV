@@ -213,7 +213,9 @@ pub fn is_text_editable(tag_name: &str, input_type: &str, content_editable: bool
 
 /// 可聚焦元素选择器：链接、按钮、输入、下来框与自定义 `tabindex` 元素。
 #[cfg(target_arch = "wasm32")]
-const FOCUSABLE_SELECTOR: &str = "a[href], button, input, select, textarea, [tabindex]";
+// F37-L13：video[controls] 入选——电视端可聚焦播放器控件。
+const FOCUSABLE_SELECTOR: &str =
+    "a[href], button, input, select, textarea, video[controls], [tabindex]";
 
 /// 当前页是否为电视端（`<html data-device="tv">`，由服务端按 Cookie/UA 写）。
 #[cfg(target_arch = "wasm32")]
@@ -362,6 +364,14 @@ pub fn handle_keydown(ev: &web_sys::KeyboardEvent, home_href: &str) {
             if active_is_text_editable(&document) {
                 return;
             }
+            // F37-L13：焦点在 video 上时方向键放行给原生
+            // seek/音量，不劫持移焦（移出播放器用 Back/Tab）。
+            if document
+                .active_element()
+                .is_some_and(|el| el.tag_name() == "VIDEO")
+            {
+                return;
+            }
             ev.prevent_default();
             move_focus(&document, dir);
         }
@@ -376,7 +386,7 @@ pub fn handle_keydown(ev: &web_sys::KeyboardEvent, home_href: &str) {
             }
             if matches!(
                 active.tag_name().as_str(),
-                "A" | "BUTTON" | "INPUT" | "SELECT" | "TEXTAREA"
+                "A" | "BUTTON" | "INPUT" | "SELECT" | "TEXTAREA" | "VIDEO"
             ) {
                 return;
             }
@@ -387,6 +397,17 @@ pub fn handle_keydown(ev: &web_sys::KeyboardEvent, home_href: &str) {
         }
         DpadKey::Back => {
             if active_is_text_editable(&document) {
+                return;
+            }
+            // F37-L13：后台抽屉打开时 Back 只关抽屉（抽屉的
+            // Esc 监听负责关闭+回焦点），不再同时 history.back
+            // 把用户带离当前页。抽屉开关 checkbox 勾选即打开态。
+            if document
+                .query_selector("#admin-nav-toggle:checked")
+                .ok()
+                .flatten()
+                .is_some()
+            {
                 return;
             }
             ev.prevent_default();

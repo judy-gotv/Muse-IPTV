@@ -46,6 +46,7 @@ fn super_admin(id: i64) -> AdminAuth {
         admin_id: id,
         username: "root".to_string(),
         role: AdminRole::SuperAdmin,
+        peer: None,
     }
 }
 
@@ -54,6 +55,7 @@ fn role_auth(id: i64, role: AdminRole) -> AdminAuth {
         admin_id: id,
         username: "viewer".to_string(),
         role,
+        peer: None,
     }
 }
 

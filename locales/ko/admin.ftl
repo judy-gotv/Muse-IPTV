@@ -185,3 +185,4 @@ admin-confirm-sync-source = 소스 { $name }을(를) 지금 동기화하시겠�
 admin-confirm-import-groups = 선택한 그룹을 가져오시겠습니까? 대상 그룹의 기존 채널이 업데이트될 수 있습니다.
 admin-confirm-registration-toggle = 공개 등록 설정을 변경하시겠습니까?
 admin-confirm-admin-role-change = 관리자 { $name }의 역할 / TOTP 요구사항을 변경하시겠습니까?
+admin-logout-stateless-note = 로그아웃은 이 브라우저의 쿠키만 지웁니다. 세션 쿠키는 만료 전까지 유효합니다

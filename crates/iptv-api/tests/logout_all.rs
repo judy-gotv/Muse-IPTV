@@ -102,9 +102,14 @@ async fn logout_all_revokes_every_session_including_current() {
         device_id: "dev-phone".to_string(),
         locale: "zh-Hans-CN".to_string(),
     };
-    let resp = auth::logout_all(State(state.clone()), auth, HeaderMap::new())
-        .await
-        .unwrap();
+    let resp = auth::logout_all(
+        State(state.clone()),
+        auth,
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
+        HeaderMap::new(),
+    )
+    .await
+    .unwrap();
     assert_eq!(resp.status(), axum::http::StatusCode::OK);
     // 全部会话失效，含当前会话（旧行为传 Some(session_id) 会漏掉当前会话）。
     assert!(state
@@ -179,9 +184,14 @@ async fn account_login_has_no_device_cap() {
         device_id: "fp-a".to_string(),
         locale: "zh-Hans-CN".to_string(),
     };
-    auth::logout_all(State(state.clone()), auth_ctx, HeaderMap::new())
-        .await
-        .unwrap();
+    auth::logout_all(
+        State(state.clone()),
+        auth_ctx,
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
+        HeaderMap::new(),
+    )
+    .await
+    .unwrap();
     assert!(state
         .store
         .list_portal_sessions(user.id)

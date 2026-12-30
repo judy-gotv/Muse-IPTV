@@ -106,13 +106,27 @@ fn valid_host_header(raw: &str) -> Option<String> {
 
 /// 对外 origin（订阅 URL / M3U 台地址用）。
 pub fn public_origin(state: &AppState, headers: &HeaderMap) -> String {
+    public_origin_with_peer(state, headers, None)
+}
+
+/// A37-L5：转发头只在对端为本机/内网时采信（公网对端
+/// 自带 X-Forwarded-Host/Proto 可把订阅地址指向攻击者
+/// 域）；公网对端只认 Host 头本身。
+pub fn public_origin_with_peer(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+) -> String {
+    let trust_forwarded = crate::peer_trusts_forwarded(peer);
     let host = headers
         .get("x-forwarded-host")
+        .filter(|_| trust_forwarded)
         .or_else(|| headers.get(header::HOST))
         .and_then(|v| v.to_str().ok())
         .and_then(valid_host_header);
     let scheme = headers
         .get("x-forwarded-proto")
+        .filter(|_| trust_forwarded)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| s == "http" || s == "https")
@@ -132,18 +146,33 @@ pub fn subscription_response(
     headers: &HeaderMap,
     account: &UserAccount,
 ) -> SubscriptionTokenResponse {
+    subscription_response_with_peer(state, headers, account, None)
+}
+
+pub fn subscription_response_with_peer(
+    state: &AppState,
+    headers: &HeaderMap,
+    account: &UserAccount,
+    peer: Option<std::net::SocketAddr>,
+) -> SubscriptionTokenResponse {
     SubscriptionTokenResponse {
         subscription_token: account.subscription_token.clone(),
         subscription_url: format!(
             "{}/sub/{}.m3u",
-            public_origin(state, headers),
+            public_origin_with_peer(state, headers, peer),
             account.subscription_token
         ),
         subscription_token_version: account.user.subscription_token_version,
     }
 }
 
-async fn audit_user(state: &Arc<AppState>, user_id: i64, action: &str, headers: &HeaderMap) {
+async fn audit_user(
+    state: &Arc<AppState>,
+    user_id: i64,
+    action: &str,
+    headers: &HeaderMap,
+    peer: std::net::SocketAddr,
+) {
     // 审计只记动作与用户 id，绝不记订阅 Token 或密码相关值。
     // 中1（v0.1.26）：写失败走统一入口留日志+指标，不再静默吞。
     crate::write_audit_logged(
@@ -156,7 +185,7 @@ async fn audit_user(state: &Arc<AppState>, user_id: i64, action: &str, headers: 
             object_id: user_id.to_string(),
             before_json: None,
             after_json: None,
-            ip_address: crate::client_ip(headers, None),
+            ip_address: crate::client_ip(headers, Some(peer)),
         },
     )
     .await;
@@ -167,6 +196,7 @@ async fn audit_user(state: &Arc<AppState>, user_id: i64, action: &str, headers: 
 pub async fn get_me(
     State(state): State<Arc<AppState>>,
     auth: PortalAuth,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
 ) -> ApiResult<MeResponse> {
     let account = load_account(&state, auth.user_id).await?;
@@ -188,7 +218,7 @@ pub async fn get_me(
         .list_public_channel_groups()
         .await
         .map_err(ApiError::from)?;
-    let sub = subscription_response(&state, &headers, &account);
+    let sub = subscription_response_with_peer(&state, &headers, &account, Some(peer));
     ok(MeResponse {
         user: MeUser {
             id: user.id,
@@ -226,21 +256,25 @@ fn check_password_change_limit(
     headers: &HeaderMap,
     peer: Option<std::net::SocketAddr>,
 ) -> Result<(), ApiError> {
-    if !state
-        .password_change_user_limiter
-        .check(&format!("pw-change-user:{user_id}"))
+    // A37-L2：先 peek 双桶再双记——旧版顺序 check 时一桶
+    // 已满仍消耗另一桶（同 NAT 他人/IP 预算连带消耗）。
+    let user_key = format!("pw-change-user:{user_id}");
+    // IP 桶只在能确定客户端 IP 时计（无网关头/peer 时不
+    // 落全站共享 unknown 桶连带锁死）。
+    let ip_key = crate::client_ip(headers, peer).map(|ip| format!("pw-change-ip:{ip}"));
+    if state.password_change_user_limiter.is_limited(&user_key)
+        || ip_key
+            .as_deref()
+            .is_some_and(|k| state.password_change_ip_limiter.is_limited(k))
     {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     }
-    // IP 桶只在能确定客户端 IP 时计（无网关头/peer 时不
-    // 落全站共享 unknown 桶连带锁死）。
-    if let Some(ip) = crate::client_ip(headers, peer) {
-        if !state
-            .password_change_ip_limiter
-            .check(&format!("pw-change-ip:{ip}"))
-        {
-            return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
-        }
+    if !state.password_change_user_limiter.check(&user_key)
+        || ip_key
+            .as_deref()
+            .is_some_and(|k| !state.password_change_ip_limiter.check(k))
+    {
+        return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     }
     Ok(())
 }
@@ -261,11 +295,13 @@ fn forget_known_good_for_account(state: &Arc<AppState>, account: &UserAccount) {
 pub async fn setup_account(
     State(state): State<Arc<AppState>>,
     auth: PortalAuth,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<SetupAccountRequest>,
 ) -> ApiResult<serde_json::Value> {
-    // A35-M2：补设尝试限流（成功失败都计数，进 Argon2 前）。
-    check_password_change_limit(&state, auth.user_id, &headers, None)?;
+    // A35-M2/A37-L2：补设尝试限流（成功失败都计数，进
+    // Argon2 前）；带真实 peer，IP 桶不再只靠转发头。
+    check_password_change_limit(&state, auth.user_id, &headers, Some(peer))?;
     let account = load_account(&state, auth.user_id).await?;
     if !account.user.account_setup_required {
         return Err(ApiError::new(
@@ -396,12 +432,17 @@ pub async fn change_password(
         .map_err(crate::argon2_error)?;
     // M-A（v0.1.19）：改密 + bump + 吊销其他会话（当前保留）+
     // 结束租约同一事务。
-    state
+    // A37-L11：store 返回 false（用户已不存在）不得假
+    // 成功假审计。
+    let updated = state
         .store
         .set_user_password_hash_and_revoke(auth.user_id, &password_hash, Some(auth.session_id))
         .await
         .map_err(ApiError::from)?;
-    audit_user(&state, auth.user_id, "user.password_change", &headers).await;
+    if !updated {
+        return Err(ApiError::new(ErrorCode::NotFound, "user not found"));
+    }
+    audit_user(&state, auth.user_id, "user.password_change", &headers, peer).await;
     forget_known_good_for_account(&state, &account);
     ok(serde_json::json!({ "updated": true }))
 }
@@ -438,7 +479,12 @@ async fn guard_token_change(
     let ip = crate::client_ip(headers, Some(peer)).unwrap_or_else(|| "unknown".to_string());
     let user_key = format!("token-change-user:{}", auth.user_id);
     let ip_key = format!("token-change-ip:{ip}");
-    if !state.token_change_limiter.check(&user_key) || !state.token_change_limiter.check(&ip_key) {
+    // A37-L2：先 peek 双 key 再双记，不连带消耗。
+    if state.token_change_limiter.is_limited(&user_key)
+        || state.token_change_limiter.is_limited(&ip_key)
+        || !state.token_change_limiter.check(&user_key)
+        || !state.token_change_limiter.check(&ip_key)
+    {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     }
     let account = load_account(state, auth.user_id).await?;
@@ -550,9 +596,15 @@ pub async fn update_subscription_token(
         auth.user_id,
         "user.subscription_token_update",
         &headers,
+        peer,
     )
     .await;
-    ok(subscription_response(&state, &headers, &account))
+    ok(subscription_response_with_peer(
+        &state,
+        &headers,
+        &account,
+        Some(peer),
+    ))
 }
 
 /// POST /api/v1/me/subscription-token/reset：随机重置订阅 Token。
@@ -577,9 +629,15 @@ pub async fn reset_subscription_token(
         auth.user_id,
         "user.subscription_token_reset",
         &headers,
+        peer,
     )
     .await;
-    ok(subscription_response(&state, &headers, &account))
+    ok(subscription_response_with_peer(
+        &state,
+        &headers,
+        &account,
+        Some(peer),
+    ))
 }
 
 /// GET /sub/{token}.m3u：凭订阅 Token 获取全部 active/public 频道。
@@ -593,8 +651,12 @@ pub async fn subscription_m3u(
 ) -> Result<Response, ApiError> {
     // 中2（v0.1.27）：失败桶后置——旧版查库前按 IP 拦截，
     // 同 IP 任一攻击者刷满失败桶即连带合法订阅刷新 429。
-    // 现在先查 Token，命中合法订阅不受桶影响；失败记桶，
-    // 桶满后失败响应改 429 钳制猜测速率。
+    // A37-L3：失败桶改「预记+成功退还」——旧版 peek 后
+    // 查 DB、失败再 record，并发猜测可全部越过 peek 打
+    // DB；现在查 DB 前原子预记一笔（桶满直接 429 不打
+    // DB），验证成功退还，净计数只记失败。known-good
+    // 缓存命中的合法 Token 不预记、不受桶满影响（缓存
+    // 只绕桶门不绕鉴权，撤销/停用仍即时生效）。
     let ip = crate::client_ip(&headers, Some(peer)).unwrap_or_else(|| "unknown".to_string());
     let fail_key = format!("sub-fail:{ip}");
     let not_found = |state: &Arc<AppState>| {
@@ -611,54 +673,88 @@ pub async fn subscription_m3u(
     if token.contains('/') || !iptv_core::validate_subscription_token(token) {
         return Err(not_found(&state));
     }
-    // A-L1：失败桶已满时，近期验证成功过的 Token（hash
-    // 缓存命中）才继续查 DB，随机猜测直接 429 不打 DB；
-    // 缓存只绕桶门不绕鉴权，撤销/停用仍即时生效。
     let token_hash = {
         use sha2::{Digest, Sha256};
         hex::encode(Sha256::digest(token.as_bytes()))
     };
-    if state.preauth_fail_limiter.is_limited(&fail_key) {
-        let known_good = state
-            .sub_token_good_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&token_hash)
-            .is_some_and(|exp| *exp > std::time::Instant::now());
-        if !known_good {
-            return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+    let known_good = state
+        .sub_token_good_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&token_hash)
+        .is_some_and(|exp| *exp > std::time::Instant::now());
+    let reserved = if known_good {
+        false
+    } else if state.preauth_fail_limiter.check(&fail_key) {
+        true
+    } else {
+        return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+    };
+    // 预记已记账的失败响应：桶满改 429，未满 404；
+    // known-good 路径未预记，失败时补记一笔。
+    let failure = |state: &Arc<AppState>| {
+        if !reserved {
+            state.preauth_fail_limiter.record_failure(&fail_key);
         }
-    }
+        if state.preauth_fail_limiter.is_limited(&fail_key) {
+            ApiError::new(ErrorCode::RateLimited, "too many requests")
+        } else {
+            ApiError::new(ErrorCode::NotFound, "subscription not found")
+        }
+    };
     // A32-L2：订阅限流前置到查 DB 前（key 用 token 哈希，
     // 合法 token 与猜测 token 不同桶不连带）——known-good
-    // 缓存绕失败桶时也不能不限速打 DB。
-    crate::check_playback_limit(&state.sub_limiter, &format!("sub:{ip}:{token_hash}"))?;
+    // 缓存绕失败桶时也不能不限速打 DB。限流拒绝不是
+    // Token 失败，退还预记。
+    if let Err(e) =
+        crate::check_playback_limit(&state.sub_limiter, &format!("sub:{ip}:{token_hash}"))
+    {
+        if reserved {
+            state.preauth_fail_limiter.refund(&fail_key);
+        }
+        return Err(e);
+    }
     let account = match state.store.find_user_by_subscription_token(token).await {
         Ok(Some(account)) => account,
-        Ok(None) => return Err(not_found(&state)),
-        Err(e) => return Err(ApiError::from(e)),
+        Ok(None) => return Err(failure(&state)),
+        Err(e) => {
+            if reserved {
+                state.preauth_fail_limiter.refund(&fail_key);
+            }
+            return Err(ApiError::from(e));
+        }
     };
     if iptv_core::ensure_user_can_play(&account.user, Utc::now()).is_err() {
         // A-L1：停用/过期与查无此 Token 同回 404，不再以
         // 不同错误码成有效 Token 预言机。
-        return Err(not_found(&state));
+        return Err(failure(&state));
     }
-    // A35-M3：每用户订阅生成限流（跨 IP 聚合 30 次/分钟）
-    // + 每用户并发 2——分布式 IP 用同一 Token 此前可不限
-    // 速放大全量频道拉取/HMAC/M3U 内存生成。合法播放器
-    // 刷新订阅远低于此。许可持有到生成结束。
-    crate::check_playback_limit(
-        &state.sub_user_limiter,
-        &format!("sub-user:{}", account.user.id),
-    )?;
+    if reserved {
+        state.preauth_fail_limiter.refund(&fail_key);
+    }
+    // A35-M3/A37-M3：每用户并发 2 + 全局并发 4——此前
+    // 无全局钳制，多账号慢读可堆积全量 M3U（49.5 万台
+    // 单次约 95MB）OOM。许可移入流式响应体，持有到
+    // 下载结束/断开，不再生成完即释放。
+    // A37-L3：先取许可再记每用户生成配额——旧版配额在
+    // 许可前消耗，并发被拒的请求也烧 30 次/分钟预算。
     let sub_sem = AppState::keyed_semaphore_with_permits(
         &state.sub_user_semaphores,
         &format!("sub-user:{}", account.user.id),
         2,
     );
-    let _sub_permit = sub_sem
+    let user_permit = sub_sem
         .try_acquire_owned()
         .map_err(|_| ApiError::new(ErrorCode::RateLimited, "too many requests"))?;
+    let global_permit = state
+        .sub_global_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::new(ErrorCode::RateLimited, "too many requests"))?;
+    crate::check_playback_limit(
+        &state.sub_user_limiter,
+        &format!("sub-user:{}", account.user.id),
+    )?;
     {
         let mut cache = state
             .sub_token_good_cache
@@ -685,44 +781,82 @@ pub async fn subscription_m3u(
         .list_subscription_channels()
         .await
         .map_err(ApiError::from)?;
-    let origin = public_origin(&state, &headers);
+    let origin = public_origin_with_peer(&state, &headers, Some(peer));
     let exp = Utc::now().timestamp() + 7 * 86400;
-    // 预分配避免大订阅反复扩容的内存峰值。
-    let mut out = String::with_capacity(16 + channels.len() * 192);
-    out.push_str("#EXTM3U\n");
-    for ch in channels {
-        let name = ch.display_name.clone().unwrap_or_else(|| ch.name.clone());
-        let url = format!(
-            "{}{}",
-            origin,
-            sign_user_play_url(
-                state.config.play_secret.as_bytes(),
-                &format!("/p/{}.m3u8", ch.id),
-                account.user.id,
-                ch.id,
-                account.user.subscription_token_version,
-                account.user.play_credential_version,
-                exp,
-            )
-        );
-        out.push_str(&format!(
-            "#EXTINF:-1 tvg-id=\"{}\" tvg-name=\"{}\" group-title=\"{}\",{}\n{}\n",
-            m3u_attr(&ch.tvg_id.clone().unwrap_or_default()),
-            m3u_attr(&name),
-            m3u_attr(&ch.group_title.clone().unwrap_or_default()),
-            m3u_title(&name),
-            url,
-        ));
+    // A37-M3：流式生成（每块 512 台）——不再整份 M3U
+    // 字符串进内存；许可随流状态持有到下载结束，
+    // 慢读客户端占的只是 4 个全局许可之一。
+    struct SubStream {
+        channels: std::vec::IntoIter<iptv_store::SubscriptionChannel>,
+        header_sent: bool,
+        origin: String,
+        play_secret: String,
+        user_id: i64,
+        subscription_token_version: i64,
+        play_credential_version: i64,
+        exp: i64,
+        _user_permit: tokio::sync::OwnedSemaphorePermit,
+        _global_permit: tokio::sync::OwnedSemaphorePermit,
     }
+    let stream_state = SubStream {
+        channels: channels.into_iter(),
+        header_sent: false,
+        origin,
+        play_secret: state.config.play_secret.clone(),
+        user_id: account.user.id,
+        subscription_token_version: account.user.subscription_token_version,
+        play_credential_version: account.user.play_credential_version,
+        exp,
+        _user_permit: user_permit,
+        _global_permit: global_permit,
+    };
+    let stream = futures_util::stream::unfold(stream_state, |mut st| async move {
+        if !st.header_sent {
+            st.header_sent = true;
+            return Some((
+                Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(b"#EXTM3U\n")),
+                st,
+            ));
+        }
+        let mut out = String::with_capacity(512 * 192);
+        for ch in st.channels.by_ref().take(512) {
+            let name = ch.display_name.as_deref().unwrap_or(&ch.name);
+            let url = format!(
+                "{}{}",
+                st.origin,
+                sign_user_play_url(
+                    st.play_secret.as_bytes(),
+                    &format!("/p/{}.m3u8", ch.id),
+                    st.user_id,
+                    ch.id,
+                    st.subscription_token_version,
+                    st.play_credential_version,
+                    st.exp,
+                )
+            );
+            out.push_str(&format!(
+                "#EXTINF:-1 tvg-id=\"{}\" tvg-name=\"{}\" group-title=\"{}\",{}\n{}\n",
+                m3u_attr(ch.tvg_id.as_deref().unwrap_or_default()),
+                m3u_attr(name),
+                m3u_attr(ch.group_title.as_deref().unwrap_or_default()),
+                m3u_title(name),
+                url,
+            ));
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some((Ok(bytes::Bytes::from(out)), st))
+        }
+    });
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/x-mpegurl")
         .header(header::CACHE_CONTROL, "no-store")
         .header("referrer-policy", "no-referrer")
-        .body(axum::body::Body::from(out))
+        .body(axum::body::Body::from_stream(stream))
         .unwrap())
 }
-
 fn m3u_attr(s: &str) -> String {
     s.replace(['"', '\r', '\n'], "")
 }
@@ -794,9 +928,30 @@ pub async fn kick_device(
 #[utoipa::path(get, path = "/api/v1/me/channels", tag = "me", params(ChannelListQuery), responses((status = 200, description = "公开频道，Paged<Channel>")))]
 pub async fn list_my_channels(
     State(state): State<Arc<AppState>>,
-    _auth: PortalAuth,
+    auth: PortalAuth,
     Query(query): Query<ChannelListQuery>,
 ) -> ApiResult<Paged<Channel>> {
+    // A37-M4：关键词搜索每用户限流（60 次/分钟）+ q/group
+    // 限长——LIKE 全表扫此前不限流，单账号可饱和连接池。
+    // 无关键词的普通列表浏览不限流（门户正常翻页）。
+    if query.q.as_deref().is_some_and(|q| q.chars().count() > 64)
+        || query
+            .group
+            .as_deref()
+            .is_some_and(|g| g.chars().count() > 128)
+    {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "search query too long",
+        ));
+    }
+    if query.q.as_deref().is_some_and(|q| !q.trim().is_empty())
+        && !state
+            .channel_search_limiter
+            .check(&format!("channel-search:{}", auth.user_id))
+    {
+        return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+    }
     let page = PageQuery {
         page: query.page,
         page_size: query.page_size,
@@ -884,16 +1039,25 @@ pub async fn patch_settings(
             "display_name too long",
         ));
     }
+    // A37-L12：非法 locale/theme 不再静默吞掉回假成功，
+    // 明确 422；合法 locale 存规范化值。
+    let locale = match &req.locale {
+        Some(l) => Some(
+            iptv_i18n::normalize_locale(l)
+                .ok_or_else(|| ApiError::new(ErrorCode::ValidationFailed, "locale invalid"))?,
+        ),
+        None => None,
+    };
+    if req
+        .theme
+        .as_deref()
+        .is_some_and(|t| !matches!(t, "system" | "light" | "dark"))
+    {
+        return Err(ApiError::new(ErrorCode::ValidationFailed, "theme invalid"));
+    }
     if req.display_name.is_some() || req.locale.is_some() || req.theme.is_some() {
-        let locale = req
-            .locale
-            .clone()
-            .filter(|l| iptv_i18n::normalize_locale(l).is_some());
-        let theme = req
-            .theme
-            .clone()
-            .filter(|t| matches!(t.as_str(), "system" | "light" | "dark"));
-        state
+        let theme = req.theme.clone();
+        let updated = state
             .store
             .update_user(
                 auth.user_id,
@@ -913,6 +1077,10 @@ pub async fn patch_settings(
             )
             .await
             .map_err(ApiError::from)?;
+        if updated.is_none() {
+            return Err(ApiError::new(ErrorCode::NotFound, "user not found"));
+        }
+        return ok(serde_json::json!({ "updated": true }));
     }
-    ok(serde_json::json!({ "updated": true }))
+    ok(serde_json::json!({ "updated": false }))
 }

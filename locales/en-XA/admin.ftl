@@ -185,3 +185,4 @@ admin-confirm-sync-source = Şɏñƈ şøŭřƈḗ { $name } ñøŵ?
 admin-confirm-import-groups = Îmƥøřŧ ŧĥḗ şḗŀḗƈŧḗḓ ɠřøŭƥş? [~~~]
 admin-confirm-registration-toggle = Ƈĥàñɠḗ ŧĥḗ ƥŭƀŀîƈ řḗɠîşŧřàŧîøñ şḗŧŧîñɠ? [~~~]
 admin-confirm-admin-role-change = Ƈĥàñɠḗ řøŀḗ / ŦØƤŦ řḗqŭîřḗmḗñŧ ƒøř àḓmîñ { $name }?
+admin-logout-stateless-note = Sign-out only clears this browser; the session cookie stays valid until it expires [~~~]

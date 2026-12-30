@@ -222,8 +222,18 @@ impl I18n {
                     let tag = segs.next().unwrap_or("").trim();
                     let mut q = 1.0f32;
                     for seg in segs {
-                        if let Some(v) = seg.trim().strip_prefix("q=") {
-                            q = v.trim().parse::<f32>().unwrap_or(0.0);
+                        // F37-L10：q 参数名大小写不敏感，值
+                        // 钳制 0..=1（NaN/inf/>1 不再扰乱排序）。
+                        let seg = seg.trim();
+                        if seg.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("q=")) {
+                            q = seg[2..]
+                                .trim()
+                                .parse::<f32>()
+                                .unwrap_or(0.0)
+                                .clamp(0.0, 1.0);
+                            if q.is_nan() {
+                                q = 0.0;
+                            }
                         }
                     }
                     (idx, q, tag)
@@ -240,7 +250,10 @@ impl I18n {
                     return c;
                 }
                 if tag.eq_ignore_ascii_case("zh") {
-                    return default.to_string();
+                    // F37-L10：裸 zh 固定简体（注释口径
+                    // 「其余→Hans」），不再回调用方 default
+                    // ——系统默认设 en 时 zh 用户拿到英文。
+                    return "zh-Hans-CN".to_string();
                 }
             }
         }
@@ -483,7 +496,9 @@ fn parse_fixed_offset(name: &str) -> Option<i32> {
         None => (-1i32, name.strip_prefix('-')?),
     };
     let compact: String = digits.chars().filter(|c| *c != ':').collect();
-    if compact.len() != 2 && compact.len() != 4 {
+    // F37-L11：先校验全 ASCII 数字再切片（"+中a" 的
+    // compact[..2] 落在多字节字符中间曾 panic）。
+    if !compact.bytes().all(|b| b.is_ascii_digit()) || (compact.len() != 2 && compact.len() != 4) {
         return None;
     }
     let hours: i32 = compact[..2].parse().ok()?;
@@ -589,7 +604,8 @@ pub fn normalize_locale(tag: &str) -> Option<String> {
     if tag.is_empty() {
         return None;
     }
-    let lower = tag.to_ascii_lowercase();
+    // F37-L10：下划线形（zh_CN / en_US）归一为连字符形。
+    let lower = tag.to_ascii_lowercase().replace('_', "-");
     for loc in SUPPORTED_LOCALES {
         if lower == loc.to_ascii_lowercase() {
             return Some(loc.to_string());
@@ -613,6 +629,8 @@ pub fn normalize_locale(tag: &str) -> Option<String> {
                 None
             }
         }
+        // F37-L10：粤语 yue（多为繁体书写）归繁体。
+        "yue" => Some("zh-Hant-TW".to_string()),
         _ => None,
     }
 }
@@ -695,6 +713,20 @@ mod tests {
         assert_eq!(I18n::negotiate(None, None, Some("en;q=0.1,ja;q=0.9")), "ja");
         assert_eq!(I18n::negotiate(None, None, Some("ja;q=0,en;q=0.5")), "en");
         assert_eq!(normalize_locale("zh-Hant").as_deref(), Some("zh-Hant-TW"));
+        // F37-L10：裸 zh 固定简体（默认 en 也不回落英文）；
+        // Q= 大写、q>1 钳制；下划线形与 yue 归一。
+        assert_eq!(
+            I18n::negotiate_with_default(None, None, Some("zh"), "en"),
+            "zh-Hans-CN"
+        );
+        assert_eq!(I18n::negotiate(None, None, Some("en;Q=0.1,ja;Q=0.9")), "ja");
+        assert_eq!(I18n::negotiate(None, None, Some("ja;q=2,en;q=0.5")), "ja");
+        assert_eq!(normalize_locale("zh_CN").as_deref(), Some("zh-Hans-CN"));
+        assert_eq!(normalize_locale("en_US").as_deref(), Some("en"));
+        assert_eq!(normalize_locale("yue-Hant").as_deref(), Some("zh-Hant-TW"));
+        // F37-L11：非 ASCII 固定偏移不 panic。
+        assert_eq!(parse_fixed_offset("+\u{4e2d}a"), None);
+        assert_eq!(parse_fixed_offset("+08:00"), Some(8 * 3600));
     }
 
     #[test]

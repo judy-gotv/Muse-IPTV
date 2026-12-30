@@ -50,6 +50,7 @@ fn admin(role: AdminRole) -> AdminAuth {
         admin_id: 1,
         username: "tester".to_string(),
         role,
+        peer: None,
     }
 }
 

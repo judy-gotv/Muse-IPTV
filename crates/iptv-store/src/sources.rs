@@ -4,6 +4,10 @@
 use super::*;
 use chrono::Duration;
 
+/// B37-L17 删同步中源的拒绝标记（API 层映射 409，
+/// 与播放实例上限 marker 同口径：只认错误链条目开头）。
+pub const SOURCE_SYNC_IN_PROGRESS_MARKER: &str = "source sync in progress";
+
 pub(crate) fn row_to_source(row: &AnyRow) -> anyhow::Result<PlaylistSource> {
     Ok(PlaylistSource {
         id: r_i64(row, "id")?,
@@ -196,8 +200,30 @@ impl Store {
     /// 该源同步出的频道保留（内容独立存在，删源不等同删台）。
     /// 中22：两步同事务。
     pub async fn delete_source(&self, id: i64) -> anyhow::Result<bool> {
+        let db_now = self.db_now_epoch().await?;
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
+            // B37-L17：删源前锁行查同步认领——鲜活认领
+            // （syncing 且 15 分钟内心跳）时拒绝删除，
+            // 不再让在飞同步 upsert 进已删源留孤儿频道。
+            let claim = sqlx::query(&ph(
+                &format!(
+                    "SELECT last_status, sync_claimed_at FROM playlist_source WHERE id = ?{}",
+                    for_update(self.dialect)
+                ),
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(row) = claim {
+                let syncing = r_opt_string(&row, "last_status")?.as_deref() == Some("syncing");
+                let claimed_at = r_opt_i64(&row, "sync_claimed_at")?;
+                let fresh = claimed_at.is_some_and(|at| at >= db_now - 15 * 60);
+                if syncing && fresh {
+                    anyhow::bail!("{SOURCE_SYNC_IN_PROGRESS_MARKER}, delete refused: source {id}");
+                }
+            }
             sqlx::query(&ph(
                 "DELETE FROM sync_log WHERE source_id = ?",
                 self.dialect,
@@ -261,7 +287,12 @@ impl Store {
         last_status: &str,
         last_error: Option<&str>,
     ) -> anyhow::Result<bool> {
-        let now = Utc::now();
+        // B37-L14：心跳/完成时刻与认领/陈旧判定同 DB 时基。
+        let now = from_epoch(
+            self.db_now_epoch()
+                .await
+                .unwrap_or_else(|_| epoch(Utc::now())),
+        );
         // 心跳（status="syncing"）保留 token 并刷新 sync_claimed_at，
         // 否则一次心跳就消耗认领；完成回写才清 token。
         let (clear_sql, claimed_bind): (&str, Option<i64>) = if last_status == "syncing" {
@@ -334,7 +365,8 @@ impl Store {
         id: i64,
         next_sync_at: DateTime<Utc>,
     ) -> anyhow::Result<(bool, Option<String>)> {
-        let now = Utc::now();
+        // B37-L14：认领时刻/陈旧判定用 DB 时钟。
+        let now = from_epoch(self.db_now_epoch().await?);
         let token = iptv_core::generate_subscription_token();
         let stale_before = epoch(now - Duration::seconds(15 * 60));
         // v0.1.18 M11：陈旧判定用 `sync_claimed_at`（心跳刷新）而非
@@ -388,7 +420,7 @@ impl Store {
         let Some(claimed_at) = claimed_at else {
             return Ok(false);
         };
-        let stale_before = epoch(Utc::now() - Duration::seconds(15 * 60));
+        let stale_before = self.db_now_epoch().await? - 15 * 60;
         Ok(claimed_at >= stale_before)
     }
 

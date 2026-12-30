@@ -215,7 +215,12 @@ fn portal_sid(headers: &HeaderMap) -> Option<String> {
 
 /// m14：入站请求里的双提交 token（`iptv_csrf` Cookie 值），供转发给 API 用。
 fn csrf_token(headers: &HeaderMap) -> Option<String> {
-    cookie_header(headers).and_then(|h| cookie_value(&h, "iptv_csrf"))
+    // F37-L1：空值 iptv_csrf 视为没有——残留空 cookie 时
+    // 中间件据此补发新 token 自愈，转发也不带空 token
+    // （此前空串算有、永不补发，全部写操作恒 403）。
+    cookie_header(headers)
+        .and_then(|h| cookie_value(&h, "iptv_csrf"))
+        .filter(|v| !v.trim().is_empty())
 }
 
 /// Origin/Host 比对归一：小写、去尾点域名、去默认端口
@@ -357,8 +362,9 @@ async fn csrf_middleware(req: Request, next: Next) -> Response {
             // F-M1：带 token 头也不能跳过 Origin/Sec-Fetch 校验
             // ——子域 cookie tossing 可投毒已知 iptv_csrf 值，
             // 双提交比对随之失效；cross-site/same-site 请求
-            // 一律拒（与 API 侧中间件同口径）。同源 fetch 带
-            // Origin/same-origin 不受影响。
+            // 一律拒（F37-M1 起 API 侧同口径；唯一差异是 API
+            // 对带会话两头皆无放行以容 SSR 转发）。同源 fetch
+            // 带 Origin/same-origin 不受影响。
             let has_session = portal_sid(&headers).is_some_and(|v| !v.trim().is_empty());
             if csrf_origin_rejected(&headers, has_session) {
                 return (StatusCode::FORBIDDEN, "cross-site write rejected").into_response();
@@ -387,7 +393,7 @@ async fn csrf_middleware(req: Request, next: Next) -> Response {
         .get(header::COOKIE)
         .and_then(|v| v.to_str().ok())
         .and_then(|c| cookie_value(c, "iptv_portal_sid"))
-        .is_some();
+        .is_some_and(|v| !v.trim().is_empty());
     let had_csrf = csrf_token(&headers).is_some();
     let mut resp = next.run(req).await;
     if had_session && !had_csrf {
@@ -929,28 +935,59 @@ async fn reset_subscription_token(
     me_redirect(&data, &headers)
 }
 
-/// POST /logout：调后端退出并清除会话 Cookie。
-async fn logout(headers: HeaderMap) -> (HeaderMap, Redirect) {
-    let _ = backend_post("/api/v1/auth/logout", serde_json::json!({}), &headers).await;
-    redirect_with_cookies(
-        "/",
-        &[
-            "iptv_portal_sid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0".to_string(),
-            "iptv_csrf=; Path=/; SameSite=Lax; Max-Age=0".to_string(),
-        ],
-    )
+/// F37-L6：后端退出是否真正失败（不可达/5xx）——会话已
+/// 失效的 401 不算失败（本就已下线），不误报。
+fn backend_logout_failed(status: reqwest::StatusCode, data: &Option<serde_json::Value>) -> bool {
+    status.is_server_error()
+        || data
+            .as_ref()
+            .and_then(|d| d.get("error"))
+            .and_then(|e| e.as_str())
+            .is_some_and(|e| e == "backend unreachable")
 }
 
-/// POST /logout-all：调后端吊销该用户全部会话（含当前），并清除 Cookie。
+/// POST /logout：调后端退出并清除会话 Cookie。后端不可达
+/// 时本地 cookie 照清，但 flash 明示服务端会话可能仍有效
+/// （F37-L6，不再假装已完全下线）。
+async fn logout(headers: HeaderMap) -> (HeaderMap, Redirect) {
+    let (status, data, _) =
+        backend_post("/api/v1/auth/logout", serde_json::json!({}), &headers).await;
+    let cookies = [
+        "iptv_portal_sid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0".to_string(),
+        "iptv_csrf=; Path=/; SameSite=Lax; Max-Age=0".to_string(),
+    ];
+    if backend_logout_failed(status, &data) {
+        let locale = locale_from_headers(&headers);
+        let e = t_or(
+            &locale,
+            "errors.request-failed",
+            "Request failed, please try again",
+        );
+        return flash_redirect("/", Some(&e), &cookies);
+    }
+    redirect_with_cookies("/", &cookies)
+}
+
+/// POST /logout-all：调后端吊销该用户全部会话（含当前），
+/// 并清除 Cookie。失败明示（F37-L6：其他设备会话可能未
+/// 吊销，不能让用户以为已全下线）。
 async fn logout_all(headers: HeaderMap) -> (HeaderMap, Redirect) {
-    let _ = backend_post("/api/v1/auth/logout-all", serde_json::json!({}), &headers).await;
-    redirect_with_cookies(
-        "/",
-        &[
-            "iptv_portal_sid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0".to_string(),
-            "iptv_csrf=; Path=/; SameSite=Lax; Max-Age=0".to_string(),
-        ],
-    )
+    let (status, data, _) =
+        backend_post("/api/v1/auth/logout-all", serde_json::json!({}), &headers).await;
+    let cookies = [
+        "iptv_portal_sid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0".to_string(),
+        "iptv_csrf=; Path=/; SameSite=Lax; Max-Age=0".to_string(),
+    ];
+    if backend_logout_failed(status, &data) {
+        let locale = locale_from_headers(&headers);
+        let e = t_or(
+            &locale,
+            "errors.request-failed",
+            "Request failed, please try again",
+        );
+        return flash_redirect("/", Some(&e), &cookies);
+    }
+    redirect_with_cookies("/", &cookies)
 }
 
 #[derive(Deserialize)]
@@ -961,11 +998,19 @@ struct LocaleForm {
 
 /// POST /locale：写 `iptv_locale` Cookie（持久化）+ PATCH 后端设置（§12.4）。
 async fn set_locale(headers: HeaderMap, Form(form): Form<LocaleForm>) -> (HeaderMap, Redirect) {
-    let loc = if iptv_i18n::I18n::supported_locales().contains(&form.locale.as_str()) {
-        form.locale.clone()
-    } else {
-        iptv_i18n::DEFAULT_LOCALE.to_string()
-    };
+    // F37-L4：非法 locale 报错不落库——此前静默回落简体并
+    // 写 cookie + PATCH 账号，等于把账号语言重置。
+    if !iptv_i18n::I18n::supported_locales().contains(&form.locale.as_str()) {
+        let locale = locale_from_headers(&headers);
+        let e = t_or(
+            &locale,
+            "errors.request-failed",
+            "Request failed, please try again",
+        );
+        let to = safe_redirect(form.redirect_to.as_deref().unwrap_or("/me"), "/me");
+        return flash_redirect(&to, Some(&e), &[]);
+    }
+    let loc = form.locale.clone();
     let cookies = vec![format!(
         "iptv_locale={loc}; Path=/; SameSite=Lax; Max-Age=31536000"
     )];
@@ -1029,9 +1074,14 @@ async fn save_settings(
         // 已保存，假成功）；API 接受空串。
         body.insert("display_name".to_string(), serde_json::json!(d.trim()));
     }
+    // F37-L4：非法 locale 与 theme 同口径报错（此前静默
+    // 丢弃仍 flash「已保存」）。
+    let mut invalid_locale = false;
     if let Some(l) = &form.locale {
         if iptv_i18n::I18n::supported_locales().contains(&l.as_str()) {
             body.insert("locale".to_string(), serde_json::json!(l));
+        } else {
+            invalid_locale = true;
         }
     }
     // F-L2：theme 先校验再送 API（此前任意值直送，API
@@ -1047,7 +1097,7 @@ async fn save_settings(
     // F-M2：PATCH 调后端并看结果——失败回 flash 错误，
     // 不再无条件报「已保存」（显示名从不落库还假成功）。
     let mut save_error: Option<String> = None;
-    if invalid_theme {
+    if invalid_theme || invalid_locale {
         let locale = locale_from_headers(&headers);
         save_error = Some(t_or(
             &locale,
@@ -1061,7 +1111,15 @@ async fn save_settings(
             "errors.e40101",
             "Session expired, please sign in again",
         ));
-    } else if !body.is_empty() {
+    } else if body.is_empty() {
+        // F37-L4：全空提交不报「已保存」。
+        let locale = locale_from_headers(&headers);
+        save_error = Some(t_or(
+            &locale,
+            "errors.request-failed",
+            "Request failed, please try again",
+        ));
+    } else {
         let (status, data, _) = backend_patch(
             "/api/v1/me/settings",
             serde_json::Value::Object(body),
@@ -1127,13 +1185,22 @@ async fn change_quality(
     headers: HeaderMap,
     Path(channel_id): Path<i64>,
     Form(form): Form<QualityForm>,
-) -> Redirect {
+) -> (HeaderMap, Redirect) {
     let body = serde_json::json!({ "session_uid": form.session_uid });
-    let _ = backend_post("/api/v1/playback/stop", body, &headers).await;
-    Redirect::to(&format!(
-        "/watch/{channel_id}?quality={}",
-        pct_encode(&form.quality)
-    ))
+    let (status, data, _) = backend_post("/api/v1/playback/stop", body, &headers).await;
+    let to = format!("/watch/{channel_id}?quality={}", pct_encode(&form.quality));
+    // F37-L6：旧会话释放失败明示（可能撞并发/重复计费
+    // 判定），不再静默跳播放页假装已切换干净。
+    if backend_logout_failed(status, &data) {
+        let locale = locale_from_headers(&headers);
+        let e = t_or(
+            &locale,
+            "errors.request-failed",
+            "Request failed, please try again",
+        );
+        return flash_redirect(&to, Some(&e), &[]);
+    }
+    (HeaderMap::new(), Redirect::to(&to))
 }
 
 #[cfg(test)]

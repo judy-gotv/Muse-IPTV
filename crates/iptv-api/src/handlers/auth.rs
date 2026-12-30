@@ -236,8 +236,18 @@ pub async fn login(
     )
     .await?;
     crate::reset_login_limit(&state, &limit_key);
-    crate::reset_account_fail(&state, &acct_key);
-    crate::mark_login_known_good(&state, &acct_key, &ip);
+    // A37-M2：known-good 登记与失败桶清零只在标识与账号
+    // 存储的用户名/邮箱逐字一致时做——PG/SQLite 下注册
+    // 折叠碰撞的变体邮箱（admín@x 与 admin@x 不同行）
+    // 登录成功后，旧版会把攻击者 IP 登记为受害者折叠桶
+    // 的 known-good，绕串行许可+渐进延迟猜受害者密码，
+    // 并清掉其失败计数。变体标识登录本身不受影响。
+    let identifier_is_exact = account.user.username.as_deref() == Some(identifier.as_str())
+        || account.user.email.as_deref() == Some(identifier.as_str());
+    if identifier_is_exact {
+        crate::reset_account_fail(&state, &acct_key);
+        crate::mark_login_known_good(&state, &acct_key, &ip);
+    }
     let mut h = HeaderMap::new();
     h.insert(
         header::SET_COOKIE,
@@ -335,7 +345,15 @@ pub async fn register(
         .map(|e| e.trim().to_ascii_lowercase())
         .filter(|e| !e.is_empty());
     if let Some(e) = &email {
-        if e.len() > 254 || !e.contains('@') {
+        // A37-M2：邮箱限 ASCII（无空白/控制字符）——非
+        // ASCII 变体邮箱与他人邮箱折叠碰撞，是 known-good
+        // 投毒与账号混淆的源头；存量非 ASCII 邮箱登录
+        // 不受影响（known-good 逐字一致门另行兜底）。
+        if e.len() > 254
+            || !e.contains('@')
+            || !e.is_ascii()
+            || e.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
             return Err(ApiError::new(ErrorCode::ValidationFailed, "email invalid"));
         }
         if state
@@ -424,7 +442,7 @@ pub async fn register(
         false,
     )
     .await?;
-    let origin = super::me::public_origin(&state, &headers);
+    let origin = super::me::public_origin_with_peer(&state, &headers, Some(peer));
     let mut h = HeaderMap::new();
     h.insert(
         header::SET_COOKIE,
@@ -487,6 +505,7 @@ pub async fn logout(
 pub async fn logout_all(
     State(state): State<Arc<AppState>>,
     auth: PortalAuth,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     // M-A（v0.1.19）：吊销会话 + 结束租约 + 递增凭据版本同一
@@ -506,7 +525,7 @@ pub async fn logout_all(
             object_id: auth.user_id.to_string(),
             before_json: None,
             after_json: Some(json!({ "revoked": n })),
-            ip_address: crate::client_ip(&headers, None),
+            ip_address: crate::client_ip(&headers, Some(peer)),
         },
     )
     .await;

@@ -46,7 +46,12 @@ pub trait ChannelRepository: Send + Sync {
         id: i64,
         req: &UpdateChannelRequest,
     ) -> anyhow::Result<Option<Channel>>;
-    async fn update_channel_logo_url(&self, id: i64, logo_url: &str) -> anyhow::Result<()>;
+    async fn update_channel_logo_urls_if_current(
+        &self,
+        ids: &[i64],
+        expected_logo_url: &str,
+        new_logo_url: &str,
+    ) -> anyhow::Result<u64>;
     async fn delete_channel(&self, id: i64) -> anyhow::Result<bool>;
     async fn list_public_channels(
         &self,
@@ -226,8 +231,14 @@ impl ChannelRepository for Store {
     ) -> anyhow::Result<Option<Channel>> {
         self.update_channel(id, req).await
     }
-    async fn update_channel_logo_url(&self, id: i64, logo_url: &str) -> anyhow::Result<()> {
-        self.update_channel_logo_url(id, logo_url).await
+    async fn update_channel_logo_urls_if_current(
+        &self,
+        ids: &[i64],
+        expected_logo_url: &str,
+        new_logo_url: &str,
+    ) -> anyhow::Result<u64> {
+        self.update_channel_logo_urls_if_current(ids, expected_logo_url, new_logo_url)
+            .await
     }
     async fn delete_channel(&self, id: i64) -> anyhow::Result<bool> {
         self.delete_channel(id).await

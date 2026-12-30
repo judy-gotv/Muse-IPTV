@@ -307,6 +307,22 @@ pub fn fmt_dt_in_tz(dt: DateTime<Utc>, tz_name: &str) -> String {
 // ChannelCard：Logo / 分类 / 当前节目 / 播放按钮（§4.1 / §4.4）
 // ---------------------------------------------------------------------------
 
+/// logo URL 规范化（F37-M2/L14）：只放行 http/https，
+/// http 升级 https；其余 scheme/协议相对/非 ASCII 垃圾
+/// 返回 None 走首字母 fallback。split_once 判定 scheme，
+/// 不按字节切片（多字节字符中间切片曾 panic 整页）。
+fn normalize_logo_url(u: &str) -> Option<String> {
+    let u = u.trim();
+    let (scheme, rest) = u.split_once("://")?;
+    if scheme.eq_ignore_ascii_case("http") {
+        Some(format!("https://{rest}"))
+    } else if scheme.eq_ignore_ascii_case("https") {
+        Some(u.to_string())
+    } else {
+        None
+    }
+}
+
 /// 频道卡片。播放按钮为真实链接 `/watch/{id}`（进入播放页后调播放接口）。
 #[component]
 pub fn ChannelCard(
@@ -320,18 +336,15 @@ pub fn ChannelCard(
         .unwrap_or_else(|| channel.name.clone());
     let group = channel.group_title.clone().unwrap_or_default();
     let now_title = current_program.map(|p| p.title);
-    // F-L14：logo 第三方直链——http 明文图在 https 站点被
+    // F-L14/F37-L14：logo 第三方直链——只放行 http/https
+    // （协议相对 //、data:、javascript: 等一律走首字母
+    // fallback，不进 img src）；http 明文图在 https 站点被
     // 混合内容拦截留空卡，先升级 https 尝试（不支持的源
     // onerror 隐藏）；第三方主机仍可见用户 IP/UA，同源代理
-    // 需 API 侧端点，属延后项。
-    let logo = channel.logo_url.clone().map(|u| {
-        // F-L11：scheme 大小写不敏感，HTTP:// 同样升级。
-        if u.len() >= 7 && u[..7].eq_ignore_ascii_case("http://") {
-            format!("https://{}", &u[7..])
-        } else {
-            u
-        }
-    });
+    // 需 API 侧端点，属延后项。F37-M2：scheme 判定走
+    // split_once，不再按字节切片（非 ASCII logo 第 7 字节
+    // 落在多字节字符中间时旧写法直接 panic 整页）。
+    let logo = channel.logo_url.as_deref().and_then(normalize_logo_url);
     let initial = name
         .chars()
         .next()
@@ -610,6 +623,7 @@ pub fn install_submit_guard() {
 
         fn restore_form(form: &web_sys::HtmlFormElement) {
             let _ = form.remove_attribute("data-submitting");
+            let _ = form.remove_attribute("data-submitting-at");
             // 用户编辑表单的换算标记一并清（见 admin expires handler）。
             let _ = form.remove_attribute("data-expires-ready");
             if let Ok(buttons) = form.query_selector_all("[data-guard-disabled]") {
@@ -649,6 +663,12 @@ pub fn install_submit_guard() {
                 return;
             }
             let _ = form.set_attribute("data-submitting", "1");
+            // F37-L3：记提交时刻，online 恢复文件表单时据此
+            // 设最短间隔（刚提交就抖动恢复会重复导入）。
+            let _ = form.set_attribute(
+                "data-submitting-at",
+                &format!("{}", js_sys::Date::now() as i64),
+            );
             if let Ok(buttons) = form.query_selector_all(
                 "button[type=\"submit\"], input[type=\"submit\"], button:not([type])",
             ) {
@@ -669,11 +689,19 @@ pub fn install_submit_guard() {
             // N2-F3：超时自动恢复——导航被取消/中断时不永久禁用。
             // 含文件输入的上传表单延长到 30 分钟：大文件慢上行
             // 超过 60 秒时按钮恢复会允许重复提交同一上传。
-            let has_file = form
-                .query_selector("input[type=\"file\"]")
-                .ok()
-                .flatten()
-                .is_some();
+            // F37-L3：高风险表单（积分分发/批量删改，服务端
+            // 无幂等）同样延长——慢 POST 超 60 秒未导航时
+            // 恢复按钮等于放行重复分发/删除。
+            let action = form.action();
+            let high_risk = action.contains("/points/distribute")
+                || action.contains("/batch-delete")
+                || action.contains("/batch-move");
+            let has_file = high_risk
+                || form
+                    .query_selector("input[type=\"file\"]")
+                    .ok()
+                    .flatten()
+                    .is_some();
             let form_clone = form.clone();
             set_timeout(
                 move || {
@@ -721,13 +749,21 @@ pub fn install_submit_guard() {
                 for i in 0..forms.length() {
                     if let Some(node) = forms.item(i) {
                         if let Ok(form) = node.dyn_into::<web_sys::HtmlFormElement>() {
-                            // F-M3：仅文件表单（见上）。
+                            // F-M3：仅文件表单（见上）。F37-L3：
+                            // 提交后不足 30 秒不恢复——请求可能
+                            // 已达服务端导入中，立即重交会重复
+                            // 导入；满 30 秒仍未导航大概率已
+                            // 失败，用户可重试。
                             let has_file = form
                                 .query_selector("input[type=\"file\"]")
                                 .ok()
                                 .flatten()
                                 .is_some();
-                            if has_file {
+                            let submitted_at = form
+                                .get_attribute("data-submitting-at")
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .unwrap_or(0.0);
+                            if has_file && js_sys::Date::now() - submitted_at >= 30_000.0 {
                                 restore_form(&form);
                             }
                         }
@@ -1280,6 +1316,18 @@ pub fn Player(
     // 短暂出画再失败时 attempts 累计到上限转 failed，不再
     // 无限重连。token 取消旧窗口（pause/ended/error 时递增）。
     let stable_token = RwSignal::new(0u64);
+    // F37-L2：稳定窗口按播放进度而非墙钟——累计已验证的
+    // currentTime 前进量（缓冲/暂停时结算部分进度，弱网
+    // 反复缓冲也能累计满 30 秒清零；画面冻结不前进永不
+    // 清零）。segment 为本段连续播放进度（ended 时结算），
+    // ended_streak 独立计数：每轮播 31 秒就 ended 的源
+    // attempts 会被清零，但 streak 不清（单段满 180 秒才
+    // 清），连 ended 超 5 次转 failed，不再无限重连。
+    let stable_progress = RwSignal::new(0.0f64);
+    let segment_progress = RwSignal::new(0.0f64);
+    let stable_anchor_ct = RwSignal::new(-1.0f64);
+    let stable_anchor_ms = RwSignal::new(0.0f64);
+    let ended_streak = RwSignal::new(0u32);
     // F-L5：重载触发的 pause 抑制窗口（毫秒时刻）——窗口内
     // 的 pause 视为重载副作用不清除播放意图，窗口外（含
     // 退避等待期间）的 pause 是用户手动暂停，清除意图，
@@ -1306,6 +1354,32 @@ pub fn Player(
     let rearm_trigger = RwSignal::new(0u32);
     let refresh_failures = RwSignal::new(0u32);
     let video_ref = NodeRef::<leptos::html::Video>::new();
+    // F37-L2：结算自锚点以来的播放进度（currentTime 前进量
+    // 以墙钟 elapsed+2s 封顶，seek 跳跃不虚增），累计满
+    // 30 秒清 attempts。暂停/缓冲/ended 时调用。
+    let accumulate_stable = move || {
+        let anchor = stable_anchor_ct.get_untracked();
+        if anchor < 0.0 {
+            return;
+        }
+        stable_anchor_ct.set(-1.0);
+        let Some(ct) = video_ref.get_untracked().map(|v| v.current_time()) else {
+            return;
+        };
+        let elapsed = ((now_ms() - stable_anchor_ms.get_untracked()) / 1000.0).max(0.0);
+        let delta = (ct - anchor).clamp(0.0, elapsed + 2.0);
+        if delta <= 0.0 {
+            return;
+        }
+        segment_progress.update(|v| *v += delta);
+        let total = stable_progress.get_untracked() + delta;
+        if total >= 30.0 {
+            attempts.set(0);
+            stable_progress.set(0.0);
+        } else {
+            stable_progress.set(total);
+        }
+    };
     let channel_id = channel.id;
     let channel_name = channel
         .display_name
@@ -1455,7 +1529,11 @@ pub fn Player(
             return;
         }
         // F-M2：故障即取消稳定播放窗口，attempts 不被清零。
+        // F37-L2：锚点一并作废（故障段进度不结算；ended
+        // 路径已在调用前结算），segment 清零。
         stable_token.update(|v| *v += 1);
+        stable_anchor_ct.set(-1.0);
+        segment_progress.set(0.0);
         // F-L6：一次故障只计一次 attempts——旧 pending 分支
         // 先 +1、超限落入下方再 +1，同一故障双计。
         let n = attempts.get_untracked() + 1;
@@ -1645,6 +1723,10 @@ pub fn Player(
             return;
         }
         attempts.set(0);
+        ended_streak.set(0);
+        stable_progress.set(0.0);
+        segment_progress.set(0.0);
+        stable_anchor_ct.set(-1.0);
         stable_token.update(|v| *v += 1);
         failed.set(false);
         want_play.set(true);
@@ -1708,7 +1790,11 @@ pub fn Player(
                     src=move || if hls_active.get() { None } else { Some(video_src()) }
                     aria-label=channel_name.clone()
                     on:error=on_error
-                    on:waiting=on_stall
+                    on:waiting=move |ev| {
+                        // F37-L2：缓冲时结算部分进度（弱网累计）。
+                        accumulate_stable();
+                        on_stall(ev);
+                    }
                     on:stalled=on_stall
                     on:canplay=move |_| {
                         stall_active.set(false);
@@ -1716,6 +1802,8 @@ pub fn Player(
                     }
                     on:pause=move |ev| {
                         paused.set(true);
+                        // F37-L2：暂停先结算已播进度再取消窗口。
+                        accumulate_stable();
                         // F-M2：暂停取消稳定播放窗口。
                         stable_token.update(|v| *v += 1);
                         // 用户手动暂停才清播放意图；ended/重载
@@ -1749,6 +1837,21 @@ pub fn Player(
                         // F-L11：直播源结束/ENDLIST 不再无处理
                         // 停在最后一帧——走退避换签重连（计
                         // attempts，上限后 failed 明示）。
+                        // F37-L2：ended 独立计数——单段连续
+                        // 播放满 180 秒才清 streak，否则 +1；
+                        // 连 ended 超 5 次把 attempts 顶到上限
+                        // 转 failed（每轮 31 秒 ended 的源不再
+                        // 靠稳定清零无限重连）。
+                        accumulate_stable();
+                        if segment_progress.get_untracked() >= 180.0 {
+                            ended_streak.set(0);
+                        } else {
+                            ended_streak.update(|v| *v += 1);
+                        }
+                        segment_progress.set(0.0);
+                        if ended_streak.get_untracked() > 5 {
+                            attempts.update(|v| *v = (*v).max(5));
+                        }
                         paused.set(true);
                         if want_play.get_untracked() && !failed.get_untracked() {
                             schedule_retry();
@@ -1800,7 +1903,13 @@ pub fn Player(
                         // F-M2：出画只武装稳定窗口，连续播放满
                         // 30 秒才清退避计数（此前 playing 立即
                         // 清零，ended/抖动源无限重连永不 failed）。
-                        // 缓冲恢复再 playing 会重置窗口。
+                        // F37-L2：窗口按 currentTime 前进量
+                        // 判定（冻结画面墙钟到时不清零）；缓冲
+                        // 恢复再 playing 只重锚，累计进度保留。
+                        if let Some(video) = video_ref.get_untracked() {
+                            stable_anchor_ct.set(video.current_time());
+                            stable_anchor_ms.set(now_ms());
+                        }
                         let tok = stable_token.get_untracked() + 1;
                         stable_token.set(tok);
                         player_timer(gen, Duration::from_secs(30), move || {
@@ -1808,7 +1917,14 @@ pub fn Player(
                                 && !paused.get_untracked()
                                 && !failed.get_untracked()
                             {
-                                attempts.set(0);
+                                // 结算本段进度：累计满 30 秒
+                                // 才清 attempts（accumulate 内
+                                // 判定）；未满则重锚继续累计。
+                                accumulate_stable();
+                                if let Some(video) = video_ref.get_untracked() {
+                                    stable_anchor_ct.set(video.current_time());
+                                    stable_anchor_ms.set(now_ms());
+                                }
                             }
                         });
                         retry_pending.set(false);
@@ -1895,6 +2011,24 @@ pub fn Player(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logo_url_scheme_whitelist_no_panic() {
+        // F37-M2：非 ASCII logo 不 panic；F37-L14：只放行
+        // http/https。
+        assert_eq!(normalize_logo_url("\u{e9}\u{e9}\u{e9}\u{e9}"), None);
+        assert_eq!(normalize_logo_url("//evil.example.com/x.png"), None);
+        assert_eq!(normalize_logo_url("data:image/png;base64,AAAA"), None);
+        assert_eq!(normalize_logo_url("javascript:alert(1)"), None);
+        assert_eq!(
+            normalize_logo_url("HTTP://cdn.example.com/a.png").as_deref(),
+            Some("https://cdn.example.com/a.png")
+        );
+        assert_eq!(
+            normalize_logo_url("https://cdn.example.com/a.png").as_deref(),
+            Some("https://cdn.example.com/a.png")
+        );
+    }
 
     #[test]
     fn refresh_delay_before_expiry() {

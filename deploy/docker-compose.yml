@@ -41,6 +41,9 @@ services:
       GATEWAY_TRUSTED_PROXIES: ${GATEWAY_TRUSTED_PROXIES:-}
       GATEWAY_MAX_REQUESTS: ${GATEWAY_MAX_REQUESTS:-}
       GATEWAY_MAX_P_REQUESTS: ${GATEWAY_MAX_P_REQUESTS:-}
+      GATEWAY_MAX_STATIC_REQUESTS: ${GATEWAY_MAX_STATIC_REQUESTS:-}
+      GATEWAY_MAX_UPLOAD_REQUESTS: ${GATEWAY_MAX_UPLOAD_REQUESTS:-}
+      GATEWAY_MAX_PRIORITY_REQUESTS: ${GATEWAY_MAX_PRIORITY_REQUESTS:-}
       GATEWAY_MAX_PER_IP: ${GATEWAY_MAX_PER_IP:-}
       GATEWAY_MAX_CONN_PER_IP: ${GATEWAY_MAX_CONN_PER_IP:-}
       GATEWAY_MAX_CONNECTIONS: ${GATEWAY_MAX_CONNECTIONS:-}
@@ -75,6 +78,13 @@ services:
     security_opt:
       - no-new-privileges:true
     pids_limit: 512
+    # G37-M3: gateway FD budget (connections + pools + upstream)
+    # needs more than the default 1024 soft nofile at full
+    # limits; raise it here (systemd installs: LimitNOFILE).
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     # B-M12/B-L11: probe gateway + portal + admin; start_period
     # covers DB migration on first boot before failures count.
     # M10: /healthcheck.sh asserts "status":"ok" in the body (a
@@ -82,7 +92,9 @@ services:
     healthcheck:
       test: ["CMD", "/healthcheck.sh"]
       interval: 30s
-      timeout: 5s
+      # B37-L8: up to four serial wget probes at 3s each need
+      # more than the old 5s budget.
+      timeout: 15s
       retries: 3
       start_period: 20s
 

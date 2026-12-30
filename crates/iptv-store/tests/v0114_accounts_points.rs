@@ -342,6 +342,8 @@ async fn playback_identity_idle_window_and_insufficient_points() {
     );
 
     // version 不匹配（改订阅 Token 后旧地址）与过期实例都不扣费。
+    // B37-L13：扣费事务复核用户当前 Token 版本，参数版本
+    // 与当前不一致判 StaleInstance（旧版只比租约判 NotFound）。
     let stale = store
         .acquire_playback_lease(
             user.id, ch2.id, "fp-stale", version, None, "dev", None, None, t0,
@@ -353,7 +355,7 @@ async fn playback_identity_idle_window_and_insufficient_points() {
             .charge_playback_instance(&stale.instance_uid, user.id, ch2.id, version + 1, 1, t0)
             .await
             .unwrap(),
-        ChargeOutcome::NotFound
+        ChargeOutcome::StaleInstance
     );
     assert_eq!(
         store

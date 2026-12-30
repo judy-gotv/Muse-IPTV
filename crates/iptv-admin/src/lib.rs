@@ -1091,7 +1091,7 @@ fn AdminLayout(
             // F-M7：纯 CSS 导航开关——wasm 失败/JS 禁用时
             // 汉堡 label 勾选本框即展开抽屉（design.css
             // :has 规则）；hydrate 后 change 同步信号。
-            <input class="mobile-nav-checkbox" type="checkbox" id="admin-nav-toggle" node_ref=nav_toggle aria-label=t_or("common.open-navigation", "Open navigation menu") aria-controls="admin-sidebar" on:change=move |ev| {
+            <input class="mobile-nav-checkbox" type="checkbox" id="admin-nav-toggle" node_ref=nav_toggle aria-label=move || if mobile_open.get() { t_or("common.close-navigation", "Close navigation menu") } else { t_or("common.open-navigation", "Open navigation menu") } aria-expanded=move || mobile_open.get().to_string() aria-controls="admin-sidebar" on:change=move |ev| {
                 #[cfg(target_arch = "wasm32")]
                 {
                     use wasm_bindgen::JsCast;
@@ -1106,7 +1106,15 @@ fn AdminLayout(
             // 无 JS 兜底：侧栏默认展开为静态块，导航可达。
             <noscript><style>"@media (max-width: 768px) { .app-shell { flex-direction: column; } .sidebar { display: flex; position: static; width: auto; height: auto; } .mobile-nav-toggle { display: none; } }"</style></noscript>
             {move || mobile_open.get().then(|| view! {
-                <button class="sidebar-overlay" type="button" aria-label=t_or("common.close-navigation", "Close navigation menu") on:click=move |_| mobile_open.set(false)></button>
+                // F37-L8：点 overlay 关闭同样回焦点到汉堡开关
+                // （此前按钮卸载焦点丢到 body，只有 Esc 回）。
+                <button class="sidebar-overlay" type="button" aria-label=t_or("common.close-navigation", "Close navigation menu") on:click=move |_| {
+                    mobile_open.set(false);
+                    #[cfg(target_arch = "wasm32")]
+                    if let Some(btn) = nav_toggle.get() {
+                        let _ = btn.focus();
+                    }
+                }></button>
             })}
             <Sidebar title=t_or("common.app-name", "IPTV Platform") items=items collapsed=collapsed mobile_open=mobile_open on_toggle=toggle on_navigate=close_mobile toggle_label=t_or("common.toggle-sidebar", "Toggle sidebar")/>
             <div class="app-main" inert=move || mobile_open.get()>
@@ -1125,7 +1133,9 @@ fn AdminLayout(
                         strip_flash_params(&format!("{}{}", loc.pathname.get_untracked(), loc.search.get_untracked()))
                     }/>
                     <form method="post" action="/admin/logout" style="display:inline">
-                        <button class="btn btn-plain" type="submit">{t_or("common.logout", "Sign out")}</button>
+                        // F37-L6：无状态会话登出不吊销服务端
+                        // cookie，title 明示不假装全下线。
+                        <button class="btn btn-plain" type="submit" title=t_or("admin.logout-stateless-note", "Sign-out only clears this browser; the session cookie stays valid until it expires")>{t_or("common.logout", "Sign out")}</button>
                     </form>
                 </Toolbar>
                 <div class="page">{children()}</div>
@@ -1394,8 +1404,14 @@ fn ExpiresAtField(
     Effect::new(move |_| {
         if let Some(input) = input_ref.get() {
             if let Some(utc) = input.get_attribute("data-utc") {
-                if let Some(local) = utc_to_local_datetime(&utc) {
-                    input.set_value(&local);
+                // F37-L12：用户在 hydrate 前已改的值不冲回
+                // ——当前值与 SSR 初始值不一致即视为已改，
+                // 只摘 data-utc 不重排。
+                let ssr_value = input.get_attribute("data-ssr-value").unwrap_or_default();
+                if input.value() == ssr_value {
+                    if let Some(local) = utc_to_local_datetime(&utc) {
+                        input.set_value(&local);
+                    }
                 }
                 input.remove_attribute("data-utc").ok();
             }
@@ -1412,9 +1428,10 @@ fn ExpiresAtField(
                 id=id
                 class="textfield expires-local"
                 type="datetime-local"
-                step="1"
+                step="0.001"
                 name="expires_at"
-                value=value
+                value=value.clone()
+                data-ssr-value=value
                 data-utc=data_utc
                 node_ref=input_ref
             />
@@ -1430,10 +1447,14 @@ fn fmt_datetime_local(rfc3339: &str) -> String {
     };
     let tz = iptv_i18n::I18n::parse_timezone(iptv_i18n::DEFAULT_TIMEZONE);
     // F-L9：保留秒——此前截断到分钟，未改动保存也会把
-    // 到期提前至多 59 秒。
-    dt.with_timezone(&tz)
-        .format("%Y-%m-%dT%H:%M:%S")
-        .to_string()
+    // 到期提前至多 59 秒。F37-L12：亚秒同样保留（毫秒
+    // 非零时输出 .fff，未改动保存不提前至多 999ms）。
+    let local = dt.with_timezone(&tz);
+    if local.timestamp_subsec_millis() > 0 {
+        local.format("%Y-%m-%dT%H:%M:%S%.3f").to_string()
+    } else {
+        local.format("%Y-%m-%dT%H:%M:%S").to_string()
+    }
 }
 
 /// UTC 的 RFC3339 → 浏览器本地时间的 `YYYY-MM-DDTHH:MM`（仅浏览器端）。
@@ -1443,15 +1464,30 @@ fn utc_to_local_datetime(utc: &str) -> Option<String> {
     if d.get_time().is_nan() {
         return None;
     }
-    Some(format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-        d.get_full_year() as i32,
-        d.get_month() + 1,
-        d.get_date(),
-        d.get_hours(),
-        d.get_minutes(),
-        d.get_seconds(),
-    ))
+    // F37-L12：毫秒非零时保留 .fff。
+    let ms = d.get_milliseconds();
+    if ms > 0 {
+        Some(format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}",
+            d.get_full_year() as i32,
+            d.get_month() + 1,
+            d.get_date(),
+            d.get_hours(),
+            d.get_minutes(),
+            d.get_seconds(),
+            ms,
+        ))
+    } else {
+        Some(format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            d.get_full_year() as i32,
+            d.get_month() + 1,
+            d.get_date(),
+            d.get_hours(),
+            d.get_minutes(),
+            d.get_seconds(),
+        ))
+    }
 }
 
 /// 浏览器本地时间的 `YYYY-MM-DDTHH:MM` → UTC 的 RFC3339（仅浏览器端；
@@ -1826,7 +1862,7 @@ fn UsersPage() -> impl IntoView {
                             <TextField label=t_or("common.remark", "Remark") name="remark"/>
                             // v0.1.11：新建用户时明确设置的初始积分（留空即 0；
                             // 自助注册按 `default_registration_points` 设置发分）。
-                            <TextField label=t_or("admin.points-balance", "Points balance") name="points_balance" input_type="number"/>
+                            <TextField label=t_or("admin.points-balance", "Points balance") name="points_balance" input_type="number" min="0" step="1"/>
                         </div>
                         <button class="btn btn-filled" type="submit">{t_or("common.save", "Save")}</button>
                     </form>
@@ -1837,7 +1873,7 @@ fn UsersPage() -> impl IntoView {
                     <p style="font-size:var(--text-footnote);color:var(--c-label-secondary)">{t_or("admin.points-distribute-hint", "Add the given points to every user (not just the current page).")}</p>
                     <form method="post" action="/admin/users/points/distribute" on:submit=on_distribute_submit>
                         <div class="form-grid">
-                            <TextField label=t_or("admin.points-amount", "Points to distribute") name="amount" input_type="number" required=true/>
+                            <TextField label=t_or("admin.points-amount", "Points to distribute") name="amount" input_type="number" required=true min="1" step="1"/>
                         </div>
                         <button class="btn btn-filled" type="submit">{t_or("common.save", "Save")}</button>
                     </form>
@@ -1912,7 +1948,7 @@ fn UsersPage() -> impl IntoView {
                                                                                 <div class="field"><label for=format!("user-email-{uid}")>{t_or("common.email", "Email")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-email-{uid}") type="email" name="email" value=email.clone()/></div>
                                                                                 <div class="field"><label for=format!("user-phone-{uid}")>{t_or("common.phone", "Phone")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-phone-{uid}") name="phone" value=phone.clone()/></div>
                                                                                 <div class="field"><label for=format!("user-remark-{uid}")>{t_or("common.remark", "Remark")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-remark-{uid}") name="remark" value=remark.clone()/></div>
-                                                                                <div class="field"><label for=format!("user-points-{uid}")>{t_or("admin.points-balance", "Points balance")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-points-{uid}") type="number" name="points_balance" value=points_balance.to_string()/></div>
+                                                                                <div class="field"><label for=format!("user-points-{uid}")>{t_or("admin.points-balance", "Points balance")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-points-{uid}") type="number" min="0" step="1" name="points_balance" value=points_balance.to_string()/></div>
                                                                                 {move || { let current = dom_select_value(&format!("plan-select-{uid}")).map(|v| v.parse::<i64>().ok()).unwrap_or(plan_id); view! { <PlanSelect plans=plans.get().and_then(|r| r.ok()).flatten().unwrap_or_default() current=current id=format!("plan-select-{uid}")/> } }}
                                                                                 <div class="field"><label for=format!("user-status-{uid}")>{t_or("common.status", "Status")}</label><select id=format!("user-status-{uid}") name="status" class="textfield"><option value="active" selected=status == UserStatus::Active>{status_label("Active")}</option><option value="suspended" selected=status == UserStatus::Suspended>{status_label("Suspended")}</option><option value="expired" selected=status == UserStatus::Expired>{status_label("Expired")}</option></select></div>
                                                                                 <ExpiresAtField initial_rfc3339=expires_at.clone().unwrap_or_default() id=format!("expires-at-{uid}")/>

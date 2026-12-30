@@ -134,6 +134,18 @@ impl From<anyhow::Error> for ApiError {
         }) {
             return ApiError::new(ErrorCode::RateLimited, "too many active playback instances");
         }
+        // B37-L17：删同步中（鲜活认领）的源/EPG 源映射
+        // 409——旧版 store bail 落 Internal 500，管理员
+        // 看不出是同步占用、稍后可重试。
+        if e.chain().any(|c| {
+            c.to_string()
+                .starts_with(iptv_store::SOURCE_SYNC_IN_PROGRESS_MARKER)
+        }) {
+            return ApiError::new(
+                ErrorCode::Conflict,
+                "source sync in progress, retry after sync finishes",
+            );
+        }
         // A32-L8：store 层显式校验错误（validation: 前缀）
         // 映射 422，不再混成 500。
         if let Some(msg) = e.to_string().strip_prefix("validation: ") {
@@ -190,21 +202,35 @@ pub fn ok<T: serde::Serialize>(data: T) -> ApiResult<T> {
 // 请求上下文：locale + 客户端 IP
 // ---------------------------------------------------------------------------
 
+/// A37-L4：从请求头取指定 Cookie——同名多值且值不一致
+/// 时返回 None（与 SSR 侧 cookie_value 同口径：子域
+/// cookie tossing 投毒同名会话/csrf 时，取首个匹配等于
+/// 让投毒者决定会话；值相同的重复照常放行）。多个
+/// Cookie 头一并扫描。
+pub fn request_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    let mut found: Option<String> = None;
+    for value in headers.get_all(header::COOKIE) {
+        let Ok(value) = value.to_str() else { continue };
+        for part in value.split(';') {
+            let Some((k, v)) = part.trim().split_once('=') else {
+                continue;
+            };
+            if k.trim() == name {
+                let v = v.trim().to_string();
+                match &found {
+                    None => found = Some(v),
+                    Some(prev) if *prev == v => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+    }
+    found
+}
+
 /// 解析 locale（§12.2）：Cookie `iptv_locale` → Accept-Language → 默认。
 pub fn negotiate_locale(headers: &HeaderMap, user_locale: Option<&str>) -> String {
-    let cookie_locale = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|c| {
-            c.split(';').find_map(|part| {
-                let (k, v) = part.trim().split_once('=')?;
-                if k.trim() == "iptv_locale" {
-                    Some(v.trim().to_string())
-                } else {
-                    None
-                }
-            })
-        });
+    let cookie_locale = request_cookie(headers, "iptv_locale");
     let accept = headers
         .get(header::ACCEPT_LANGUAGE)
         .and_then(|v| v.to_str().ok());
@@ -219,19 +245,7 @@ async fn negotiate_locale_with_settings(
     headers: &HeaderMap,
     user_locale: Option<&str>,
 ) -> String {
-    let cookie_locale = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|c| {
-            c.split(';').find_map(|part| {
-                let (k, v) = part.trim().split_once('=')?;
-                if k.trim() == "iptv_locale" {
-                    Some(v.trim().to_string())
-                } else {
-                    None
-                }
-            })
-        });
+    let cookie_locale = request_cookie(headers, "iptv_locale");
     let accept = headers
         .get(header::ACCEPT_LANGUAGE)
         .and_then(|v| v.to_str().ok());
@@ -256,11 +270,37 @@ async fn negotiate_locale_with_settings(
 /// 单端口部署下请求必经网关，网关把 XFF 写成直连对端 IP（客户端自带
 /// 的 XFF 不可信，网关默认覆盖，见 iptv-gateway）；直连 API 时没有 XFF，
 /// 回落到 ConnectInfo 的对端地址，避免全站共用 "unknown" 桶。
+/// A37-L5：转发头（XFF/X-Real-IP/X-Forwarded-Host/Proto）
+/// 只在直连对端是本机/内网（网关、SSR、反代同机或内网
+/// 部署）时采信——API 被直连公网暴露时，公网对端自带
+/// 转发头可任意伪造限流 IP/CSRF Host，此前无条件信任。
+/// peer 为 None（内部调用无对端信息）保持旧口径采信；
+/// 公网反代直连 API 的部署须把反代放内网或经网关，
+/// 否则按反代 IP 统一限流（fail-closed）。
+pub fn peer_trusts_forwarded(peer: Option<std::net::SocketAddr>) -> bool {
+    let Some(peer) = peer else { return true };
+    match peer.ip() {
+        std::net::IpAddr::V4(ip) => {
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                // CGNAT 共享地址段（容器/云内网常见）。
+                || (ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]))
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+        }
+    }
+}
+
 pub fn client_ip(headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> Option<String> {
     // v0.1.26（中9 的 API 侧）：转发头里的 IP 必须能 parse 成
     // 真实 IP 才采信——任意字符串此前直进限流 key、指纹与审计
     // ip_address。格式非法逐级回落（XFF 首项 → X-Real-IP →
-    // 直连对端）。可信链语义（网关覆盖 XFF）不变。
+    // 直连对端）。A37-L5：公网对端不采信转发头。
+    if !peer_trusts_forwarded(peer) {
+        return peer.map(|p| p.ip().to_string());
+    }
     let valid = |s: &str| {
         s.trim()
             .parse::<std::net::IpAddr>()
@@ -305,7 +345,15 @@ pub fn check_login_limit(
     ip: &str,
     key: &str,
 ) -> bool {
-    ip_limiter.check(&format!("ip:{ip}")) && state.login_limiter.check(key)
+    // A37-L2：先 peek 双桶再双记——旧版顺序 check 时，
+    // 复合桶已满仍消耗 IP 聚合桶（反之亦然），连带消耗
+    // 同 NAT 其他账号的预算。peek/record 间竞态至多
+    // 多放行并发在途数，不改变上限量级。
+    let ip_key = format!("ip:{ip}");
+    if ip_limiter.is_limited(&ip_key) || state.login_limiter.is_limited(key) {
+        return false;
+    }
+    ip_limiter.check(&ip_key) && state.login_limiter.check(key)
 }
 
 /// m25：成功登录后重置该复合 key 的计数——成功登录不占限流桶。
@@ -329,74 +377,63 @@ pub fn reset_login_limit(state: &AppState, key: &str) {
 /// 占一份串行许可+失败桶，分布式猜测钳制失效。桶键
 /// 先折叠：Unicode 小写、去组合重音、拉丁预组合字母
 /// 归基字母（æ→ae、ß→ss、œ→oe、þ→th 等）、全角归
-/// 半角、希腊/西里尔重音归基字母。只影响限流桶键，
+/// 半角、希腊/西里尔重音归基字母。A37-M1 起改完整
+/// NFKD（手写区间漏拉丁扩展附加/İ/ς 等变体）。只影响限流桶键，
 /// DB 查询与单 ident 桶语义不变；折叠后同桶的近似
 /// 标识共享延迟（上限 2 秒 + 已知好 IP 优先通道）。
 pub fn fold_login_identifier(identifier: &str) -> String {
+    // A37-M1：完整 NFKD 分解 + 去组合标记 + 小写，覆盖
+    // 拉丁扩展附加（越南语 admịn）、İ 展开组合点、
+    // 全角/连字/圈号等兼容变体；NFKD 不分解的字母
+    // （ß/æ/œ/þ/ð/ø/ł/đ/ı/ſ/ς 等 MySQL unicode_ci
+    // 等值或近形变体）走显式映射。过度折叠只让近似
+    // 标识共享延迟桶，不影响鉴权判定本身。
+    use unicode_normalization::UnicodeNormalization;
     let mut out = String::with_capacity(identifier.len());
-    for ch in identifier.trim().chars() {
-        // 组合重音符号直接丢弃（e + U+0301 与 é 同桶）。
-        if ('\u{0300}'..='\u{036f}').contains(&ch) {
-            continue;
-        }
+    for ch in identifier.trim().nfkd() {
         for lower in ch.to_lowercase() {
+            if unicode_normalization::char::is_combining_mark(lower)
+                // 零宽/软连字符/变体选择符：unicode_ci 忽略
+                // 或近形，剥掉防变体各占一桶。
+                || matches!(lower, '\u{00ad}' | '\u{200b}'..='\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
+            {
+                continue;
+            }
             match lower {
-                // 全角 ASCII 归半角，全角空格归空格。
-                '\u{ff01}'..='\u{ff5e}' => {
-                    out.push(char::from_u32(lower as u32 - 0xfee0).unwrap_or(lower))
-                }
-                '\u{3000}' => out.push(' '),
-                // 拉丁-1 预组合字母。
-                'à'..='å' => out.push('a'),
-                'æ' => out.push_str("ae"),
-                'ç' => out.push('c'),
-                'è'..='ë' => out.push('e'),
-                'ì'..='ï' => out.push('i'),
-                'ð' => out.push('d'),
-                'ñ' => out.push('n'),
-                'ò'..='ö' | 'ø' => out.push('o'),
-                'ù'..='ü' => out.push('u'),
-                'ý' | 'ÿ' => out.push('y'),
-                'þ' => out.push_str("th"),
                 'ß' => out.push_str("ss"),
-                // 拉丁扩展-A（按码点区间归基字母）。
-                '\u{0100}'..='\u{0105}' => out.push('a'),
-                '\u{0106}'..='\u{010d}' => out.push('c'),
-                '\u{010e}'..='\u{0111}' => out.push('d'),
-                '\u{0112}'..='\u{011b}' => out.push('e'),
-                '\u{011c}'..='\u{0123}' => out.push('g'),
-                '\u{0124}'..='\u{0127}' => out.push('h'),
-                '\u{0128}'..='\u{0131}' => out.push('i'),
-                '\u{0132}'..='\u{0133}' => out.push_str("ij"),
-                '\u{0134}'..='\u{0135}' => out.push('j'),
-                '\u{0136}'..='\u{0138}' => out.push('k'),
-                '\u{0139}'..='\u{0142}' => out.push('l'),
-                '\u{0143}'..='\u{014b}' => out.push('n'),
-                '\u{014c}'..='\u{0151}' => out.push('o'),
-                '\u{0152}'..='\u{0153}' => out.push_str("oe"),
-                '\u{0154}'..='\u{0159}' => out.push('r'),
-                '\u{015a}'..='\u{0161}' => out.push('s'),
-                '\u{0162}'..='\u{0167}' => out.push('t'),
-                '\u{0168}'..='\u{0173}' => out.push('u'),
-                '\u{0174}'..='\u{0175}' => out.push('w'),
-                '\u{0176}'..='\u{0178}' => out.push('y'),
-                '\u{0179}'..='\u{017e}' => out.push('z'),
-                '\u{017f}' => out.push('s'),
-                // 希腊带调字母 / 西里尔 ё 归基字母。
-                'ά' => out.push('α'),
-                'έ' => out.push('ε'),
-                'ή' => out.push('η'),
-                'ί' | 'ΐ' => out.push('ι'),
-                'ό' => out.push('ο'),
-                'ύ' | 'ΰ' => out.push('υ'),
-                'ώ' => out.push('ω'),
-                'ё' => out.push('е'),
-                // 连字。
-                '\u{fb00}' => out.push_str("ff"),
-                '\u{fb01}' => out.push_str("fi"),
-                '\u{fb02}' => out.push_str("fl"),
-                '\u{fb03}' => out.push_str("ffi"),
-                '\u{fb04}' => out.push_str("ffl"),
+                'æ' => out.push_str("ae"),
+                'œ' => out.push_str("oe"),
+                'þ' => out.push_str("th"),
+                'ð' | 'đ' | 'ɖ' | 'ƌ' => out.push('d'),
+                'ø' | 'ɵ' | 'Ɵ' => out.push('o'),
+                'ł' | 'ƚ' => out.push('l'),
+                'ħ' => out.push('h'),
+                'ŋ' | 'ƞ' => out.push('n'),
+                'ŧ' | 'ƫ' | 'ʈ' | 'ƭ' => out.push('t'),
+                'ı' | 'ɩ' => out.push('i'),
+                'ſ' | 'ʃ' | 'ƨ' => out.push('s'),
+                'ƒ' => out.push('f'),
+                'ƀ' => out.push('b'),
+                'ƈ' => out.push('c'),
+                'ə' | 'ɛ' | 'ɇ' => out.push('e'),
+                'ƙ' => out.push('k'),
+                'ƥ' => out.push('p'),
+                'ʉ' | 'ʊ' => out.push('u'),
+                'Ʋ' => out.push('v'),
+                'ƴ' => out.push('y'),
+                'ƶ' | 'ʒ' => out.push('z'),
+                'ɍ' => out.push('r'),
+                'ɏ' => out.push('y'),
+                'ǆ' | 'ǳ' | 'ʣ' | 'ʤ' => out.push_str("dz"),
+                'ǉ' => out.push_str("lj"),
+                'ǌ' => out.push_str("nj"),
+                'ʦ' => out.push_str("ts"),
+                'ʧ' => out.push_str("tsh"),
+                // 希腊词末 sigma 与普通 sigma 等值。
+                'ς' => out.push('σ'),
+                // 全角空格 NFKD 已归空格；不换行空格等
+                // Unicode 空白统一为普通空格。
+                c if c.is_whitespace() => out.push(' '),
                 other => out.push(other),
             }
         }
@@ -572,7 +609,20 @@ pub async fn write_audit_logged(state: &AppState, log: &iptv_store::NewAuditLog)
 /// 标识截断 64 字符并剔控制字符（攻击者可控文本进审计
 /// 前清洗），不记密码/TOTP 码。
 pub async fn audit_login_failure(state: &AppState, kind: &str, identifier: &str, ip: &str) {
-    if !state.login_fail_audit_limiter.check("login-fail-audit") {
+    // A37-L8：按 IP 子桶先钳（20/分钟），单 IP 洪泛打不
+    // 满全局预算掩盖其他来源的真实失败；全局 300/分钟
+    // 防分布式灌表。peek 双桶再双记，不连带消耗。
+    let ip_key = format!("login-fail-audit-ip:{ip}");
+    if state.login_fail_audit_ip_limiter.is_limited(&ip_key)
+        || state
+            .login_fail_audit_limiter
+            .is_limited("login-fail-audit")
+    {
+        return;
+    }
+    if !state.login_fail_audit_ip_limiter.check(&ip_key)
+        || !state.login_fail_audit_limiter.check("login-fail-audit")
+    {
         return;
     }
     let ident: String = identifier
@@ -580,20 +630,34 @@ pub async fn audit_login_failure(state: &AppState, kind: &str, identifier: &str,
         .filter(|c| !c.is_control())
         .take(64)
         .collect();
-    write_audit_logged(
-        state,
-        &iptv_store::NewAuditLog {
-            actor: format!("{kind}:{ident}"),
-            actor_role: Some(kind.to_string()),
-            action: format!("{kind}.login_failed"),
-            object_type: "account".to_string(),
-            object_id: ident,
-            before_json: None,
-            after_json: None,
-            ip_address: Some(ip.to_string()),
-        },
-    )
-    .await;
+    let log = iptv_store::NewAuditLog {
+        actor: format!("{kind}:{ident}"),
+        actor_role: Some(kind.to_string()),
+        action: format!("{kind}.login_failed"),
+        object_type: "account".to_string(),
+        object_id: ident,
+        before_json: None,
+        after_json: None,
+        ip_address: Some(ip.to_string()),
+    };
+    // A37-L8：审计写 spawn 到后台——旧版在串行验密许可
+    // 内 await DB 写，慢审计直接延长许可持有、放大队列
+    // 饱和。失败仍打 error 日志+指标（write_audit_logged
+    // 同口径，此处内联以便只克隆 store/metrics）。
+    let store = state.store.clone();
+    let metrics = state.metrics.clone();
+    tokio::spawn(async move {
+        if let Err(e) = store.write_audit(&log).await {
+            metrics.audit_write_failures.fetch_add(1, Ordering::Relaxed);
+            tracing::error!(
+                "audit write failed action={} actor={} object={}:{}: {e:#}",
+                log.action,
+                log.actor,
+                log.object_type,
+                log.object_id
+            );
+        }
+    });
 }
 
 /// v0.1.17：Argon2 信号量满时返回的 503（`ErrorCode::SourceUnavailable`，
@@ -635,13 +699,20 @@ pub fn check_playback_limit(limiter: &iptv_auth::RateLimiter, key: &str) -> Resu
 ///（同源策略），也就伪造不出与 Cookie 一致的请求头。
 ///
 /// 逐类防线（见报告）：
-/// - 带 `X-CSRF-Token` 头的写请求：只走双提交比对（头与 Cookie 等时比较，
-///   不一致/缺 Cookie 即 403），不看 Origin。
-/// - 无头的写请求：走 Origin 兜底（与旧 `csrf_origin_middleware` 同款：
-///   有 Origin 时必须与 `X-Forwarded-Host` 或 `Host` 同源）+ 辅助信号
-///   `Sec-Fetch-Site: cross-site` 时直接拒。两类：
-///   （a）账号登录/注册（尚未建会话、无 token 可带）；（b）服务端对服务端
-///   与 API 客户端（无 Origin、无 Cookie，浏览器发不出这种请求）。
+/// - 带 `X-CSRF-Token` 头的写请求：先拒 Sec-Fetch-Site
+///   cross-site/same-site 与 Origin 明确不符（F37-M1，与
+///   门户/后台同口径，防子域 cookie tossing 投毒已知 token
+///   后双提交比对失效），再走双提交比对（头与 Cookie 等时
+///   比较，不一致/缺 Cookie/同名异值即 403）。SSR 转发不带
+///   Sec-Fetch/Origin，不受影响。
+/// - 无头的写请求：走 Origin 兜底（有 Origin 时必须与
+///   `X-Forwarded-Host` 或 `Host` 同源）+ Sec-Fetch-Site
+///   cross-site/same-site 直接拒。两类：（a）账号登录/注册
+///   （尚未建会话、无 token 可带）；（b）服务端对服务端与
+///   API 客户端（无 Origin、无 Cookie，浏览器发不出这种
+///   请求）。与门户/后台的差异：带会话且两头皆无时这里
+///   放行——SSR 转发正是这种形态（但它带双提交头走上一
+///   条；无头无 Origin 的浏览器请求只能来自剥头环境）。
 /// - 读请求（GET/HEAD/OPTIONS）与无 Cookie 的请求不受影响。
 ///
 /// 注意：`Sec-Fetch-Site` 只是辅助信号，从不单独放行——无头请求仍须过
@@ -649,16 +720,87 @@ pub fn check_playback_limit(limiter: &iptv_auth::RateLimiter, key: &str) -> Resu
 pub const CSRF_COOKIE: &str = "iptv_csrf";
 pub const CSRF_HEADER: &str = "x-csrf-token";
 
-/// 从 `Cookie` 头里取指定 Cookie 的值。
+/// 从 `Cookie` 头里取指定 Cookie 的值（F37-M1：与门户/后台
+/// 同口径——同名多值且不一致时返回 `None` fail-closed，子域
+/// cookie tossing 投毒的长 Path 同名值排在真值前也取不到；
+/// 同值重复照常放行）。
 fn cookie_value(header: &str, name: &str) -> Option<String> {
-    header.split(';').find_map(|part| {
-        let (k, v) = part.trim().split_once('=')?;
+    let mut found: Option<String> = None;
+    for part in header.split(';') {
+        let Some((k, v)) = part.trim().split_once('=') else {
+            continue;
+        };
         if k.trim() == name {
-            Some(v.trim().to_string())
-        } else {
-            None
+            let v = v.trim().to_string();
+            match &found {
+                None => found = Some(v),
+                Some(prev) if *prev == v => {}
+                Some(_) => return None,
+            }
         }
-    })
+    }
+    found
+}
+
+/// F37-M1：浏览器明确标注 cross-site / same-site 的写请求一律
+/// 拒（token 分支与无头分支共用）。本站 SSR 转发不带
+/// Sec-Fetch-Site（reqwest 不发），不受影响；浏览器同源
+/// fetch 为 same-origin，同样放行。
+fn sec_fetch_cross_or_same_site(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            let v = v.trim();
+            v.eq_ignore_ascii_case("cross-site") || v.eq_ignore_ascii_case("same-site")
+        })
+}
+
+/// F37-M1：Origin 与 Host/X-Forwarded-Host 明确不符（含
+/// `Origin: null` 且带会话）时拒绝；无 Origin 放行——SSR
+/// 转发与 API 客户端不发 Origin，不能照搬门户的「带会话
+/// 两头皆无拒绝」，否则打断服务端转发。返回 true = 拒绝。
+fn origin_mismatch_rejected(
+    headers: &HeaderMap,
+    cookies: &str,
+    peer: Option<std::net::SocketAddr>,
+) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    if origin.trim().eq_ignore_ascii_case("null") {
+        // 不透明源：带会话才拒（无会话登录/注册的 no-referrer
+        // 表单 POST 发 Origin: null，无会话可劫持）。
+        return ["iptv_portal_sid", "iptv_admin_sid"]
+            .iter()
+            .any(|name| cookie_value(cookies, name).is_some_and(|v| !v.is_empty()));
+    }
+    let (origin_scheme, origin_host) = match origin.split_once("://") {
+        Some((scheme, host)) => (Some(scheme), host.split('/').next().unwrap_or("")),
+        None => (None, ""),
+    };
+    if origin_host.is_empty() {
+        // 有 Origin 但形态非法（无 scheme/host）：浏览器不会
+        // 发这种值，fail-closed。
+        return true;
+    }
+    // 经网关来的请求：reqwest 按上游 URL 把 Host 重写成内网
+    // 地址，与浏览器 Origin 里的网关地址必然失配；网关会把
+    // 入站 Host 原样写进 X-Forwarded-Host（覆盖写入，客户端
+    // 自带的值不可信），优先用它比对。直连 API 时没有 XFH，
+    // 退回 Host。信任前提：API 只绑本机，唯一入口是网关。
+    // A37-L5：公网对端直连时不采信 X-Forwarded-Host。
+    !headers
+        .get("x-forwarded-host")
+        .filter(|_| peer_trusts_forwarded(peer))
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim())
+        .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()))
+        .is_some_and(|host| {
+            normalize_authority(origin_host, origin_scheme)
+                == normalize_authority(host, origin_scheme)
+        })
 }
 
 /// 等时比较（普通 `==` 会泄漏时序；与 play_url / admin Cookie 验签同款）。
@@ -683,7 +825,7 @@ fn normalize_authority(authority: &str, scheme: Option<&str>) -> String {
 
 /// 写请求是否通过 CSRF 检查（纯函数，供单测；`csrf_middleware` 的决策层）。
 /// 返回 `false` 即 403。
-fn csrf_check(headers: &HeaderMap, method: &Method) -> bool {
+fn csrf_check(headers: &HeaderMap, method: &Method, peer: Option<std::net::SocketAddr>) -> bool {
     if !matches!(
         *method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
@@ -694,63 +836,28 @@ fn csrf_check(headers: &HeaderMap, method: &Method) -> bool {
         .get(header::COOKIE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    // 1. 双提交：有头就必须与 Cookie 一致（头在、Cookie 缺失也算不一致）。
+    // 1. 双提交：有头就必须与 Cookie 一致（头在、Cookie 缺失
+    // 也算不一致）。F37-M1：先拒 cross-site/same-site 与
+    // Origin 明确不符——投毒已知 iptv_csrf 后攻击者自带
+    // 同值 X-CSRF-Token 头即可骗过纯双提交比对。
     if let Some(token) = headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok()) {
-        return cookie_value(cookies, CSRF_COOKIE)
+        if sec_fetch_cross_or_same_site(headers) || origin_mismatch_rejected(headers, cookies, peer)
+        {
+            return false;
+        }
+        return request_cookie(headers, CSRF_COOKIE)
             .is_some_and(|cookie| !token.is_empty() && tokens_equal(token, &cookie));
     }
-    // 2. 辅助信号：浏览器明确标注 cross-site 的写请求直接拒（即使 Origin 缺失）。
-    if headers
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
-    {
+    // 2. 辅助信号：浏览器明确标注 cross-site/same-site 的
+    // 写请求直接拒（即使 Origin 缺失；F37-M1 补 same-site，
+    // 同站子域表单 POST 的 Lax Cookie 照发）。
+    if sec_fetch_cross_or_same_site(headers) {
         return false;
     }
-    // 3. Origin 兜底：有 Origin 时必须同源；无 Origin 的放行（服务端调用）。
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        // 中8（v0.1.26）：`Origin: null`（不透明源）此前无条件按
-        // 无 Origin 放行——同站子域沙箱 iframe 表单 POST（same-site、
-        // Lax cookie 照发、无双提交头）可达写操作。现在：带会话
-        // Cookie 的写请求遇 Origin: null 且无双提交头（能走到这里
-        // 即无头）直接拒；本站 SSR 转发一律带双提交头走第 1 条，
-        // 不受影响。无会话的登录/注册（v0.1.9 no-referrer 页面
-        // 表单 POST 发 Origin: null）仍放行，无会话可劫持。
-        if origin.trim().eq_ignore_ascii_case("null") {
-            let has_session = ["iptv_portal_sid", "iptv_admin_sid"]
-                .iter()
-                .any(|name| cookie_value(cookies, name).is_some_and(|v| !v.is_empty()));
-            return !has_session;
-        }
-        let (origin_scheme, origin_host) = match origin.split_once("://") {
-            Some((scheme, host)) => (Some(scheme), host),
-            None => (None, ""),
-        };
-        if !origin_host.is_empty() {
-            // 经网关来的请求：reqwest 按上游 URL 把 Host 重写成内网
-            // 地址（127.0.0.1:8080），与浏览器 Origin 里的网关地址
-            // 必然失配；网关会把入站 Host 原样写进 X-Forwarded-Host
-            // （覆盖写入，客户端自带的值不可信），优先用它比对。
-            // 直连 API 时没有 XFH，退回 Host。
-            // 信任前提：API 只绑本机（:8080 不对外），唯一入口是网关。
-            let host_ok = headers
-                .get("x-forwarded-host")
-                .and_then(|v| v.to_str().ok())
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.trim())
-                .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()))
-                .is_some_and(|host| {
-                    // 低8（v0.1.27）：大小写不敏感 + 默认端口
-                    // 归一（https://host 与 host:443 不再误拒）。
-                    normalize_authority(origin_host, origin_scheme)
-                        == normalize_authority(host, origin_scheme)
-                });
-            if !host_ok {
-                return false;
-            }
-        }
-    }
-    true
+    // 3. Origin 兜底：有 Origin 时必须同源（含 Origin: null
+    // 带会话拒绝，见 origin_mismatch_rejected）；无 Origin
+    // 的放行（服务端调用）。
+    !origin_mismatch_rejected(headers, cookies, peer)
 }
 
 /// 低1（v0.1.27）：HEAD 全局 405（healthz 除外）——axum
@@ -766,7 +873,11 @@ async fn head_guard_middleware(req: Request, next: Next) -> Response {
 }
 
 pub async fn csrf_middleware(req: Request, next: Next) -> Response {
-    if !csrf_check(req.headers(), req.method()) {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
+    if !csrf_check(req.headers(), req.method(), peer) {
         return ApiError::new(ErrorCode::Forbidden, "cross-origin write rejected").into_response();
     }
     next.run(req).await
@@ -938,19 +1049,8 @@ impl FromRequestParts<Arc<AppState>> for PortalAuth {
     ) -> Result<Self, Self::Rejection> {
         let headers = &parts.headers;
         // 会话 locale 以用户记录为准，Accept-Language 只用于错误文案本地化。
-        let cookie = headers
-            .get(header::COOKIE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|c| {
-                c.split(';').find_map(|part| {
-                    let (k, v) = part.trim().split_once('=')?;
-                    if k.trim() == "iptv_portal_sid" {
-                        Some(v.trim().to_string())
-                    } else {
-                        None
-                    }
-                })
-            })
+        // A37-L4：同名多值冲突拒绝（与 SSR 同口径）。
+        let cookie = request_cookie(headers, "iptv_portal_sid")
             .ok_or_else(|| ApiError::new(ErrorCode::SessionExpired, "missing portal session"))?;
         let hash = sha256_hex(cookie.as_bytes());
         let hash_bytes: [u8; 32] = hex::decode(&hash)
@@ -1046,6 +1146,13 @@ pub struct AdminAuth {
     pub admin_id: i64,
     pub username: String,
     pub role: iptv_dto::AdminRole,
+    /// A37-L5：直连对端地址（提取器从 ConnectInfo 取）——
+    /// admin handler 的审计 IP/subscription origin 此前
+    /// ip_of/subscription_response 不带 peer，peer=None
+    /// 旧口径无条件采信转发头，公网直连可伪造审计 IP
+    /// 与订阅地址 Host。内部构造（登录审计/后台任务/
+    /// 测试）为 None，保持旧口径。
+    pub peer: Option<std::net::SocketAddr>,
 }
 
 impl FromRequestParts<Arc<AppState>> for AdminAuth {
@@ -1056,19 +1163,9 @@ impl FromRequestParts<Arc<AppState>> for AdminAuth {
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
         let headers = &parts.headers;
-        let cookie = headers
-            .get(header::COOKIE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|c| {
-                c.split(';').find_map(|part| {
-                    let (k, v) = part.trim().split_once('=')?;
-                    if k.trim() == "iptv_admin_sid" {
-                        Some(v.trim().to_string())
-                    } else {
-                        None
-                    }
-                })
-            })
+        // A37-L4：同名多值冲突拒绝（与 SSR 同口径；后台
+        // Path=/ 与 Path=/admin 双份同值照常放行）。
+        let cookie = request_cookie(headers, "iptv_admin_sid")
             .ok_or_else(|| ApiError::new(ErrorCode::Unauthorized, "missing admin session"))?;
         let admin_id = verify_admin_cookie(&state.config.admin_secret, &cookie)
             .ok_or_else(|| ApiError::new(ErrorCode::Unauthorized, "invalid admin session"))?;
@@ -1083,6 +1180,10 @@ impl FromRequestParts<Arc<AppState>> for AdminAuth {
             admin_id,
             username: admin.username,
             role: admin.role,
+            peer: parts
+                .extensions
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|c| c.0),
         })
     }
 }
@@ -1852,12 +1953,23 @@ mod csrf_tests {
 
     #[test]
     fn double_submit_match_passes() {
+        // F37-M1: double-submit passes only with a matching
+        // Origin (or none, SSR forwarding); a foreign Origin is
+        // rejected even with a matching token (cookie tossing).
         let h = headers(&[
             ("cookie", "iptv_portal_sid=abc; iptv_csrf=tok123"),
             ("x-csrf-token", "tok123"),
+            ("host", "example.com"),
+            ("origin", "https://example.com"),
+        ]);
+        assert!(csrf_check(&h, &Method::POST, None));
+        let evil = headers(&[
+            ("cookie", "iptv_portal_sid=abc; iptv_csrf=tok123"),
+            ("x-csrf-token", "tok123"),
+            ("host", "example.com"),
             ("origin", "https://evil.example.com"),
         ]);
-        assert!(csrf_check(&h, &Method::POST));
+        assert!(!csrf_check(&evil, &Method::POST, None));
     }
 
     #[test]
@@ -1866,7 +1978,7 @@ mod csrf_tests {
             ("cookie", "iptv_portal_sid=abc; iptv_csrf=tok123"),
             ("x-csrf-token", "other"),
         ]);
-        assert!(!csrf_check(&h, &Method::POST));
+        assert!(!csrf_check(&h, &Method::POST, None));
     }
 
     #[test]
@@ -1875,7 +1987,7 @@ mod csrf_tests {
             ("cookie", "iptv_portal_sid=abc"),
             ("x-csrf-token", "tok123"),
         ]);
-        assert!(!csrf_check(&h, &Method::POST));
+        assert!(!csrf_check(&h, &Method::POST, None));
     }
 
     #[test]
@@ -1886,7 +1998,7 @@ mod csrf_tests {
             ("origin", "http://127.0.0.1:8081"),
             ("x-forwarded-host", "127.0.0.1:8081"),
         ]);
-        assert!(csrf_check(&h, &Method::POST));
+        assert!(csrf_check(&h, &Method::POST, None));
     }
 
     #[test]
@@ -1896,7 +2008,7 @@ mod csrf_tests {
             ("origin", "https://evil.example.com"),
             ("x-forwarded-host", "127.0.0.1:8081"),
         ]);
-        assert!(!csrf_check(&h, &Method::POST));
+        assert!(!csrf_check(&h, &Method::POST, None));
     }
 
     #[test]
@@ -1905,7 +2017,7 @@ mod csrf_tests {
             ("cookie", "iptv_portal_sid=abc"),
             ("sec-fetch-site", "cross-site"),
         ]);
-        assert!(!csrf_check(&h, &Method::POST));
+        assert!(!csrf_check(&h, &Method::POST, None));
     }
 
     #[test]
@@ -1918,24 +2030,91 @@ mod csrf_tests {
             ("origin", "null"),
             ("x-forwarded-host", "127.0.0.1:8081"),
         ]);
-        assert!(!csrf_check(&h, &Method::POST));
+        assert!(!csrf_check(&h, &Method::POST, None));
         let h = headers(&[("cookie", "iptv_admin_sid=abc"), ("origin", "null")]);
-        assert!(!csrf_check(&h, &Method::DELETE));
+        assert!(!csrf_check(&h, &Method::DELETE, None));
+        // F37-M1：带双提交头也不再放行 Origin: null（与
+        // 门户/后台同口径；SSR 转发不发 Origin 不受影响）。
         let h = headers(&[
             ("cookie", "iptv_portal_sid=abc; iptv_csrf=tok123"),
             ("x-csrf-token", "tok123"),
             ("origin", "null"),
         ]);
-        assert!(csrf_check(&h, &Method::POST));
+        assert!(!csrf_check(&h, &Method::POST, None));
         let h = headers(&[("origin", "null"), ("x-forwarded-host", "127.0.0.1:8081")]);
-        assert!(csrf_check(&h, &Method::POST), "无会话登录/注册放行");
+        assert!(csrf_check(&h, &Method::POST, None), "无会话登录/注册放行");
+    }
+
+    #[test]
+    fn cookie_tossing_poisoned_csrf_rejected() {
+        // F37-M1：投毒值排前、真值在后，同名异值 fail-closed，
+        // 攻击者自带投毒值作 X-CSRF-Token 也过不了。
+        let h = headers(&[
+            (
+                "cookie",
+                "iptv_csrf=evil; iptv_portal_sid=abc; iptv_csrf=tok123",
+            ),
+            ("x-csrf-token", "evil"),
+        ]);
+        assert!(!csrf_check(&h, &Method::POST, None));
+        // 同值双份（双 Path）照常放行。
+        let h = headers(&[
+            ("cookie", "iptv_csrf=tok123; iptv_csrf=tok123"),
+            ("x-csrf-token", "tok123"),
+        ]);
+        assert!(csrf_check(&h, &Method::POST, None));
+    }
+
+    #[test]
+    fn token_branch_rejects_cross_and_same_site() {
+        // F37-M1：token 分支先查 Sec-Fetch/Origin。
+        for site in ["cross-site", "same-site"] {
+            let h = headers(&[
+                ("cookie", "iptv_portal_sid=abc; iptv_csrf=tok123"),
+                ("x-csrf-token", "tok123"),
+                ("sec-fetch-site", site),
+            ]);
+            assert!(!csrf_check(&h, &Method::POST, None), "{site}");
+        }
+        // Origin 与 XFH 不符（子域直调 API）拒绝。
+        let h = headers(&[
+            ("cookie", "iptv_portal_sid=abc; iptv_csrf=tok123"),
+            ("x-csrf-token", "tok123"),
+            ("origin", "https://evil.example.com"),
+            ("x-forwarded-host", "iptv.example.com"),
+        ]);
+        assert!(!csrf_check(&h, &Method::POST, None));
+        // 同源 fetch（Origin 同源 + same-origin）放行。
+        let h = headers(&[
+            ("cookie", "iptv_portal_sid=abc; iptv_csrf=tok123"),
+            ("x-csrf-token", "tok123"),
+            ("origin", "https://iptv.example.com"),
+            ("x-forwarded-host", "iptv.example.com"),
+            ("sec-fetch-site", "same-origin"),
+        ]);
+        assert!(csrf_check(&h, &Method::POST, None));
+        // SSR 转发（无 Origin/Sec-Fetch）放行。
+        let h = headers(&[
+            ("cookie", "iptv_portal_sid=abc; iptv_csrf=tok123"),
+            ("x-csrf-token", "tok123"),
+        ]);
+        assert!(csrf_check(&h, &Method::POST, None));
+    }
+
+    #[test]
+    fn same_site_without_token_rejected() {
+        let h = headers(&[
+            ("cookie", "iptv_portal_sid=abc"),
+            ("sec-fetch-site", "same-site"),
+        ]);
+        assert!(!csrf_check(&h, &Method::POST, None));
     }
 
     #[test]
     fn no_origin_no_token_server_to_server_passes() {
         // reqwest 服务端调用：无 Origin、无头、无 Sec-Fetch-Site，放行。
         let h = headers(&[("cookie", "iptv_portal_sid=abc")]);
-        assert!(csrf_check(&h, &Method::POST));
+        assert!(csrf_check(&h, &Method::POST, None));
     }
 
     #[test]
@@ -1945,7 +2124,7 @@ mod csrf_tests {
             ("origin", "https://evil.example.com"),
             ("sec-fetch-site", "cross-site"),
         ]);
-        assert!(csrf_check(&h, &Method::GET));
+        assert!(csrf_check(&h, &Method::GET, None));
     }
 
     #[test]
@@ -1997,5 +2176,54 @@ mod csrf_tests {
             account_fail_key("user", "alice"),
             account_fail_key("user", "bob")
         );
+    }
+
+    #[test]
+    fn fold_login_identifier_nfkd_variants() {
+        // A37-M1：拉丁扩展附加（越南语）、İ 组合点、
+        // 希腊词末 sigma、连字/圈号兼容变体同桶。
+        for variant in ["adm\u{1ecb}n", "ADM\u{1eca}N", "adm\u{0130}n"] {
+            assert_eq!(fold_login_identifier(variant), "admin", "{variant}");
+        }
+        assert_eq!(
+            fold_login_identifier("\u{03bf}\u{03b4}\u{03cc}\u{03c2}"),
+            fold_login_identifier("\u{03bf}\u{03b4}\u{03bf}\u{03c3}")
+        );
+        assert_eq!(fold_login_identifier("\u{fb00}oo"), "ffoo");
+        assert_eq!(fold_login_identifier("user\u{2460}"), "user1");
+        assert_eq!(fold_login_identifier("a\u{200b}dmin"), "admin");
+        assert_eq!(fold_login_identifier("\u{0111}min"), "dmin");
+    }
+
+    #[test]
+    fn request_cookie_rejects_conflicting_duplicates() {
+        // A37-L4：同名多值冲突回 None，同值重复放行。
+        let h = headers(&[("cookie", "iptv_portal_sid=abc; iptv_portal_sid=evil")]);
+        assert_eq!(request_cookie(&h, "iptv_portal_sid"), None);
+        let h = headers(&[("cookie", "iptv_portal_sid=abc; iptv_portal_sid=abc")]);
+        assert_eq!(
+            request_cookie(&h, "iptv_portal_sid").as_deref(),
+            Some("abc")
+        );
+    }
+
+    #[test]
+    fn forwarded_headers_only_trusted_from_internal_peer() {
+        // A37-L5：公网对端自带 XFF/XFH 不采信，内网对端采信。
+        let h = headers(&[
+            ("x-forwarded-for", "1.2.3.4"),
+            ("origin", "https://evil.example.com"),
+            ("x-forwarded-host", "evil.example.com"),
+            ("host", "iptv.example.com"),
+        ]);
+        let public: std::net::SocketAddr = "8.8.8.8:1234".parse().unwrap();
+        let internal: std::net::SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        assert_eq!(client_ip(&h, Some(public)).as_deref(), Some("8.8.8.8"));
+        assert_eq!(client_ip(&h, Some(internal)).as_deref(), Some("1.2.3.4"));
+        assert!(
+            !csrf_check(&h, &Method::POST, Some(public)),
+            "公网对端伪造 XFH 不得骗过 Origin 比对"
+        );
+        assert!(csrf_check(&h, &Method::POST, Some(internal)));
     }
 }

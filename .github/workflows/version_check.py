@@ -12,7 +12,13 @@ Checks are exact token matches, not substrings: "v0.1.3" must not
 satisfy a "v0.1.35" requirement and vice versa.
 
 Usage: python3 .github/workflows/version_check.py [--tag vX.Y.Z]
-Exit 0 when consistent, 1 with one ::error:: line per mismatch.
+       python3 .github/workflows/version_check.py --print-version
+A prerelease tag v<version>-<pre> is accepted (B37-M3): the
+release/docker workflows and install scripts all support -rc
+suffixes, so the gate must not make them unpublishable. The
+pre charset matches install.sh valid_version.
+Exit 0 when consistent, 1 with one ::error:: line per mismatch,
+2 on argument errors (B37-L1: no fail-open on unknown/empty).
 Output is pure ASCII (Windows runner safe).
 """
 
@@ -24,9 +30,18 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
+class ReadError(Exception):
+    pass
+
+
 def read(rel):
-    with open(os.path.join(ROOT, rel), encoding="utf-8") as fh:
-        return fh.read()
+    # B37-L2: a missing/unreadable file is a gate failure with a
+    # ::error:: line, not a traceback.
+    try:
+        with open(os.path.join(ROOT, rel), encoding="utf-8") as fh:
+            return fh.read()
+    except OSError as exc:
+        raise ReadError("%s: cannot read: %s" % (rel, exc))
 
 
 def fail(errors, msg):
@@ -35,7 +50,11 @@ def fail(errors, msg):
 
 
 def workspace_version(errors):
-    text = read("Cargo.toml")
+    try:
+        text = read("Cargo.toml")
+    except ReadError as exc:
+        fail(errors, str(exc))
+        return None
     m = re.search(
         r"\[workspace\.package\][^\[]*?^version\s*=\s*\"([^\"]+)\"",
         text,
@@ -56,7 +75,21 @@ def workspace_members():
 
 
 def check_first_line(errors, rel, version):
-    first = read(rel).splitlines()[0] if read(rel) else ""
+    try:
+        text = read(rel)
+    except ReadError as exc:
+        fail(errors, str(exc))
+        return
+    first = text.splitlines()[0] if text else ""
+    # B37-L2: any OTHER vX.Y.Z token on the first line means a
+    # stale version survived next to the new one; fail.
+    for other in re.findall(r"(?<![0-9A-Za-z.])v(\d+\.\d+\.\d+)(?![0-9.])", first):
+        if other != version:
+            fail(
+                errors,
+                "%s first line carries stale version v%s next to v%s"
+                % (rel, other, version),
+            )
     token = "v" + version
     # Exact token: not preceded/followed by a digit or dot, so
     # v0.1.3 does not match inside v0.1.35 (B-L10).
@@ -78,21 +111,51 @@ def check_tauri(errors, version):
 def check_cargo_lock(errors, version):
     members = workspace_members()
     names = set()
+    # B37-L2: only xtask may carry an explicit version; any other
+    # member with an explicit version must equal the workspace
+    # version (a new member pinning a stale version must not
+    # slip through the lock check).
+    explicit_ok = {"xtask"}
     for member in members:
         manifest = os.path.join(member, "Cargo.toml")
         try:
             text = read(manifest)
-        except OSError:
+        except ReadError:
             fail(errors, "%s: member manifest missing" % manifest)
             continue
-        # Only members inheriting workspace.package version
-        # (xtask carries its own version and is exempt).
+        name_m = re.search(
+            r"\[package\][^\[]*?^name\s*=\s*\"([^\"]+)\"", text, re.M | re.S
+        )
+        name = name_m.group(1) if name_m else member
         if not re.search(r"^version\.workspace\s*=\s*true", text, re.M):
+            ver_m = re.search(
+                r"\[package\][^\[]*?^version\s*=\s*\"([^\"]+)\"",
+                text,
+                re.M | re.S,
+            )
+            if name not in explicit_ok:
+                if not ver_m:
+                    fail(
+                        errors,
+                        "%s: member %s neither inherits workspace "
+                        "version nor declares one" % (manifest, name),
+                    )
+                elif ver_m.group(1) != version:
+                    fail(
+                        errors,
+                        "%s: member %s explicit version %s != %s"
+                        % (manifest, name, ver_m.group(1), version),
+                    )
+                else:
+                    names.add(name)
             continue
-        m = re.search(r"\[package\][^\[]*?^name\s*=\s*\"([^\"]+)\"", text, re.M | re.S)
-        if m:
-            names.add(m.group(1))
-    lock = read("Cargo.lock")
+        if name_m:
+            names.add(name)
+    try:
+        lock = read("Cargo.lock")
+    except ReadError as exc:
+        fail(errors, str(exc))
+        return
     found = {}
     for block in re.split(r"\[\[package\]\]", lock)[1:]:
         name = re.search(r'^name\s*=\s*"([^"]+)"', block, re.M)
@@ -113,7 +176,11 @@ def check_cargo_lock(errors, version):
 
 def check_openapi(errors, version):
     rel = "crates/iptv-api/tests/openapi_m21.rs"
-    text = read(rel)
+    try:
+        text = read(rel)
+    except ReadError as exc:
+        fail(errors, str(exc))
+        return
     m = re.search(
         r'doc\["info"\]\["version"\]\.as_str\(\)\.unwrap\(\),\s*"([^"]+)"', text
     )
@@ -123,16 +190,38 @@ def check_openapi(errors, version):
         fail(errors, "%s openapi version %r != %r" % (rel, m.group(1), version))
 
 
+PRE_RE = r"[0-9A-Za-z]+([.-][0-9A-Za-z]+)*"
+
+
 def main(argv):
+    # B37-L1: strict argument parsing; unknown flags or an empty
+    # --tag are errors, never silently ignored.
     tag = None
-    if "--tag" in argv:
-        idx = argv.index("--tag")
-        if idx + 1 < len(argv):
-            tag = argv[idx + 1]
+    print_version = False
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--tag":
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                print("::error::version-check: --tag needs a non-empty value")
+                return 2
+            tag = argv[i + 1]
+            i += 2
+        elif arg == "--print-version":
+            print_version = True
+            i += 1
+        else:
+            print("::error::version-check: unknown argument %r" % arg)
+            return 2
     errors = []
     version = workspace_version(errors)
     if version is None:
         return 1
+    if print_version:
+        # B37-L26: workflows ask this script for the version
+        # instead of re-grepping Cargo.toml four different ways.
+        print(version)
+        return 0
     check_first_line(errors, "README.md", version)
     check_first_line(errors, ".env.example", version)
     check_first_line(errors, "docs/ACCEPTANCE.md", version)
@@ -140,8 +229,10 @@ def main(argv):
     check_cargo_lock(errors, version)
     check_openapi(errors, version)
     if tag:
-        if tag != "v" + version:
-            fail(errors, "tag %r != v%s" % (tag, version))
+        # B37-M3: v<version> or v<version>-<pre> (install.sh
+        # valid_version charset); anything else fails.
+        if not re.fullmatch(r"v" + re.escape(version) + r"(-" + PRE_RE + r")?", tag):
+            fail(errors, "tag %r != v%s[-<pre>]" % (tag, version))
     if errors:
         print("version-check: %d mismatch(es) for version %s" % (len(errors), version))
         return 1

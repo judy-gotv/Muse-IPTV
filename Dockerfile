@@ -47,7 +47,11 @@ COPY rust-toolchain.toml ./
 # above is the reproducibility anchor.
 RUN apt-get update && apt-get install -y --no-install-recommends binaryen \
     && rm -rf /var/lib/apt/lists/* && wasm-opt --version
-RUN rustup target add wasm32-unknown-unknown \
+# B37-L10: cargo registry cache mount so source-only changes
+# do not re-download/rebuild every dependency from scratch.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    rustup target add wasm32-unknown-unknown \
     && cargo install cargo-leptos --version "=0.3.12" --locked \
     && cargo install wasm-bindgen-cli --version "=0.2.130"
 COPY Cargo.toml Cargo.lock ./
@@ -55,7 +59,9 @@ COPY crates ./crates
 COPY xtask ./xtask
 COPY locales ./locales
 COPY migrations ./migrations
-RUN cargo leptos build --release --cargo-locked -p iptv-portal \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo leptos build --release --cargo-locked -p iptv-portal \
     && cargo leptos build --release --cargo-locked -p iptv-admin \
     && cargo build --release --locked -p iptv-api -p iptv-worker -p iptv-gateway
 # 五个二进制 + 前端 site 目录（两项目各用各的 site-root，见各包 Cargo.toml
@@ -100,6 +106,6 @@ EXPOSE 8081
 # deploy/healthcheck.sh; portal/admin stay 18081/18082).
 # L2: the probe branches on MODE, so single-service containers
 # are probed on their own route instead of the MODE=all trio.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=15s --start-period=20s --retries=3 \
   CMD ["/healthcheck.sh"]
 ENTRYPOINT ["/entrypoint.sh"]

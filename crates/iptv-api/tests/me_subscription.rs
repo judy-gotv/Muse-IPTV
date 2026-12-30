@@ -189,6 +189,7 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
     let me_data = me::get_me(
         State(state.clone()),
         portal_auth(user.id),
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
         headers_with_host(),
     )
     .await

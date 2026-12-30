@@ -509,8 +509,15 @@ impl Store {
         instance_uid: &str,
         now: DateTime<Utc>,
     ) -> anyhow::Result<bool> {
-        let effective = now.max(Utc::now());
-        let now_e = epoch(effective);
+        // B37-L14：续租时刻取 DB 时钟（完成时刻），不再
+        // 用调用方进程时钟——多实例时钟偏差下租约活动
+        // 时间统一时基；`now` 仅作请求开始参考不再决定
+        // 写入值（DB 时钟查询失败时回退进程时钟不挡播放）。
+        let _ = now;
+        let now_e = self
+            .db_now_epoch()
+            .await
+            .unwrap_or_else(|_| epoch(Utc::now()));
         let cutoff = now_e - PLAYBACK_IDLE_WINDOW_SECS;
         let throttle_before = now_e - 30;
         let n = sqlx::query(&ph(
@@ -741,6 +748,32 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// A37-L7：余额不足时同频道已扣费实例能否续播——
+    /// 以租约 `last_activity_at`（清单/分片活动）判定，
+    /// 不看会话 `last_heartbeat_at`：心跳只证明页面开着、
+    /// 不续租约（A35-L9），暂停页心跳新鲜但租约已过期时
+    /// 旧口径误判可续播（随后 acquire 换新未扣实例再被
+    /// 余额拒，白建租约）；反之分片在播但会话心跳写入
+    /// 节流/失败滞后时旧口径误拒已扣费续播。
+    pub async fn has_resumable_charged_lease(
+        &self,
+        user_id: i64,
+        channel_id: i64,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        let cutoff = epoch(now) - PLAYBACK_IDLE_WINDOW_SECS;
+        let n: i64 = sqlx::query_scalar(&ph(
+            "SELECT COUNT(*) FROM playback_lease WHERE user_id = ? AND channel_id = ? AND status = 'active' AND charged_at IS NOT NULL AND last_activity_at >= ?",
+            self.dialect,
+        ))
+        .bind(user_id)
+        .bind(channel_id)
+        .bind(cutoff)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(n > 0)
+    }
+
     pub async fn active_sessions_for_user(
         &self,
         user_id: i64,
@@ -765,7 +798,13 @@ impl Store {
     /// 重试）。每批先选 id 再按 id 更新租约+会话，死锁整批
     /// 有界重试；批间放锁。返回标 expired 的租约数。
     pub async fn expire_stale_sessions(&self, cutoff: DateTime<Utc>) -> anyhow::Result<u64> {
-        let now = Utc::now();
+        // B37-L14：ended_at 取 DB 时钟，与租约活动时间
+        // 同时基（cutoff 仍由调用方按窗口算）。
+        let now = from_epoch(
+            self.db_now_epoch()
+                .await
+                .unwrap_or_else(|_| epoch(Utc::now())),
+        );
         let mut total: u64 = 0;
         loop {
             // 选一批过期租约 id（走 idx_playback_lease_activity）。

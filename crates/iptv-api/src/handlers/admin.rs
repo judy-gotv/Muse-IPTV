@@ -162,11 +162,12 @@ async fn mirror_channel_logos(state: &Arc<AppState>, channels: &mut [Channel]) {
                 tracing::warn!("logo mirror single-logo budget exceeded, kept direct");
                 Ok(None)
             });
-            (ids, result)
+            (logo_url, ids, result)
         });
     }
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
-    let mut done: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+    let mut done: std::collections::HashMap<i64, (String, String)> =
+        std::collections::HashMap::new();
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -175,13 +176,13 @@ async fn mirror_channel_logos(state: &Arc<AppState>, channels: &mut [Channel]) {
             break;
         }
         match tokio::time::timeout(remaining, set.join_next()).await {
-            Ok(Some(Ok((ids, Ok(Some(new_url)))))) => {
+            Ok(Some(Ok((src_url, ids, Ok(Some(new_url)))))) => {
                 for id in ids {
-                    done.insert(id, new_url.clone());
+                    done.insert(id, (src_url.clone(), new_url.clone()));
                 }
             }
-            Ok(Some(Ok((_, Ok(None))))) => {}
-            Ok(Some(Ok((ids, Err(e))))) => {
+            Ok(Some(Ok((_, _, Ok(None))))) => {}
+            Ok(Some(Ok((_, ids, Err(e))))) => {
                 tracing::warn!("logo mirror channels {ids:?} failed: {e:#}");
             }
             Ok(Some(Err(e))) => {
@@ -199,15 +200,23 @@ async fn mirror_channel_logos(state: &Arc<AppState>, channels: &mut [Channel]) {
     // 任务，未写回的保留直链下轮再转。
     let write_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     for ch in channels.iter_mut() {
-        if let Some(new_url) = done.get(&ch.id) {
+        if let Some((src_url, new_url)) = done.get(&ch.id) {
             if tokio::time::Instant::now() >= write_deadline {
                 tracing::warn!("logo mirror writeback budget exceeded, remaining kept direct");
                 break;
             }
-            if let Err(e) = state.store.update_channel_logo_url(ch.id, new_url).await {
-                tracing::warn!("update logo url channel {} failed: {e:#}", ch.id);
-            } else {
-                ch.logo_url = Some(new_url.clone());
+            // C37-M3：条件写回——转存期间台标已被改动
+            // 则不盖回，返回体也不谎报已转存。
+            match state
+                .store
+                .update_channel_logo_urls_if_current(&[ch.id], src_url, new_url)
+                .await
+            {
+                Ok(n) if n > 0 => ch.logo_url = Some(new_url.clone()),
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!("update logo url channel {} failed: {e:#}", ch.id);
+                }
             }
         }
     }
@@ -243,8 +252,10 @@ async fn audit(
     .await;
 }
 
-fn ip_of(headers: &HeaderMap) -> Option<String> {
-    crate::client_ip(headers, None)
+/// A37-L5：带直连对端——转发头只在对端可信（内网/
+/// 网关）时采信，公网直连伪造 XFF 不再进审计 IP。
+fn ip_of(headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> Option<String> {
+    crate::client_ip(headers, peer)
 }
 
 /// 占位符按方言改写（PG $1..$n，其余 ?）——handler 内直连 SQL
@@ -371,6 +382,18 @@ fn validate_user_field_lengths(
 fn normalize_email(raw: Option<&str>) -> Option<String> {
     raw.map(|e| e.trim().to_ascii_lowercase())
         .filter(|e| !e.is_empty())
+}
+
+/// A37-M2：管理员建/改用户邮箱与注册同口径——限
+/// ASCII、无空白/控制字符、含 @、≤254。非 ASCII
+/// 变体邮箱与他人邮箱折叠碰撞，是 known-good 投毒
+/// 与账号混淆源头；存量非 ASCII 邮箱不改时不受影响
+/// （update 只在提交新邮箱时校验，登录照常）。
+fn email_format_ok(email: &str) -> bool {
+    email.len() <= 254
+        && email.contains('@')
+        && email.is_ascii()
+        && !email.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 // ---------------------------------------------------------------------------
@@ -598,6 +621,7 @@ pub async fn login(
             admin_id: admin.id,
             username: admin.username.clone(),
             role: admin.role.clone(),
+            peer: Some(peer),
         },
         "admin.login",
         "admin",
@@ -712,7 +736,7 @@ pub async fn create_user(
     // 低9：邮箱规范化后查重/入库。
     let email = normalize_email(req.email.as_deref());
     if let Some(email) = &email {
-        if !email.contains('@') {
+        if !email_format_ok(email) {
             return Err(ApiError::new(ErrorCode::ValidationFailed, "email invalid"));
         }
         if state
@@ -782,7 +806,7 @@ pub async fn create_user(
         &user.id.to_string(),
         None,
         Some(serde_json::to_value(&user).unwrap_or_default()),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(user)
@@ -851,7 +875,7 @@ pub async fn update_user(
     )?;
     // 低9：邮箱规范化后查重/入库（空串保持原语义：不改）。
     if let Some(email) = normalize_email(req.email.as_deref()) {
-        if !email.contains('@') {
+        if !email_format_ok(&email) {
             return Err(ApiError::new(ErrorCode::ValidationFailed, "email invalid"));
         }
         if state
@@ -892,7 +916,7 @@ pub async fn update_user(
             (
                 admin.username.clone(),
                 Some(format!("{:?}", admin.role)),
-                ip_of(&headers),
+                ip_of(&headers, admin.peer),
             ),
         )
         .await
@@ -917,7 +941,7 @@ pub async fn update_user(
         &id.to_string(),
         before.map(|u| serde_json::to_value(u).unwrap_or_default()),
         Some(serde_json::to_value(&user).unwrap_or_default()),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(user)
@@ -950,7 +974,7 @@ pub async fn delete_user(
         &id.to_string(),
         before.map(|u| serde_json::to_value(u).unwrap_or_default()),
         None,
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(serde_json::json!({ "deleted": true }))
@@ -976,8 +1000,13 @@ pub async fn distribute_points(
         ));
     }
     // 中1：分发+审计同事务 fail-closed（审计在事务内写）。
-    let n = distribute_points_with_audit(&state, &admin, req.amount, ip_of(&headers).as_deref())
-        .await?;
+    let n = distribute_points_with_audit(
+        &state,
+        &admin,
+        req.amount,
+        ip_of(&headers, admin.peer).as_deref(),
+    )
+    .await?;
     ok(serde_json::json!({ "distributed_to": n, "amount": req.amount }))
 }
 
@@ -1014,12 +1043,16 @@ pub async fn reset_user_password(
         .await
         .map_err(crate::argon2_error)?;
     // M-A（v0.1.19）：重置 + bump + 吊销全部会话 + 结束租约
-    // 同一事务。
-    state
+    // 同一事务。A37-L11：store 返回 false（查用户后被
+    // 并发删除）不得假成功假审计、不得失效 known-good。
+    let updated = state
         .store
         .set_user_password_hash_and_revoke(id, &password_hash, None)
         .await
         .map_err(ApiError::from)?;
+    if !updated {
+        return Err(ApiError::new(ErrorCode::NotFound, "user not found"));
+    }
     // A35-L1：重置后失效该用户已知好 IP。
     if let Some(username) = &target_user.username {
         crate::forget_login_known_good(&state, &crate::account_fail_key("user", username));
@@ -1035,7 +1068,7 @@ pub async fn reset_user_password(
         &id.to_string(),
         None,
         None,
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(serde_json::json!({ "updated": true }))
@@ -1070,10 +1103,12 @@ pub async fn get_user_subscription_token(
         &id.to_string(),
         None,
         None,
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
-    ok(super::me::subscription_response(&state, &headers, &account))
+    ok(super::me::subscription_response_with_peer(
+        &state, &headers, &account, admin.peer,
+    ))
 }
 
 /// POST /api/v1/admin/users/{id}/subscription-token/reset：随机重置。
@@ -1105,10 +1140,12 @@ pub async fn reset_user_subscription_token(
         Some(serde_json::json!({
             "subscription_token_version": account.user.subscription_token_version
         })),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
-    ok(super::me::subscription_response(&state, &headers, &account))
+    ok(super::me::subscription_response_with_peer(
+        &state, &headers, &account, admin.peer,
+    ))
 }
 
 /// TOTP 配给二维码（管理员双因素认证用）。
@@ -1245,7 +1282,7 @@ pub async fn create_channel(
         &channel.id.to_string(),
         None,
         Some(serde_json::to_value(&channel).unwrap_or_default()),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(channel)
@@ -1321,7 +1358,7 @@ pub async fn update_channel(
         &id.to_string(),
         before.map(|c| serde_json::to_value(c).unwrap_or_default()),
         Some(serde_json::to_value(&channel).unwrap_or_default()),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(channel)
@@ -1356,7 +1393,7 @@ pub async fn delete_channel(
         &id.to_string(),
         before.map(|c| serde_json::to_value(c).unwrap_or_default()),
         None,
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(serde_json::json!({ "deleted": true }))
@@ -1468,7 +1505,7 @@ pub async fn batch_move_channels(
                 "q": req.q,
             }
         })),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(BatchChannelsResult { affected })
@@ -1509,7 +1546,7 @@ pub async fn batch_delete_channels(
                 "q": req.q,
             }
         })),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(BatchChannelsResult { affected })
@@ -1662,7 +1699,7 @@ pub async fn import_source_groups(
             "groups_requested": items.len(),
             "partial": failure.is_some(),
         })),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     if let Some(e) = failure {
@@ -1740,7 +1777,7 @@ pub async fn create_source(
         &source.id.to_string(),
         None,
         Some(audit_source_json(&source)),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(source)
@@ -1793,7 +1830,7 @@ pub async fn update_source(
         &id.to_string(),
         before.as_ref().map(audit_source_json),
         Some(audit_source_json(&source)),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(source)
@@ -1826,7 +1863,7 @@ pub async fn delete_source(
         &id.to_string(),
         before.as_ref().map(audit_source_json),
         None,
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(serde_json::json!({ "deleted": true }))
@@ -1971,8 +2008,9 @@ pub async fn upload_m3u(
         admin_id: admin.admin_id,
         username: admin.username.clone(),
         role: admin.role,
+        peer: admin.peer,
     };
-    let bg_ip = ip_of(&headers);
+    let bg_ip = ip_of(&headers, admin.peer);
     let bg_task_id = task_id.clone();
     tokio::spawn(async move {
         let _permit = upload_permit;
@@ -2570,7 +2608,7 @@ pub async fn trigger_sync(
         &id.to_string(),
         None,
         None,
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(serde_json::json!({ "triggered": true }))
@@ -2664,7 +2702,7 @@ pub async fn create_group(
         &group.id.to_string(),
         None,
         Some(serde_json::to_value(&group).unwrap_or_default()),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(group)
@@ -2709,7 +2747,7 @@ pub async fn update_group(
         &id.to_string(),
         before.map(|g| serde_json::to_value(g).unwrap_or_default()),
         Some(serde_json::to_value(&group).unwrap_or_default()),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(group)
@@ -2742,7 +2780,7 @@ pub async fn delete_group(
         &id.to_string(),
         before.map(|g| serde_json::to_value(g).unwrap_or_default()),
         None,
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(serde_json::json!({ "deleted": true }))
@@ -2799,7 +2837,7 @@ pub async fn create_epg_source(
         &source.id.to_string(),
         None,
         Some(audit_source_json(&source)),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(source)
@@ -2834,7 +2872,7 @@ pub async fn update_epg_source(
         &id.to_string(),
         before.as_ref().map(audit_source_json),
         Some(audit_source_json(&source)),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(source)
@@ -2871,7 +2909,7 @@ pub async fn delete_epg_source(
         &id.to_string(),
         before.as_ref().map(audit_source_json),
         None,
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(serde_json::json!({ "deleted": true }))
@@ -2936,7 +2974,7 @@ pub async fn kick_session(
         &id.to_string(),
         Some(before),
         Some(serde_json::json!({"kicked": true, "ended_reason": "kicked"})),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(serde_json::json!({ "kicked": true }))
@@ -2980,7 +3018,7 @@ pub async fn create_plan(
         &plan.id.to_string(),
         None,
         Some(serde_json::to_value(&plan).unwrap_or_default()),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(plan)
@@ -3021,7 +3059,7 @@ pub async fn update_plan(
         &id.to_string(),
         before.map(|p| serde_json::to_value(p).unwrap_or_default()),
         Some(serde_json::to_value(&plan).unwrap_or_default()),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(plan)
@@ -3065,7 +3103,7 @@ pub async fn delete_plan(
         &id.to_string(),
         before.map(|p| serde_json::to_value(p).unwrap_or_default()),
         None,
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(serde_json::json!({ "deleted": true }))
@@ -3290,7 +3328,7 @@ pub async fn create_admin(
         &created.id.to_string(),
         None,
         Some(serde_json::to_value(&created).unwrap_or_default()),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(CreateAdminResponse {
@@ -3389,7 +3427,7 @@ pub async fn update_admin(
         &id.to_string(),
         Some(serde_json::to_value(&before).unwrap_or_default()),
         Some(serde_json::to_value(&updated).unwrap_or_default()),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(updated)
@@ -3440,7 +3478,7 @@ pub async fn delete_admin(
         &id.to_string(),
         Some(serde_json::to_value(&before).unwrap_or_default()),
         None,
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(serde_json::json!({ "deleted": true }))
@@ -3480,7 +3518,7 @@ pub async fn reset_admin_totp(
         &id.to_string(),
         None,
         Some(serde_json::json!({"totp_provisioned": true, "totp_enabled": false})),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(serde_json::json!({ "totp_secret": secret, "totp_uri": uri, "qr_png": qr_png }))
@@ -3526,9 +3564,48 @@ pub async fn list_audit(
     ok(logs)
 }
 
+/// A37-L12：审计导出封顶——行数沿用旧上限 10000，
+/// 另加总字节上限（单行 before/after JSON 可很大，
+/// 只封行数整份 CSV 仍可达数百 MB 进内存）。
+const AUDIT_EXPORT_MAX_ROWS: u64 = 10_000;
+const AUDIT_EXPORT_MAX_BYTES: usize = 32 * 1024 * 1024;
+const AUDIT_EXPORT_BATCH: i64 = 100;
+const AUDIT_EXPORT_HEADER: &str =
+    "id,created_at,actor,actor_role,action,object_type,object_id,ip_address,before_json,after_json\n";
+
+fn audit_csv_row(l: &AuditLog) -> String {
+    format!(
+        "{},{},{},{},{},{},{},{},{},{}\n",
+        l.id,
+        l.created_at.to_rfc3339(),
+        csv_field(&l.actor),
+        csv_field(l.actor_role.as_deref().unwrap_or("")),
+        csv_field(&l.action),
+        csv_field(&l.object_type),
+        csv_field(&l.object_id),
+        csv_field(l.ip_address.as_deref().unwrap_or("")),
+        csv_field(
+            &l.before_json
+                .as_ref()
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+        ),
+        csv_field(
+            &l.after_json
+                .as_ref()
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+        ),
+    )
+}
+
 /// GET /api/v1/admin/audit/export：审计导出（m10，§5.1“审计检索与导出”）。
-/// 与列表同款过滤条件，返回 CSV 文件下载；单页上限 100 行，逐页取到
-/// 10000 行为止。仅超管可读（与列表同权限）。
+/// 与列表同款过滤条件，返回 CSV 文件下载。仅超管可读
+/// （与列表同权限）。A37-L12：游标分页逐批流式生成
+/// （旧版整份 CSV 进内存、无并发钳制、offset 分页每页
+/// 重跑 COUNT 且并发写时漂移）；全局并发 2，许可持有
+/// 到下载结束/断开；行数 10000 + 总字节 32MiB 双封顶，
+/// 截断/未完成在导出审计的 after 里明示。
 #[utoipa::path(get, path = "/api/v1/admin/audit/export", tag = "admin", params(AuditQuery), responses((status = 200, description = "审计导出（CSV 文件）")))]
 pub async fn export_audit(
     State(state): State<Arc<AppState>>,
@@ -3539,54 +3616,158 @@ pub async fn export_audit(
     if !admin.role.can_read_audit() {
         return Err(ApiError::new(ErrorCode::Forbidden, "cannot read audit"));
     }
-    let mut csv = String::from("id,created_at,actor,actor_role,action,object_type,object_id,ip_address,before_json,after_json\n");
-    let mut fetched: u64 = 0;
-    let mut page_no: u32 = 1;
-    loop {
-        let page = PageQuery {
-            page: page_no,
-            page_size: 100,
-            q: None,
-        };
-        let logs = state
-            .store
-            .list_audit(q.actor.as_deref(), q.action.as_deref(), q.from, q.to, &page)
-            .await
-            .map_err(ApiError::from)?;
-        let n = logs.items.len();
-        for l in logs.items {
-            csv.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{}\n",
-                l.id,
-                l.created_at.to_rfc3339(),
-                csv_field(&l.actor),
-                csv_field(l.actor_role.as_deref().unwrap_or("")),
-                csv_field(&l.action),
-                csv_field(&l.object_type),
-                csv_field(&l.object_id),
-                csv_field(l.ip_address.as_deref().unwrap_or("")),
-                csv_field(&l.before_json.map(|v| v.to_string()).unwrap_or_default()),
-                csv_field(&l.after_json.map(|v| v.to_string()).unwrap_or_default()),
-            ));
+    let permit = state
+        .audit_export_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::new(ErrorCode::RateLimited, "audit export busy, retry"))?;
+    // 首批先取：DB 故障在发 200 前回 500，不下发半截 CSV。
+    let first = state
+        .store
+        .list_audit_cursor(
+            q.actor.as_deref(),
+            q.action.as_deref(),
+            q.from,
+            q.to,
+            None,
+            AUDIT_EXPORT_BATCH,
+        )
+        .await
+        .map_err(ApiError::from)?;
+    let ip = ip_of(&headers, admin.peer);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+    let task_state = state.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+        let mut rows_sent: u64 = 0;
+        let mut bytes_sent: usize = 0;
+        let mut truncated = false;
+        let mut completed = false;
+        let mut cursor: Option<(i64, i64)> = None;
+        let mut batch = first;
+        let mut header_pending = true;
+        'outer: loop {
+            if batch.is_empty() {
+                completed = true;
+                break;
+            }
+            let mut chunk = String::new();
+            if header_pending {
+                chunk.push_str(AUDIT_EXPORT_HEADER);
+                header_pending = false;
+            }
+            for l in &batch {
+                if rows_sent >= AUDIT_EXPORT_MAX_ROWS {
+                    truncated = true;
+                    break;
+                }
+                let row = audit_csv_row(l);
+                if bytes_sent + chunk.len() + row.len() > AUDIT_EXPORT_MAX_BYTES {
+                    truncated = true;
+                    break;
+                }
+                chunk.push_str(&row);
+                rows_sent += 1;
+                cursor = Some((l.created_at.timestamp(), l.id));
+            }
+            let batch_full = batch.len() as i64 >= AUDIT_EXPORT_BATCH;
+            if !chunk.is_empty() {
+                bytes_sent += chunk.len();
+                let send = tokio::time::timeout(
+                    std::time::Duration::from_secs(120),
+                    tx.send(Ok(chunk.into_bytes())),
+                );
+                match tokio::select! {
+                    biased;
+                    _ = tx.closed() => None,
+                    r = send => Some(r),
+                } {
+                    Some(Ok(Ok(()))) => {}
+                    // 客户端断开/慢读超时：停导出，审计记未完成。
+                    _ => break 'outer,
+                }
+            }
+            if truncated {
+                break;
+            }
+            if !batch_full {
+                completed = true;
+                break;
+            }
+            if rows_sent >= AUDIT_EXPORT_MAX_ROWS {
+                // 探一行判是否真截断（恰好导完不误标）。
+                truncated = task_state
+                    .store
+                    .list_audit_cursor(
+                        q.actor.as_deref(),
+                        q.action.as_deref(),
+                        q.from,
+                        q.to,
+                        cursor,
+                        1,
+                    )
+                    .await
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(true);
+                completed = !truncated;
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            match task_state
+                .store
+                .list_audit_cursor(
+                    q.actor.as_deref(),
+                    q.action.as_deref(),
+                    q.from,
+                    q.to,
+                    cursor,
+                    AUDIT_EXPORT_BATCH,
+                )
+                .await
+            {
+                Ok(next) => batch = next,
+                Err(e) => {
+                    tracing::warn!("audit export fetch failed: {e:#}");
+                    let _ = tx.try_send(Err(std::io::Error::other("audit export failed")));
+                    break;
+                }
+            }
         }
-        fetched += n as u64;
-        if n < 100 || fetched >= 10_000 {
-            break;
+        if header_pending {
+            // 无任何行：只下发表头（与旧版空导出一致）。
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                tx.send(Ok(AUDIT_EXPORT_HEADER.as_bytes().to_vec())),
+            )
+            .await;
+            bytes_sent += AUDIT_EXPORT_HEADER.len();
+            completed = true;
         }
-        page_no += 1;
-    }
-    // 低6（v0.1.26）：审计导出本身写审计（导出行数入 after）。
-    audit(
-        &state,
-        &admin,
-        "audit.export",
-        "audit_log",
-        "export",
-        None,
-        Some(serde_json::json!({ "rows": fetched })),
-        ip_of(&headers).as_deref(),
-    )
-    .await;
+        // 低6（v0.1.26）+ A37-L12：导出本身写审计，
+        // 行数/字节/截断/完成态入 after；断开也记。
+        audit(
+            &task_state,
+            &admin,
+            "audit.export",
+            "audit_log",
+            "export",
+            None,
+            Some(serde_json::json!({
+                "rows": rows_sent,
+                "bytes": bytes_sent,
+                "truncated": truncated,
+                "completed": completed,
+            })),
+            ip.as_deref(),
+        )
+        .await;
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
     let filename = format!("audit-{}.csv", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -3595,7 +3776,7 @@ pub async fn export_audit(
             header::CONTENT_DISPOSITION,
             format!("attachment; filename=\"{filename}\""),
         )
-        .body(axum::body::Body::from(csv))
+        .body(axum::body::Body::from_stream(stream))
         .unwrap())
 }
 
@@ -3695,7 +3876,7 @@ pub async fn update_settings(
         "system",
         None,
         Some(body),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     let settings = state.store.list_settings().await.map_err(ApiError::from)?;
@@ -3868,7 +4049,7 @@ pub async fn upsert_i18n_override(
         &format!("{locale}:{}", req.key),
         None,
         Some(serde_json::json!({"value": req.value})),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     let list = state
@@ -3910,7 +4091,7 @@ pub async fn delete_i18n_override(
         &format!("{locale}:{}", q.key),
         None,
         None,
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     let list = state

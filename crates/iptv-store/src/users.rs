@@ -424,14 +424,14 @@ impl Store {
             list_sql.push_str(" AND status = ?");
         }
         if pat.is_some() {
-            let esc = like_escape(self.dialect);
-            let op = like_op(self.dialect);
-            count_sql.push_str(&format!(
-                " AND (display_name {op} ?{esc} OR email {op} ?{esc} OR username {op} ?{esc})"
-            ));
-            list_sql.push_str(&format!(
-                " AND (display_name {op} ?{esc} OR email {op} ?{esc} OR username {op} ?{esc})"
-            ));
+            let cond = format!(
+                " AND ({} OR {} OR {})",
+                like_condition(self.dialect, "display_name"),
+                like_condition(self.dialect, "email"),
+                like_condition(self.dialect, "username")
+            );
+            count_sql.push_str(&cond);
+            list_sql.push_str(&cond);
         }
         let count_sql = ph(&count_sql, self.dialect);
         let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
@@ -840,6 +840,12 @@ impl Store {
             .map(iptv_core::normalize_username)
             .filter(|v| !v.is_empty())
             .or_else(|| cur.user.username.clone().filter(|v| !v.trim().is_empty()));
+        // B37-L18：用户名仍为空时拒绝写密码——旧版把
+        // password_hash 写进去但 username 仍 NULL，账号
+        // 恒 setup_required 且守卫可重复补设覆盖密码。
+        if username.is_none() {
+            anyhow::bail!("username required for account setup");
+        }
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
             let bump_sql = if self
@@ -1032,7 +1038,7 @@ impl Store {
         token: &str,
     ) -> anyhow::Result<Option<UserAccount>> {
         let n = sqlx::query(&ph(
-            "UPDATE app_user SET subscription_token = ?, subscription_token_version = subscription_token_version + 1, updated_at = ? WHERE id = ?",
+            "UPDATE app_user SET subscription_token = ?, subscription_token_version = COALESCE(subscription_token_version, 1) + 1, updated_at = ? WHERE id = ?",
             self.dialect,
         ))
         .bind(token)

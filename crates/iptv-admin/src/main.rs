@@ -91,6 +91,7 @@ async fn main() {
         )
         // M16：上传进度查询代理（浏览器轮询用，见 upload_task_status）。
         .route("/admin/upload-tasks/{id}", get(upload_task_status))
+        .route("/admin/upload-progress/{id}", get(upload_progress_get))
         .route("/admin/sources/paste", post(paste_m3u))
         .route("/admin/sources/{id}/sync", post(trigger_sync))
         .route("/admin/sources/{id}/update", post(update_source))
@@ -283,7 +284,11 @@ fn admin_sid(headers: &HeaderMap) -> Option<String> {
 
 /// m14：入站请求里的双提交 token（`iptv_csrf` Cookie 值），供转发给 API 用。
 fn csrf_token(headers: &HeaderMap) -> Option<String> {
-    cookie_header(headers).and_then(|h| cookie_value(&h, "iptv_csrf"))
+    // F37-L1：空值 iptv_csrf 视为没有（中间件补发自愈，
+    // 转发不带空 token），与门户同口径。
+    cookie_header(headers)
+        .and_then(|h| cookie_value(&h, "iptv_csrf"))
+        .filter(|v| !v.trim().is_empty())
 }
 
 /// m14：签发一个随机双提交 token（256 bit 随机，hex 编码）。
@@ -425,8 +430,9 @@ async fn csrf_middleware(req: Request, next: Next) -> Response {
             // F-M1：带 token 头也不能跳过 Origin/Sec-Fetch 校验
             // ——子域 cookie tossing 可投毒已知 iptv_csrf 值，
             // 双提交比对随之失效；cross-site/same-site 请求
-            // 一律拒（与 API 侧中间件同口径）。同源 fetch 带
-            // Origin/same-origin 不受影响。
+            // 一律拒（F37-M1 起 API 侧同口径，唯一差异见门户
+            // main.rs 注释）。同源 fetch 带 Origin/same-origin
+            // 不受影响。
             let has_session = admin_sid(&headers).is_some_and(|v| !v.trim().is_empty());
             if csrf_origin_rejected(&headers, has_session) {
                 return (StatusCode::FORBIDDEN, "cross-site write rejected").into_response();
@@ -455,7 +461,7 @@ async fn csrf_middleware(req: Request, next: Next) -> Response {
         .get(header::COOKIE)
         .and_then(|v| v.to_str().ok())
         .and_then(|c| cookie_value(c, "iptv_admin_sid"))
-        .is_some();
+        .is_some_and(|v| !v.trim().is_empty());
     let had_csrf = csrf_token(&headers).is_some();
     let mut resp = next.run(req).await;
     if had_session && !had_csrf {
@@ -519,7 +525,8 @@ async fn backend_json(
     if let Some(s) = sid {
         cookie.push_str(&format!("iptv_admin_sid={s}"));
     }
-    if let Some(c) = csrf {
+    // F37-L1：空 token 不转发。
+    if let Some(c) = csrf.filter(|v| !v.trim().is_empty()) {
         if !cookie.is_empty() {
             cookie.push_str("; ");
         }
@@ -660,6 +667,29 @@ fn opt_str(s: &Option<String>) -> Option<String> {
     s.as_ref().filter(|v| !v.trim().is_empty()).cloned()
 }
 
+/// F37-L5：可清空字段——字段在场时原样送达（空串 = 清空，
+/// 与 group_title/backup_url 既有口径一致），缺失才是不改。
+fn clearable_str(s: &Option<String>) -> Option<String> {
+    s.as_ref().map(|v| v.trim().to_string())
+}
+
+/// F37-L5：可选数值字段严格解析——空/缺失 = 不改（None），
+/// 非空但解析失败 = Err，调用方报错不提交（此前一律
+/// `.parse().ok()` 把非法输入当不改、flash 已保存假成功）。
+fn parse_opt_i64(s: &Option<String>) -> Result<Option<i64>, ()> {
+    match s.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(v) => v.parse::<i64>().map(Some).map_err(|_| ()),
+    }
+}
+
+fn parse_opt_i32(s: &Option<String>) -> Result<Option<i32>, ()> {
+    match s.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(v) => v.parse::<i32>().map(Some).map_err(|_| ()),
+    }
+}
+
 /// 多值表单解析：axum `Form<T>` 背后的 `serde_urlencoded` 无法把重复键
 /// 反序列化为 `Vec<T>`——
 /// `MapDeserializer` 把重复键当重复字段，且首个值是单个字符串，
@@ -737,7 +767,12 @@ fn parse_expires_at(s: &Option<String>) -> Option<String> {
     }
     use chrono::TimeZone;
     let tz = iptv_i18n::I18n::parse_timezone(iptv_i18n::DEFAULT_TIMEZONE);
-    for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"] {
+    // F37-L12：裸值带毫秒（datetime-local step=0.001）也解析。
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+    ] {
         if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&v, fmt) {
             return Some(tz.from_local_datetime(&naive).single().map_or_else(
                 || naive.and_utc().to_rfc3339(),
@@ -1039,6 +1074,11 @@ async fn login(headers: HeaderMap, Form(form): Form<LoginForm>) -> (HeaderMap, R
     redirect_with_cookies("/admin", &cookies)
 }
 
+/// F37-L6：后台会话是无状态 HMAC cookie，登出只清本机
+/// cookie、无服务端吊销——被截获的 cookie 在 12 小时有效
+/// 期内仍可用。界面在登出按钮 title 明示（admin lib.rs
+/// `admin.logout-stateless-note`）；真吊销需服务端名单，
+/// 属后端范围，未在此假装已吊销。
 async fn logout() -> (HeaderMap, Redirect) {
     redirect_with_cookies(
         "/admin/login",
@@ -1062,12 +1102,20 @@ struct LocaleForm {
     redirect_to: Option<String>,
 }
 
-async fn set_locale(Form(form): Form<LocaleForm>) -> (HeaderMap, Redirect) {
-    let loc = if iptv_i18n::I18n::supported_locales().contains(&form.locale.as_str()) {
-        form.locale.clone()
-    } else {
-        iptv_i18n::DEFAULT_LOCALE.to_string()
-    };
+async fn set_locale(headers: HeaderMap, Form(form): Form<LocaleForm>) -> (HeaderMap, Redirect) {
+    // F37-L4：非法 locale 报错不写 cookie（此前静默回落
+    // 简体，等于把界面语言重置）。
+    if !iptv_i18n::I18n::supported_locales().contains(&form.locale.as_str()) {
+        let locale = locale_from_headers(&headers);
+        let e = t_or(
+            &locale,
+            "errors.request-failed",
+            "Request failed, please try again",
+        );
+        let to = safe_redirect(form.redirect_to.as_deref().unwrap_or("/admin"), "/admin");
+        return flash_redirect(&to, Some(&e));
+    }
+    let loc = form.locale.clone();
     let to = safe_redirect(form.redirect_to.as_deref().unwrap_or("/admin"), "/admin");
     redirect_with_cookies(
         &to,
@@ -1096,16 +1144,25 @@ struct UserForm {
 }
 
 async fn create_user(headers: HeaderMap, Form(f): Form<UserForm>) -> (HeaderMap, Redirect) {
+    // F37-L5：数值非法/积分为负报错不提交。
+    let (Ok(plan_id), Ok(points_balance)) =
+        (parse_opt_i64(&f.plan_id), parse_opt_i64(&f.points_balance))
+    else {
+        return ok_redirect("/admin/users", &form_parse_error(), &headers);
+    };
+    if points_balance.is_some_and(|v| v < 0) {
+        return ok_redirect("/admin/users", &form_parse_error(), &headers);
+    }
     let body = serde_json::json!({
         "username": opt_str(&f.username),
         "password": f.password.filter(|v| !v.is_empty()),
         "display_name": f.display_name.unwrap_or_default(),
         "email": opt_str(&f.email),
         "phone": opt_str(&f.phone),
-        "plan_id": f.plan_id.and_then(|v| v.parse::<i64>().ok()),
+        "plan_id": plan_id,
         "locale": opt_str(&f.locale),
         "remark": opt_str(&f.remark),
-        "points_balance": f.points_balance.as_deref().and_then(|v| v.trim().parse::<i64>().ok()),
+        "points_balance": points_balance,
     });
     let r = backend_json(
         reqwest::Method::POST,
@@ -1121,7 +1178,8 @@ async fn create_user(headers: HeaderMap, Form(f): Form<UserForm>) -> (HeaderMap,
 }
 
 /// M19a：行内编辑表单提交 → PATCH /api/v1/admin/users/{id}。
-/// 空串字段一律按“不改”处理（opt_str → null，后端 None 即保持原值）。
+/// F37-L5：display_name/email/phone/remark 可清空（空串
+/// 原样送达）；username/status 空串按不改；数值非法报错。
 #[derive(Deserialize)]
 struct UserUpdateForm {
     username: Option<String>,
@@ -1141,16 +1199,24 @@ async fn update_user(
     Path(id): Path<i64>,
     Form(f): Form<UserUpdateForm>,
 ) -> (HeaderMap, Redirect) {
+    let (Ok(plan_id), Ok(points_balance)) =
+        (parse_opt_i64(&f.plan_id), parse_opt_i64(&f.points_balance))
+    else {
+        return ok_redirect("/admin/users", &form_parse_error(), &headers);
+    };
+    if points_balance.is_some_and(|v| v < 0) {
+        return ok_redirect("/admin/users", &form_parse_error(), &headers);
+    }
     let body = serde_json::json!({
         "username": opt_str(&f.username),
-        "display_name": opt_str(&f.display_name),
-        "email": opt_str(&f.email),
-        "phone": opt_str(&f.phone),
-        "remark": opt_str(&f.remark),
-        "plan_id": f.plan_id.and_then(|v| v.parse::<i64>().ok()),
+        "display_name": clearable_str(&f.display_name),
+        "email": clearable_str(&f.email),
+        "phone": clearable_str(&f.phone),
+        "remark": clearable_str(&f.remark),
+        "plan_id": plan_id,
         "status": opt_str(&f.status),
         "expires_at": parse_expires_at(&f.expires_at),
-        "points_balance": f.points_balance.as_deref().and_then(|v| v.trim().parse::<i64>().ok()),
+        "points_balance": points_balance,
     });
     let r = backend_json(
         reqwest::Method::PATCH,
@@ -1190,9 +1256,13 @@ async fn distribute_points(
     headers: HeaderMap,
     Form(f): Form<DistributePointsForm>,
 ) -> (HeaderMap, Redirect) {
-    let body = serde_json::json!({
-        "amount": f.amount.as_deref().and_then(|v| v.trim().parse::<i64>().ok()),
-    });
+    // F37-L5：amount 必须为正整数（后端同口径），非法/
+    // 负数/空在 SSR 层先报错，不送后端碰运气。
+    let amount = match parse_opt_i64(&f.amount) {
+        Ok(Some(v)) if v > 0 => v,
+        _ => return ok_redirect("/admin/users", &form_parse_error(), &headers),
+    };
+    let body = serde_json::json!({ "amount": amount });
     let r = backend_json(
         reqwest::Method::POST,
         "/api/v1/admin/users/points/distribute",
@@ -1323,6 +1393,9 @@ struct ChannelForm {
 }
 
 async fn create_channel(headers: HeaderMap, Form(f): Form<ChannelForm>) -> (HeaderMap, Redirect) {
+    let Ok(sort_weight) = parse_opt_i32(&f.sort_weight) else {
+        return ok_redirect("/admin/channels", &form_parse_error(), &headers);
+    };
     let body = serde_json::json!({
         "tvg_id": opt_str(&f.tvg_id),
         "name": f.name,
@@ -1334,7 +1407,7 @@ async fn create_channel(headers: HeaderMap, Form(f): Form<ChannelForm>) -> (Head
         "play_url": f.play_url,
         "backup_url": opt_str(&f.backup_url),
         "protocol": opt_str(&f.protocol),
-        "sort_weight": f.sort_weight.and_then(|v| v.parse::<i32>().ok()),
+        "sort_weight": sort_weight,
         "visibility": opt_str(&f.visibility),
     });
     let r = backend_json(
@@ -1367,11 +1440,15 @@ async fn update_source(
     Path(id): Path<i64>,
     Form(f): Form<SourceUpdateForm>,
 ) -> (HeaderMap, Redirect) {
+    let Ok(sync_interval_sec) = parse_opt_i64(&f.sync_interval_sec) else {
+        return ok_redirect("/admin/sources", &form_parse_error(), &headers);
+    };
     let body = serde_json::json!({
         "name": opt_str(&f.name),
         "url": opt_str(&f.url),
-        "sync_interval_sec": f.sync_interval_sec.and_then(|v| v.parse::<i64>().ok()),
-        "epg_url": opt_str(&f.epg_url),
+        "sync_interval_sec": sync_interval_sec,
+        // F37-L5：epg_url 可清空。
+        "epg_url": clearable_str(&f.epg_url),
         "on_missing": opt_str(&f.on_missing),
         "enabled": f.enabled.as_deref() == Some("true"),
     });
@@ -1631,10 +1708,13 @@ struct SourceForm {
 }
 
 async fn create_source(headers: HeaderMap, Form(f): Form<SourceForm>) -> (HeaderMap, Redirect) {
+    let Ok(sync_interval_sec) = parse_opt_i64(&f.sync_interval_sec) else {
+        return ok_redirect("/admin/sources", &form_parse_error(), &headers);
+    };
     let body = serde_json::json!({
         "name": f.name,
         "url": f.url,
-        "sync_interval_sec": f.sync_interval_sec.and_then(|v| v.parse::<i64>().ok()),
+        "sync_interval_sec": sync_interval_sec,
         "epg_url": opt_str(&f.epg_url),
     });
     let r = backend_json(
@@ -2059,6 +2139,19 @@ fn m3u_report_page(headers: &HeaderMap, env: &serde_json::Value) -> Html<String>
 /// M16：异步上传进度页（任务 id 已定；数字由 JS 轮询
 /// GET /admin/upload-tasks/{id} 后拼接片段 key 展示）。
 fn upload_progress_page(headers: &HeaderMap, task_id: &str) -> Html<String> {
+    upload_progress_page_n(headers, task_id, 0, false)
+}
+
+/// F37-L7：无 JS 时 meta refresh 跳到本页 GET 版
+/// （/admin/upload-progress/{id}?n=计数），服务端先查任务
+/// 状态：done/failed 渲染终态且不再 refresh；计数上限
+/// 120 次（约 10 分钟）后停刷，避免永久整页刷新。
+fn upload_progress_page_n(
+    headers: &HeaderMap,
+    task_id: &str,
+    refresh_count: u32,
+    terminal: bool,
+) -> Html<String> {
     // N1：上传进度页（标题/文案/返回链接走 FTL；数字由 JS 轮询
     // GET /admin/upload-tasks/{id} 后拼接片段 key 展示，见下）。
     let locale = locale_from_headers(headers);
@@ -2129,10 +2222,22 @@ fn upload_progress_page(headers: &HeaderMap, task_id: &str) -> Html<String> {
     // F-L10：轮询串行化——上一次完成才排下一次（setTimeout
     // 链），慢响应不再重叠乱序覆盖新进度；无 JS 时 noscript
     // meta refresh 每 5 秒整页刷新并明示结果去向。
-    const PROGRESS_PAGE: &str = r##"<!DOCTYPE html><html lang="__LOCALE__"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><noscript><meta http-equiv="refresh" content="5"></noscript><link rel="stylesheet" href="/design.css"><title>__TITLE__</title></head><body><div class="page"><div class="card"><h1>__TITLE__</h1><div role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="border:1px solid #888;border-radius:6px;overflow:hidden"><div id="upload-bar" style="width:5%;height:12px;background:#2f7cf6"></div></div><p id="upload-status">__QUEUED__</p><noscript><p>__NOSCRIPT__</p></noscript><p><a class="btn btn-filled" href="/admin/sources">__BACK__</a></p></div></div><script>const TASK_ID = __TASK_ID_JSON__; const L = __LABELS_JSON__; const bar = document.getElementById('upload-bar'); const statusEl = document.getElementById('upload-status'); let stopped = false; function fmt(p) { return p.total_lines + ' ' + L.lines + ' · ' + p.channels_parsed + ' ' + L.channels + ' · ' + p.channels_imported + ' ' + L.imported + ' · ' + p.error_count + ' ' + L.errors; } async function poll() { if (stopped) { return; } let res; try { res = await fetch('/admin/upload-tasks/' + encodeURIComponent(TASK_ID)); } catch (e) { setTimeout(poll, 1000); return; } let env; try { env = await res.json(); } catch (e) { setTimeout(poll, 1000); return; } const p = env && env.data; if (!p) { statusEl.textContent = L.failed + ': ' + (env && env.message ? env.message : ''); stopped = true; return; } if (p.status === 'done') { bar.style.width = '100%'; statusEl.textContent = L.done + ' — ' + fmt(p); stopped = true; return; } if (p.status === 'failed') { bar.style.width = '100%'; statusEl.textContent = L.failed + ': ' + (p.error || ''); stopped = true; return; } if (p.status === 'running') { bar.style.width = Math.min(90, 10 + Math.floor(p.total_lines / 2000)) + '%'; statusEl.textContent = L.running + ' ' + fmt(p); } else { bar.style.width = '5%'; statusEl.textContent = L.queued; } setTimeout(poll, 1000); } poll();</script></body></html>"##;
+    const PROGRESS_PAGE: &str = r##"<!DOCTYPE html><html lang="__LOCALE__"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><noscript><meta http-equiv="refresh" content="__REFRESH_SECS__;url=__REFRESH_URL__"></noscript><link rel="stylesheet" href="/design.css"><title>__TITLE__</title></head><body><div class="page"><div class="card"><h1>__TITLE__</h1><div id="upload-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="border:1px solid #888;border-radius:6px;overflow:hidden"><div id="upload-bar" style="width:5%;height:12px;background:#2f7cf6"></div></div><p id="upload-status">__QUEUED__</p><noscript><p>__NOSCRIPT__</p></noscript><p><a class="btn btn-filled" href="/admin/sources">__BACK__</a></p></div></div><script>const TASK_ID = __TASK_ID_JSON__; const L = __LABELS_JSON__; const bar = document.getElementById('upload-bar'); const prog = document.getElementById('upload-progress'); const statusEl = document.getElementById('upload-status'); function setPct(pct) { bar.style.width = pct + '%'; prog.setAttribute('aria-valuenow', String(pct)); } let stopped = false; function fmt(p) { return p.total_lines + ' ' + L.lines + ' · ' + p.channels_parsed + ' ' + L.channels + ' · ' + p.channels_imported + ' ' + L.imported + ' · ' + p.error_count + ' ' + L.errors; } async function poll() { if (stopped) { return; } let res; try { res = await fetch('/admin/upload-tasks/' + encodeURIComponent(TASK_ID)); } catch (e) { setTimeout(poll, 1000); return; } let env; try { env = await res.json(); } catch (e) { setTimeout(poll, 1000); return; } const p = env && env.data; if (!p) { statusEl.textContent = L.failed + ': ' + (env && env.message ? env.message : ''); stopped = true; return; } if (p.status === 'done') { setPct(100); statusEl.textContent = L.done + ' — ' + fmt(p); stopped = true; return; } if (p.status === 'failed') { setPct(100); statusEl.textContent = L.failed + ': ' + (p.error || ''); stopped = true; return; } if (p.status === 'running') { setPct(Math.min(90, 10 + Math.floor(p.total_lines / 2000))); statusEl.textContent = L.running + ' ' + fmt(p); } else { setPct(5); statusEl.textContent = L.queued; } setTimeout(poll, 1000); } poll();</script></body></html>"##;
     // F-L4：单次扫描替换——链式 replace 会把文案内容里字面
     // 出现的占位符二次替换成 JSON 文本。替换值不再被扫描。
-    let replacements: [(&str, String); 7] = [
+    let refresh_url = if terminal || refresh_count >= 120 {
+        // 终态/超上限：refresh 指向源列表且间隔拉长到
+        // 一天，实际等于停刷（meta refresh 无法条件省略，
+        // 模板固定带 noscript 标签）。
+        "/admin/sources".to_string()
+    } else {
+        format!(
+            "/admin/upload-progress/{}?n={}",
+            pct_encode(task_id),
+            refresh_count + 1
+        )
+    };
+    let replacements: [(&str, String); 9] = [
         ("__LOCALE__", html_escape(&locale)),
         ("__TITLE__", html_escape(&title)),
         ("__QUEUED__", html_escape(&labels[0].1)),
@@ -2143,6 +2248,15 @@ fn upload_progress_page(headers: &HeaderMap, task_id: &str) -> Html<String> {
         ),
         ("__LABELS_JSON__", json_for_script(&labels_json)),
         ("__NOSCRIPT__", html_escape(&labels[8].1)),
+        ("__REFRESH_URL__", html_escape(&refresh_url)),
+        (
+            "__REFRESH_SECS__",
+            if terminal || refresh_count >= 120 {
+                "86400".to_string()
+            } else {
+                "5".to_string()
+            },
+        ),
     ];
     let mut out = String::with_capacity(PROGRESS_PAGE.len());
     let mut rest = PROGRESS_PAGE;
@@ -2169,6 +2283,41 @@ fn upload_progress_page(headers: &HeaderMap, task_id: &str) -> Html<String> {
         }
     }
     Html(out)
+}
+
+/// GET /admin/upload-progress/{id}?n=（F37-L7）：无 JS 进度
+/// 页的 refresh 落点——先向后端查任务状态，done/failed 时
+/// 渲染终态页（不再 refresh），否则带递增计数继续刷。
+async fn upload_progress_get(
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Html<String> {
+    let n: u32 = q.get("n").and_then(|v| v.parse().ok()).unwrap_or(0);
+    // id 白名单同 upload_task_status（直拼上游 URL 防穿越）。
+    let valid = !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let mut terminal = !valid;
+    if valid {
+        let url = format!("{}/api/v1/admin/upload-tasks/{id}", api_base());
+        let mut req = client().get(&url);
+        if let Some(s) = admin_sid(&headers) {
+            req = req.header("Cookie", format!("iptv_admin_sid={s}"));
+        }
+        if let Ok(res) = req.send().await {
+            let v: serde_json::Value = res.json().await.unwrap_or(serde_json::Value::Null);
+            let status = v
+                .get("data")
+                .and_then(|d| d.get("status"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            terminal = matches!(status, "done" | "failed");
+        }
+    }
+    upload_progress_page_n(&headers, &id, n, terminal)
 }
 
 /// GET /admin/upload-tasks/{id}（M16）：进度查询代理——把浏览器每秒轮询
@@ -2254,10 +2403,14 @@ async fn update_group(
     Path(id): Path<i64>,
     Form(f): Form<GroupUpdateForm>,
 ) -> (HeaderMap, Redirect) {
+    let Ok(sort_weight) = parse_opt_i32(&f.sort_weight) else {
+        return ok_redirect("/admin/groups", &form_parse_error(), &headers);
+    };
     let body = serde_json::json!({
         "name": opt_str(&f.name),
-        "sort_weight": f.sort_weight.and_then(|v| v.parse::<i32>().ok()),
-        "icon": opt_str(&f.icon),
+        "sort_weight": sort_weight,
+        // F37-L5：icon 可清空。
+        "icon": clearable_str(&f.icon),
         "is_default": f.is_default.as_deref() == Some("true"),
     });
     let r = backend_json(
@@ -2353,9 +2506,12 @@ struct GroupForm {
 }
 
 async fn create_group(headers: HeaderMap, Form(f): Form<GroupForm>) -> (HeaderMap, Redirect) {
+    let Ok(sort_weight) = parse_opt_i32(&f.sort_weight) else {
+        return ok_redirect("/admin/groups", &form_parse_error(), &headers);
+    };
     let body = serde_json::json!({
         "name": f.name,
-        "sort_weight": f.sort_weight.and_then(|v| v.parse::<i32>().ok()),
+        "sort_weight": sort_weight,
         "icon": opt_str(&f.icon),
         "is_default": f.is_default.as_deref() == Some("true"),
     });
@@ -2705,10 +2861,16 @@ async fn update_plan(
     RawForm(raw): RawForm,
 ) -> (HeaderMap, Redirect) {
     let f = PlanUpdateForm::from_pairs(&FormPairs::parse(&String::from_utf8_lossy(&raw)));
+    let (Ok(duration_days), Ok(price_cents)) = (
+        parse_opt_i32(&f.duration_days),
+        parse_opt_i64(&f.price_cents),
+    ) else {
+        return ok_redirect("/admin/plans", &form_parse_error(), &headers);
+    };
     let body = serde_json::json!({
         "name": opt_str(&f.name),
-        "duration_days": f.duration_days.and_then(|v| v.parse::<i32>().ok()),
-        "price_cents": f.price_cents.and_then(|v| v.parse::<i64>().ok()),
+        "duration_days": duration_days,
+        "price_cents": price_cents,
         "currency": opt_str(&f.currency),
     });
     let r = backend_json(

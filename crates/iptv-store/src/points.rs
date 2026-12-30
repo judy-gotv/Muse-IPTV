@@ -166,7 +166,7 @@ impl Store {
             // 余额扣减 UPDATE 在同一事务内复用这把行锁。
             let user_lock = sqlx::query(&ph(
                 &format!(
-                    "SELECT id FROM app_user WHERE id = ?{}",
+                    "SELECT status, expires_at, COALESCE(subscription_token_version, 1) AS subscription_token_version FROM app_user WHERE id = ?{}",
                     for_update(self.dialect)
                 ),
                 self.dialect,
@@ -176,8 +176,20 @@ impl Store {
             .await?;
             // 低25：用户已删时 amount=0 也不放行（旧逻辑继续走
             // 租约判定，免费标记已扣）。
-            if user_lock.is_none() {
+            let Some(user_row) = user_lock else {
                 return Ok(ChargeOutcome::NotFound);
+            };
+            // B37-L13：扣费事务内复核用户现状态——封号/
+            // 过期/改 Token（版本递增）后旧租约首分片不再
+            // 扣费放行（旧版只锁行不看 status/version，
+            // 与租约行上的旧版本比对必然通过）。
+            if r_string(&user_row, "status")? != "active"
+                || r_opt_i64(&user_row, "expires_at")?
+                    .is_some_and(|exp| exp <= epoch(now))
+                || r_i64(&user_row, "subscription_token_version")?
+                    != subscription_token_version
+            {
+                return Ok(ChargeOutcome::StaleInstance);
             }
             let row = sqlx::query(&ph(
                 &format!(
@@ -346,6 +358,34 @@ impl Store {
     /// （120 秒窗口内）且 `charged_at` 有值时返回 true。`charged_at`
     /// 一经写入不再清除，快查结果不受并发影响；其余情况返回 false，
     /// 调用方走原事务流程判定 NotFound/Stale/Insufficient。
+    /// A37-L6：已扣费实例吊销复核（供代理层已审计快速
+    /// 放行用）——租约仍 active/新鲜/已扣，且用户现状态
+    /// active、未到期、订阅版本未变才 true。`freshness_now`
+    /// 为请求开始时刻（活动窗口判定与扣费事务同口径，
+    /// 上游慢拉不误杀）；`revocation_now` 为复核当下时刻
+    /// （拉取期间到期/封号/改 Token 在此被拦）。false 时
+    /// 调用方不得放行分片。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn charged_instance_still_valid(
+        &self,
+        instance_uid: &str,
+        user_id: i64,
+        channel_id: i64,
+        subscription_token_version: i64,
+        freshness_now: DateTime<Utc>,
+        revocation_now: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        self.already_charged_fast_path_at(
+            instance_uid,
+            user_id,
+            channel_id,
+            subscription_token_version,
+            freshness_now,
+            revocation_now,
+        )
+        .await
+    }
+
     async fn already_charged_fast_path(
         &self,
         instance_uid: &str,
@@ -354,8 +394,32 @@ impl Store {
         subscription_token_version: i64,
         now: DateTime<Utc>,
     ) -> anyhow::Result<bool> {
+        self.already_charged_fast_path_at(
+            instance_uid,
+            user_id,
+            channel_id,
+            subscription_token_version,
+            now,
+            now,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn already_charged_fast_path_at(
+        &self,
+        instance_uid: &str,
+        user_id: i64,
+        channel_id: i64,
+        subscription_token_version: i64,
+        freshness_now: DateTime<Utc>,
+        revocation_now: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        // B37-L13：快查同样复核用户现状态/版本——封号/
+        // 改 Token 后已扣实例不再走快查放行，落到事务
+        // 路径判 Stale。
         let row = sqlx::query(&ph(
-            "SELECT user_id, channel_id, subscription_token_version, status, last_activity_at, charged_at FROM playback_lease WHERE instance_uid = ?",
+            "SELECT l.user_id, l.channel_id, l.subscription_token_version, l.status, l.last_activity_at, l.charged_at, u.status AS user_status, u.expires_at AS user_expires_at, COALESCE(u.subscription_token_version, 1) AS user_token_version FROM playback_lease l JOIN app_user u ON u.id = l.user_id WHERE l.instance_uid = ?",
             self.dialect,
         ))
         .bind(instance_uid)
@@ -373,7 +437,13 @@ impl Store {
         if r_string(&row, "status")? != "active" {
             return Ok(false);
         }
-        if epoch(now) - r_i64(&row, "last_activity_at")? > PLAYBACK_IDLE_WINDOW_SECS {
+        if r_string(&row, "user_status")? != "active"
+            || r_opt_i64(&row, "user_expires_at")?.is_some_and(|exp| exp <= epoch(revocation_now))
+            || r_i64(&row, "user_token_version")? != subscription_token_version
+        {
+            return Ok(false);
+        }
+        if epoch(freshness_now) - r_i64(&row, "last_activity_at")? > PLAYBACK_IDLE_WINDOW_SECS {
             return Ok(false);
         }
         Ok(r_opt_i64(&row, "charged_at")?.is_some())

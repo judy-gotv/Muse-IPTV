@@ -62,19 +62,25 @@ jobs:
           # L13: presence of a filename (even in a comment) used
           # to pass; require the actual assertion statements, so
           # deleting the real check turns this step red.
+          # B37-L26: needles are line-start code forms; a needle
+          # surviving only in a trailing comment or a string
+          # literal no longer passes.
           assertions = {
               "install.sh": ['[ -f "$PKG_DIR/site/pkg/$_f" ]',
                              '[ -f "$BIN_DIR/site/pkg/$_f" ]'],
-              "install.ps1": ['Test-Path (Join-Path $PkgDir "site\\pkg\\$f")',
-                              'Test-Path (Join-Path $InstallDir "site\\pkg\\$f")'],
+              "install.ps1": ['if (-not (Test-Path (Join-Path $PkgDir "site\\pkg\\$f")))',
+                              'if (-not (Test-Path (Join-Path $InstallDir "site\\pkg\\$f")))'],
               ".github/workflows/release.yml": ['test -f "$PKG/site/pkg/$f"',
-                                                'Test-Path "$Pkg/site/pkg/$f"'],
-              "Dockerfile": ['test -f "/out/site/pkg/$f"'],
+                                                'if (-not (Test-Path "$Pkg/site/pkg/$f"))'],
+              "Dockerfile": ['do test -f "/out/site/pkg/$f"'],
           }
           for name, needles in assertions.items():
-              text = code_lines((root / name).read_text(encoding="utf-8"))
+              lines = (root / name).read_text(encoding="utf-8").splitlines()
+              code = [ln.lstrip() for ln in lines
+                      if not ln.lstrip().startswith("#")]
               for needle in needles:
-                  if needle not in text:
+                  if not any(ln.startswith(needle) or ("; " + needle) in ln
+                             or ("&& " + needle) in ln for ln in code):
                       bad.append(name + " missing site assertion: " + needle)
           cargo = (root / "Cargo.toml").read_text(encoding="utf-8")
           m = re.search(r"(?ms)^\[workspace\.package\].*?^version\s*=\s*\"([^\"]+)\"", cargo)
@@ -120,13 +126,31 @@ jobs:
           # M8/gateway-M5: compose must pass the gateway limit
           # variables through and docs must point at deploy/.env.
           compose = (root / "deploy/docker-compose.yml").read_text(encoding="utf-8")
-          for var in ["GATEWAY_MAX_CONN_PER_IP", "GATEWAY_MAX_CONNECTIONS",
-                      "GATEWAY_HEADER_TIMEOUT_SECS",
-                      # B-L3: S3 variables must pass through compose.
-                      "S3_ENDPOINT", "S3_BUCKET", "S3_REGION",
-                      "S3_ACCESS_KEY", "S3_SECRET_KEY",
-                      "S3_PUBLIC_BASE_URL"]:
-              if var not in compose:
+          # B37-L7: full-set comparison -- every variable
+          # .env.example documents (active or commented) must
+          # either pass through compose or be in the pinned/
+          # interpolation list, so a new variable cannot be
+          # silently swallowed by the whitelist again.
+          env_example = (root / ".env.example").read_text(encoding="utf-8")
+          documented = set(re.findall(
+              r"(?m)^#?\s*([A-Z][A-Z0-9_]+)=", env_example))
+          compose_keys = set(re.findall(
+              r"(?m)^\s{6}([A-Z][A-Z0-9_]+):", compose))
+          # MODE=all entrypoint pins these internal addresses;
+          # IPTV_PORT/IPTV_BIND/IPTV_IMAGE_TAG are compose
+          # interpolation variables, not container env.
+          pinned = {"BIND_ADDR", "GATEWAY_BIND_ADDR",
+                    "IPTV_PORTAL_ADDR", "IPTV_ADMIN_ADDR",
+                    "IPTV_API_BASE", "IPTV_PORTAL_BASE",
+                    "IPTV_ADMIN_BASE", "IPTV_PORT", "IPTV_BIND",
+                    "IPTV_IMAGE_TAG", "LEPTOS_SITE_ROOT", "MODE"}
+          for var in sorted(documented - compose_keys - pinned):
+              bad.append("deploy/docker-compose.yml swallows "
+                         ".env.example variable " + var)
+          for var in ["GATEWAY_MAX_STATIC_REQUESTS",
+                      "GATEWAY_MAX_UPLOAD_REQUESTS",
+                      "GATEWAY_MAX_PRIORITY_REQUESTS"]:
+              if var not in compose_keys:
                   bad.append("deploy/docker-compose.yml missing " + var)
           readme = (root / "README.md").read_text(encoding="utf-8")
           if "cp .env.example deploy/.env" not in readme:
@@ -145,7 +169,8 @@ jobs:
           # real pwsh parse so syntax errors surface in CI, not
           # on a user machine.
           if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck --severity=error install.sh deploy/entrypoint.sh deploy/healthcheck.sh
+            # B37-L5: warning level gate (stock cleared).
+            shellcheck --severity=warning install.sh deploy/entrypoint.sh deploy/healthcheck.sh
           else
             echo "::error::shellcheck not available on runner"
             exit 1
@@ -154,7 +179,28 @@ jobs:
           # dependabot action bump with broken syntax is red on
           # the PR, not at tag time. Ruby YAML is on the runner.
           if command -v ruby >/dev/null 2>&1; then
-            ruby -ryaml -e 'ARGV.each { |f| YAML.load_file(f); puts "yaml ok: #{f}" }' .github/workflows/ci.yml .github/workflows/docker.yml .github/workflows/release.yml .github/dependabot.yml deploy/docker-compose.yml
+            # B37-L5: parse + duplicate-key detection (Psych AST
+            # walk; plain load silently keeps the last duplicate).
+            ruby -ryaml -e '
+              def check(node, file)
+                case node
+                when Psych::Nodes::Mapping
+                  keys = node.children.each_slice(2).map { |k, _| k.value }
+                  dup = keys.tally.select { |_, n| n > 1 }.keys
+                  unless dup.empty?
+                    warn "yaml duplicate keys in #{file}: #{dup.join(",")}"
+                    exit 1
+                  end
+                  node.children.each { |c| check(c, file) }
+                when Psych::Nodes::Sequence, Psych::Nodes::Document
+                  node.children.each { |c| check(c, file) }
+                end
+              end
+              ARGV.each do |f|
+                check(Psych.parse_file(f), f)
+                YAML.load_file(f)
+                puts "yaml ok: #{f}"
+              end' .github/workflows/ci.yml .github/workflows/docker.yml .github/workflows/release.yml .github/dependabot.yml deploy/docker-compose.yml
           elif python3 -c 'import yaml' 2>/dev/null; then
             python3 -c 'import sys, yaml; [yaml.safe_load(open(f)) for f in sys.argv[1:]]; print("yaml ok")' .github/workflows/ci.yml .github/workflows/docker.yml .github/workflows/release.yml .github/dependabot.yml deploy/docker-compose.yml
           else
@@ -227,7 +273,7 @@ jobs:
           done
           cat health.json; echo
           grep -q '"status":"ok"' health.json || { echo "health status not ok"; cleanup; exit 1; }
-          version="$(grep -m1 '^version = ' ${{ github.workspace }}/Cargo.toml | cut -d '"' -f2)"
+          version="$(python3 ${{ github.workspace }}/.github/workflows/version_check.py --print-version)"
           grep -q "\"version\":\"$version\"" health.json || { echo "health version != $version"; cleanup; exit 1; }
           curl -fsS --max-time 5 http://127.0.0.1:18088/api/v1/openapi.json | head -c 200; echo
           for pid in $API_PID $WORKER_PID $PORTAL_PID $ADMIN_PID $GW_PID; do
@@ -299,7 +345,18 @@ jobs:
     # dry-run, would really publish) cannot run here.
     name: dependabot PR docker build (no push)
     if: github.event_name == 'pull_request' && github.actor == 'dependabot[bot]'
-    runs-on: ubuntu-22.04
+    # B37-L4: build both architectures (arm64 native runner);
+    # a base-image bump breaking only the arm64 layer used to
+    # pass here and fail on main/tag.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux/amd64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     permissions:
       contents: read
@@ -329,29 +386,82 @@ jobs:
           fi
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         if: steps.changed.outputs.build == 'true'
+      # B37-M7: load + run the same smoke as docker.yml, with
+      # the same input set (labels/cache-to/provenance), so a
+      # base-image or action bump that breaks the runtime or
+      # renames an input is red on the PR, not on main/tag.
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         if: steps.changed.outputs.build == 'true'
         with:
           context: .
-          platforms: linux/amd64
+          platforms: ${{ matrix.platform }}
+          load: true
           push: false
-          cache-from: type=gha,scope=amd64
+          tags: muse-iptv-smoke:local
+          provenance: false
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=${{ matrix.platform == 'linux/arm64' && 'arm64' || 'amd64' }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.platform == 'linux/arm64' && 'arm64' || 'amd64' }}
+      - name: smoke image (same as docker.yml)
+        if: steps.changed.outputs.build == 'true'
+        run: |
+          docker run -d --name muse-iptv-smoke --read-only --cap-drop ALL \
+            --security-opt no-new-privileges:true --tmpfs /tmp:size=1g \
+            --pids-limit 512 -p 127.0.0.1:8081:8081 "muse-iptv-smoke:local"
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 3 http://127.0.0.1:8081/healthz > /tmp/health.json 2>/dev/null \
+               && grep -q '"status":"ok"' /tmp/health.json \
+               && docker exec muse-iptv-smoke /healthcheck.sh; then
+              ok=1; break
+            fi
+            sleep 2
+          done
+          docker logs muse-iptv-smoke || true
+          docker rm -f muse-iptv-smoke || true
+          [ "$ok" = "1" ] || { echo "::error::dependabot image smoke failed"; exit 1; }
+          echo "image smoke ok"
+      # B37-M7: exercise the push-build input set (outputs/
+      # provenance/sbom) without pushing.
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        if: steps.changed.outputs.build == 'true'
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          push: false
+          outputs: type=image,name=ghcr.io/example/dependabot-dummy,push=false
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=${{ matrix.platform == 'linux/arm64' && 'arm64' || 'amd64' }}
       # B-M3: exercise release-side actions on workflow bumps.
+      # B37-M7/L4: dummy steps mirror the real input sets
+      # (overwrite/if-no-files-found/pattern/merge-multiple/
+      # metadata tags), amd64 leg only.
       - name: exercise artifact actions (dummy)
-        if: steps.changed.outputs.workflows == 'true'
+        if: steps.changed.outputs.workflows == 'true' && matrix.platform == 'linux/amd64'
         run: echo dummy > /tmp/dependabot-dummy.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: steps.changed.outputs.workflows == 'true'
+        if: steps.changed.outputs.workflows == 'true' && matrix.platform == 'linux/amd64'
         with:
           name: dependabot-dummy
           path: /tmp/dependabot-dummy.txt
           retention-days: 1
+          overwrite: true
+          if-no-files-found: error
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: steps.changed.outputs.workflows == 'true'
+        if: steps.changed.outputs.workflows == 'true' && matrix.platform == 'linux/amd64'
         with:
-          name: dependabot-dummy
+          pattern: dependabot-dummy
+          merge-multiple: true
           path: /tmp/dependabot-dummy-dl
       - uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
-        if: steps.changed.outputs.workflows == 'true'
+        if: steps.changed.outputs.workflows == 'true' && matrix.platform == 'linux/amd64'
         with:
           images: ghcr.io/example/dependabot-dummy
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-

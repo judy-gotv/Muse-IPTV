@@ -184,7 +184,18 @@ impl Store {
             sets.push("totp_required = ?");
         }
         sets.push("updated_at = ?");
-        let sql = format!("UPDATE admin_user SET {} WHERE id = ?", sets.join(", "));
+        // B37-L18：末位超管护栏原子化——降级写带守卫
+        // 子句同语句判定（旧版 store 无护栏、靠调用方
+        // 先查计数，并发降级两个超管可同时通过）。
+        let guard = if role.as_ref().is_some_and(|r| *r != AdminRole::SuperAdmin) {
+            " AND (role <> 'super_admin' OR (SELECT COUNT(*) FROM (SELECT id FROM admin_user WHERE role = 'super_admin') AS t) > 1)"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "UPDATE admin_user SET {} WHERE id = ?{guard}",
+            sets.join(", ")
+        );
         let sql = ph(&sql, self.dialect);
         let mut q = sqlx::query(&sql);
         if let Some(v) = &role {
@@ -193,20 +204,39 @@ impl Store {
         if let Some(v) = totp_required {
             q = q.bind(i64::from(v));
         }
-        q.bind(epoch(Utc::now()))
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        self.get_admin_by_id(id).await
-    }
-
-    /// 删除管理员。调用方负责护栏（不删自己、不删最后一个超管）。
-    pub async fn delete_admin(&self, id: i64) -> anyhow::Result<bool> {
-        let n = sqlx::query(&ph("DELETE FROM admin_user WHERE id = ?", self.dialect))
+        let n = q
+            .bind(epoch(Utc::now()))
             .bind(id)
             .execute(&self.pool)
             .await?
             .rows_affected();
+        if n == 0 && !guard.is_empty() {
+            // MySQL 同值更新也计 0：回查角色，仍是超管
+            // 且目标非超管即被护栏挡下。
+            if let Some(cur) = self.get_admin_by_id(id).await? {
+                if cur.role == AdminRole::SuperAdmin {
+                    anyhow::bail!("cannot demote the last super admin");
+                }
+            }
+        }
+        self.get_admin_by_id(id).await
+    }
+
+    /// 删除管理员。调用方负责不删自己；末位超管护栏在
+    /// 本层原子判定（B37-L18：DELETE 带守卫子句同语句，
+    /// 并发删两个超管不再同时通过先查计数）。
+    pub async fn delete_admin(&self, id: i64) -> anyhow::Result<bool> {
+        let n = sqlx::query(&ph(
+            "DELETE FROM admin_user WHERE id = ? AND (role <> 'super_admin' OR (SELECT COUNT(*) FROM (SELECT id FROM admin_user WHERE role = 'super_admin') AS t) > 1)",
+            self.dialect,
+        ))
+        .bind(id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if n == 0 && self.get_admin_by_id(id).await?.is_some() {
+            anyhow::bail!("cannot delete the last super admin");
+        }
         Ok(n > 0)
     }
 
@@ -305,6 +335,64 @@ impl Store {
             page: q.page.max(1),
             page_size: q.page_size.clamp(1, 100),
         })
+    }
+
+    /// A37-L12：审计导出游标分页（keyset）——按
+    /// (created_at DESC, id DESC) 逐批取，`cursor` 为
+    /// 上批末行 (created_at epoch, id)。旧版导出走
+    /// offset 分页且每页重跑 COUNT(*)：并发写审计时
+    /// 页间漂移重复/漏行，大表每页全量计数。游标口径
+    /// 下导出期间新写入的行（更新）不进本次导出，
+    /// 既有行不重复不漏。
+    pub async fn list_audit_cursor(
+        &self,
+        actor: Option<&str>,
+        action: Option<&str>,
+        from: Option<DateTime<Utc>>,
+        to: Option<DateTime<Utc>>,
+        cursor: Option<(i64, i64)>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<AuditLog>> {
+        let mut sql = format!("SELECT {AUDIT_COLS} FROM audit_log WHERE 1 = 1");
+        if actor.is_some() {
+            sql.push_str(" AND actor = ?");
+        }
+        if action.is_some() {
+            sql.push_str(" AND action = ?");
+        }
+        if from.is_some() {
+            sql.push_str(" AND created_at >= ?");
+        }
+        if to.is_some() {
+            sql.push_str(" AND created_at <= ?");
+        }
+        if cursor.is_some() {
+            sql.push_str(" AND (created_at < ? OR (created_at = ? AND id < ?))");
+        }
+        sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
+        let sql = ph(&sql, self.dialect);
+        let mut q = sqlx::query(&sql);
+        if let Some(a) = actor {
+            q = q.bind(a);
+        }
+        if let Some(a) = action {
+            q = q.bind(a);
+        }
+        if let Some(f) = from {
+            q = q.bind(epoch(f));
+        }
+        if let Some(t) = to {
+            q = q.bind(epoch(t));
+        }
+        if let Some((created_at, id)) = cursor {
+            q = q.bind(created_at).bind(created_at).bind(id);
+        }
+        let rows = q.bind(limit.clamp(1, 1000)).fetch_all(&self.pool).await?;
+        let mut items = Vec::with_capacity(rows.len());
+        for r in &rows {
+            items.push(row_to_audit(r)?);
+        }
+        Ok(items)
     }
 
     /// 审计保留 180 天（§13）：删掉 `before` 之前的审计，返回删除条数。

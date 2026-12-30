@@ -46,6 +46,8 @@ url = { workspace = true }
 # v0.1.26：最后超管守卫/积分+审计同事务在 handler 内直连 SQL
 # （store 接口无事务句柄），sqlx 升为正式依赖。
 sqlx = { workspace = true }
+# A37-M1：登录标识折叠走完整 NFKD（锁文件已有传递依赖）。
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 tokio = { workspace = true }

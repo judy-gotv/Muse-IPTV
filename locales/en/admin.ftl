@@ -185,3 +185,4 @@ admin-confirm-sync-source = Sync source { $name } now?
 admin-confirm-import-groups = Import the selected groups? Existing channels in target groups may be updated.
 admin-confirm-registration-toggle = Change the public registration setting?
 admin-confirm-admin-role-change = Change role / TOTP requirement for admin { $name }?
+admin-logout-stateless-note = Sign-out only clears this browser; the session cookie stays valid until it expires

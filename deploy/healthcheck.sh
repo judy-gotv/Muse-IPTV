@@ -47,13 +47,13 @@ case "${MODE:-all}" in
     fetch "http://127.0.0.1:$_api_port/healthz" | grep -q '"status":"ok"' || exit 1
     ;;
   portal)
-    # Single-service portal listens on LEPTOS_SITE_ADDR if set,
-    # else entrypoint's 8081.
-    _portal_port="$(port_of "${LEPTOS_SITE_ADDR:-0.0.0.0:8081}" 8081)"
+    # B37-M6: same precedence as the binary/entrypoint:
+    # IPTV_PORTAL_ADDR > LEPTOS_SITE_ADDR > 8081.
+    _portal_port="$(port_of "${IPTV_PORTAL_ADDR:-${LEPTOS_SITE_ADDR:-0.0.0.0:8081}}" 8081)"
     check_exact_ok "http://127.0.0.1:$_portal_port/healthz" || exit 1
     ;;
   admin)
-    _admin_port="$(port_of "${LEPTOS_SITE_ADDR:-0.0.0.0:8082}" 8082)"
+    _admin_port="$(port_of "${IPTV_ADMIN_ADDR:-${LEPTOS_SITE_ADDR:-0.0.0.0:8082}}" 8082)"
     check_exact_ok "http://127.0.0.1:$_admin_port/healthz" || exit 1
     ;;
   worker)

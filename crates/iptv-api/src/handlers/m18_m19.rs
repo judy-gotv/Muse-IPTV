@@ -61,8 +61,10 @@ async fn audit(
     .await;
 }
 
-fn ip_of(headers: &HeaderMap) -> Option<String> {
-    crate::client_ip(headers, None)
+/// A37-L5：带直连对端——转发头只在对端可信（内网/
+/// 网关）时采信，公网直连伪造 XFF 不再进审计 IP。
+fn ip_of(headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> Option<String> {
+    crate::client_ip(headers, peer)
 }
 
 // ---------------------------------------------------------------------------
@@ -123,8 +125,9 @@ pub async fn paste_m3u(
         admin_id: admin.admin_id,
         username: admin.username.clone(),
         role: admin.role,
+        peer: admin.peer,
     };
-    let bg_ip = ip_of(&headers);
+    let bg_ip = ip_of(&headers, admin.peer);
     let bg_task_id = task_id.clone();
     tokio::spawn(async move {
         let _permit = permit;
@@ -249,7 +252,7 @@ pub async fn upsert_epg_channel_map(
         &map.id.to_string(),
         before.map(|m| serde_json::to_value(m).unwrap_or_default()),
         Some(serde_json::to_value(&map).unwrap_or_default()),
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(map)
@@ -289,7 +292,7 @@ pub async fn delete_epg_channel_map(
         &id.to_string(),
         before.map(|m| serde_json::to_value(m).unwrap_or_default()),
         None,
-        ip_of(&headers).as_deref(),
+        ip_of(&headers, admin.peer).as_deref(),
     )
     .await;
     ok(serde_json::json!({ "deleted": true }))

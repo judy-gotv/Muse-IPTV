@@ -74,13 +74,8 @@ jobs:
         # N2-B4：ref_name 经 env 传入，不插进 bash 双引号防注入。
         env:
           REF_NAME: ${{ github.ref_name }}
-        run: |
-          version="$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)"
-          if [ "$REF_NAME" != "v$version" ]; then
-            echo "::error::tag $REF_NAME != v$version (Cargo workspace version)"
-            exit 1
-          fi
-          echo "tag $REF_NAME matches Cargo version $version"
+        # B37-M3/L26: version_check accepts v<version>[-<pre>].
+        run: python3 .github/workflows/version_check.py --tag "$REF_NAME"
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
@@ -90,7 +85,7 @@ jobs:
       - name: Image labels metadata
         id: meta
         run: |
-          echo "version=$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)" >> "$GITHUB_OUTPUT"
+          echo "version=$(python3 .github/workflows/version_check.py --print-version)" >> "$GITHUB_OUTPUT"
           echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
       # B-L12: build + load locally and smoke BEFORE pushing
       # anything; a broken image never reaches the registry.
@@ -182,13 +177,8 @@ jobs:
         # N2-B4：ref_name 经 env 传入，不插进 bash 双引号防注入。
         env:
           REF_NAME: ${{ github.ref_name }}
-        run: |
-          version="$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)"
-          if [ "$REF_NAME" != "v$version" ]; then
-            echo "::error::tag $REF_NAME != v$version (Cargo workspace version)"
-            exit 1
-          fi
-          echo "tag $REF_NAME matches Cargo version $version"
+        # B37-M3/L26: version_check accepts v<version>[-<pre>].
+        run: python3 .github/workflows/version_check.py --tag "$REF_NAME"
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
@@ -198,7 +188,7 @@ jobs:
       - name: Image labels metadata
         id: meta
         run: |
-          echo "version=$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)" >> "$GITHUB_OUTPUT"
+          echo "version=$(python3 .github/workflows/version_check.py --print-version)" >> "$GITHUB_OUTPUT"
           echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
       # B-L12: build + load locally and smoke BEFORE pushing
       # anything; a broken image never reaches the registry.
@@ -300,3 +290,35 @@ jobs:
           docker buildx imagetools create "${args[@]}" \
             "ghcr.io/judy-gotv/muse-iptv@$AMD64_DIGEST" \
             "ghcr.io/judy-gotv/muse-iptv@$ARM64_DIGEST"
+      # B37-L6: verify the published manifest really carries
+      # both architectures and the pushed image pulls + runs.
+      # latest semantics: latest only moves on default-branch
+      # (main) pushes; a tag build publishes the version tag
+      # and sha tag but does not move latest (release body
+      # points at the version tag, not latest).
+      - name: inspect manifest and pull-smoke pushed image
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          ref="ghcr.io/judy-gotv/muse-iptv:$REF_NAME"
+          docker buildx imagetools inspect "$ref" > /tmp/manifest.txt
+          cat /tmp/manifest.txt
+          grep -q "linux/amd64" /tmp/manifest.txt || { echo "::error::manifest missing linux/amd64"; exit 1; }
+          grep -q "linux/arm64" /tmp/manifest.txt || { echo "::error::manifest missing linux/arm64"; exit 1; }
+          docker pull "$ref"
+          docker run -d --name muse-iptv-pull-smoke --read-only --cap-drop ALL \
+            --security-opt no-new-privileges:true --tmpfs /tmp:size=1g \
+            --pids-limit 512 -p 127.0.0.1:8081:8081 "$ref"
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 3 http://127.0.0.1:8081/healthz > /tmp/health.json 2>/dev/null \
+               && grep -q '"status":"ok"' /tmp/health.json \
+               && docker exec muse-iptv-pull-smoke /healthcheck.sh; then
+              ok=1; break
+            fi
+            sleep 2
+          done
+          docker logs muse-iptv-pull-smoke || true
+          docker rm -f muse-iptv-pull-smoke || true
+          [ "$ok" = "1" ] || { echo "::error::pushed image pull-smoke failed"; exit 1; }
+          echo "manifest + pull smoke ok"

@@ -139,8 +139,33 @@ impl Store {
     /// M19f：删 EPG 源——先清 `epg_channel_map` 里的节目映射（已生成的
     /// `epg_program` 节目行保留），再删源行。中22：两步同事务。
     pub async fn delete_epg_source(&self, id: i64) -> anyhow::Result<bool> {
+        let db_now = self.db_now_epoch().await?;
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
+            // B37-L17：删源前锁行查同步认领——鲜活认领
+            // （syncing 且 15 分钟内心跳）时拒绝删除，不再
+            // 让在飞同步写进已删源留孤儿映射/节目。
+            let claim = sqlx::query(&ph(
+                &format!(
+                    "SELECT last_status, sync_claimed_at FROM epg_source WHERE id = ?{}",
+                    for_update(self.dialect)
+                ),
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(row) = claim {
+                let syncing = r_opt_string(&row, "last_status")?.as_deref() == Some("syncing");
+                let claimed_at = r_opt_i64(&row, "sync_claimed_at")?;
+                let fresh = claimed_at.is_some_and(|at| at >= db_now - 15 * 60);
+                if syncing && fresh {
+                    anyhow::bail!(
+                        "{}, delete refused: epg source {id}",
+                        super::sources::SOURCE_SYNC_IN_PROGRESS_MARKER
+                    );
+                }
+            }
             sqlx::query(&ph(
                 "DELETE FROM epg_channel_map WHERE epg_source_id = ?",
                 self.dialect,
@@ -367,7 +392,8 @@ impl Store {
     /// `sync_claimed_at`，认领判定与之对齐）。
     /// 未认领、或认领超过 15 分钟未更新（持有者已崩溃）才能被认领。
     pub async fn claim_epg_source_sync(&self, id: i64) -> anyhow::Result<(bool, Option<String>)> {
-        let now = Utc::now();
+        // B37-L14：认领时刻/陈旧判定用 DB 时钟。
+        let now = from_epoch(self.db_now_epoch().await?);
         let token = iptv_core::generate_subscription_token();
         let stale_before = epoch(now - Duration::seconds(15 * 60));
         let n = sqlx::query(
@@ -396,11 +422,16 @@ impl Store {
         token: &str,
         status: &str,
     ) -> anyhow::Result<bool> {
+        // B37-L14：心跳时刻与认领/陈旧判定同 DB 时基。
+        let now_epoch = self
+            .db_now_epoch()
+            .await
+            .unwrap_or_else(|_| epoch(Utc::now()));
         // 心跳（status="syncing"）保留 token 并刷新 sync_claimed_at。
         let (clear_sql, claimed_bind): (&str, Option<i64>) = if status == "syncing" {
             (
                 "sync_claim_token = sync_claim_token, sync_claimed_at = ?",
-                Some(epoch(Utc::now())),
+                Some(now_epoch),
             )
         } else {
             ("sync_claim_token = NULL, sync_claimed_at = NULL", None)
@@ -410,7 +441,7 @@ impl Store {
         );
         let ph_sql = ph(&sql, self.dialect);
         let mut q = sqlx::query(&ph_sql);
-        q = q.bind(epoch(Utc::now())).bind(status);
+        q = q.bind(now_epoch).bind(status);
         if let Some(v) = claimed_bind {
             q = q.bind(v);
         }
@@ -465,33 +496,49 @@ impl Store {
                     deduped.push(item);
                 }
             }
+            // B37-L15：按唯一键 (channel_id, start_at) 排序
+            // 后分块——并发两源 upsert 重叠节目时锁序一致，
+            // 不再随输入序交叉死锁；块事务死锁有界重试。
+            deduped.sort_by_key(|item| (item.channel_id, epoch(item.start_at)));
             for chunk in deduped.chunks(500) {
-                let mut conn = WriteTx::begin(&self.pool, self.dialect).await?;
-                let result: anyhow::Result<()> = async {
-                    for item in chunk {
-                        sqlx::query(&ph(sql, self.dialect))
-                            .bind(item.channel_id)
-                            .bind(item.tvg_id.clone())
-                            .bind(&item.title)
-                            .bind(item.description.clone())
-                            .bind(item.category.clone())
-                            .bind(epoch(item.start_at))
-                            .bind(epoch(item.stop_at))
-                            .bind(epoch(now))
-                            .execute(&mut *conn)
-                            .await?;
+                let mut attempt = 0;
+                loop {
+                    let mut conn = WriteTx::begin(&self.pool, self.dialect).await?;
+                    let result: anyhow::Result<()> = async {
+                        for item in chunk {
+                            sqlx::query(&ph(sql, self.dialect))
+                                .bind(item.channel_id)
+                                .bind(item.tvg_id.clone())
+                                .bind(&item.title)
+                                .bind(item.description.clone())
+                                .bind(item.category.clone())
+                                .bind(epoch(item.start_at))
+                                .bind(epoch(item.stop_at))
+                                .bind(epoch(now))
+                                .execute(&mut *conn)
+                                .await?;
+                        }
+                        Ok(())
                     }
-                    Ok(())
-                }
-                .await;
-                match result {
-                    Ok(()) => {
-                        conn.commit().await?;
-                        n += chunk.len() as u64;
-                    }
-                    Err(e) => {
-                        let _ = conn.rollback().await;
-                        return Err(e);
+                    .await;
+                    match result {
+                        Ok(()) => {
+                            conn.commit().await?;
+                            n += chunk.len() as u64;
+                            break;
+                        }
+                        Err(e) => {
+                            let _ = conn.rollback().await;
+                            if is_deadlock_error(&e) && attempt < 3 {
+                                attempt += 1;
+                                tokio::time::sleep(std::time::Duration::from_millis(
+                                    50 * attempt as u64,
+                                ))
+                                .await;
+                                continue;
+                            }
+                            return Err(e);
+                        }
                     }
                 }
             }

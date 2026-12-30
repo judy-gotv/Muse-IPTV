@@ -236,9 +236,25 @@ pub struct AppState {
     pub sub_user_semaphores: std::sync::Mutex<
         std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>,
     >,
-    /// A35-L14：登录失败审计写入限速（全局 120 次/分钟）
+    /// A35-L14：登录失败审计写入限速（全局 300 次/分钟）
     /// ——失败审计防灌表，超速只丢审计不影响登录判定。
     pub login_fail_audit_limiter: Arc<iptv_auth::RateLimiter>,
+    /// A37-L8：登录失败审计按 IP 子限速（20 次/分钟）——
+    /// 旧版只有全局桶，单 IP 洪泛可打满全局预算掩盖真实
+    /// 失败审计；子桶先钳单 IP，全局预算留给其他来源。
+    pub login_fail_audit_ip_limiter: Arc<iptv_auth::RateLimiter>,
+    /// A37-M3：订阅生成全局并发信号量（4）——此前只有
+    /// 每用户并发，多账号慢读可堆积全量 M3U 内存 OOM；
+    /// 许可持有到流式响应下载结束（见 me::subscription_m3u）。
+    pub sub_global_semaphore: Arc<tokio::sync::Semaphore>,
+    /// A37-M4：门户频道关键词搜索每用户限流（60 次/分钟）
+    /// ——LIKE 全表扫此前不限流，可饱和连接池。
+    pub channel_search_limiter: Arc<iptv_auth::RateLimiter>,
+    /// A37-L12：审计导出全局并发信号量（2）——导出逐批
+    /// 流式生成，许可持有到下载结束/断开；旧版整份 CSV
+    /// 进内存且无并发钳制，多管理员并发导出可叠内存与
+    /// 连接池占用。
+    pub audit_export_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 /// v0.1.26（H-4）：播放代理全局并发上限（清单+分片在途请求）。
@@ -292,14 +308,29 @@ impl AppState {
             map.retain(|_, w| w.strong_count() > 0);
         }
         // A35-L12：满表且全是活条目时不再无界插入（洪泛
-        // 不同 key 可把表撑爆内存）——溢出 key 共用一只
-        // 全局单许可信号量（串行化更严，不放大并发）。
+        // 不同 key 可把表撑爆内存）——溢出 key 共用溢出
+        // 信号量（串行化更严，不放大并发）。
+        // A37-L1：溢出信号量按（表, 许可数）分开——旧版
+        // 全进程一只单许可，账号验密/订阅生成/扣费审计
+        // 三种用途溢出时互相耦合串行，且许可数被压成 1。
+        // 以表地址+许可数为键登记 Weak，表释放后条目可回收；
+        // 地址复用且旧溢出仍在途时短暂共用同许可数溢出
+        // 信号量，只影响溢出洪泛期的串行程度，不放大并发。
         if map.len() >= 10_000 {
-            static OVERFLOW: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
-                std::sync::OnceLock::new();
-            return OVERFLOW
-                .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
-                .clone();
+            type OverflowRegistry = std::sync::Mutex<
+                std::collections::HashMap<(usize, usize), std::sync::Weak<tokio::sync::Semaphore>>,
+            >;
+            static OVERFLOW: std::sync::OnceLock<OverflowRegistry> = std::sync::OnceLock::new();
+            let registry = OVERFLOW.get_or_init(|| std::sync::Mutex::new(Default::default()));
+            let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+            let reg_key = (&*map as *const _ as usize, permits.max(1));
+            if let Some(sem) = registry.get(&reg_key).and_then(|w| w.upgrade()) {
+                return sem;
+            }
+            registry.retain(|_, w| w.strong_count() > 0);
+            let sem = Arc::new(tokio::sync::Semaphore::new(permits.max(1)));
+            registry.insert(reg_key, Arc::downgrade(&sem));
+            return sem;
         }
         let sem = Arc::new(tokio::sync::Semaphore::new(permits.max(1)));
         map.insert(key.to_string(), Arc::downgrade(&sem));
@@ -352,7 +383,11 @@ impl AppState {
             password_change_ip_limiter: Arc::new(iptv_auth::RateLimiter::new(30, 60)),
             sub_user_limiter: Arc::new(iptv_auth::RateLimiter::new(30, 60)),
             sub_user_semaphores: std::sync::Mutex::new(std::collections::HashMap::new()),
-            login_fail_audit_limiter: Arc::new(iptv_auth::RateLimiter::new(120, 60)),
+            login_fail_audit_limiter: Arc::new(iptv_auth::RateLimiter::new(300, 60)),
+            login_fail_audit_ip_limiter: Arc::new(iptv_auth::RateLimiter::new(20, 60)),
+            sub_global_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            channel_search_limiter: Arc::new(iptv_auth::RateLimiter::new(60, 60)),
+            audit_export_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
         })
     }
 }

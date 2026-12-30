@@ -74,10 +74,38 @@ struct PendingRenameBlock {
     new_name: String,
 }
 
+/// B37-L8：pending 阻塞错误标记——create_group 的
+/// commit-不确定认成功/重试逻辑据此识别，阻塞错误绝不
+/// 当成「可能已提交」回查认成功、也不无谓重试。
+const PENDING_BLOCK_MARKER: &str = "[group-rename-pending]";
+
+fn is_pending_block_error(e: &anyhow::Error) -> bool {
+    e.to_string().contains(PENDING_BLOCK_MARKER)
+}
+
+/// B37-M1：分组改名全局互斥锚行键（system_setting 内
+/// 部键，list_settings 过滤不展示）。改名/建组/删组事务
+/// 首步锁此行——pending 行不存在时 FOR UPDATE 锁不住
+/// 「不存在」，删组留孤儿 pending、建 old 名组被级联
+/// 误搬的竞态由此关闭（PG/MySQL 均可锁已存在的锚行；
+/// SQLite BEGIN IMMEDIATE 本就串行写者，锚行无害）。
+const GROUP_RENAME_MUTEX_KEY: &str = "__group_rename_mutex__";
+
+/// B37-M3：单次级联尝试的时长/批数上限——毒 pending
+/// 不再让每次组操作先付无上限的 10 趟 sweep；超限报错
+/// 保留 pending 并退避，下次尝试续跑剩余行（已搬行
+/// 不重搬）。
+const CASCADE_TIME_BUDGET_SECS: u64 = 180;
+const CASCADE_BATCH_BUDGET: usize = 200;
+/// B37-M3：级联失败退避（秒）：30 起指数翻倍、封顶
+/// 900。退避期内相关操作仍 fail-closed，但不重跑级联。
+const CASCADE_BACKOFF_BASE_SECS: i64 = 30;
+const CASCADE_BACKOFF_MAX_SECS: i64 = 900;
+
 impl PendingRenameBlock {
     fn error(&self) -> anyhow::Error {
         anyhow::anyhow!(
-            "分组改名级联未完成（组 {}：{} → {}），请稍后重试",
+            "{PENDING_BLOCK_MARKER} 分组改名级联未完成（组 {}：{} → {}），请稍后重试",
             self.group_id,
             self.old_name,
             self.new_name
@@ -178,6 +206,12 @@ impl Store {
             match self.create_group_once(req).await {
                 Ok(g) => return Ok(g),
                 Err(e) => {
+                    // B37-L8：pending 阻塞是确定未提交——
+                    // 不回查认成功（同名组可能是预先存在的，
+                    // 旧版会把阻塞误报成建组成功），不重试。
+                    if is_pending_block_error(&e) {
+                        return Err(e);
+                    }
                     let unique = is_unique_violation_error(&e);
                     if saw_uncertain || !unique {
                         if let Some(g) = self.find_group_by_name(&req.name).await? {
@@ -276,7 +310,6 @@ impl Store {
         // 全程（旧版查/建间隙放锁，本进程另一改名可插入）。
         let _guard = self.group_rename_lock.lock().await;
         let blocks = self.resume_pending_group_renames_locked().await?;
-        check_pending_blocks(&blocks, None, Some(name))?;
         let existing = sqlx::query(&ph(
             &format!("SELECT {GROUP_COLS} FROM channel_group WHERE name = ?"),
             self.dialect,
@@ -285,8 +318,20 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?;
         if let Some(row) = existing {
-            return row_to_group(&row);
+            let group = row_to_group(&row)?;
+            // B37-L7：fail-closed 不过宽——pending 的
+            // new 名正是本组现名时返回现组安全（级联正把
+            // 频道往这个名字搬）；撞 old 名/他组 pending
+            // 仍阻塞（往 old 名加频道会被级联误搬）。
+            let blocked = blocks.iter().any(|b| {
+                b.blocks(None, Some(name)) && !(b.group_id == group.id && b.new_name == name)
+            });
+            if blocked {
+                check_pending_blocks(&blocks, None, Some(name))?;
+            }
+            return Ok(group);
         }
+        check_pending_blocks(&blocks, None, Some(name))?;
         let weight: i64 = sqlx::query_scalar::<_, Option<i64>>(&ph(
             "SELECT MAX(sort_weight) FROM channel_group",
             self.dialect,
@@ -433,9 +478,9 @@ impl Store {
         let _guard = self.group_rename_lock.lock().await;
         // 先续跑历史 pending（本组或他组），再处理本次更新。
         let blocks = self.resume_pending_group_renames_locked().await?;
-        if self.get_group(id).await?.is_none() {
+        let Some(current) = self.get_group(id).await? else {
             return Ok(None);
-        }
+        };
         let mut sets: Vec<&str> = Vec::new();
         if req.name.is_some() {
             sets.push("name = ?");
@@ -452,7 +497,10 @@ impl Store {
         if sets.is_empty() {
             return self.get_group(id).await;
         }
-        let want_rename = req.name.is_some();
+        // B37-L7：同名「改名」不是改名——pending 在飞时
+        // 附带同名更新排序/图标不再被 fail-closed 误挡
+        // （级联续跑已在上方 resume 尝试过）。
+        let want_rename = req.name.as_ref().is_some_and(|n| n != &current.name);
         // B35-M1/M2：改名与未完成 pending 相关（同组或
         // 目标名撞 old/new）时 fail-closed，不覆盖 pending；
         // 非改名更新（排序/图标）不受影响。
@@ -495,6 +543,11 @@ impl Store {
                     return self.get_group(id).await;
                 }
                 Err(e) => {
+                    // B37-L8：pending 阻塞确定未提交，不走
+                    // commit-不确定回查认成功。
+                    if is_pending_block_error(&e) {
+                        return Err(e);
+                    }
                     // B32-L2：commit 不确定时组名可能已改、
                     // pending 已落库——回查确认后续跑
                     // pending 并报成功，不再误报失败留脱钩。
@@ -532,6 +585,10 @@ impl Store {
     ) -> anyhow::Result<Option<(String, String)>> {
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
+            // B37-M1/M2：统一锁序锚行 → 组行 → pending
+            // （只读扫描不加锁）——改名/删组/建组不再反序
+            // 死锁，pending 不存在时也有可锁的锚行串行化。
+            self.lock_group_rename_anchor_tx(&mut tx).await?;
             let current_name: Option<String> = sqlx::query_scalar(&ph(
                 &format!(
                     "SELECT name FROM channel_group WHERE id = ?{}",
@@ -642,28 +699,21 @@ impl Store {
         Ok(())
     }
 
-    async fn clear_group_rename_pending(&self, group_id: i64) -> anyhow::Result<()> {
-        sqlx::query(&ph(
-            "DELETE FROM system_setting WHERE setting_key = ?",
-            self.dialect,
-        ))
-        .bind(Self::group_rename_pending_key(group_id))
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// B35-M2：DB 服务器时钟 epoch——认领时刻/鲜活判定
-    /// 不再用各进程本地时钟（时钟偏差可让鲜活认领被长期
-    /// 跳过或被提前接管）。
-    async fn db_now_epoch(&self) -> anyhow::Result<i64> {
-        let sql = match self.dialect {
-            Dialect::Postgres => "SELECT CAST(extract(epoch from now()) AS BIGINT)",
-            Dialect::MySql => "SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)",
-            Dialect::Sqlite => "SELECT CAST(strftime('%s', 'now') AS INTEGER)",
-        };
-        let now: i64 = sqlx::query_scalar(sql).fetch_one(&self.pool).await?;
-        Ok(now)
+    /// B37-L5：毒丸 pending 清除走 CAS（key+value）——
+    /// 旧版按 key 无条件删，并发进程刚写入的合法 pending
+    /// 可能被误删、级联永久丢失。返回是否删掉。
+    async fn clear_group_rename_pending_cas(&self, key: &str, value: &str) -> anyhow::Result<bool> {
+        let raw = format!(
+            "DELETE FROM system_setting WHERE setting_key = ? AND {}",
+            self.pending_value_cmp()
+        );
+        let n = sqlx::query(&ph(&raw, self.dialect))
+            .bind(key)
+            .bind(value)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(n > 0)
     }
 
     fn pending_value_cmp(&self) -> &'static str {
@@ -674,26 +724,78 @@ impl Store {
         }
     }
 
-    /// B35-M2：事务内复核 pending（锁 pending 行）——
-    /// resume 检查与写事务之间的竞态窗口由此关闭：他
-    /// 进程刚写入/认领的 pending 在事务内可见并拦截。
+    /// B37-M1：锁分组改名锚行（调用方事务首步）。锚行
+    /// 不存在先幂等插入再 `FOR UPDATE` 锁——pending 行
+    /// 不存在时也能串行化改名/建组/删组，竞态窗口关闭。
+    /// SQLite BEGIN IMMEDIATE 已串行写者，SELECT 无
+    /// FOR UPDATE 亦可（for_update 返回空串）。
+    async fn lock_group_rename_anchor_tx(&self, tx: &mut WriteTx) -> anyhow::Result<()> {
+        let insert_sql = match self.dialect {
+            Dialect::MySql => {
+                "INSERT IGNORE INTO system_setting (setting_key, setting_value, updated_at) VALUES (?, '1', 0)"
+            }
+            _ => {
+                "INSERT INTO system_setting (setting_key, setting_value, updated_at) VALUES (?, '1', 0) ON CONFLICT(setting_key) DO NOTHING"
+            }
+        };
+        sqlx::query(&ph(insert_sql, self.dialect))
+            .bind(GROUP_RENAME_MUTEX_KEY)
+            .execute(&mut **tx)
+            .await?;
+        let raw = format!(
+            "SELECT setting_key FROM system_setting WHERE setting_key = ?{}",
+            for_update(self.dialect)
+        );
+        sqlx::query_scalar::<_, String>(&ph(&raw, self.dialect))
+            .bind(GROUP_RENAME_MUTEX_KEY)
+            .fetch_one(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
+    /// B35-M2/B37-M1/M2：事务内复核 pending——先锁锚行
+    /// （统一锁序首步，调用方不得在此前锁其他行；改名
+    /// 路径已先锁锚行时重复锁同行无害），再以主键范围
+    /// 精确扫描 pending 行（只读不加锁：旧版 substr 全表
+    /// 扫描 + FOR UPDATE 在 MySQL 锁 system_setting 全表，
+    /// 且与删组锁序反转死锁）。锚行串行化保证扫描期间
+    /// 无新 pending 写入。
     async fn check_pending_in_tx(
         &self,
         tx: &mut WriteTx,
         group_id: Option<i64>,
         name: Option<&str>,
     ) -> anyhow::Result<()> {
-        let raw = format!(
-            "SELECT setting_key, setting_value FROM system_setting WHERE substr(setting_key, 1, 25) = '__group_rename_pending__:'{}",
-            for_update(self.dialect)
-        );
-        let rows = sqlx::query(&raw).fetch_all(&mut **tx).await?;
+        self.lock_group_rename_anchor_tx(tx).await?;
+        let rows = sqlx::query(&ph(
+            "SELECT setting_key, setting_value FROM system_setting WHERE setting_key >= '__group_rename_pending__:' AND setting_key < '__group_rename_pending__;' AND substr(setting_key, 1, 25) = '__group_rename_pending__:'",
+            self.dialect,
+        ))
+        .fetch_all(&mut **tx)
+        .await?;
         for row in &rows {
             let key = r_string(row, "setting_key")?;
             let value = r_string(row, "setting_value")?;
-            if let Some(block) = parse_pending_block(&key, &value) {
-                if block.blocks(group_id, name) {
-                    return Err(block.error());
+            match parse_pending_block(&key, &value) {
+                Some(block) => {
+                    if block.blocks(group_id, name) {
+                        return Err(block.error());
+                    }
+                }
+                None => {
+                    // B37-L5：畸形 pending 若属本组 fail-closed
+                    // （resume 本应已 CAS 清除；事务内新出现
+                    // 说明数据损坏，不放行覆盖）。他组畸形行
+                    // 名字未知、不误挡本操作，下轮 resume 清。
+                    let malformed_id = key
+                        .strip_prefix("__group_rename_pending__:")
+                        .and_then(|v| v.parse::<i64>().ok());
+                    if malformed_id.is_some() && malformed_id == group_id {
+                        anyhow::bail!(
+                            "{PENDING_BLOCK_MARKER} 分组改名 pending 记录损坏（组 {}），请稍后重试",
+                            group_id.unwrap_or_default()
+                        );
+                    }
                 }
             }
         }
@@ -727,9 +829,21 @@ impl Store {
         };
         let old_binds = if self.dialect == Dialect::MySql { 2 } else { 1 };
         let mut last_renew = std::time::Instant::now();
+        // B37-M3：单次尝试时长/批数封顶，超限报错保留
+        // pending 并退避续跑，不无限延长组操作。
+        let cascade_started = std::time::Instant::now();
+        let mut batches: usize = 0;
         for _pass in 0..10 {
             let mut last_id: i64 = 0;
             loop {
+                if cascade_started.elapsed()
+                    >= std::time::Duration::from_secs(CASCADE_TIME_BUDGET_SECS)
+                    || batches >= CASCADE_BATCH_BUDGET
+                {
+                    anyhow::bail!(
+                        "group rename cascade budget exceeded ({batches} batches), pending retained for retry"
+                    );
+                }
                 // 认领续期（长级联不被他人过期接管）。
                 if last_renew.elapsed() >= std::time::Duration::from_secs(60) {
                     if let Some((key, claimed_value, claim)) = claim_ctx.as_mut() {
@@ -741,6 +855,7 @@ impl Store {
                             "new": parsed.get("new"),
                             "claim": claim,
                             "claimed_at": now,
+                            "fail_count": parsed.get("fail_count"),
                         })
                         .to_string();
                         let raw = format!(
@@ -775,6 +890,7 @@ impl Store {
                 if ids.is_empty() {
                     break;
                 }
+                batches += 1;
                 last_id = *ids.last().unwrap();
                 let marks = vec!["?"; ids.len()].join(",");
                 let mut attempt = 0;
@@ -844,9 +960,16 @@ impl Store {
     async fn resume_pending_group_renames_locked(&self) -> anyhow::Result<Vec<PendingRenameBlock>> {
         let mut blocks = Vec::new();
         let mut cursor = String::new();
-        for _ in 0..100 {
+        // B37-L5/M3：分页不再 100 页封顶漏检（>10000 项
+        // 旧版静默跳过尾部）；主键范围精确扫描。级联总
+        // 时长封顶：预算耗尽后剩余项只登记阻塞不跑级联，
+        // 组操作不被毒 pending 无限拖住。扫描期间新写入
+        // 且键在游标之后的 pending 本轮会扫到，键在游标
+        // 之前的由事务内锚行复核兜底拦截相关操作。
+        let resume_started = std::time::Instant::now();
+        loop {
             let rows = sqlx::query(&ph(
-                "SELECT setting_key, setting_value FROM system_setting WHERE substr(setting_key, 1, 25) = '__group_rename_pending__:' AND setting_key > ? ORDER BY setting_key ASC LIMIT 100",
+                "SELECT setting_key, setting_value FROM system_setting WHERE setting_key >= '__group_rename_pending__:' AND setting_key < '__group_rename_pending__;' AND substr(setting_key, 1, 25) = '__group_rename_pending__:' AND setting_key > ? ORDER BY setting_key ASC LIMIT 100",
                 self.dialect,
             ))
             .bind(&cursor)
@@ -857,6 +980,18 @@ impl Store {
             }
             for row in &rows {
                 cursor = r_string(row, "setting_key")?;
+                if resume_started.elapsed()
+                    >= std::time::Duration::from_secs(CASCADE_TIME_BUDGET_SECS)
+                {
+                    if let (Ok(key), Ok(value)) =
+                        (r_string(row, "setting_key"), r_string(row, "setting_value"))
+                    {
+                        if let Some(block) = parse_pending_block(&key, &value) {
+                            blocks.push(block);
+                        }
+                    }
+                    continue;
+                }
                 match self.resume_one_pending(row).await {
                     Ok(Some(block)) => blocks.push(block),
                     Ok(None) => {}
@@ -886,13 +1021,17 @@ impl Store {
     /// （他进程认领在飞/级联失败）返回阻塞项。
     async fn resume_one_pending(&self, row: &AnyRow) -> anyhow::Result<Option<PendingRenameBlock>> {
         let key = r_string(row, "setting_key")?;
+        let value = r_string(row, "setting_value")?;
         let Some(group_id) = key
             .strip_prefix("__group_rename_pending__:")
             .and_then(|v| v.parse::<i64>().ok())
         else {
+            // B37-L5：键后缀非数字的毒丸行 CAS 清除，不再
+            // 永久残留占分页；CAS 防误删并发写入的合法行。
+            tracing::warn!("group rename pending {key} malformed key, clearing");
+            self.clear_group_rename_pending_cas(&key, &value).await?;
             return Ok(None);
         };
-        let value = r_string(row, "setting_value")?;
         let parsed: serde_json::Value =
             serde_json::from_str(&value).unwrap_or(serde_json::Value::Null);
         let (Some(old_name), Some(new_name)) = (
@@ -900,14 +1039,14 @@ impl Store {
             parsed.get("new").and_then(|v| v.as_str()),
         ) else {
             tracing::warn!("group rename pending {key} malformed, clearing");
-            self.clear_group_rename_pending(group_id).await?;
+            self.clear_group_rename_pending_cas(&key, &value).await?;
             return Ok(None);
         };
         // B32-L1：毒丸记录（超长/同名）清除不续跑。
         if old_name.chars().count() > 512 || new_name.chars().count() > 512 || old_name == new_name
         {
             tracing::warn!("group rename pending {key} invalid names, clearing");
-            self.clear_group_rename_pending(group_id).await?;
+            self.clear_group_rename_pending_cas(&key, &value).await?;
             return Ok(None);
         }
         let (old_name, new_name) = (old_name.to_string(), new_name.to_string());
@@ -926,6 +1065,20 @@ impl Store {
                 return Ok(Some(block));
             }
         }
+        // B37-M3：失败退避期内不重跑级联（相关操作仍
+        // fail-closed 报错重试），毒 pending 不再让每次
+        // 组操作先付全量 sweep。next_retry_at 远在未来
+        // （时钟残留）时钳到封顶退避内，不永久跳过。
+        let fail_count = parsed
+            .get("fail_count")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .clamp(0, 32);
+        if let Some(next_retry_at) = parsed.get("next_retry_at").and_then(|v| v.as_i64()) {
+            if next_retry_at > now && next_retry_at <= now + CASCADE_BACKOFF_MAX_SECS {
+                return Ok(Some(block));
+            }
+        }
         let claim = format!(
             "{}-{}",
             std::process::id(),
@@ -934,6 +1087,7 @@ impl Store {
         let claimed_value = serde_json::json!({
             "old": old_name, "new": new_name,
             "claim": claim, "claimed_at": now,
+            "fail_count": fail_count,
         })
         .to_string();
         let claim_raw = format!(
@@ -998,10 +1152,21 @@ impl Store {
                 tracing::error!(
                     "group rename cascade group={group_id} {old_name:?} -> {target:?} failed, pending retained: {e:#}"
                 );
-                // 释放认领（CAS 回未认领值）让下次触发立
-                // 即重试，不等 600 秒过期；pending 保留。
+                // B37-M3/L6：释放认领并写失败退避（fail_count
+                // +1、next_retry_at 指数退避封顶 900 秒），
+                // pending 保留。释放 CAS 有界重试——旧版
+                // `let _ =` 吞失败，认领鲜活残留挡满 600 秒；
+                // CAS 命中 0 行说明认领已被他人接管/改写，
+                // 不再强写。认领丢失（cascade 内续期失败）
+                // 时 claimed_value 已非本方，CAS 自然不命中。
+                let next_fail = fail_count + 1;
+                let backoff = (CASCADE_BACKOFF_BASE_SECS << next_fail.min(5) as u32)
+                    .min(CASCADE_BACKOFF_MAX_SECS);
+                let release_now = self.db_now_epoch().await.unwrap_or(now);
                 let unclaimed = serde_json::json!({
                     "old": old_name, "new": new_name,
+                    "fail_count": next_fail,
+                    "next_retry_at": release_now + backoff,
                 })
                 .to_string();
                 let release_raw = format!(
@@ -1009,13 +1174,36 @@ impl Store {
                     self.pending_value_cmp()
                 );
                 let release_sql = ph(&release_raw, self.dialect);
-                let _ = sqlx::query(&release_sql)
-                    .bind(&unclaimed)
-                    .bind(now)
-                    .bind(&key)
-                    .bind(&claimed_value)
-                    .execute(&self.pool)
-                    .await;
+                let mut released = false;
+                for attempt in 0..3 {
+                    match sqlx::query(&release_sql)
+                        .bind(&unclaimed)
+                        .bind(release_now)
+                        .bind(&key)
+                        .bind(&claimed_value)
+                        .execute(&self.pool)
+                        .await
+                    {
+                        Ok(r) => {
+                            released = r.rows_affected() > 0;
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "release group rename claim {key} attempt {attempt} failed: {e}"
+                            );
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                50 * (attempt as u64 + 1),
+                            ))
+                            .await;
+                        }
+                    }
+                }
+                if !released {
+                    tracing::warn!(
+                        "group rename claim {key} not released (taken over or release failed); fresh claim may block up to 600s"
+                    );
+                }
                 Ok(Some(block))
             }
         }

@@ -185,3 +185,4 @@ admin-confirm-sync-source = 確定立即同步訂閱源 { $name } 嗎？
 admin-confirm-import-groups = 確定匯入所選分組嗎？目標分組中的現有頻道可能會被更新。
 admin-confirm-registration-toggle = 確定修改公開註冊設定嗎？
 admin-confirm-admin-role-change = 確定修改管理員 { $name } 的角色 / TOTP 要求嗎？
+admin-logout-stateless-note = 登出只清除本瀏覽器 cookie，會話 cookie 在過期前仍有效

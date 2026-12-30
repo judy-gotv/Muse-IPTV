@@ -261,11 +261,16 @@ pub fn test_allow_private_upstreams() -> bool {
 pub const BLOCKED_PORTS: &[u16] = &[
     // C32-L1：单份维护并补齐常见非 HTTP 服务端口（媒体
     // 端口 554/1935/8000/8080/8888 等不在此列）。
-    21, 22, 23, 25, 53, 110, 111, 135, 139, 143, 161, 162, 179, 389, 427, 445, 512, 513, 514, 515,
-    587, 631, 873, 993, 995, 1080, 1194, 1433, 1434, 1723, 2049, 2181, 2375, 2376, 2379, 2380,
-    3260, 3306, 3389, 3690, 4369, 4646, 5060, 5432, 5672, 5900, 5985, 5986, 6000, 6379, 6443, 7001,
-    7199, 8020, 8200, 8500, 9042, 9160, 9200, 9300, 9418, 9870, 10250, 10255, 10256, 11211, 15672,
-    26379, 27017, 27018, 27019, 50070,
+    // C37-L8：再补 Kerberos/NNTP/NetBIOS/SMTPS/LDAPS/VMware/
+    // FTPS/Oracle/Squid/SIP-TLS/Kibana/CouchDB/InfluxDB/
+    // Webmin/syslog-TLS 等明确非媒体服务端口；IPTV 面板常用
+    // 的 8080/8880/25461 等不在此列，避免误封合法源。
+    21, 22, 23, 25, 53, 88, 110, 111, 119, 135, 137, 138, 139, 143, 161, 162, 179, 389, 427, 445,
+    465, 512, 513, 514, 515, 587, 631, 636, 749, 873, 902, 989, 990, 993, 995, 1080, 1194, 1433,
+    1434, 1521, 1723, 2049, 2181, 2375, 2376, 2379, 2380, 3128, 3260, 3306, 3389, 3690, 4369, 4444,
+    4646, 5060, 5061, 5432, 5601, 5672, 5900, 5984, 5985, 5986, 6000, 6379, 6443, 6514, 7001, 7199,
+    8020, 8086, 8200, 8500, 9042, 9160, 9200, 9300, 9418, 9870, 10000, 10250, 10255, 10256, 11211,
+    15672, 26379, 27017, 27018, 27019, 50070,
 ];
 
 pub fn port_is_blocked(url: &url::Url) -> bool {
@@ -289,10 +294,21 @@ struct SelfAddrCache {
     stale_deadline: Option<std::time::Instant>,
     fail_streak: u32,
     partial_cold: bool,
+    /// C37-L3：partial 且新表为空时陈旧上限已被短延的次数。
+    /// 旧版每次刷新都再延 60 秒，解析长期失败时陈旧 IP 被
+    /// 永久误封；封顶后丢弃旧表（warn 可见），误封有界。
+    stale_extensions: u32,
 }
 
 static SELF_CACHE: std::sync::Mutex<Option<SelfAddrCache>> = std::sync::Mutex::new(None);
 static SELF_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// C37-H1/L7：后台刷新完成通知——waiter 等通知而非 100ms
+/// 轮询抢锁；刷新在 spawn 任务里跑，调用方 timeout 取消
+/// 等待不取消刷新本身，冷启动缓存终能填充。
+static SELF_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// C37-L3：陈旧表短延上限（每次 60 秒，约 1 小时量级）。
+const SELF_STALE_MAX_EXTENSIONS: u32 = 60;
 
 /// C35-H1：刷新 leader 的 RAII 守卫——同步刷新 future 被外层
 /// timeout 取消（proxy 以 5 秒包 resolve_checked_ip，而 collect
@@ -356,13 +372,52 @@ fn self_cache_usable(c: &SelfAddrCache, now: std::time::Instant) -> Option<bool>
     within_stale.then_some(false)
 }
 
+/// C37-H1：启动预热——进程启动时（worker `run_forever` 等）
+/// 提前触发一次后台刷新，首个播放请求不必等冷启动 collect。
+/// 无可用缓存或已过期才刷；已有刷新在跑则不重复 spawn。
+pub fn warm_self_addresses() {
+    let now = std::time::Instant::now();
+    let usable_fresh = SELF_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|c| self_cache_usable(c, now) == Some(true));
+    if !usable_fresh {
+        spawn_self_refresh();
+    }
+}
+
+/// C37-H1：刷新一律 spawn 到后台任务（singleflight）——旧版
+/// 冷启动 leader 在调用方 future 内同步 collect，proxy 以
+/// 5 秒 timeout 包 `resolve_checked_ips` 时 collect（内含
+/// 5 秒 DNS + 接口枚举 + 文件读）每轮被取消、缓存永不填充、
+/// 全部播放永久 502。spawn 后调用方超时只取消等待，刷新
+/// 照常写回缓存，下一请求即命中。返回是否新起了刷新。
+fn spawn_self_refresh() -> bool {
+    let Some(guard) = SelfRefreshGuard::try_acquire() else {
+        return false;
+    };
+    tokio::spawn(async move {
+        let _guard = guard;
+        refresh_self_addresses().await;
+        SELF_NOTIFY.notify_waiters();
+    });
+    true
+}
+
 async fn self_addresses() -> Vec<IpAddr> {
     use std::time::Instant;
-    // 冷启动/旧表超限时同步刷新；并发 waiter 轮询，但只接受
-    // 未超陈旧上限的表（C35-M1），leader 结束后仍超限则自己
-    // 抢 leader 重刷，不再无条件返回旧表或绕过 singleflight
-    // 直接 collect。轮次有界：leader 正常 ≤ 约 5 秒（DNS 超时）。
+    // C37-H1：冷启动/旧表超限也走后台刷新，调用方只等
+    // Notify（C37-L7，不再 100ms 轮询抢锁）。等待被外层
+    // timeout 取消不影响后台刷新写回。轮次有界：单轮等
+    // 8 秒（collect 正常 ≤ 约 5 秒 DNS + 枚举），刷新任务
+    // panic/被杀时下一轮重新 spawn。
     for _round in 0..3 {
+        // 先登记通知再查缓存/spawn，避免刷新恰在查与等之间
+        // 完成而漏唤醒（enable 后 notify_waiters 必达）。
+        let notified = SELF_NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let now = Instant::now();
         {
             let cache = SELF_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -371,46 +426,31 @@ async fn self_addresses() -> Vec<IpAddr> {
                     Some(true) => return c.addrs.clone(),
                     Some(false) => {
                         // C32-M1：过期未超陈旧上限先用旧表+后台
-                        // 刷新，调用方不排队；后台任务持 RAII
-                        // 守卫，取消/panic 不毒化（C35-H1）。
-                        if let Some(guard) = SelfRefreshGuard::try_acquire() {
-                            tokio::spawn(async move {
-                                let _guard = guard;
-                                refresh_self_addresses().await;
-                            });
-                        }
-                        return c.addrs.clone();
+                        // 刷新，调用方不排队。
+                        let addrs = c.addrs.clone();
+                        drop(cache);
+                        spawn_self_refresh();
+                        return addrs;
                     }
                     None => {}
                 }
             }
         }
-        if let Some(guard) = SelfRefreshGuard::try_acquire() {
-            let _guard = guard;
-            return refresh_self_addresses().await;
-        }
-        // waiter：等 leader 写回可用表；leader 结束仍不可用则
-        // 回到循环抢 leader。等待上限约 6 秒后同样回循环。
-        for _ in 0..60 {
-            tokio::time::sleep(StdDuration::from_millis(100)).await;
-            let now = Instant::now();
-            if let Some(c) = SELF_CACHE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-            {
-                if self_cache_usable(c, now).is_some() {
-                    return c.addrs.clone();
-                }
-            }
-            if !SELF_REFRESHING.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-        }
+        spawn_self_refresh();
+        let _ = tokio::time::timeout(StdDuration::from_secs(8), notified).await;
+        // 唤醒/超时后回循环复查：刷新写回的表恒可用
+        // （refresh 各分支都写可用表），正常一轮即返回。
     }
-    // 三轮仍拿不到可用表（leader 反复被取消等极端情况）：
-    // 直接 collect 一次保底，不返回超限旧表。
-    collect_self_addresses().await.0
+    // 三轮仍拿不到可用表（刷新任务反复 panic 等极端情况）：
+    // 返回现缓存（可能为空/超限）并再触发后台刷新，不在
+    // 调用方内同步 collect 重蹈 C37-H1 取消面。
+    spawn_self_refresh();
+    SELF_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|c| c.addrs.clone())
+        .unwrap_or_default()
 }
 
 async fn refresh_self_addresses() -> Vec<IpAddr> {
@@ -418,8 +458,11 @@ async fn refresh_self_addresses() -> Vec<IpAddr> {
     let now = std::time::Instant::now();
     let mut cache = SELF_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let old = cache.take();
-    let (addrs, stale_deadline, fail_streak, partial_cold) = match (partial_failure, old) {
-        (false, _) => (fresh, None, 0, false),
+    let (addrs, stale_deadline, fail_streak, partial_cold, stale_extensions) = match (
+        partial_failure,
+        old,
+    ) {
+        (false, _) => (fresh, None, 0, false, 0),
         (true, Some(old)) => {
             let deadline = old
                 .stale_deadline
@@ -428,21 +471,42 @@ async fn refresh_self_addresses() -> Vec<IpAddr> {
                 fresh.extend(old.addrs);
                 fresh.sort();
                 fresh.dedup();
-                (fresh, Some(deadline), old.fail_streak + 1, false)
-            } else if fresh.is_empty() {
+                (
+                    fresh,
+                    Some(deadline),
+                    old.fail_streak + 1,
+                    false,
+                    old.stale_extensions,
+                )
+            } else if fresh.is_empty() && old.stale_extensions < SELF_STALE_MAX_EXTENSIONS {
                 // C35-M7：刷新残缺且新表为空时丢弃旧表等于
                 // 自有封堵全失效（fail-open）；保留旧表并把
                 // 陈旧上限短延 60 秒重试，warn 可见不静默。
+                // C37-L3：短延封顶——旧版无限短延，解析长期
+                // 失败时陈旧 IP 永久误封合法上游。
                 tracing::warn!(
-                    "self-address refresh partial with empty result; keeping {} stale entries for 60s",
-                    old.addrs.len()
-                );
+                        "self-address refresh partial with empty result; keeping {} stale entries for 60s (extension {}/{})",
+                        old.addrs.len(),
+                        old.stale_extensions + 1,
+                        SELF_STALE_MAX_EXTENSIONS
+                    );
                 (
                     old.addrs,
                     Some(now + StdDuration::from_secs(60)),
                     old.fail_streak + 1,
                     false,
+                    old.stale_extensions + 1,
                 )
+            } else if fresh.is_empty() {
+                // C37-L3：短延封顶已达，丢弃陈旧表（空表
+                // partial_cold 快速重试），误封就此有界；
+                // warn 明示封堵面缩小，不静默 fail-open。
+                tracing::warn!(
+                        "self-address refresh partial with empty result past {} stale extensions; dropping {} stale entries",
+                        SELF_STALE_MAX_EXTENSIONS,
+                        old.addrs.len()
+                    );
+                (fresh, None, old.fail_streak + 1, true, 0)
             } else {
                 // C35-M7：超陈旧上限丢弃旧条目须可见——旧版
                 // 静默丢弃，封堵面缩小无人知。
@@ -455,11 +519,11 @@ async fn refresh_self_addresses() -> Vec<IpAddr> {
                 // 旧条目已丢弃，剩余为本轮新收集，陈旧时钟
                 // 重置（否则 deadline 在过去使新表永不可用、
                 // 每请求同步重刷）。
-                (fresh, None, old.fail_streak + 1, false)
+                (fresh, None, old.fail_streak + 1, false, 0)
             }
         }
         // C32-M2：冷启动残缺表只缓存 10 秒快速重试。
-        (true, None) => (fresh, None, 1, true),
+        (true, None) => (fresh, None, 1, true, 0),
     };
     *cache = Some(SelfAddrCache {
         at: now,
@@ -467,6 +531,7 @@ async fn refresh_self_addresses() -> Vec<IpAddr> {
         stale_deadline,
         fail_streak,
         partial_cold,
+        stale_extensions,
     });
     addrs
 }
@@ -901,8 +966,15 @@ pub async fn resolve_checked_ips(url: &str) -> anyhow::Result<Vec<IpAddr>> {
             uniq.push(ip);
         }
     }
+    // C37-M6：回退候选截断 4 个——校验已覆盖全部解析结果
+    // （任一禁段/自有整单拒绝，截断不放松封堵），但连接
+    // 回退不再逐个重发带凭证请求打遍 DNS 返回的几十个 IP。
+    uniq.truncate(MAX_IP_FALLBACK_CANDIDATES);
     Ok(uniq)
 }
+
+/// C37-M6：单跳连接回退最多尝试的已校验 IP 数。
+pub const MAX_IP_FALLBACK_CANDIDATES: usize = 4;
 
 /// 中29：跨源重定向可保留的自定义头安全名单——名单外一律
 /// 剥离（旧版只剥 7 个敏感头，X-Custom-Token 等自定义凭证
@@ -1294,6 +1366,7 @@ mod tests {
             stale_deadline: Some(now - StdDuration::from_secs(1)),
             fail_streak: 1,
             partial_cold: false,
+            stale_extensions: 0,
         };
         assert_eq!(self_cache_usable(&c, now), None);
         let c2 = SelfAddrCache {
@@ -1302,13 +1375,16 @@ mod tests {
             stale_deadline: None,
             fail_streak: 0,
             partial_cold: false,
+            stale_extensions: 0,
         };
         assert_eq!(self_cache_usable(&c2, now), Some(false));
         // C35-L3：k8s 等敏感端口封堵，媒体端口不误封。
-        for p in [6443u16, 10250, 8500, 5985] {
+        for p in [
+            6443u16, 10250, 8500, 5985, 88, 465, 636, 1521, 3128, 5601, 10000,
+        ] {
             assert!(BLOCKED_PORTS.contains(&p), "{p}");
         }
-        for p in [554u16, 1935, 8000, 8080, 8888] {
+        for p in [554u16, 1935, 8000, 8080, 8888, 25461] {
             assert!(!BLOCKED_PORTS.contains(&p), "{p}");
         }
     }

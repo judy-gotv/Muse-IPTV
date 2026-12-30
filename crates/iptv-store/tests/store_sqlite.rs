@@ -1449,15 +1449,41 @@ async fn v14_repairs_half_applied_v13() {
     for ddl in [
         // v0.1.27 schema 标记断言要求 V12 关键件在位（真实
         // 1-12 已记的库必然有），fixture 同步补齐。
-        "CREATE TABLE app_user (id INTEGER PRIMARY KEY, username TEXT, subscription_token TEXT)",
+        "CREATE TABLE app_user (id INTEGER PRIMARY KEY, username TEXT, password_hash TEXT, subscription_token TEXT, subscription_token_version BIGINT, email TEXT, email_normalized TEXT)",
         "CREATE UNIQUE INDEX uq_app_user_username ON app_user(username)",
         "CREATE UNIQUE INDEX uq_app_user_subscription_token ON app_user(subscription_token)",
-        "CREATE TABLE playback_lease (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE playback_lease (id INTEGER PRIMARY KEY, user_id BIGINT, channel_id BIGINT, status TEXT, instance_uid TEXT, last_activity_at BIGINT)",
         "CREATE TABLE playlist_source (id INTEGER PRIMARY KEY)",
         "CREATE TABLE epg_source (id INTEGER PRIMARY KEY)",
-        "CREATE TABLE audit_log (id INTEGER PRIMARY KEY, created_at BIGINT NOT NULL)",
-        "CREATE TABLE channel (id INTEGER PRIMARY KEY, status TEXT, visibility TEXT, sort_weight BIGINT)",
-        "CREATE TABLE playback_session (id INTEGER PRIMARY KEY, status TEXT, started_at BIGINT)",
+        "CREATE TABLE audit_log (id INTEGER PRIMARY KEY, actor TEXT, action TEXT, created_at BIGINT NOT NULL)",
+        "CREATE TABLE channel (id INTEGER PRIMARY KEY, status TEXT, visibility TEXT, sort_weight BIGINT, source_id BIGINT, group_title TEXT)",
+        "CREATE TABLE playback_session (id INTEGER PRIMARY KEY, status TEXT, started_at BIGINT, token_id BIGINT, user_id BIGINT, client_fingerprint TEXT, charged_at BIGINT, charged_amount BIGINT, ended_at BIGINT, last_heartbeat_at BIGINT)",
+        // B37-L2：verify 整表覆盖后 fixture 补齐其余表
+        // （真实 1–12 已记的库必然有这些表）。
+        "CREATE TABLE admin_permission (id INTEGER PRIMARY KEY, resource TEXT)",
+        "CREATE TABLE admin_role (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE admin_user (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE channel_endpoint (id INTEGER PRIMARY KEY, channel_id BIGINT)",
+        "CREATE TABLE channel_group (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE channel_group_map (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE channel_i18n (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE device_binding (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE epg_channel_map (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE epg_program (id INTEGER PRIMARY KEY, channel_id BIGINT, start_at BIGINT, stop_at BIGINT)",
+        "CREATE TABLE epg_program_i18n (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE i18n_override (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE login_ticket (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE plan (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE playback_event (id INTEGER PRIMARY KEY, token_id BIGINT, user_id BIGINT, created_at BIGINT)",
+        "CREATE TABLE point_charge (id INTEGER PRIMARY KEY, user_id BIGINT, created_at BIGINT)",
+        "CREATE TABLE portal_session (id INTEGER PRIMARY KEY, token_id BIGINT, user_id BIGINT, expires_at BIGINT, revoked_at BIGINT)",
+        "CREATE TABLE subscription (id INTEGER PRIMARY KEY, user_id BIGINT)",
+        "CREATE TABLE sync_diff (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE sync_job (id INTEGER PRIMARY KEY, source_id BIGINT, status TEXT)",
+        "CREATE TABLE sync_log (id INTEGER PRIMARY KEY, source_id BIGINT, started_at BIGINT)",
+        "CREATE TABLE system_setting (setting_key TEXT PRIMARY KEY, setting_value TEXT, updated_at BIGINT)",
+        "CREATE TABLE upload_task (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE user_token (id INTEGER PRIMARY KEY, user_id BIGINT)",
     ] {
         sqlx::query(ddl).execute(store.pool()).await.unwrap();
     }

@@ -61,6 +61,9 @@ while ! mkdir "$SECRETS_LOCK" 2>/dev/null; do
   fi
   _cur_token="$(cat "$SECRETS_LOCK/owner" 2>/dev/null || true)"
   _now_up="$(_uptime_secs)"
+  # B37-L9: /proc/uptime unreadable returned 0 forever and the
+  # stale break never fired; fall back to wall clock.
+  if [ "$_now_up" = "0" ]; then _now_up="$(date +%s)"; fi
   # B-L2: owner file missing (holder crashed between mkdir
   # and writing owner) used to reset the observation timer
   # every round and never break. Empty token gets a sentinel
@@ -72,7 +75,10 @@ while ! mkdir "$SECRETS_LOCK" 2>/dev/null; do
   elif [ "$_now_up" != "0" ] && [ $((_now_up - _seen_since)) -ge 10 ]; then
     _lock_mtime="$(stat -c %Y "$SECRETS_LOCK" 2>/dev/null || stat -f %m "$SECRETS_LOCK" 2>/dev/null || echo 0)"
     _now="$(date +%s)"
-    if [ "$_lock_mtime" != "0" ] && [ $((_now - _lock_mtime)) -ge 30 ]; then
+    # B37-L9: a future mtime (shared-volume clock skew) made
+    # age negative forever; the 10s same-owner observation
+    # above is the real guard, so future mtime also breaks.
+    if [ "$_lock_mtime" != "0" ] && { [ $((_now - _lock_mtime)) -ge 30 ] || [ "$_lock_mtime" -gt "$_now" ]; }; then
       echo "warning: stale secrets lock (same owner observed 10s+, age $((_now - _lock_mtime))s), breaking it"
       _aside="$SECRETS_LOCK.stale.$$"
       if mv "$SECRETS_LOCK" "$_aside" 2>/dev/null; then
@@ -111,7 +117,16 @@ ensure_secret() {
   if [ -n "$_val" ]; then _from_env=1; fi
   if [ "$_from_env" = "0" ] && [ -f "$SECRETS_FILE" ]; then
     chmod 600 "$SECRETS_FILE"
-    _val="$(sed -n "s/^$_key=//p" "$SECRETS_FILE" | head -1)"
+    # B37-L9: parse like env_parse (last line wins, CR
+    # stripped); a quote-wrapped or space-padded hand edit is
+    # a hard error, not a silently different secret.
+    _val="$(sed -n "s/^$_key=//p" "$SECRETS_FILE" | tail -1 | tr -d '\r')"
+    case "$_val" in
+      '"'*|"'"*|' '*|*' ')
+        echo "error: $_key in $SECRETS_FILE is quote-wrapped or space-padded; write it as plain KEY=value with no quotes, or delete $SECRETS_FILE and restart to regenerate." >&2
+        exit 1
+        ;;
+    esac
   fi
   if [ -z "$_val" ]; then
     _val="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
@@ -142,6 +157,22 @@ ensure_secret() {
   # Require at least 8 distinct characters (generated hex
   # secrets have 16; values are never logged).
   _distinct="$(printf '%s' "$_val" | fold -w1 | sort -u | wc -l | tr -d ' ')"
+  # B37-L9: a short pattern repeated to 32+ bytes (12345678 x4)
+  # has 8 distinct chars but no entropy; reject exact repeats
+  # of any period up to 8.
+  _repeated="$(printf '%s' "$_val" | awk '{
+    n = length($0)
+    for (p = 1; p <= 8 && p < n; p++) {
+      if (n % p != 0) continue
+      pat = substr($0, 1, p); out = ""
+      for (i = 0; i < n / p; i++) out = out pat
+      if (out == $0) { print "yes"; exit }
+    }
+  }')"
+  if [ "$_repeated" = "yes" ]; then
+    echo "error: $_key is a repeated short pattern, not a random secret; set a random $_key of at least 32 bytes, or delete $SECRETS_FILE and restart to regenerate (all sessions are invalidated)." >&2
+    exit 1
+  fi
   if [ "$_distinct" -lt 8 ]; then
     echo "error: $_key has too little entropy (only $_distinct distinct characters); set a random $_key of at least 32 bytes, or delete $SECRETS_FILE and restart to regenerate (all sessions are invalidated)." >&2
     exit 1
@@ -166,8 +197,17 @@ case "${MODE:-all}" in
   # (healthcheck reads the same variable; previously the
   # entrypoint hardcoded 8081/8082 while the probe followed
   # the env, so a custom port probed the wrong place).
-  portal) LEPTOS_SITE_ADDR="${LEPTOS_SITE_ADDR:-0.0.0.0:8081}" exec /usr/local/bin/iptv-portal ;;
-  admin) LEPTOS_SITE_ADDR="${LEPTOS_SITE_ADDR:-0.0.0.0:8082}" exec /usr/local/bin/iptv-admin ;;
+  # B37-M6: IPTV_PORTAL_ADDR/IPTV_ADMIN_ADDR outrank
+  # LEPTOS_SITE_ADDR in the binaries; keep both consistent so
+  # the healthcheck (same precedence) probes the real port.
+  portal)
+    _addr="${IPTV_PORTAL_ADDR:-${LEPTOS_SITE_ADDR:-0.0.0.0:8081}}"
+    IPTV_PORTAL_ADDR="$_addr" LEPTOS_SITE_ADDR="$_addr" exec /usr/local/bin/iptv-portal
+    ;;
+  admin)
+    _addr="${IPTV_ADMIN_ADDR:-${LEPTOS_SITE_ADDR:-0.0.0.0:8082}}"
+    IPTV_ADMIN_ADDR="$_addr" LEPTOS_SITE_ADDR="$_addr" exec /usr/local/bin/iptv-admin
+    ;;
   gateway) exec /usr/local/bin/iptv-gateway ;;
   all)
     # B-M12: supervise all five. Previously gateway was exec'd and
@@ -176,11 +216,16 @@ case "${MODE:-all}" in
     # dash has no wait -n, so poll kill -0; any child exit kills
     # the rest and exits with that child's status (compose
     # restart policy then restarts the whole container).
+    # B37-M6: pin every internal address explicitly. A user
+    # --env-file carrying IPTV_PORTAL_ADDR/IPTV_ADMIN_ADDR
+    # (which outrank LEPTOS_SITE_ADDR) or a stray IPTV_API_BASE
+    # previously moved portal/admin/API off the ports the
+    # gateway and healthcheck use: permanent 502/unhealthy.
     /usr/local/bin/iptv-worker & WORKER_PID=$!
     BIND_ADDR=127.0.0.1:8080 /usr/local/bin/iptv-api & API_PID=$!
-    LEPTOS_SITE_ADDR=127.0.0.1:18081 /usr/local/bin/iptv-portal & PORTAL_PID=$!
-    LEPTOS_SITE_ADDR=127.0.0.1:18082 /usr/local/bin/iptv-admin & ADMIN_PID=$!
-    IPTV_PORTAL_BASE=http://127.0.0.1:18081 IPTV_ADMIN_BASE=http://127.0.0.1:18082 \
+    IPTV_PORTAL_ADDR=127.0.0.1:18081 LEPTOS_SITE_ADDR=127.0.0.1:18081 /usr/local/bin/iptv-portal & PORTAL_PID=$!
+    IPTV_ADMIN_ADDR=127.0.0.1:18082 LEPTOS_SITE_ADDR=127.0.0.1:18082 /usr/local/bin/iptv-admin & ADMIN_PID=$!
+    IPTV_API_BASE=http://127.0.0.1:8080 IPTV_PORTAL_BASE=http://127.0.0.1:18081 IPTV_ADMIN_BASE=http://127.0.0.1:18082 \
       /usr/local/bin/iptv-gateway & GATEWAY_PID=$!
     CHILD_PIDS="$WORKER_PID $API_PID $PORTAL_PID $ADMIN_PID $GATEWAY_PID"
     stop_children() {

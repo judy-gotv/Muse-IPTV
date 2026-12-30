@@ -285,12 +285,17 @@ async fn legacy_setup_account_change_password_and_login() {
     assert!(!user.has_password);
     assert!(user.account_setup_required);
 
-    let me_data = me::get_me(State(state.clone()), portal_auth(user.id), headers())
-        .await
-        .unwrap()
-        .0
-        .data
-        .unwrap();
+    let me_data = me::get_me(
+        State(state.clone()),
+        portal_auth(user.id),
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
+        headers(),
+    )
+    .await
+    .unwrap()
+    .0
+    .data
+    .unwrap();
     assert!(me_data.account_setup_required);
     assert!(me_data.user.username.is_none());
     assert!(!me_data.user.has_password);
@@ -298,6 +303,7 @@ async fn legacy_setup_account_change_password_and_login() {
     let _ = me::setup_account(
         State(state.clone()),
         portal_auth(user.id),
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
         headers(),
         Json(SetupAccountRequest {
             username: Some("Legacy-User".to_string()),
@@ -565,6 +571,7 @@ async fn setup_once_and_change_password_revokes_other_sessions() {
     let _ = me::setup_account(
         State(state.clone()),
         portal_auth(user.id),
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
         headers(),
         Json(SetupAccountRequest {
             username: Some("setup-once".to_string()),
@@ -576,6 +583,7 @@ async fn setup_once_and_change_password_revokes_other_sessions() {
     let err = me::setup_account(
         State(state.clone()),
         portal_auth(user.id),
+        ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
         headers(),
         Json(SetupAccountRequest {
             username: Some("setup-twice".to_string()),

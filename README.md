@@ -1,4 +1,4 @@
-# Muse-IPTV — 全 Rust IPTV 播放平台（v0.1.37）
+# Muse-IPTV — 全 Rust IPTV 播放平台（v0.1.38）
 
 > 基础架构源自开发文档 v1.2（`~/workspace/user/files/IPTV____________Rust.md`）；
 > v0.1.14 的账号、订阅 Token 与积分播放语义以本文件及 `docs/` 为准，
@@ -132,8 +132,8 @@ docker compose -f deploy/docker-compose.yml up -d
 | `IPTV_PORT` | 8081 | compose 映射到宿主的端口（只映射网关一个） |
 | `GATEWAY_BIND_ADDR` | `0.0.0.0:8081` | 网关监听地址 |
 | `GATEWAY_TRUST_XFF` / `GATEWAY_TRUSTED_PROXIES` | `0` / 空 | 信任入站 XFF 的开关 + 可信反代白名单（逗号分隔 IP 或 CIDR，如 `127.0.0.1`、`172.16.0.0/12`；空 = 不信任任何入站 XFF）。**无剥离反代时开此开关等于放弃按 IP 限流**：只有前置反代会剥离客户端伪造的 XFF 并写入真实 IP 时才能开 |
-| `GATEWAY_MAX_REQUESTS` / `GATEWAY_MAX_P_REQUESTS` / `GATEWAY_MAX_PER_IP` | 内置默认 | 网关请求级并发上限：普通 / 播放 `/p/` / 单 IP（每池分别计）。未设可信反代时全站共用反代 IP，单 IP 上限即全站上限，须先设上面两个信任变量或调高此值 |
-| `GATEWAY_MAX_CONN_PER_IP` / `GATEWAY_MAX_CONNECTIONS` | 256 / 1024 | 网关连接级上限：单 IP 并发连接 / 全局并发连接（可信反代对端豁免单 IP 连接上限）。大 NAT/未设信任的反代后全部用户共用一个对端 IP，256 即全站连接天花板，须设信任变量或调高 |
+| `GATEWAY_MAX_REQUESTS` / `GATEWAY_MAX_P_REQUESTS` / `GATEWAY_MAX_STATIC_REQUESTS` / `GATEWAY_MAX_UPLOAD_REQUESTS` / `GATEWAY_MAX_PRIORITY_REQUESTS` / `GATEWAY_MAX_PER_IP` | 384 / 512 / 128 / 32 / 128 / 64 | 网关请求级并发上限：普通 / 播放 `/p/` / 静态+订阅 / 上传 / 优先（后台+登录）子池 / 单 IP（每池分别计，子池另有 per-IP 子上限）。未设可信反代时全站共用反代 IP，单 IP 上限即全站上限，须先设上面两个信任变量或调高此值 |
+| `GATEWAY_MAX_CONN_PER_IP` / `GATEWAY_MAX_CONNECTIONS` | 128 / 1024 | 网关连接级上限：单 IP 并发连接 / 全局并发连接（可信反代对端豁免单 IP 连接上限）。大 NAT/未设信任的反代后全部用户共用一个对端 IP，128 即全站连接天花板，须设信任变量或调高。全局连接+各池上限之和须小于进程 nofile 软上限（compose 已设 65536；systemd 直装加 `LimitNOFILE=65536`），网关启动时比对并警告 |
 | `GATEWAY_HEADER_TIMEOUT_SECS` | 10 | HTTP/1 请求头读取超时（秒） |
 | `GATEWAY_DRAIN_SECS` | 30 | 网关优雅停机排空上限（秒） |
 | `IPTV_PORTAL_ADDR` / `IPTV_ADMIN_ADDR` | `127.0.0.1:18081` / `127.0.0.1:18082` | 门户/后台内部监听地址（.env 方式部署时用） |

@@ -73,14 +73,20 @@ fn argon2_semaphore() -> &'static tokio::sync::Semaphore {
     SEM.get_or_init(|| tokio::sync::Semaphore::new(argon2_permits()))
 }
 
-/// A35-M2：哈希专用单许可门——改密/补设/注册的哈希最多
-/// 占 1 个 Argon2 全局许可，2 个已登录账号循环改密也
-/// 占不满全部许可，登录验密始终至少剩 1 个许可可用。
+/// A35-M2/A37-L10：哈希许可门——哈希最多占「全局许可-1」
+/// 个，登录验密始终至少剩 1 个许可可用（旧版写死单许可：
+/// 全局许可调大时哈希吞吐被单许可饿死；全局许可=1 时
+/// 「至少剩 1 个」注释不成立，哈希照样占满唯一许可，
+/// 靠验密侧有界等待兜底，见 verify_password_async）。
 /// 并发哈希在门外有界等待（5 秒）而非立即 503，合法
 /// 并发注册/改密不误伤；等待者不占全局许可。
+fn argon2_hash_gate_permits(total: usize) -> usize {
+    total.saturating_sub(1).max(1)
+}
+
 fn argon2_hash_gate() -> &'static tokio::sync::Semaphore {
-    static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-    &GATE
+    static GATE: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Semaphore::new(argon2_hash_gate_permits(argon2_permits())))
 }
 
 /// 异步哈希密码：门/信号量有界等待 5 秒仍满时
@@ -123,8 +129,18 @@ pub fn argon2_is_overloaded() -> bool {
 /// 异步校验密码：信号量满时返回 `Argon2Outcome::Overloaded`（不抛错，
 /// 调用方据此返回 503；哈希损坏仍返回 `Ok(false)`，与同步版一致）。
 pub async fn verify_password_async(hash: &str, password: &str) -> Argon2Outcome {
-    let Ok(permit) = argon2_semaphore().try_acquire() else {
-        return Argon2Outcome::Overloaded;
+    // A37-L10：有界等待（1 秒）而非立即 503——全局许可=1
+    // 时哈希占满唯一许可，立即 503 会让合法登录在一次
+    // 注册/改密期间必挂；等一轮 Argon2 时长通常即拿到。
+    // 持续过载仍在 1 秒后回 Overloaded（503），不无限排队。
+    let permit = match tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        argon2_semaphore().acquire(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        _ => return Argon2Outcome::Overloaded,
     };
     let hash = hash.to_string();
     let password = password.to_string();
@@ -424,8 +440,61 @@ pub struct RateLimiter {
     max_buckets: usize,
 }
 
+/// A37-L9：滑动窗口桶——当前窗口计数 + 上一窗口计数，
+/// 有效计数按上一窗口剩余权重折算（固定窗口在窗口边界
+/// 可双倍突发：上一窗末尾打满 + 下一窗开头打满）。
+#[derive(Clone, Copy)]
+struct Bucket {
+    curr: u32,
+    prev: u32,
+    window_start: Instant,
+}
+
+impl Bucket {
+    fn new(now: Instant) -> Self {
+        Self {
+            curr: 0,
+            prev: 0,
+            window_start: now,
+        }
+    }
+
+    /// 把桶滚动到 `now` 所在窗口（跨 1 窗 curr→prev，
+    /// 跨 ≥2 窗清零）。
+    fn roll(&mut self, now: Instant, window: Duration) {
+        let elapsed = now.duration_since(self.window_start);
+        if elapsed >= window * 2 {
+            self.curr = 0;
+            self.prev = 0;
+            self.window_start = now;
+        } else if elapsed >= window {
+            self.prev = self.curr;
+            self.curr = 0;
+            self.window_start += window;
+        }
+    }
+
+    /// 折算有效计数（上一窗口按剩余比例加权）。
+    fn effective(&self, now: Instant, window: Duration) -> f64 {
+        let elapsed = now.duration_since(self.window_start).as_secs_f64();
+        let w = window.as_secs_f64();
+        if w <= 0.0 || elapsed >= w * 2.0 {
+            return 0.0;
+        }
+        if elapsed >= w {
+            // 尚未 roll 的读路径：curr 已成上一窗口。
+            return self.curr as f64 * (1.0 - (elapsed - w) / w);
+        }
+        self.prev as f64 * (1.0 - elapsed / w) + self.curr as f64
+    }
+
+    fn expired(&self, now: Instant, window: Duration) -> bool {
+        now.duration_since(self.window_start) >= window * 2
+    }
+}
+
 struct RateLimiterInner {
-    buckets: HashMap<String, (u32, Instant)>,
+    buckets: HashMap<String, Bucket>,
     /// 上次全表清理时刻（M-J：不再每次 check 全表 retain）。
     last_prune: Instant,
     /// check 计数（抽样清理节拍）。
@@ -435,6 +504,11 @@ struct RateLimiterInner {
 /// M-J（v0.1.19）：桶数上限——窗口内不同 key 无界堆积（分布式
 /// IP 轮换）时内存有界；满时抽样淘汰（见 `check`）。
 pub const RATE_LIMITER_MAX_BUCKETS: usize = 20_000;
+
+/// A37-L9：桶满且样本内无可淘汰桶时，新 key 共用的溢出
+/// 桶 key（哈希后入库，与普通 key 同空间但不可被外部
+/// key 命中——外部 key 先经 bucket_key 哈希）。
+const OVERFLOW_BUCKET: &str = "\0overflow";
 
 impl RateLimiter {
     pub fn new(limit: u32, window_secs: u64) -> Self {
@@ -469,18 +543,23 @@ impl RateLimiter {
     /// Mutex 全表 `retain`，segment 高频下锁内扫描串行化所有
     /// 分片请求。现在：① 每窗口时长最多一次全表清理；② 每
     /// 256 次 check 抽样清一小批过期桶；③ 新 key 且桶数达上限
-    /// 时抽样淘汰过期/最旧桶，桶数有界。已存在 key 的计数路径
-    /// 不做任何扫描。
+    /// 时抽样淘汰过期/低计数桶，桶数有界。已存在 key 的计数
+    /// 路径不做任何扫描。
+    /// A37-L9：滑动窗口折算（边界双倍突发消除）；淘汰只动
+    /// 有效计数 ≤2 的桶（受害者失败桶不再被洪泛挤掉重置），
+    /// 样本内无可淘汰桶时新 key 落共享溢出桶集体限流，
+    /// 已有桶计数永不因洪泛被清。
     pub fn check(&self, key: &str) -> bool {
+        self.check_at(key, Instant::now())
+    }
+
+    fn check_at(&self, key: &str, now: Instant) -> bool {
         let key = &Self::bucket_key(key);
         let mut inner = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
         inner.checks = inner.checks.wrapping_add(1);
         // ① 周期性全表清理（至多每窗口一次，摊薄到高频路径可忽略）。
         if now.duration_since(inner.last_prune) >= self.window {
-            inner
-                .buckets
-                .retain(|_, (_, t)| now.duration_since(*t) <= self.window);
+            inner.buckets.retain(|_, b| !b.expired(now, self.window));
             inner.last_prune = now;
         } else if inner.checks % 256 == 0 {
             // ② 抽样清理：只扫前 256 个桶里的过期项。
@@ -488,52 +567,75 @@ impl RateLimiter {
                 .buckets
                 .iter()
                 .take(256)
-                .filter(|(_, (_, t))| now.duration_since(*t) > self.window)
+                .filter(|(_, b)| b.expired(now, self.window))
                 .map(|(k, _)| k.clone())
                 .collect();
             for k in expired {
                 inner.buckets.remove(&k);
             }
         }
-        if let Some(entry) = inner.buckets.get_mut(key) {
-            if now.duration_since(entry.1) > self.window {
-                *entry = (1, now);
-                return true;
-            }
-            if entry.0 >= self.limit {
-                return false;
-            }
-            entry.0 += 1;
-            return true;
+        if inner.buckets.contains_key(key) {
+            return Self::record_in(&mut inner.buckets, key, now, self.window, self.limit);
         }
-        // ③ 新 key 且达上限：抽样淘汰——先清样本内过期桶，仍满
-        // 则淘汰样本内计数最低的一个（同计数取最旧）。中4
-        // （v0.1.26）：此前只看新旧，洪泛新 key 可把受害者已接近
-        // 上限的登录失败桶挤掉、重置其计数；避开高计数桶后，
-        // 被淘汰的只是低计数（多为洪泛自身）桶。
+        // ③ 新 key 且达上限：抽样淘汰——先清样本内过期桶，
+        // 再淘汰样本内有效计数最低且 ≤2 的一个；无可淘汰
+        // 者落共享溢出桶（集体限流，不重置任何已有桶）。
         if inner.buckets.len() >= self.max_buckets {
-            let mut victim: Option<(String, u32, Instant)> = None;
+            let mut victim: Option<(String, f64)> = None;
             let mut expired: Vec<String> = Vec::new();
-            for (k, (count, t)) in inner.buckets.iter().take(256) {
-                if now.duration_since(*t) > self.window {
+            for (k, b) in inner.buckets.iter().take(1024) {
+                if k == OVERFLOW_BUCKET {
+                    continue;
+                }
+                if b.expired(now, self.window) {
                     expired.push(k.clone());
-                } else if victim
-                    .as_ref()
-                    .is_none_or(|(_, vc, vt)| *count < *vc || (*count == *vc && *t < *vt))
-                {
-                    victim = Some((k.clone(), *count, *t));
+                } else {
+                    let eff = b.effective(now, self.window);
+                    if eff <= 2.0 && victim.as_ref().is_none_or(|(_, ve)| eff < *ve) {
+                        victim = Some((k.clone(), eff));
+                    }
                 }
             }
             for k in expired {
                 inner.buckets.remove(&k);
             }
             if inner.buckets.len() >= self.max_buckets {
-                if let Some((k, _, _)) = victim {
-                    inner.buckets.remove(&k);
+                match victim {
+                    Some((k, _)) => {
+                        inner.buckets.remove(&k);
+                    }
+                    None => {
+                        return Self::record_in(
+                            &mut inner.buckets,
+                            OVERFLOW_BUCKET,
+                            now,
+                            self.window,
+                            self.limit,
+                        );
+                    }
                 }
             }
         }
-        inner.buckets.insert(key.clone(), (1, now));
+        Self::record_in(&mut inner.buckets, key, now, self.window, self.limit)
+    }
+
+    /// 在桶内记一次（不存在则建）；有效计数已达上限时
+    /// 不记、返回 false。
+    fn record_in(
+        buckets: &mut HashMap<String, Bucket>,
+        key: &str,
+        now: Instant,
+        window: Duration,
+        limit: u32,
+    ) -> bool {
+        let bucket = buckets
+            .entry(key.to_string())
+            .or_insert_with(|| Bucket::new(now));
+        bucket.roll(now, window);
+        if bucket.effective(now, window) >= limit as f64 {
+            return false;
+        }
+        bucket.curr = bucket.curr.saturating_add(1);
         true
     }
 
@@ -542,11 +644,13 @@ impl RateLimiter {
     /// `is_limited` 拦截，失败后 `record_failure` 记一笔，成功不
     /// 占桶（合法流量不被失败预算误伤，猜测流量在查库前被挡）。
     pub fn is_limited(&self, key: &str) -> bool {
+        self.is_limited_at(key, Instant::now())
+    }
+
+    fn is_limited_at(&self, key: &str, now: Instant) -> bool {
         let inner = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         match inner.buckets.get(&Self::bucket_key(key)) {
-            Some((count, started)) => {
-                Instant::now().duration_since(*started) <= self.window && *count >= self.limit
-            }
+            Some(bucket) => bucket.effective(now, self.window) >= self.limit as f64,
             None => false,
         }
     }
@@ -557,6 +661,17 @@ impl RateLimiter {
         let _ = self.check(key);
     }
 
+    /// A37-L3：退还一笔预记计数（订阅失败桶先预记防并发
+    /// peek/record 竞态，成功后退还，净计数只记失败）。
+    /// 只退当前窗口计数，不低于 0；桶不存在/已过期无操作。
+    pub fn refund(&self, key: &str) {
+        let mut inner = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bucket) = inner.buckets.get_mut(&Self::bucket_key(key)) {
+            bucket.roll(Instant::now(), self.window);
+            bucket.curr = bucket.curr.saturating_sub(1);
+        }
+    }
+
     /// m25：清掉某 key 的计数（成功登录后调用，成功不占限流桶）。
     pub fn reset(&self, key: &str) {
         let mut inner = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
@@ -564,14 +679,17 @@ impl RateLimiter {
     }
 
     /// v0.1.26（中7 账号失败桶渐进延迟）：当前窗口内该 key 的
-    /// 计数（过期/不存在为 0），只读不计数。
+    /// 折算计数（过期/不存在为 0），只读不计数。向上取整，
+    /// 延迟档位不因折算小数提前掉档。
     pub fn failure_count(&self, key: &str) -> u32 {
+        self.failure_count_at(key, Instant::now())
+    }
+
+    fn failure_count_at(&self, key: &str, now: Instant) -> u32 {
         let inner = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         match inner.buckets.get(&Self::bucket_key(key)) {
-            Some((count, started)) if Instant::now().duration_since(*started) <= self.window => {
-                *count
-            }
-            _ => 0,
+            Some(bucket) => bucket.effective(now, self.window).ceil() as u32,
+            None => 0,
         }
     }
 
@@ -795,15 +913,84 @@ mod tests {
 
     #[test]
     fn rate_limiter_prunes_expired_buckets() {
-        // N13：过期桶在下一次 `check` 时被顺带清掉，不随不同 key 无界增长。
-        let rl = RateLimiter::new(2, 1);
-        assert!(rl.check("admin-login:alice:1.2.3.4"));
-        assert!(rl.check("admin-login:bob:1.2.3.4"));
+        // N13/A37-L9：滑动窗口下桶保留两窗（prev 折算），
+        // 两窗后过期桶在下一次 check 时被顺带清掉。
+        let rl = RateLimiter::new(2, 60);
+        let t0 = Instant::now();
+        assert!(rl.check_at("admin-login:alice:1.2.3.4", t0));
+        assert!(rl.check_at("admin-login:bob:1.2.3.4", t0));
         assert_eq!(rl.bucket_count(), 2);
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        assert!(rl.check("admin-login:carol:1.2.3.4"));
-        assert_eq!(rl.bucket_count(), 1, "过期桶应被清掉，只剩新 key");
+        // 一窗后仍在 prev 折算期，不清。
+        let t1 = t0 + Duration::from_secs(61);
+        assert!(rl.check_at("admin-login:carol:1.2.3.4", t1));
+        assert_eq!(rl.bucket_count(), 3);
+        // 两窗后过期清掉，只剩 carol。
+        let t2 = t0 + Duration::from_secs(121);
+        assert!(rl.check_at("admin-login:dave:1.2.3.4", t2));
+        assert_eq!(rl.bucket_count(), 2, "过期桶应被清掉");
         // 过期后旧 key 从 1 重新计数，不再被旧桶挡住。
-        assert!(rl.check("admin-login:alice:1.2.3.4"));
+        assert!(rl.check_at("admin-login:alice:1.2.3.4", t2));
+        assert_eq!(rl.failure_count_at("admin-login:alice:1.2.3.4", t2), 1);
+    }
+
+    #[test]
+    fn rate_limiter_sliding_window_no_double_burst() {
+        // A37-L9：窗口边界不再双倍突发——上一窗末尾打满后，
+        // 下一窗开头有效计数仍接近上限，须等权重衰减。
+        let rl = RateLimiter::new(2, 60);
+        let t0 = Instant::now();
+        let late = t0 + Duration::from_secs(59);
+        assert!(rl.check_at("k", t0));
+        assert!(rl.check_at("k", late));
+        assert!(!rl.check_at("k", late));
+        // 跨窗 1 秒：prev 权重约 59/60，有效计数约 1.97，
+        // 只放行 1 次（固定窗口会放行 2 次）。
+        let next = t0 + Duration::from_secs(61);
+        assert!(rl.check_at("k", next));
+        assert!(!rl.check_at("k", next), "滑动窗口不得双倍突发");
+        assert!(rl.is_limited_at("k", next));
+        // 半窗后 prev 权重减半，有效计数约 1+1=2 仍满；
+        // 整窗后 prev 消失恢复。
+        let later = t0 + Duration::from_secs(121);
+        assert!(!rl.is_limited_at("k", later));
+        assert!(rl.check_at("k", later));
+    }
+
+    #[test]
+    fn rate_limiter_refund_and_overflow_bucket() {
+        // A37-L3：refund 退还预记计数。
+        let rl = RateLimiter::new(2, 60);
+        assert!(rl.check("sub-fail:1.2.3.4"));
+        assert!(rl.check("sub-fail:1.2.3.4"));
+        assert!(rl.is_limited("sub-fail:1.2.3.4"));
+        rl.refund("sub-fail:1.2.3.4");
+        assert!(!rl.is_limited("sub-fail:1.2.3.4"));
+        assert_eq!(rl.failure_count("sub-fail:1.2.3.4"), 1);
+        rl.refund("never-seen");
+        // A37-L9：桶满且已有桶计数都 >2 时新 key 落溢出桶
+        // 集体限流，已有高计数桶不被淘汰重置。
+        let rl = RateLimiter::with_max_buckets(5, 60, 4);
+        for i in 0..4 {
+            for _ in 0..5 {
+                rl.record_failure(&format!("victim-{i}"));
+            }
+        }
+        // 溢出桶上限同为 5：前 5 个新 key 放行，之后集体 429。
+        for i in 0..5 {
+            assert!(rl.check(&format!("new-{i}")), "new-{i}");
+        }
+        assert!(!rl.check("new-6"), "溢出桶满后新 key 集体限流");
+        for i in 0..4 {
+            assert_eq!(rl.failure_count(&format!("victim-{i}")), 5);
+            assert!(rl.is_limited(&format!("victim-{i}")));
+        }
+    }
+
+    #[test]
+    fn argon2_hash_gate_permits_leaves_one_for_verify() {
+        // A37-L10：哈希门许可 = 全局-1（下限 1）。
+        assert_eq!(argon2_hash_gate_permits(1), 1);
+        assert_eq!(argon2_hash_gate_permits(2), 1);
+        assert_eq!(argon2_hash_gate_permits(8), 7);
     }
 }

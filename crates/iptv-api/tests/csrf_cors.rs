@@ -50,8 +50,11 @@ async fn origin_mismatch_without_token_rejected() {
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 }
 
+/// F37-M1（v0.1.38 工人4）：双提交匹配但 Origin 外国
+/// 仍拒绝——投毒已知 iptv_csrf 后自带同值头不得骗过；
+/// 旧期望「匹配即放行」已作废（工人5 收尾同步）。
 #[tokio::test]
-async fn double_submit_match_passes_even_with_mismatched_origin() {
+async fn double_submit_match_rejected_with_mismatched_origin() {
     let res = app(vec![])
         .oneshot(req(
             Method::POST,
@@ -63,7 +66,7 @@ async fn double_submit_match_passes_even_with_mismatched_origin() {
         ))
         .await
         .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

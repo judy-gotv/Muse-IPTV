@@ -53,6 +53,15 @@ fn allowed_predecessors(status: UploadTaskStatus) -> &'static [&'static str] {
     }
 }
 
+/// B37-L18：计数/心跳单调表达式——迟到回调的小计数
+/// 不再把进度写回退（PG/MySQL GREATEST、SQLite 双参 MAX）。
+fn monotonic_max(dialect: Dialect, column: &str) -> String {
+    match dialect {
+        Dialect::Sqlite => format!("{column} = MAX({column}, ?)"),
+        _ => format!("{column} = GREATEST({column}, ?)"),
+    }
+}
+
 fn parse_status(s: &str) -> anyhow::Result<UploadTaskStatus> {
     match s {
         "queued" => Ok(UploadTaskStatus::Queued),
@@ -172,8 +181,13 @@ impl Store {
         now: DateTime<Utc>,
     ) -> anyhow::Result<bool> {
         let allowed = allowed_predecessors(progress.status);
-        let mut sql = String::from(
-            "UPDATE upload_task SET status = ?, filename = ?, source_id = ?, total_lines = ?, channels_parsed = ?, channels_imported = ?, error_count = ?, error = ?, updated_at = ? WHERE task_id = ? AND status IN (",
+        let mut sql = format!(
+            "UPDATE upload_task SET status = ?, filename = ?, source_id = ?, {}, {}, {}, {}, error = ?, {} WHERE task_id = ? AND status IN (",
+            monotonic_max(self.dialect, "total_lines"),
+            monotonic_max(self.dialect, "channels_parsed"),
+            monotonic_max(self.dialect, "channels_imported"),
+            monotonic_max(self.dialect, "error_count"),
+            monotonic_max(self.dialect, "updated_at"),
         );
         for (i, st) in allowed.iter().enumerate() {
             if i > 0 {
@@ -226,19 +240,24 @@ impl Store {
         error_count: i64,
         now: DateTime<Utc>,
     ) -> anyhow::Result<bool> {
-        let n = sqlx::query(&ph(
+        let sql = format!(
             // 中20：终态任务不再接受进度写（迟到回调不复活）。
-            "UPDATE upload_task SET total_lines = ?, channels_parsed = ?, error_count = ?, updated_at = ? WHERE task_id = ? AND status IN ('queued', 'running')",
-            self.dialect,
-        ))
-        .bind(total_lines)
-        .bind(channels_parsed)
-        .bind(error_count)
-        .bind(epoch(now))
-        .bind(task_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
+            // B37-L18：计数与心跳单调，迟到小计数不回退。
+            "UPDATE upload_task SET {}, {}, {}, {} WHERE task_id = ? AND status IN ('queued', 'running')",
+            monotonic_max(self.dialect, "total_lines"),
+            monotonic_max(self.dialect, "channels_parsed"),
+            monotonic_max(self.dialect, "error_count"),
+            monotonic_max(self.dialect, "updated_at"),
+        );
+        let n = sqlx::query(&ph(&sql, self.dialect))
+            .bind(total_lines.max(0))
+            .bind(channels_parsed.max(0))
+            .bind(error_count.max(0))
+            .bind(epoch(now))
+            .bind(task_id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
         if n > 0 {
             return Ok(true);
         }
@@ -260,8 +279,10 @@ impl Store {
         now: DateTime<Utc>,
     ) -> anyhow::Result<bool> {
         let allowed = allowed_predecessors(status);
-        let mut sql =
-            String::from("UPDATE upload_task SET status = ?, error = ?, updated_at = ? WHERE task_id = ? AND status IN (");
+        let mut sql = format!(
+            "UPDATE upload_task SET status = ?, error = ?, {} WHERE task_id = ? AND status IN (",
+            monotonic_max(self.dialect, "updated_at")
+        );
         for (i, st) in allowed.iter().enumerate() {
             if i > 0 {
                 sql.push_str(", ");

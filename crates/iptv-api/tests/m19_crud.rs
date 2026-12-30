@@ -48,6 +48,7 @@ fn super_admin() -> AdminAuth {
         admin_id: 1,
         username: "root".to_string(),
         role: AdminRole::SuperAdmin,
+        peer: None,
     }
 }
 

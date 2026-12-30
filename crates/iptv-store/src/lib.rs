@@ -57,6 +57,7 @@ pub use repositories::{
     ChannelRepository, EpgRepository, GroupRepository, PlanRepository, SourceRepository,
     UserRepository,
 };
+pub use sources::SOURCE_SYNC_IN_PROGRESS_MARKER;
 pub use upload_tasks::{UPLOAD_TASK_MAX_ROWS, UPLOAD_TASK_RETENTION_SECS, UPLOAD_TASK_STALE_SECS};
 
 /// 数据库方言（由 `DATABASE_URL` 的 scheme 判定）。
@@ -214,6 +215,26 @@ impl Store {
                 Ok(())
             })
         });
+        // SQLite 连接级 schema 缓存不会被 DDL prepare /
+        // BEGIN IMMEDIATE 刷新：池内连接在别的连接 DROP
+        // 索引后仍以为同名索引存在，随后 CREATE INDEX
+        // 报 already exists（v0133 nonunique_index_repaired
+        // 全量并行下间歇红，根因在此而非 migrate 修复段；
+        // migrate 自身先查 sqlite_master 故不受影响）。
+        // 每次 acquire 前读一次 sqlite_master 触发 schema
+        // cookie 检查重载，池连接永不带 stale schema 出池；
+        // 迁移改 schema 后其余池连接同理自动跟上。仅
+        // SQLite 需要，PG/MySQL 无此缓存语义。
+        if dialect == Dialect::Sqlite {
+            options = options.before_acquire(|conn, _meta| {
+                Box::pin(async move {
+                    sqlx::query("SELECT 1 FROM sqlite_master LIMIT 1")
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok(true)
+                })
+            });
+        }
         let pool = options.connect(url).await?;
         Ok(Self {
             pool,
@@ -695,16 +716,26 @@ impl Store {
             || (v12_tables_present
                 && (!self.v12_columns_complete(conn).await?
                     || self.v12_finish_incomplete(conn).await?));
+        // B37-L1：任一修复实际执行后，verify 复核标志按
+        // 修复后的现状重算——旧版 finish_recheck 取修复前
+        // 的 v12_missing，repair_unique_indexes drop email
+        // 索引/finish 半途等修复副作用造成的 finish 不完整
+        // 在 verify 被跳过（盲区）。无修复时保持 B35-L7
+        // 不重复扫描的快路径。
+        let mut repaired_any = false;
         if v12_missing && v12_tables_present {
             if let Some((_, v12)) = files.iter().find(|(v, _)| *v == 12) {
                 tracing::warn!("repairing half-applied V12 schema markers");
                 self.apply_v12(conn, v12).await?;
                 self.finish_v12_migration(conn).await?;
+                repaired_any = true;
             }
         }
         // B32-M2：同名非唯一/错列唯一索引 drop 重建
         // （旧版 verify 硬 bail 不自愈）。
-        self.repair_unique_indexes(conn).await?;
+        if self.repair_unique_indexes(conn).await? {
+            repaired_any = true;
+        }
         // B32-M2：V13/V14 列缺失补齐（verify 查
         // sync_claim_token/play_credential_version）。
         let v13_missing = (self.table_exists(conn, "playlist_source").await?
@@ -718,6 +749,7 @@ impl Store {
         if v13_missing {
             tracing::warn!("repairing missing V13 columns");
             self.repair_v13_items(conn).await?;
+            repaired_any = true;
         }
         if self.table_exists(conn, "app_user").await?
             && !self
@@ -730,6 +762,7 @@ impl Store {
             )
             .execute(&mut **conn)
             .await?;
+            repaired_any = true;
         }
         // B32-M2：积分列非 BIGINT 跑 apply_v15（旧版
         // verify 硬 bail）。B35-L1：积分列整列缺失此前
@@ -748,6 +781,7 @@ impl Store {
                     ))
                     .execute(&mut **conn)
                     .await?;
+                    repaired_any = true;
                 } else if self.dialect != Dialect::Sqlite
                     && self.column_data_type(conn, table, column).await?.as_deref()
                         != Some("bigint")
@@ -758,6 +792,7 @@ impl Store {
             if need_v15 {
                 tracing::warn!("repairing points columns to BIGINT");
                 self.apply_v15(conn, "").await?;
+                repaired_any = true;
             }
         }
         let v16_repaired = if self.v16_markers_missing(conn).await? {
@@ -767,6 +802,15 @@ impl Store {
         } else {
             false
         };
+        if repaired_any || v16_repaired {
+            // 修复后重算：finish/V16 任一仍不完整都让
+            // verify 复核报错，不带病启动。
+            let finish_recheck = v12_tables_present
+                && self
+                    .column_exists(conn, "app_user", "email_normalized")
+                    .await?;
+            return Ok((finish_recheck, true));
+        }
         Ok((v12_missing && v12_tables_present, v16_repaired))
     }
 
@@ -874,7 +918,8 @@ impl Store {
     async fn repair_unique_indexes(
         &self,
         conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
+        let mut repaired = false;
         let default_cols: &[&str] = if self.dialect == Dialect::MySql {
             &["is_default_key"]
         } else {
@@ -911,9 +956,17 @@ impl Store {
             let unique = self.index_is_unique(conn, name, table).await?;
             let actual = self.index_columns(conn, name, table).await?;
             let expected: Vec<String> = cols.iter().map(|c| c.to_string()).collect();
-            if unique && actual == expected {
+            // B37-L3：形状（谓词/前缀/DESC/排序规则）不对
+            // 同样 drop 重建。
+            let expect_partial =
+                *name == "uq_channel_group_default" && self.dialect != Dialect::MySql;
+            let shape_ok = self
+                .index_shape_ok(conn, name, table, expect_partial)
+                .await?;
+            if unique && actual == expected && shape_ok {
                 continue;
             }
+            repaired = true;
             // B35-L2：drop 前先查重复值——MySQL 先 drop 后
             // 建非原子，重复值时建失败、索引已丢且每轮启动
             // 重复失败。默认组重复可自动清（保留最小 id）；
@@ -925,7 +978,14 @@ impl Store {
                 )
                 .execute(&mut **conn)
                 .await?;
-            } else if *name != "uq_app_user_email_normalized" {
+            } else if *name == "uq_app_user_email_normalized" {
+                // B37-L4：先去重后 drop——旧版先 drop 再跑
+                // finish 去重，finish 失败时索引已丢、每轮
+                // 启动重复失败且无唯一约束兜底。finish 内的
+                // 建索引因同名已存在被容忍跳过，随后 drop
+                // 旧索引再建正确唯一索引。
+                self.finish_v12_migration(conn).await?;
+            } else {
                 let col = cols[0];
                 let dup: i64 = sqlx::query_scalar(&format!(
                     "SELECT COUNT(*) FROM (SELECT {col} FROM {table} WHERE {col} IS NOT NULL GROUP BY {col} HAVING COUNT(*) > 1) AS dup_groups"
@@ -946,11 +1006,7 @@ impl Store {
                 _ => format!("DROP INDEX IF EXISTS {name}"),
             };
             sqlx::query(&drop_sql).execute(&mut **conn).await?;
-            // email 索引重建前须先去重（finish 段逻辑）；
-            // 其余直接建，重复数据报错浮现。
-            if *name == "uq_app_user_email_normalized" {
-                self.finish_v12_migration(conn).await?;
-            } else if *name == "uq_channel_group_default" && self.dialect != Dialect::MySql {
+            if *name == "uq_channel_group_default" && self.dialect != Dialect::MySql {
                 sqlx::query(
                     "CREATE UNIQUE INDEX uq_channel_group_default ON channel_group(is_default) WHERE is_default <> 0",
                 )
@@ -965,7 +1021,7 @@ impl Store {
                 .await?;
             }
         }
-        Ok(())
+        Ok(repaired)
     }
 
     /// 索引列集合（按序）。MySQL 列名走 r_opt_string
@@ -1083,7 +1139,7 @@ impl Store {
             // 只查存在即通过，查询计划/过期清理走不到）。
             let actual = self.index_columns(conn, name, table).await?;
             let expected: Vec<String> = cols.iter().map(|c| c.to_string()).collect();
-            if actual != expected {
+            if actual != expected || !self.index_shape_ok(conn, name, table, false).await? {
                 return Ok(true);
             }
         }
@@ -1102,6 +1158,14 @@ impl Store {
             if !self
                 .index_exists(conn, "uq_channel_group_default", Some("channel_group"))
                 .await?
+                || !self
+                    .index_shape_ok(
+                        conn,
+                        "uq_channel_group_default",
+                        "channel_group",
+                        self.dialect != Dialect::MySql,
+                    )
+                    .await?
             {
                 return Ok(true);
             }
@@ -1152,7 +1216,7 @@ impl Store {
             }
             let actual = self.index_columns(conn, name, table).await?;
             let expected: Vec<String> = cols.iter().map(|c| c.to_string()).collect();
-            if actual != expected {
+            if actual != expected || !self.index_shape_ok(conn, name, table, false).await? {
                 tracing::warn!(
                     "repairing V16 index {name} on {table} (cols={actual:?}, expected={expected:?})"
                 );
@@ -1162,6 +1226,28 @@ impl Store {
                 };
                 sqlx::query(&drop_sql).execute(&mut **conn).await?;
             }
+        }
+        // B37-L3：默认唯一形状不对（缺谓词等）先 drop，
+        // apply_v16 的 IF NOT EXISTS 才建得回正确形状；
+        // 多默认行先收敛在 apply_v16 内做，drop 不受影响。
+        if self.table_exists(conn, "channel_group").await?
+            && self
+                .index_exists(conn, "uq_channel_group_default", Some("channel_group"))
+                .await?
+            && !self
+                .index_shape_ok(
+                    conn,
+                    "uq_channel_group_default",
+                    "channel_group",
+                    self.dialect != Dialect::MySql,
+                )
+                .await?
+        {
+            let drop_sql = match self.dialect {
+                Dialect::MySql => "DROP INDEX uq_channel_group_default ON channel_group",
+                _ => "DROP INDEX IF EXISTS uq_channel_group_default",
+            };
+            sqlx::query(drop_sql).execute(&mut **conn).await?;
         }
         self.apply_v16(conn).await
     }
@@ -1210,6 +1296,112 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// B37-L3：索引形状校验——旧版只查存在/唯一/列集，
+    /// 同名索引带错谓词（默认唯一缺 `WHERE is_default <> 0`
+    /// 时多非默认行直接撞唯一）、MySQL 前缀长度唯一
+    /// （`username(10)`）、DESC 排序或 NOCASE 排序规则都
+    /// 能蒙混过关。`expect_partial` 仅 PG/SQLite 的默认
+    /// 唯一为 true（MySQL 走生成列、无谓词）。
+    async fn index_shape_ok(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+        name: &str,
+        table: &str,
+        expect_partial: bool,
+    ) -> anyhow::Result<bool> {
+        match self.dialect {
+            Dialect::Sqlite => {
+                let rows = sqlx::query(&format!("PRAGMA index_list({table})"))
+                    .fetch_all(&mut **conn)
+                    .await?;
+                let mut partial = None;
+                for row in &rows {
+                    if r_string(row, "name").ok().as_deref() == Some(name) {
+                        // partial 列 SQLite 3.8+ 有；读不到按非部分。
+                        partial = Some(r_i64(row, "partial").unwrap_or(0) != 0);
+                    }
+                }
+                let Some(partial) = partial else {
+                    return Ok(false);
+                };
+                if partial != expect_partial {
+                    return Ok(false);
+                }
+                let cols = sqlx::query(&format!("PRAGMA index_xinfo({name})"))
+                    .fetch_all(&mut **conn)
+                    .await?;
+                for row in &cols {
+                    if r_i64(row, "key").unwrap_or(1) == 0 {
+                        continue;
+                    }
+                    if r_i64(row, "desc").unwrap_or(0) != 0 {
+                        return Ok(false);
+                    }
+                    if let Some(coll) = r_opt_string(row, "coll")? {
+                        if !coll.eq_ignore_ascii_case("binary") {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            Dialect::Postgres => {
+                let row = sqlx::query(&ph(
+                    "SELECT pg_get_indexdef(i.oid) AS def, (ix.indpred IS NOT NULL) AS has_pred, ix.indoption::text AS indoption FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace WHERE i.relname = ? AND t.relname = ? AND n.nspname = current_schema()",
+                    self.dialect,
+                ))
+                .bind(name)
+                .bind(table)
+                .fetch_optional(&mut **conn)
+                .await?;
+                let Some(row) = row else {
+                    return Ok(false);
+                };
+                let def = r_string(&row, "def")?;
+                let has_pred = row
+                    .try_get::<bool, _>("has_pred")
+                    .unwrap_or_else(|_| def.to_ascii_uppercase().contains(" WHERE "));
+                if has_pred != expect_partial {
+                    return Ok(false);
+                }
+                // indoption 每列一个 int2：bit0=DESC。
+                let indoption = r_opt_string(&row, "indoption")?.unwrap_or_default();
+                let desc = indoption
+                    .split_whitespace()
+                    .filter_map(|v| v.parse::<i64>().ok())
+                    .any(|v| v & 1 != 0);
+                Ok(!(desc || def.to_ascii_uppercase().contains(" COLLATE ")))
+            }
+            Dialect::MySql => {
+                // statistics.collation 是排序方向（A/D），
+                // sub_part 非空即前缀索引；谓词 MySQL 不支持，
+                // expect_partial 在 MySQL 恒 false。
+                let rows = sqlx::query(&ph(
+                    "SELECT sub_part AS sub_part, collation AS collation FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name = ? AND table_name = ?",
+                    self.dialect,
+                ))
+                .bind(name)
+                .bind(table)
+                .fetch_all(&mut **conn)
+                .await?;
+                if rows.is_empty() || expect_partial {
+                    return Ok(false);
+                }
+                for row in &rows {
+                    if r_opt_i64(row, "sub_part")?.is_some() {
+                        return Ok(false);
+                    }
+                    if let Some(c) = r_opt_string(row, "collation")? {
+                        if c.eq_ignore_ascii_case("d") {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
     /// 低1（v0.1.27）：迁移后廉价断言关键表/列/唯一索引/
     /// 积分列类型——记录齐全但 schema 被手工改坏/半恢复时
     /// 此前永不复查、带病运行（如积分列仍 INT 静默溢出）。
@@ -1221,8 +1413,47 @@ impl Store {
         v16_recheck: bool,
     ) -> anyhow::Result<()> {
         let mut missing: Vec<String> = Vec::new();
-        if !self.table_exists(conn, "playback_lease").await? {
-            missing.push("table playback_lease".to_string());
+        // B37-L2：整表缺失全覆盖——旧版只查 playback_lease
+        // 一张表，记录齐全但 channel/system_setting 等整表
+        // 被删/半恢复时 verify 照样通过、带病运行到首个
+        // 请求才爆。清单与三方言迁移建表一致（V1–V16）。
+        for table in [
+            "admin_permission",
+            "admin_role",
+            "admin_user",
+            "app_user",
+            "audit_log",
+            "channel",
+            "channel_endpoint",
+            "channel_group",
+            "channel_group_map",
+            "channel_i18n",
+            "device_binding",
+            "epg_channel_map",
+            "epg_program",
+            "epg_program_i18n",
+            "epg_source",
+            "i18n_override",
+            "login_ticket",
+            "plan",
+            "playback_event",
+            "playback_lease",
+            "playback_session",
+            "playlist_source",
+            "point_charge",
+            "portal_session",
+            "schema_migrations",
+            "subscription",
+            "sync_diff",
+            "sync_job",
+            "sync_log",
+            "system_setting",
+            "upload_task",
+            "user_token",
+        ] {
+            if !self.table_exists(conn, table).await? {
+                missing.push(format!("table {table}"));
+            }
         }
         for (table, column) in [
             ("app_user", "subscription_token"),
@@ -1237,8 +1468,10 @@ impl Store {
         for index in ["uq_app_user_username", "uq_app_user_subscription_token"] {
             if !self.index_exists(conn, index, Some("app_user")).await? {
                 missing.push(format!("index {index}"));
-            } else if !self.index_is_unique(conn, index, "app_user").await? {
-                // B-L3：同名非唯一索引不算通过。
+            } else if !self.index_is_unique(conn, index, "app_user").await?
+                || !self.index_shape_ok(conn, index, "app_user", false).await?
+            {
+                // B-L3/B37-L3：同名非唯一/错形状索引不算通过。
                 missing.push(format!("unique index {index}"));
             }
         }
@@ -1256,6 +1489,9 @@ impl Store {
             } else if !self
                 .index_is_unique(conn, "uq_app_user_email_normalized", "app_user")
                 .await?
+                || !self
+                    .index_shape_ok(conn, "uq_app_user_email_normalized", "app_user", false)
+                    .await?
             {
                 missing.push("unique index uq_app_user_email_normalized".to_string());
             }
@@ -1269,9 +1505,17 @@ impl Store {
         if self
             .index_exists(conn, "uq_channel_group_default", Some("channel_group"))
             .await?
-            && !self
+            && (!self
                 .index_is_unique(conn, "uq_channel_group_default", "channel_group")
                 .await?
+                || !self
+                    .index_shape_ok(
+                        conn,
+                        "uq_channel_group_default",
+                        "channel_group",
+                        self.dialect != Dialect::MySql,
+                    )
+                    .await?)
         {
             missing.push("unique index uq_channel_group_default".to_string());
         }
@@ -1622,6 +1866,23 @@ impl Store {
         conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
         _sql: &str,
     ) -> anyhow::Result<()> {
+        // B37-M5：积分列整列缺失时先补 BIGINT 列再扩宽——
+        // 旧版自愈只在 repair 段，记录 ≤14 且整列缺失时
+        // apply_v15 对不存在的列 ALTER 直接卡死、到不了
+        // repair，永久起不来。表本身缺失跳过（半装补跑的
+        // 其余版本会建表，verify 兜底报错）。
+        for (table, column) in [("app_user", "points_balance"), ("point_charge", "amount")] {
+            if self.table_exists(conn, table).await?
+                && !self.column_exists(conn, table, column).await?
+            {
+                tracing::warn!("apply_v15 adding missing points column {table}.{column}");
+                sqlx::query(&format!(
+                    "ALTER TABLE {table} ADD COLUMN {column} BIGINT NOT NULL DEFAULT 0"
+                ))
+                .execute(&mut **conn)
+                .await?;
+            }
+        }
         if self.dialect == Dialect::Sqlite {
             return Ok(());
         }
@@ -1645,6 +1906,9 @@ impl Store {
                 },
             ),
         ] {
+            if !self.table_exists(conn, table).await? {
+                continue;
+            }
             let data_type = self.column_data_type(conn, table, column).await?;
             if data_type.as_deref() == Some("bigint") {
                 continue;
@@ -2925,18 +3189,65 @@ pub(crate) fn like_pattern(q: &Option<String>) -> Option<String> {
     })
 }
 
-/// LIKE 的 ESCAPE 子句（`like_pattern` 用 `!` 转义）。
-pub(crate) fn like_escape(_dialect: Dialect) -> &'static str {
-    " ESCAPE '!'"
+/// B37-L18：单列 LIKE 条件（占位符 `?` 由调用方绑定模式）。
+/// SQLite 的 LIKE 只对 ASCII 不敏感、且受
+/// `case_sensitive_like` PRAGMA 影响，显式 `LOWER()` 两侧
+/// 至少把 ASCII 口径钉死（SQLite `lower()` 同样只折 ASCII，
+/// 非 ASCII 大小写对在 SQLite 仍不匹配——无 ICU 时的已知
+/// 残余；PG ILIKE/MySQL ci 折 Unicode）。MySQL 依赖列的
+/// ci 排序规则（建表即 utf8mb4_unicode_ci）。
+pub(crate) fn like_condition(dialect: Dialect, column: &str) -> String {
+    match dialect {
+        Dialect::Postgres => format!("{column} ILIKE ? ESCAPE '!'"),
+        Dialect::MySql => format!("{column} LIKE ? ESCAPE '!'"),
+        Dialect::Sqlite => format!("LOWER({column}) LIKE LOWER(?) ESCAPE '!'"),
+    }
 }
 
-/// B35-L5：关键词搜索大小写口径三方言统一不敏感——
-/// MySQL ci / SQLite LIKE 本就不敏感，PG LIKE 敏感，
-/// 故 PG 用 ILIKE。
-pub(crate) fn like_op(dialect: Dialect) -> &'static str {
-    match dialect {
-        Dialect::Postgres => "ILIKE",
-        _ => "LIKE",
+impl Store {
+    /// B37-L14：DB 服务器时钟 epoch——认领/租约等跨进程
+    /// 时刻判定统一时基，不再各进程本地时钟（偏差可让鲜活
+    /// 认领被提前接管或长期跳过）。显式注入 `now` 的 API
+    /// （acquire/charge/heartbeat）保持注入语义供测试与
+    /// 请求时刻判定，只在 store 自取「现在」处用本函数。
+    pub(crate) async fn db_now_epoch(&self) -> anyhow::Result<i64> {
+        let sql = match self.dialect {
+            Dialect::Postgres => "SELECT CAST(extract(epoch from now()) AS BIGINT)",
+            Dialect::MySql => "SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)",
+            Dialect::Sqlite => "SELECT CAST(strftime('%s', 'now') AS INTEGER)",
+        };
+        let now: i64 = sqlx::query_scalar(sql).fetch_one(&self.pool).await?;
+        Ok(now)
+    }
+
+    /// B37-L9/L12：只读快照事务——游标分页/选择器扫描在
+    /// 同一快照内读，扫描期间并发改 sort_weight/组名不再
+    /// 漏行/重复/卷入新匹配行。PG 显式 REPEATABLE READ
+    /// READ ONLY；MySQL 默认 REPEATABLE READ 一致性快照；
+    /// SQLite deferred BEGIN 在 WAL 下取读快照、不挡写者。
+    /// 调用方须在快照连接上完成全部读后调
+    /// `end_read_snapshot`；中途 `?` 返回时 guard Drop 关
+    /// 连接回滚，不回池污染。
+    pub(crate) async fn begin_read_snapshot(&self) -> anyhow::Result<ConnGuard> {
+        let mut guard = ConnGuard::new(self.pool.acquire().await?);
+        (&mut **guard).execute("BEGIN").await?;
+        if self.dialect == Dialect::Postgres {
+            (&mut **guard)
+                .execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .await?;
+        }
+        Ok(guard)
+    }
+
+    pub(crate) async fn end_read_snapshot(&self, mut guard: ConnGuard) {
+        match (&mut **guard).execute("COMMIT").await {
+            Ok(_) => guard.disarm(),
+            Err(e) => {
+                // 只读快照提交失败不影响已读结果；guard 保持
+                // armed，Drop 关连接不回池。
+                tracing::warn!("read snapshot commit failed, closing connection: {e}");
+            }
+        }
     }
 }
 

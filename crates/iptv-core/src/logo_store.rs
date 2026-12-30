@@ -323,9 +323,13 @@ pub async fn mirror_logo_if_configured(
     static MIRROR_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
     // C32-L12：单张总预算 60 秒（下载 30+解码排队/解码
     // 20+PUT×3 曾最长约 110 秒）。
+    // C37-L4：同一 deadline 贯穿下载+上传——旧版外层 60 秒
+    // 与 upload_logo 内层 60 秒嵌套，下载耗 30 秒后上传段
+    // 仍按 60 秒跑、外层先取消，PUT 可能已落对象成孤儿。
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     match tokio::time::timeout(std::time::Duration::from_secs(60), async {
         let _permit = MIRROR_SEM.acquire().await.ok();
-        mirror_logo(cfg, logo_url).await
+        mirror_logo(cfg, logo_url, deadline).await
     })
     .await
     {
@@ -349,9 +353,13 @@ pub async fn mirror_logo_if_configured(
     }
 }
 
-async fn mirror_logo(cfg: &S3Config, logo_url: &str) -> anyhow::Result<String> {
-    let (bytes, content_type) = fetch_logo_checked(logo_url).await?;
-    upload_logo(cfg, &bytes, content_type.as_deref(), logo_url).await
+async fn mirror_logo(
+    cfg: &S3Config,
+    logo_url: &str,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<String> {
+    let (bytes, content_type) = fetch_logo_checked(logo_url, deadline).await?;
+    upload_logo_with_deadline(cfg, &bytes, content_type.as_deref(), logo_url, deadline).await
 }
 
 /// 上传已下载好的台标字节：先过魔数校验（N9，魔数不符直接拒绝，
@@ -368,12 +376,31 @@ pub async fn upload_logo(
     source_url: &str,
 ) -> anyhow::Result<String> {
     // C32-L12：上传段总预算 60 秒。
-    tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        upload_logo_inner(cfg, bytes, content_type, source_url),
+    upload_logo_with_deadline(
+        cfg,
+        bytes,
+        content_type,
+        source_url,
+        tokio::time::Instant::now() + std::time::Duration::from_secs(60),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("logo upload timed out"))?
+}
+
+/// C37-L4：带调用方 deadline 的上传——解码排队/解码/每个
+/// PUT 都只用剩余预算，不再与外层 timeout 嵌套竞速取消
+/// 在途 PUT 留孤儿对象（内容寻址对象本可复用，但无引用
+/// 的孤儿仍占桶）。deadline 已过直接失败保留直链。
+pub async fn upload_logo_with_deadline(
+    cfg: &S3Config,
+    bytes: &[u8],
+    content_type: Option<&str>,
+    source_url: &str,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<String> {
+    if tokio::time::Instant::now() >= deadline {
+        anyhow::bail!("logo upload timed out");
+    }
+    upload_logo_inner(cfg, bytes, content_type, source_url, deadline).await
 }
 
 async fn upload_logo_inner(
@@ -381,6 +408,7 @@ async fn upload_logo_inner(
     bytes: &[u8],
     content_type: Option<&str>,
     source_url: &str,
+    deadline: tokio::time::Instant,
 ) -> anyhow::Result<String> {
     // N9：魔数是唯一可信的类型依据；SVG/HTML/随机字节在这里被拒。
     let detected = detect_image_format(bytes)
@@ -393,7 +421,7 @@ async fn upload_logo_inner(
         .build()?;
     // m9：可解码的格式先试缩略图；成功则直接返回 256px 档地址。
     if let Some(format) = detected.thumbnail_format() {
-        match try_upload_thumbnails(&client, cfg, bytes, format, detected).await {
+        match try_upload_thumbnails(&client, cfg, bytes, format, detected, deadline).await {
             Some(url) => return Ok(url),
             None => {
                 tracing::warn!("logo thumbnail failed, falling back to original upload");
@@ -407,19 +435,28 @@ async fn upload_logo_inner(
         Some(k) if k.ends_with(&format!(".{}", detected.ext())) => k,
         _ => format!("logos/{}.{}", sha256_hex(bytes), detected.ext()),
     };
-    put_object(&client, cfg, &key, bytes, Some(detected.content_type())).await?;
+    put_object(
+        &client,
+        cfg,
+        &key,
+        bytes,
+        Some(detected.content_type()),
+        deadline,
+    )
+    .await?;
     Ok(cfg.public_url(&key))
 }
 
-/// 生成并上传两档缩略图，成功返回 256px 档的公开地址；任一步失败
-/// 返回 `None`（调用方回退原图转存）。两档都上传成功才算成功，
-/// 避免 `logo_url` 指向的 256px 档缺失而 128px 档孤悬。
+/// 生成并上传两档缩略图，成功返回 256px 档的公开地址；解码或
+/// 256 档上传失败返回 `None`（调用方回退原图转存）。C37-L4：
+/// 先传 256 档，128 档失败只记 warn 不整单回退。
 async fn try_upload_thumbnails(
     client: &reqwest::Client,
     cfg: &S3Config,
     bytes: &[u8],
     format: image::ImageFormat,
     detected: DetectedImage,
+    deadline: tokio::time::Instant,
 ) -> Option<String> {
     // 中27：解码+缩放是纯 CPU，spawn_blocking 不占 tokio
     // async 线程（旧版同步解码阻塞 worker/API 任务线程）。
@@ -428,14 +465,25 @@ async fn try_upload_thumbnails(
     // blocking 任务——超时弃任务后僵尸仍占许可，后续解码
     // 排队/超时而不是无限累积僵尸占 blocking 线程+内存。
     static DECODE_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-    let permit = tokio::time::timeout(std::time::Duration::from_secs(10), DECODE_SEM.acquire())
-        .await
-        .ok()?
-        .ok()?;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+    let permit = tokio::time::timeout(
+        remaining.min(std::time::Duration::from_secs(10)),
+        DECODE_SEM.acquire(),
+    )
+    .await
+    .ok()?
+    .ok()?;
     // 低9（v0.1.27）：解码加 10 秒超时——病理图片解码
     // 不再无限占 blocking 线程（超时任务跑完自弃）。
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
     let (thumb128, thumb256) = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+        remaining.min(std::time::Duration::from_secs(10)),
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             make_thumbnails(&owned, format)
@@ -447,12 +495,33 @@ async fn try_upload_thumbnails(
     let key128 = thumbnail_key_for(&thumb128, detected.ext());
     let key256 = thumbnail_key_for(&thumb256, detected.ext());
     let content_type = detected.content_type();
-    put_object(client, cfg, &key128, &thumb128, Some(content_type))
-        .await
-        .ok()?;
-    put_object(client, cfg, &key256, &thumb256, Some(content_type))
-        .await
-        .ok()?;
+    // C37-L4：先 PUT logo_url 实际指向的 256 档——旧版先
+    // 128 后 256，256 失败/超时留 128 孤儿且回退原图再传
+    // 一份。256 成功后 128 失败只记 warn 仍返回 256（小图
+    // 档缺失不影响主台标），不再整单回退。内容寻址对象
+    // 可能被其他频道引用，故不做 DELETE 清理。
+    put_object(
+        client,
+        cfg,
+        &key256,
+        &thumb256,
+        Some(content_type),
+        deadline,
+    )
+    .await
+    .ok()?;
+    if let Err(e) = put_object(
+        client,
+        cfg,
+        &key128,
+        &thumb128,
+        Some(content_type),
+        deadline,
+    )
+    .await
+    {
+        tracing::warn!("logo thumbnail 128 upload failed (256 kept): {e:#}");
+    }
     Some(cfg.public_url(&key256))
 }
 
@@ -461,10 +530,15 @@ async fn try_upload_thumbnails(
 /// 连接固定到该 IP，不再让 reqwest 二次解析同一主机名，DNS 重绑定
 /// 无窗口；3xx 带 Location 时解析相对地址后继续，最多跟 3 跳；
 /// 响应体流式读，超 `LOGO_MAX_BYTES` 立即断流报错。
-async fn fetch_logo_checked(url: &str) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+async fn fetch_logo_checked(
+    url: &str,
+    outer_deadline: tokio::time::Instant,
+) -> anyhow::Result<(Vec<u8>, Option<String>)> {
     // C-L9：整条下载链（DNS+逐跳+读体）30 秒总预算，
-    // 不再每跳各 15 秒叠加到 60 秒+。
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    // 不再每跳各 15 秒叠加到 60 秒+。C37-L4：再与调用方
+    // 总 deadline 取小，下载不吃掉上传预算后被外层取消。
+    let deadline =
+        outer_deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(30));
     let mut current = url.to_string();
     for _ in 0..=3 {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -484,7 +558,15 @@ async fn fetch_logo_checked(url: &str) -> anyhow::Result<(Vec<u8>, Option<String
             if remaining.is_zero() {
                 anyhow::bail!("logo fetch timed out");
             }
-            match tokio::time::timeout(remaining, client.get(&current).send()).await {
+            // C37-M6：单 IP 等头上限 10 秒（末个 IP 用满剩余
+            // 预算），头 stall 回退下一已校验 IP，不再首 IP
+            // 挂满整条下载预算。
+            let attempt_budget = if i + 1 < ips.len() {
+                remaining.min(std::time::Duration::from_secs(10))
+            } else {
+                remaining
+            };
+            match tokio::time::timeout(attempt_budget, client.get(&current).send()).await {
                 Ok(Ok(r)) => {
                     resp = Some(r);
                     break;
@@ -496,7 +578,13 @@ async fn fetch_logo_checked(url: &str) -> anyhow::Result<(Vec<u8>, Option<String
                         break;
                     }
                 }
-                Err(_) => anyhow::bail!("logo fetch timed out"),
+                Err(_) => {
+                    if i + 1 < ips.len() {
+                        last_err = Some(anyhow::anyhow!("logo fetch header timed out"));
+                        continue;
+                    }
+                    anyhow::bail!("logo fetch timed out")
+                }
             }
         }
         let mut resp = match resp {
@@ -579,6 +667,28 @@ fn pinned_client(url: &reqwest::Url, ip: std::net::IpAddr) -> reqwest::Client {
 /// SigV4 签名 PUT 一个对象到 S3（path-style）。签名头：
 /// `host` / `x-amz-content-sha256` / `x-amz-date`。
 async fn put_object(
+    client: &reqwest::Client,
+    cfg: &S3Config,
+    key: &str,
+    bytes: &[u8],
+    content_type: Option<&str>,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<()> {
+    // C37-L4：单 PUT 只用剩余预算（上限 30 秒），与外层
+    // deadline 同步收尾，不被嵌套 timeout 中途取消。
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        anyhow::bail!("logo upload timed out");
+    }
+    tokio::time::timeout(
+        remaining.min(std::time::Duration::from_secs(30)),
+        put_object_inner(client, cfg, key, bytes, content_type),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("logo upload timed out"))?
+}
+
+async fn put_object_inner(
     client: &reqwest::Client,
     cfg: &S3Config,
     key: &str,

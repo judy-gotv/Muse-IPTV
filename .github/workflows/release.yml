@@ -101,13 +101,8 @@ jobs:
         # 含 `";…;#` 的合法 tag 名可注入脚本（token 带 contents write）。
         env:
           REF_NAME: ${{ github.ref_name }}
-        run: |
-          version="$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)"
-          if [ "$REF_NAME" != "v$version" ]; then
-            echo "::error::tag $REF_NAME != v$version (Cargo workspace version)"
-            exit 1
-          fi
-          echo "tag $REF_NAME matches Cargo version $version"
+        # B37-M3/L26: version_check accepts v<version>[-<pre>].
+        run: python3 .github/workflows/version_check.py --tag "$REF_NAME"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch pinned 2026-12-27
         with:
           toolchain: "1.100"
@@ -306,25 +301,39 @@ jobs:
           for f in iptv-portal.js iptv-portal.wasm iptv-admin.js iptv-admin.wasm; do
             test -f "$PKG/site/pkg/$f" || { echo "::error::missing $PKG/site/pkg/$f"; exit 1; }
           done
-          # B-L15: glibc baseline precheck on the native linux-x86_64
-          # leg (ubuntu-22.04 = glibc 2.35); a runner image bump that
-          # silently raises the baseline fails here, not on user hosts.
-          if [ "${{ matrix.pkg_os }}-${{ matrix.pkg_arch }}" = "linux-x86_64" ]; then
-            python3 - "$PKG" <<'PY'
+          # B37-L25: arch assertion for the five binaries +
+          # glibc baseline on every linux leg (strings works
+          # cross-arch where objdump would not; ubuntu-22.04
+          # baseline is glibc 2.35).
+          python3 - "$PKG" "${{ matrix.pkg_os }}" "${{ matrix.pkg_arch }}" <<'PY'
           import re, subprocess, sys
-          pkg = sys.argv[1]
+          pkg, pkg_os, pkg_arch = sys.argv[1], sys.argv[2], sys.argv[3]
+          want = {
+              ("linux", "x86_64"): "x86-64",
+              ("linux", "aarch64"): "aarch64",
+              ("linux", "armv7"): "ARM",
+              ("macos", "x86_64"): "x86_64",
+              ("macos", "aarch64"): "arm64",
+          }.get((pkg_os, pkg_arch), "")
           worst = (0, 0)
           for b in ["iptv-api", "iptv-worker", "iptv-portal", "iptv-admin", "iptv-gateway"]:
-              out = subprocess.run(["objdump", "-T", pkg + "/" + b],
-                                   capture_output=True, text=True).stdout
-              for major, minor in re.findall(r"GLIBC_(\d+)\.(\d+)", out):
-                  worst = max(worst, (int(major), int(minor)))
-          print("max GLIBC required: %d.%d" % worst)
-          if worst > (2, 35):
-              print("::error::glibc baseline exceeded: %d.%d > 2.35" % worst)
-              sys.exit(1)
+              ft = subprocess.run(["file", "-b", pkg + "/" + b],
+                                  capture_output=True, text=True).stdout
+              print(b, ft.strip())
+              if want and want not in ft:
+                  print("::error::binary arch mismatch: " + b + " " + ft)
+                  sys.exit(1)
+              if pkg_os == "linux":
+                  out = subprocess.run(["strings", pkg + "/" + b],
+                                       capture_output=True, text=True).stdout
+                  for major, minor in re.findall(r"GLIBC_(\d+)\.(\d+)", out):
+                      worst = max(worst, (int(major), int(minor)))
+          if pkg_os == "linux":
+              print("max GLIBC required: %d.%d" % worst)
+              if worst > (2, 35):
+                  print("::error::glibc baseline exceeded: %d.%d > 2.35" % worst)
+                  sys.exit(1)
           PY
-          fi
           # B-L15: reproducible tar where GNU tar is available
           # (linux legs); macOS bsdtar lacks --sort=name, plain tar.
           if tar --version 2>/dev/null | grep -q GNU; then
@@ -332,7 +341,7 @@ jobs:
           else
             tar -czf "$PKG.tar.gz" "$PKG"
           fi
-          sha256sum "$PKG.tar.gz" >> SHA256SUMS
+          sha256sum "$PKG.tar.gz" >> "SHA256SUMS-${{ matrix.pkg_os }}-${{ matrix.pkg_arch }}"
           echo "PKG=$PKG.tar.gz" >> "$GITHUB_ENV"
       - name: package (windows)
         if: matrix.pkg_os == 'windows'
@@ -357,8 +366,15 @@ jobs:
           foreach ($f in @("iptv-portal.js","iptv-portal.wasm","iptv-admin.js","iptv-admin.wasm")) {
             if (-not (Test-Path "$Pkg/site/pkg/$f")) { throw "missing $Pkg/site/pkg/$f" }
           }
+          # B37-L25: PE machine assertion (x86_64 = 0x8664).
+          foreach ($b in @("iptv-api.exe","iptv-worker.exe","iptv-portal.exe","iptv-admin.exe","iptv-gateway.exe")) {
+            $bytes = [System.IO.File]::ReadAllBytes((Join-Path $Pkg $b))
+            $peOff = [System.BitConverter]::ToInt32($bytes, 0x3C)
+            $machine = [System.BitConverter]::ToUInt16($bytes, $peOff + 4)
+            if ($machine -ne 0x8664) { throw "binary $b is not x86_64 PE (machine=$machine)" }
+          }
           Compress-Archive -Path $Pkg -DestinationPath "$Pkg.zip"
-          (Get-FileHash -Algorithm SHA256 "$Pkg.zip").Hash.ToLower() + "  $Pkg.zip" | Out-File -Append -Encoding ascii SHA256SUMS
+          (Get-FileHash -Algorithm SHA256 "$Pkg.zip").Hash.ToLower() + "  $Pkg.zip" | Out-File -Append -Encoding ascii "SHA256SUMS-windows-x86_64"
           echo "PKG=$Pkg.zip" >> $env:GITHUB_ENV
       # B-M4: attest this package in the job that built it, so
       # install.sh/install.ps1 `gh attestation verify` proves the
@@ -379,10 +395,12 @@ jobs:
           overwrite: true
           # N2-B5：无文件匹配直接失败，不静默 warn 发布残缺包集。
           if-no-files-found: error
+          # B37-L25: per-arch SHA256SUMS names; merge-multiple
+          # download no longer overwrites them nondeterministically.
           path: |
             muse-iptv-*.tar.gz
             muse-iptv-*.zip
-            SHA256SUMS
+            SHA256SUMS-*
 
   release:
     name: publish release
@@ -518,10 +536,6 @@ jobs:
       # N3-B7/B-M4: packages are attested in their build jobs;
       # this attests the merged SHA256SUMS generated here. Install
       # scripts verify the package attestation with gh when present.
-      - name: attest build provenance
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
-        with:
-          subject-path: SHA256SUMS
       # B-L7: make_latest is explicit. Publishing an older tag
       # (hotfix backport / rerun) or a prerelease must not steal
       # releases/latest from a newer stable release; install
@@ -533,7 +547,18 @@ jobs:
           GH_REPO: ${{ github.repository }}
           REF_NAME: ${{ github.ref_name }}
         run: |
-          current="$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>/dev/null || echo '')"
+          # B37-L3: distinguish "no latest yet" (404) from API
+          # failure; the latter must abort, not fail open to
+          # make_latest=true and steal latest on an old rerun.
+          if current="$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>latest-error.txt)"; then
+            :
+          elif grep -qiE 'HTTP 404|Not Found' latest-error.txt; then
+            current=""
+          else
+            echo "::error::gh api releases/latest failed; refusing to guess make_latest"
+            cat latest-error.txt
+            exit 1
+          fi
           echo "current latest: ${current:-none}; publishing: $REF_NAME"
           python3 - "$REF_NAME" "$current" >> "$GITHUB_OUTPUT" <<'PY'
           import re, sys
@@ -571,6 +596,13 @@ jobs:
             Docker：`ghcr.io/judy-gotv/muse-iptv:${{ github.ref_name }}`（amd64/arm64，镜像由 Docker workflow 独立构建，构建完成后可用；若暂时拉不到请稍后重试，进度见 https://github.com/judy-gotv/Muse-IPTV/actions/workflows/docker.yml ）
           # N3-B1：显式清单，不用扩展名 glob。
           files: ${{ steps.merge.outputs.files }}
+      # B37-L25: attest SHA256SUMS only after the release
+      # exists; attesting before create left orphan
+      # attestations when publishing failed.
+      - name: attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: SHA256SUMS
       # B-M3/N3-B2: prune stale assets only AFTER create release
       # succeeded (same-tag rerun / moved tag leftovers would not
       # match the new SHA256SUMS). Pruning before create meant a

@@ -294,7 +294,8 @@ async fn api_post<B: Serialize, T: DeserializeOwned>(
     if let Some(s) = sid {
         cookie.push_str(&format!("iptv_portal_sid={s}"));
     }
-    if let Some(c) = parts_cookie("iptv_csrf") {
+    // F37-L1：空 token 不转发（API 双提交恒拒且无自愈）。
+    if let Some(c) = parts_cookie("iptv_csrf").filter(|v| !v.trim().is_empty()) {
         if !cookie.is_empty() {
             cookie.push_str("; ");
         }
@@ -1271,6 +1272,10 @@ fn ChannelsPage() -> impl IntoView {
         <PortalLayout title=t_or("common.nav-channels", "My Channels") active="channels">
             <form method="get" action="/channels" style="display:flex;gap:8px;margin-bottom:12px">
                 <SearchField value=q().unwrap_or_default() placeholder=t_or("common.search", "Search")/>
+                // F37-L9：搜索提交保留当前分组（组合筛选不互丢）。
+                {group().filter(|g| !g.is_empty()).map(|g| view! {
+                    <input type="hidden" name="group" value=g/>
+                })}
                 <button class="btn btn-tinted" type="submit">{t_or("common.search", "Search")}</button>
             </form>
             <Suspense fallback=LoadingSkeleton>
@@ -1284,7 +1289,12 @@ fn ChannelsPage() -> impl IntoView {
                         if !sel.is_empty() && !opts.iter().any(|(v, _)| *v == sel) {
                             opts.push((sel.clone(), sel.clone()));
                         }
-                        view! { <div style="margin-bottom:12px"><SegmentedControl options=opts selected=sel link_base="/channels?group="/></div> }.into_any()
+                        // F37-L9：分组链接保留当前搜索词。
+                        let link_base = match q().filter(|v| !v.is_empty()) {
+                            Some(qv) => format!("/channels?q={}&group=", pct_encode_query(&qv)),
+                            None => "/channels?group=".to_string(),
+                        };
+                        view! { <div style="margin-bottom:12px"><SegmentedControl options=opts selected=sel link_base=link_base/></div> }.into_any()
                     }
                     _ => view! { "" }.into_any(),
                 })}

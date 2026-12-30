@@ -402,6 +402,12 @@ pub fn TextField(
     /// HTML pattern 校验（旧 F6：订阅 Token 格式前端先拦）。
     #[prop(optional, into)]
     pattern: Option<String>,
+    /// 数值下限（F37-L5：积分等输入前端先拦负数）。
+    #[prop(optional, into)]
+    min: Option<String>,
+    /// 数值步进（F37-L5）。
+    #[prop(optional, into)]
+    step: Option<String>,
 ) -> impl IntoView {
     let id = id.unwrap_or_else(|| name.clone());
     view! {
@@ -416,6 +422,8 @@ pub fn TextField(
                 placeholder=placeholder.unwrap_or_default()
                 required=required
                 pattern=pattern
+                min=min
+                step=step
                 autocomplete=autocomplete.unwrap_or_default()
                 autocapitalize="off"
 
@@ -478,8 +486,94 @@ pub fn Sheet(
     // 故用组件顶层的 Rust if 分支：关闭时渲染空片段。
     if open {
         let label = title.clone();
+        // F37-L8：aria-modal 必须配焦点管理——打开时焦点进
+        // 对话框（首个可聚焦元素，无则对话框本身），Esc 关闭，
+        // Tab 在框内循环，关闭/卸载时焦点归还打开前元素。
+        let sheet_ref = NodeRef::<leptos::html::Div>::new();
+        Effect::new(move |_| {
+            #[cfg(target_arch = "wasm32")]
+            {
+                use leptos::wasm_bindgen::JsCast;
+                if let Some(el) = sheet_ref.get() {
+                    let prev = leptos::web_sys::window()
+                        .and_then(|w| w.document())
+                        .and_then(|d| d.active_element());
+                    on_cleanup(move || {
+                        if let Some(prev) = prev {
+                            if let Ok(prev) = prev.dyn_into::<leptos::web_sys::HtmlElement>() {
+                                let _ = prev.focus();
+                            }
+                        }
+                    });
+                    let target = el
+                        .query_selector(
+                            "button:not([disabled]), a[href], input, select, textarea, [tabindex]",
+                        )
+                        .ok()
+                        .flatten()
+                        .and_then(|n| n.dyn_into::<leptos::web_sys::HtmlElement>().ok());
+                    match target {
+                        Some(t) => {
+                            let _ = t.focus();
+                        }
+                        None => {
+                            let _ = el.focus();
+                        }
+                    }
+                }
+            }
+        });
+        let on_keydown = move |ev: leptos::ev::KeyboardEvent| {
+            #[cfg(target_arch = "wasm32")]
+            {
+                use leptos::wasm_bindgen::JsCast;
+                if ev.key() == "Escape" {
+                    if let Some(cb) = on_close {
+                        ev.prevent_default();
+                        cb.run(());
+                    }
+                    return;
+                }
+                if ev.key() != "Tab" {
+                    return;
+                }
+                let Some(el) = sheet_ref.get() else { return };
+                let Ok(list) = el.query_selector_all(
+                    "button:not([disabled]), a[href], input:not([disabled]), select, textarea, [tabindex]",
+                ) else {
+                    return;
+                };
+                if list.length() == 0 {
+                    ev.prevent_default();
+                    return;
+                }
+                let first = list.item(0);
+                let last = list.item(list.length() - 1);
+                let active = leptos::web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.active_element())
+                    .and_then(|a| a.dyn_into::<leptos::web_sys::Node>().ok());
+                let at_first = active.is_some() && active == first;
+                let at_last = active.is_some() && active == last;
+                let target = if ev.shift_key() && at_first {
+                    last
+                } else if !ev.shift_key() && at_last {
+                    first
+                } else {
+                    None
+                };
+                if let Some(node) = target {
+                    if let Ok(el) = node.dyn_into::<leptos::web_sys::HtmlElement>() {
+                        ev.prevent_default();
+                        let _ = el.focus();
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = ev;
+        };
         view! {
-            <div class="sheet-overlay" role="dialog" aria-modal="true" aria-label=label>
+            <div class="sheet-overlay" role="dialog" aria-modal="true" aria-label=label node_ref=sheet_ref tabindex="-1" on:keydown=on_keydown>
                 <div class="sheet">
                     <div style="display:flex;justify-content:space-between;align-items:center">
                         <h2 class="sheet-title">{title}</h2>
@@ -516,10 +610,44 @@ pub fn Alert(
         AlertTone::Warning => "border:2px solid var(--c-warning)",
         AlertTone::Info => "",
     };
+    // F37-L8：Alert 同样补初始焦点与焦点归还；role 用
+    // alertdialog（带操作按钮的模态），不再裸 role=alert。
+    let alert_ref = NodeRef::<leptos::html::Div>::new();
+    Effect::new(move |_| {
+        #[cfg(target_arch = "wasm32")]
+        {
+            use leptos::wasm_bindgen::JsCast;
+            if let Some(el) = alert_ref.get() {
+                let prev = leptos::web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.active_element());
+                on_cleanup(move || {
+                    if let Some(prev) = prev {
+                        if let Ok(prev) = prev.dyn_into::<leptos::web_sys::HtmlElement>() {
+                            let _ = prev.focus();
+                        }
+                    }
+                });
+                let target = el
+                    .query_selector("button:not([disabled]), a[href], input, [tabindex]")
+                    .ok()
+                    .flatten()
+                    .and_then(|n| n.dyn_into::<leptos::web_sys::HtmlElement>().ok());
+                match target {
+                    Some(t) => {
+                        let _ = t.focus();
+                    }
+                    None => {
+                        let _ = el.focus();
+                    }
+                }
+            }
+        }
+    });
     view! {
         <div class="alert-overlay">
-            <div class=cls role="alert" style=style>
-                <h2 class="alert-title">{title}</h2>
+            <div class=cls role="alertdialog" aria-modal="true" aria-label=title.clone() style=style node_ref=alert_ref tabindex="-1">
+                <h2 class="alert-title">{title.clone()}</h2>
                 <p class="alert-message">{message}</p>
                 <div class="alert-actions">{children()}</div>
             </div>

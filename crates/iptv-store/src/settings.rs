@@ -24,7 +24,10 @@ impl Store {
             .map(|c| c.as_ref().map(|(g, _, _)| *g).unwrap_or(0))
             .unwrap_or(0);
         // 缓存未命中/过期：整表读出并填缓存（一次查询供后续 60 秒内所有键用）。
-        let all = self.list_settings().await?;
+        // B37-L16：缓存装载走游标分页全量，不再借
+        // list_settings 的 LIMIT 1000 截断（>1000 键时尾部
+        // 设置在缓存里永久缺失、读成默认值）。
+        let all = self.load_all_settings().await?;
         let mut map = HashMap::with_capacity(all.len());
         for s in all {
             map.insert(s.key, s.value);
@@ -168,9 +171,22 @@ impl Store {
         };
         let sql = ph(sql, self.dialect);
         let now = epoch(Utc::now());
+        // B37-L16：批量写按 key 排序去重（后者胜）——
+        // 并发两批以不同键序 upsert 同一组键时锁序一致，
+        // 不再交叉死锁。
+        let mut sorted: Vec<(String, serde_json::Value)> = items.to_vec();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        sorted.dedup_by(|next, keep| {
+            if next.0 == keep.0 {
+                keep.1 = next.1.clone();
+                true
+            } else {
+                false
+            }
+        });
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
-            for (key, value) in items {
+            for (key, value) in &sorted {
                 sqlx::query(&sql)
                     .bind(key)
                     .bind(json_text(value))
@@ -195,11 +211,44 @@ impl Store {
         Ok(())
     }
 
+    /// B37-L16：设置全量游标分页装载（缓存用），内部键
+    /// SQL 层过滤；单页 1000、总数不限。
+    async fn load_all_settings(&self) -> anyhow::Result<Vec<SystemSetting>> {
+        let mut out = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let rows = sqlx::query(&ph(
+                "SELECT setting_key, setting_value, updated_at FROM system_setting WHERE substr(setting_key, 1, 25) <> '__group_rename_pending__:' AND setting_key <> '__group_rename_mutex__' AND setting_key NOT IN ('default_max_concurrent_sessions', 'default_max_bound_devices', 'single_ip_token_limit', 'ticket_ttl_sec') AND setting_key > ? ORDER BY setting_key ASC LIMIT 1000",
+                self.dialect,
+            ))
+            .bind(&cursor)
+            .fetch_all(&self.pool)
+            .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for r in &rows {
+                let key: String = r.try_get("setting_key")?;
+                cursor = key.clone();
+                let value = r_string(r, "setting_value")?;
+                out.push(SystemSetting {
+                    key,
+                    value: serde_json::from_str(&value).unwrap_or(serde_json::Value::Null),
+                    updated_at: r_ts(r, "updated_at")?,
+                });
+            }
+            if rows.len() < 1000 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn list_settings(&self) -> anyhow::Result<Vec<SystemSetting>> {
         // B32-L7：内部 pending/退役键在 SQL 层过滤，
         // 不再挤占 LIMIT 1001 把真设置截断掉。
         let rows = sqlx::query(
-            "SELECT setting_key, setting_value, updated_at FROM system_setting WHERE substr(setting_key, 1, 25) <> '__group_rename_pending__:' AND setting_key NOT IN ('default_max_concurrent_sessions', 'default_max_bound_devices', 'single_ip_token_limit', 'ticket_ttl_sec') ORDER BY setting_key ASC LIMIT 1001",
+            "SELECT setting_key, setting_value, updated_at FROM system_setting WHERE substr(setting_key, 1, 25) <> '__group_rename_pending__:' AND setting_key <> '__group_rename_mutex__' AND setting_key NOT IN ('default_max_concurrent_sessions', 'default_max_bound_devices', 'single_ip_token_limit', 'ticket_ttl_sec') ORDER BY setting_key ASC LIMIT 1001",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -219,6 +268,7 @@ impl Store {
                     | "single_ip_token_limit"
                     | "ticket_ttl_sec"
             ) || key.starts_with("__group_rename_pending__:")
+                || key == "__group_rename_mutex__"
             {
                 // __group_rename_pending__:* 是分组改名级联的
                 // 内部续跑记录（B-M4），不展示给管理员。

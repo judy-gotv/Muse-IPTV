@@ -84,20 +84,15 @@ pub async fn start(
         .max(0);
     // A-M3（v0.1.31 审计）：活跃实例上限 32 下沉 store
     // acquire 事务内（清单/start 共用、同指纹续接不新增），
-    // 此处只取活跃会话供余额不足续播判定，不再事务外预检。
-    let active = state
-        .store
-        .active_sessions_for_user(auth.user_id)
-        .await
-        .map_err(ApiError::from)?;
-    let fresh: Vec<_> = active
-        .iter()
-        .filter(|sess| now.timestamp() - sess.last_heartbeat_at.timestamp() <= 120)
-        .collect();
+    // 此处不再事务外预检上限。A37-L7：续播判定以租约
+    // 活动时间为准，不看会话心跳（心跳不续租约，
+    // 暂停页心跳新鲜会误判可续播、白建新租约再被拒）。
     if account.user.points_balance < cost {
-        let resumable = fresh
-            .iter()
-            .any(|sess| sess.channel_id == channel.id && sess.charged_at.is_some());
+        let resumable = state
+            .store
+            .has_resumable_charged_lease(auth.user_id, channel.id, now)
+            .await
+            .map_err(ApiError::from)?;
         if !resumable {
             return Err(ApiError::new(
                 ErrorCode::InsufficientPoints,
