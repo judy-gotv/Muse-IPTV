@@ -1435,7 +1435,7 @@ IPTV_ADMIN_PASSWORD=$adminPassFinal
   if (-not (Get-EnvValue $EnvFile "IPTV_PORTAL_BASE")) { Set-EnvValue $EnvFile "IPTV_PORTAL_BASE" "http://127.0.0.1:18081" }
   if (-not (Get-EnvValue $EnvFile "IPTV_ADMIN_BASE")) { Set-EnvValue $EnvFile "IPTV_ADMIN_BASE" "http://127.0.0.1:18082" }
   # B4：升级补前端产物位置（旧 .env 没有这一行时才写）。
-  if (-not (Get-EnvValue $EnvFile "LEPTOS_SITE_ROOT")) { Set-EnvValue $EnvFile "LEPTOS_SITE_ROOT" "`"$InstallDir\site`" }
+  if (-not (Get-EnvValue $EnvFile "LEPTOS_SITE_ROOT")) { Set-EnvValue $EnvFile "LEPTOS_SITE_ROOT" "`"$InstallDir\site`"" }
   Write-Host "配置文件已存在：$EnvFile（保留原密钥与管理员密码，已按单端口布局迁移）"
 }
 # B-M2/B-M1: back up the old DB trio before starting services:
