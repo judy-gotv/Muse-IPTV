@@ -509,7 +509,25 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           ASSET_FILES: ${{ steps.merge.outputs.files }}
         run: |
-          if gh release view "$REF_NAME" --json assets --jq '.assets[].name' > existing-assets.txt 2> view-error.txt; then
+          # v0.1.41: retry transient gh/API failures (v0.1.40
+          # Release #51 died on a GitHub internal server error);
+          # "release not found" is a definitive answer, no retry.
+          view_ok=0
+          attempt=1
+          while [ "$attempt" -le 5 ]; do
+            if gh release view "$REF_NAME" --json assets --jq '.assets[].name' > existing-assets.txt 2> view-error.txt; then
+              view_ok=1
+              break
+            fi
+            if grep -qi "release not found" view-error.txt; then
+              break
+            fi
+            echo "gh release view attempt $attempt failed; retrying"
+            cat view-error.txt
+            sleep $((attempt * 10))
+            attempt=$((attempt + 1))
+          done
+          if [ "$view_ok" = "1" ]; then
             echo "existing assets:"
             cat existing-assets.txt
             shrink=0
@@ -550,12 +568,29 @@ jobs:
           # B37-L3: distinguish "no latest yet" (404) from API
           # failure; the latter must abort, not fail open to
           # make_latest=true and steal latest on an old rerun.
-          if current="$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>latest-error.txt)"; then
-            :
-          elif grep -qiE 'HTTP 404|Not Found' latest-error.txt; then
-            current=""
-          else
-            echo "::error::gh api releases/latest failed; refusing to guess make_latest"
+          # v0.1.41: retry transient API failures first (v0.1.40
+          # Release #51 died here on a GitHub internal server
+          # error after all packages had built); 404 is final.
+          current=""
+          latest_ok=0
+          attempt=1
+          while [ "$attempt" -le 5 ]; do
+            if current="$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>latest-error.txt)"; then
+              latest_ok=1
+              break
+            fi
+            if grep -qiE 'HTTP 404|Not Found' latest-error.txt; then
+              current=""
+              latest_ok=1
+              break
+            fi
+            echo "gh api releases/latest attempt $attempt failed; retrying"
+            cat latest-error.txt
+            sleep $((attempt * 10))
+            attempt=$((attempt + 1))
+          done
+          if [ "$latest_ok" != "1" ]; then
+            echo "::error::gh api releases/latest failed after retries; refusing to guess make_latest"
             cat latest-error.txt
             exit 1
           fi
@@ -616,7 +651,19 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           ASSET_FILES: ${{ steps.merge.outputs.files }}
         run: |
-          if ! gh release view "$REF_NAME" --json assets --jq '.assets[].name' > existing-assets.txt; then
+          # v0.1.41: retry transient gh/API failures.
+          view_ok=0
+          attempt=1
+          while [ "$attempt" -le 5 ]; do
+            if gh release view "$REF_NAME" --json assets --jq '.assets[].name' > existing-assets.txt; then
+              view_ok=1
+              break
+            fi
+            echo "gh release view attempt $attempt failed; retrying"
+            sleep $((attempt * 10))
+            attempt=$((attempt + 1))
+          done
+          if [ "$view_ok" != "1" ]; then
             echo "::error::gh release view failed after create; cannot prune safely"
             exit 1
           fi
@@ -648,7 +695,20 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           ASSET_FILES: ${{ steps.merge.outputs.files }}
         run: |
-          gh release view "$REF_NAME" --json assets --jq '.assets[].name' | sort > actual-assets.txt
+          # v0.1.41: retry transient gh/API failures.
+          view_ok=0
+          attempt=1
+          while [ "$attempt" -le 5 ]; do
+            if gh release view "$REF_NAME" --json assets --jq '.assets[].name' > actual-unsorted.txt; then
+              view_ok=1
+              break
+            fi
+            echo "gh release view attempt $attempt failed; retrying"
+            sleep $((attempt * 10))
+            attempt=$((attempt + 1))
+          done
+          [ "$view_ok" = "1" ] || { echo "::error::gh release view failed after retries"; exit 1; }
+          sort actual-unsorted.txt > actual-assets.txt
           printf '%s\n' "$ASSET_FILES" | sed '/^$/d' | sort > expected-assets.txt
           echo "expected assets:"; cat expected-assets.txt
           echo "actual assets:"; cat actual-assets.txt
