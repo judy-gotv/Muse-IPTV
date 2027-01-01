@@ -277,6 +277,13 @@ async fn negotiate_locale_with_settings(
 fn trusted_proxy_nets() -> &'static Vec<(std::net::IpAddr, u8)> {
     static NETS: std::sync::OnceLock<Vec<(std::net::IpAddr, u8)>> = std::sync::OnceLock::new();
     NETS.get_or_init(|| {
+        // A44-L3：非法条目打日志（旧版静默丢弃，配错即全站
+        // 统一限流难定位）；IPv4-mapped CIDR 归一时 prefix
+        // 同步减 96（旧版 ::ffff:172.16.0.0/96 归一后 prefix
+        // 仍 96、钳到 /0 等效信任全部 IPv4）。prefix<96 的
+        // mapped 网段覆盖 mapped 之外地址，直接拒绝。
+        // 注：OnceLock 只读一次，改 env 须重启（与 argon2
+        // 并发同口径）。
         std::env::var("API_TRUSTED_PROXIES")
             .unwrap_or_default()
             .split(',')
@@ -285,19 +292,34 @@ fn trusted_proxy_nets() -> &'static Vec<(std::net::IpAddr, u8)> {
                 if part.is_empty() {
                     return None;
                 }
-                match part.split_once('/') {
+                let parsed = match part.split_once('/') {
                     Some((ip, prefix)) => {
                         let ip: std::net::IpAddr = ip.trim().parse().ok()?;
                         let prefix: u8 = prefix.trim().parse().ok()?;
                         let max = if ip.is_ipv4() { 32 } else { 128 };
-                        (prefix <= max).then_some((normalize_ip(ip), prefix))
+                        if prefix > max {
+                            return None;
+                        }
+                        match ip {
+                            std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => {
+                                if prefix < 96 {
+                                    return None;
+                                }
+                                Some((normalize_ip(ip), prefix - 96))
+                            }
+                            _ => Some((normalize_ip(ip), prefix)),
+                        }
                     }
                     None => {
                         let ip: std::net::IpAddr = part.parse().ok()?;
                         let ip = normalize_ip(ip);
                         Some((ip, if ip.is_ipv4() { 32 } else { 128 }))
                     }
+                };
+                if parsed.is_none() {
+                    tracing::warn!("API_TRUSTED_PROXIES entry ignored (invalid): {part}");
                 }
+                parsed
             })
             .collect()
     })
@@ -349,27 +371,58 @@ pub fn peer_trusts_forwarded(peer: Option<std::net::SocketAddr>) -> bool {
     ip_is_trusted_proxy(peer.ip())
 }
 
-/// 客户端 IP：可信对端时按 XFF 可信链解析（从右往左跳过
-/// 可信跳，首个不可信即客户端——append 式反代下首项是
-/// 客户端自带伪造值，旧版取首项可任意轮换限流 IP）→
-/// X-Real-IP → 直连对端。不可信对端只认对端 IP。
+/// 客户端 IP：可信对端时按 XFF 可信链解析，与网关
+/// `resolve_client_ip` 同口径（A44-M3）：
+/// - `get_all` 合并全部 XFF 头（append 式反代以独立头
+///   追加真实 IP 时，旧版只读首头采信客户端自带值）；
+/// - 从右向左收集，遇非法跳截断（旧版 filter_map 丢弃，
+///   `fake, garbage, <可信跳>` 形态跳过 garbage 采信 fake）；
+/// - 链尾追加对端 IP，从右跳过可信跳，首个不可信即
+///   客户端；全链可信取倒数第二项（最左是客户端自报，
+///   旧版取最左）；
+/// - 条目上限 32（只看最右 32 项）。
+///
+/// 无可用 XFF 时回退 X-Real-IP → 直连对端。不可信对端
+/// 只认对端 IP。
 pub fn client_ip(headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> Option<String> {
     let peer_ip = peer.map(|p| normalize_ip(p.ip()));
     if !peer_trusts_forwarded(peer) {
         return peer_ip.map(|ip| ip.to_string());
     }
     let parse = |s: &str| s.trim().parse::<std::net::IpAddr>().ok().map(normalize_ip);
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        let hops: Vec<std::net::IpAddr> = xff.split(',').filter_map(parse).collect();
-        if !hops.is_empty() {
-            // 从右往左：跳过可信代理跳；全可信时取最左。
-            let mut client = hops[0];
-            for hop in hops.iter().rev() {
-                client = *hop;
+    let xff_values: Vec<&str> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    if !xff_values.is_empty() {
+        let joined = xff_values.join(",");
+        let entries: Vec<&str> = joined.split(',').collect();
+        let start = entries.len().saturating_sub(32);
+        let mut chain: Vec<std::net::IpAddr> = Vec::new();
+        for entry in entries[start..].iter().rev() {
+            match parse(entry) {
+                Some(ip) => chain.push(ip),
+                None => break,
+            }
+        }
+        chain.reverse();
+        if !chain.is_empty() {
+            if let Some(peer_ip) = peer_ip {
+                chain.push(peer_ip);
+            }
+            for hop in chain.iter().rev() {
                 if !ip_is_trusted_proxy(*hop) {
-                    break;
+                    return Some(hop.to_string());
                 }
             }
+            // 全链可信：取倒数第二项（对端亲眼看到的上一
+            // 跳），无上一跳用对端/链尾本身。
+            let client = if chain.len() >= 2 {
+                chain[chain.len() - 2]
+            } else {
+                chain[0]
+            };
             return Some(client.to_string());
         }
     }
@@ -445,7 +498,13 @@ pub fn fold_login_identifier(identifier: &str) -> String {
     // 大标识仍分桶、内存有界；合法标识 ≤254 字节不受影响。
     let trimmed = identifier.trim();
     if trimmed.len() > 254 {
-        return format!("\0h:{}", sha256_hex(trimmed.as_bytes()));
+        // A44-L14：超长哈希键大小写不敏感（旧版变体各占
+        // 一桶放大猜测预算；ASCII 小写足够，超长标识本就
+        // 不进 DB 查账号）。
+        return format!(
+            "\0h:{}",
+            sha256_hex(trimmed.to_ascii_lowercase().as_bytes())
+        );
     }
     // A37-M1：完整 NFKD 分解 + 去组合标记 + 小写，覆盖
     // 拉丁扩展附加（越南语 admịn）、İ 展开组合点、
@@ -462,9 +521,99 @@ pub fn fold_login_identifier(identifier: &str) -> String {
             // Mc 全剥，印度系等间距标记被过度折叠，可给
             // 受害者制造共享延迟。Cf 格式字符（双向控制、
             // 词连接符等 unicode_ci ignorable）一并剥。
+            // A44-L14：≥U+0900 的 Mn/Me 类组合标记（印度系
+            // 等非间距标记）一并剥——旧版只剥 <0x0900，存量
+            // 非 ASCII 邮箱的变体各占失败桶放大预算。Mc
+            // 间距标记（如天城文 ा U+093E）保留，避免过度
+            // 折叠（A42-L1 口径）。无 unicode-categories 依赖，
+            // 用主要 Mn/Me 区段表近似。
             let strip_mark = unicode_normalization::char::is_combining_mark(lower)
                 && (lower < '\u{0900}'
-                    || matches!(lower, '\u{20d0}'..='\u{20f0}' | '\u{fe20}'..='\u{fe2f}'));
+                    || matches!(
+                        lower,
+                        '\u{0900}'..='\u{0902}' | '\u{093a}' | '\u{093c}'
+                            | '\u{0941}'..='\u{0948}' | '\u{094d}'
+                            | '\u{0951}'..='\u{0957}' | '\u{0962}'..='\u{0963}'
+                            | '\u{0981}' | '\u{09bc}' | '\u{09c1}'..='\u{09c4}'
+                            | '\u{09cd}' | '\u{09e2}'..='\u{09e3}'
+                            | '\u{0a01}'..='\u{0a02}' | '\u{0a3c}'
+                            | '\u{0a41}'..='\u{0a42}' | '\u{0a47}'..='\u{0a48}'
+                            | '\u{0a4b}'..='\u{0a4d}' | '\u{0a51}'
+                            | '\u{0a70}'..='\u{0a71}' | '\u{0a75}'
+                            | '\u{0a81}'..='\u{0a82}' | '\u{0abc}'
+                            | '\u{0ac1}'..='\u{0ac5}' | '\u{0ac7}'..='\u{0ac8}'
+                            | '\u{0acd}' | '\u{0ae2}'..='\u{0ae3}'
+                            | '\u{0b01}' | '\u{0b3c}' | '\u{0b3f}'
+                            | '\u{0b41}'..='\u{0b44}' | '\u{0b4d}'
+                            | '\u{0b56}' | '\u{0b62}'..='\u{0b63}'
+                            | '\u{0b82}' | '\u{0bc0}' | '\u{0bcd}'
+                            | '\u{0c00}' | '\u{0c3e}'..='\u{0c40}'
+                            | '\u{0c46}'..='\u{0c48}' | '\u{0c4a}'..='\u{0c4d}'
+                            | '\u{0c55}'..='\u{0c56}' | '\u{0c62}'..='\u{0c63}'
+                            | '\u{0c81}' | '\u{0cbc}' | '\u{0cbf}'
+                            | '\u{0cc6}' | '\u{0ccc}'..='\u{0ccd}'
+                            | '\u{0ce2}'..='\u{0ce3}'
+                            | '\u{0d01}' | '\u{0d41}'..='\u{0d44}'
+                            | '\u{0d4d}' | '\u{0d62}'..='\u{0d63}'
+                            | '\u{0dca}' | '\u{0dd2}'..='\u{0dd4}' | '\u{0dd6}'
+                            | '\u{0e31}' | '\u{0e34}'..='\u{0e3a}'
+                            | '\u{0e47}'..='\u{0e4e}'
+                            | '\u{0eb1}' | '\u{0eb4}'..='\u{0eb9}'
+                            | '\u{0ebb}'..='\u{0ebc}' | '\u{0ec8}'..='\u{0ecd}'
+                            | '\u{0f18}'..='\u{0f19}' | '\u{0f35}' | '\u{0f37}'
+                            | '\u{0f39}' | '\u{0f71}'..='\u{0f7e}' | '\u{0f80}'..='\u{0f84}'
+                            | '\u{0f86}'..='\u{0f87}' | '\u{0f8d}'..='\u{0f97}'
+                            | '\u{0f99}'..='\u{0fbc}' | '\u{0fc6}'
+                            | '\u{102d}'..='\u{1030}' | '\u{1032}'..='\u{1037}'
+                            | '\u{1039}'..='\u{103a}' | '\u{103d}'..='\u{103e}'
+                            | '\u{1058}'..='\u{1059}' | '\u{105e}'..='\u{1060}'
+                            | '\u{1071}'..='\u{1074}' | '\u{1082}'
+                            | '\u{1085}'..='\u{1086}' | '\u{108d}' | '\u{109d}'
+                            | '\u{135d}'..='\u{135f}'
+                            | '\u{1712}'..='\u{1714}' | '\u{1732}'..='\u{1734}'
+                            | '\u{1752}'..='\u{1753}' | '\u{1772}'..='\u{1773}'
+                            | '\u{17b4}'..='\u{17b5}' | '\u{17b7}'..='\u{17bd}'
+                            | '\u{17c6}' | '\u{17c9}'..='\u{17d3}' | '\u{17dd}'
+                            | '\u{180b}'..='\u{180d}' | '\u{18a9}'
+                            | '\u{1920}'..='\u{1922}' | '\u{1927}'..='\u{1928}'
+                            | '\u{1932}' | '\u{1939}'..='\u{193b}'
+                            | '\u{1a17}'..='\u{1a18}' | '\u{1a1b}' | '\u{1a56}'
+                            | '\u{1a58}'..='\u{1a5e}' | '\u{1a60}' | '\u{1a62}'
+                            | '\u{1a65}'..='\u{1a6c}' | '\u{1a73}'..='\u{1a7c}'
+                            | '\u{1a7f}'
+                            | '\u{1b00}'..='\u{1b03}' | '\u{1b34}' | '\u{1b36}'..='\u{1b3a}'
+                            | '\u{1b3c}' | '\u{1b42}'
+                            | '\u{1b6b}'..='\u{1b73}' | '\u{1b80}'..='\u{1b81}'
+                            | '\u{1ba2}'..='\u{1ba5}' | '\u{1ba8}'..='\u{1ba9}'
+                            | '\u{1bab}'
+                            | '\u{1be6}' | '\u{1be8}'..='\u{1be9}' | '\u{1bed}'
+                            | '\u{1bef}'..='\u{1bf1}'
+                            | '\u{1c2c}'..='\u{1c33}' | '\u{1c36}'..='\u{1c37}'
+                            | '\u{1cd0}'..='\u{1cd2}' | '\u{1cd4}'..='\u{1ce0}'
+                            | '\u{1ce2}'..='\u{1ce8}' | '\u{1ced}' | '\u{1cf4}'
+                            | '\u{1cf8}'..='\u{1cf9}'
+                            | '\u{1dc0}'..='\u{1df5}' | '\u{1dfc}'..='\u{1dff}'
+                            | '\u{20d0}'..='\u{20f0}' | '\u{2cef}'..='\u{2cf1}'
+                            | '\u{2d7f}' | '\u{2de0}'..='\u{2dff}'
+                            | '\u{302a}'..='\u{302d}' | '\u{3099}'..='\u{309a}'
+                            | '\u{a66f}'..='\u{a672}' | '\u{a674}'..='\u{a67d}'
+                            | '\u{a69e}'..='\u{a69f}' | '\u{a6f0}'..='\u{a6f1}'
+                            | '\u{a802}' | '\u{a806}' | '\u{a80b}'
+                            | '\u{a825}'..='\u{a826}' | '\u{a8c4}'
+                            | '\u{a8e0}'..='\u{a8f1}'
+                            | '\u{a926}'..='\u{a92d}' | '\u{a947}'..='\u{a951}'
+                            | '\u{a980}'..='\u{a982}' | '\u{a9b3}' | '\u{a9b6}'..='\u{a9b9}'
+                            | '\u{a9bc}' | '\u{a9e5}'
+                            | '\u{aa29}'..='\u{aa2e}' | '\u{aa31}'..='\u{aa32}'
+                            | '\u{aa35}'..='\u{aa36}' | '\u{aa43}' | '\u{aa4c}'
+                            | '\u{aa7c}'
+                            | '\u{aab0}' | '\u{aab2}'..='\u{aab4}' | '\u{aab7}'..='\u{aab8}'
+                            | '\u{aabe}'..='\u{aabf}' | '\u{aac1}'
+                            | '\u{aaec}'..='\u{aaed}' | '\u{aaf6}'
+                            | '\u{abe5}' | '\u{abe8}' | '\u{abed}'
+                            | '\u{fb1e}' | '\u{fe00}'..='\u{fe0f}'
+                            | '\u{fe20}'..='\u{fe2f}'
+                    ));
             if strip_mark
                 || matches!(
                     lower,
@@ -572,21 +721,31 @@ fn known_good_key(key: &str, ip: &str) -> String {
     sha256_hex(format!("{key}|{ip}").as_bytes())
 }
 
-fn login_ip_known_good(state: &AppState, key: &str, ip: &str) -> bool {
+fn login_ip_known_good(state: &AppState, key: &str, ip: &str, account_id: Option<i64>) -> bool {
+    // A44-M5：优先通道绑账号 id——标识改名/删号后被新
+    // 账号复用时，旧主人 IP 不再绕串行+渐进延迟猜新账号
+    // 密码。未知标识（account_id=None）永不走优先通道。
+    let Some(account_id) = account_id else {
+        return false;
+    };
     state
         .login_known_good_ips
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .entries
         .get(&known_good_key(key, ip))
-        .is_some_and(|(exp, _)| *exp > std::time::Instant::now())
+        .is_some_and(|(exp, _, owner_id)| {
+            *exp > std::time::Instant::now() && *owner_id == account_id
+        })
 }
 
-/// 登录成功后登记 (精确标识, IP) 为已知好 IP（7 天）：
-/// 之后该 IP 以同一精确标识登录不排串行队列、不吃渐进
-/// 延迟（A32-M1/A42-M1，key 为 known_good_exact_key，
-/// 调用方须先验标识与账号存储值逐字一致才登记）。IP
-/// 限流桶（5/分钟复合 + 30/分钟聚合）仍前置生效。
-pub fn mark_login_known_good(state: &AppState, key: &str, ip: &str) {
+/// 登录成功后登记 (精确标识, IP, 账号 id) 为已知好 IP
+/// （7 天）：之后该 IP 以同一精确标识登录同一账号不排
+/// 串行队列、不吃渐进延迟（A32-M1/A42-M1/A44-M5，key
+/// 为 known_good_exact_key，调用方须先验标识与账号存储
+/// 值逐字一致才登记）。IP 限流桶（5/分钟复合 + 30/分钟
+/// 聚合）仍前置生效。
+pub fn mark_login_known_good(state: &AppState, key: &str, ip: &str, account_id: i64) {
     let mut cache = state
         .login_known_good_ips
         .lock()
@@ -594,10 +753,9 @@ pub fn mark_login_known_good(state: &AppState, key: &str, ip: &str) {
     let entry_key = known_good_key(key, ip);
     // A35-L3：已登记条目满表时也刷新过期（旧版满表直接
     // 返回，常用 IP 条目到期后永不续登、优先通道失效）。
-    if cache.len() >= 10_000 && !cache.contains_key(&entry_key) {
-        let now = std::time::Instant::now();
-        cache.retain(|_, (exp, _)| *exp > now);
-        if cache.len() >= 10_000 {
+    if cache.entries.len() >= 10_000 && !cache.entries.contains_key(&entry_key) {
+        cache.retain_unexpired(std::time::Instant::now());
+        if cache.entries.len() >= 10_000 {
             // 满表不清空已有条目（连带锁死全部常用 IP），
             // 本次不登记，下次成功再试。
             return;
@@ -605,24 +763,78 @@ pub fn mark_login_known_good(state: &AppState, key: &str, ip: &str) {
     }
     cache.insert(
         entry_key,
-        (
-            std::time::Instant::now() + std::time::Duration::from_secs(7 * 86400),
-            sha256_hex(key.as_bytes()),
-        ),
+        std::time::Instant::now() + std::time::Duration::from_secs(7 * 86400),
+        sha256_hex(key.as_bytes()),
+        account_id,
     );
 }
 
-/// A35-L1/A42-M1：改密/补设/管理员重置后失效该账号全部
-/// 已知好 IP——旧密码时代登记的 IP（可能是窃密者常用 IP）
-/// 不再绕串行队列+渐进延迟。key 为 known_good_exact_key
-/// 结果（用户名/邮箱各清一次）。
+/// A35-L1/A42-M1：改密/补设/管理员重置/改名/删号后失效
+/// 该标识全部已知好 IP——旧密码时代登记的 IP（可能是
+/// 窃密者常用 IP）不再绕串行队列+渐进延迟。key 为
+/// known_good_exact_key 结果（用户名/邮箱各清一次）。
+/// A44-L13：按 owner 索引直删，不再全表 retain。
 pub fn forget_login_known_good(state: &AppState, key: &str) {
     let key_hash = sha256_hex(key.as_bytes());
     state
         .login_known_good_ips
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|_, (_, owner)| *owner != key_hash);
+        .forget_owner(&key_hash);
+}
+
+/// A44-L13：keyed 串行信号量有界等待——同 key 等待者
+/// 上限 64，超限立即 None（调用方回 429）。旧版等待
+/// 队列无界，分布式同标识洪泛堆积 handler 任务/连接。
+pub async fn acquire_keyed_bounded(
+    state: &AppState,
+    map: &std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>,
+    >,
+    key: &str,
+    permits: usize,
+    timeout: std::time::Duration,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let waiter_key = sha256_hex(key.as_bytes());
+    {
+        let mut waiters = state
+            .keyed_semaphore_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let count = waiters.entry(waiter_key.clone()).or_insert(0);
+        if *count >= 64 {
+            return None;
+        }
+        *count += 1;
+    }
+    struct WaiterGuard<'a> {
+        state: &'a AppState,
+        key: String,
+    }
+    impl Drop for WaiterGuard<'_> {
+        fn drop(&mut self) {
+            let mut waiters = self
+                .state
+                .keyed_semaphore_waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = waiters.get_mut(&self.key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    waiters.remove(&self.key);
+                }
+            }
+        }
+    }
+    let _guard = WaiterGuard {
+        state,
+        key: waiter_key,
+    };
+    let sem = AppState::keyed_semaphore_with_permits(map, key, permits);
+    tokio::time::timeout(timeout, sem.acquire_owned())
+        .await
+        .ok()?
+        .ok()
 }
 
 /// A-M2（v0.1.31 审计）：验密前置——先取同标识串行许可，
@@ -638,16 +850,22 @@ pub async fn begin_account_attempt(
     key: &str,
     exact_key: &str,
     ip: &str,
+    account_id: Option<i64>,
 ) -> Option<AttemptPermit> {
-    // A42-M1：known-good 只认精确标识键，fold 变体不绕行。
-    if login_ip_known_good(state, exact_key, ip) {
+    // A42-M1/A44-M5：known-good 只认精确标识键+账号 id，
+    // fold 变体与标识复用的新账号都不绕行。
+    if login_ip_known_good(state, exact_key, ip, account_id) {
         return Some(AttemptPermit(None));
     }
-    let sem = AppState::keyed_semaphore_with_permits(&state.account_verify_semaphores, key, 2);
-    let permit = tokio::time::timeout(std::time::Duration::from_secs(15), sem.acquire_owned())
-        .await
-        .ok()?
-        .ok()?;
+    // A44-L13：等待队列有界（同标识 64），超限 429。
+    let permit = acquire_keyed_bounded(
+        state,
+        &state.account_verify_semaphores,
+        key,
+        2,
+        std::time::Duration::from_secs(15),
+    )
+    .await?;
     let delay = account_fail_delay(state.account_fail_limiter.failure_count(key));
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
@@ -686,26 +904,57 @@ pub fn reset_account_fail(state: &AppState, key: &str) {
     state.account_fail_limiter.reset(key);
 }
 
-/// A42-M4：分页钳制——page 上限 10000、page_size 1..=100，
-/// 深页 offset 不再无界全表扫。返回钳制后的 PageQuery。
+/// A44-L9：请求体未知字段拒绝（DTO 未带 deny_unknown_
+/// fields 的端点在 handler 层补）——拼错键不再静默假
+/// 成功（如 CreateUser 传 points_delta 应为
+/// points_balance、MeSettingsPatch 拼错键回 updated:false）。
+/// 返回解析后的 DTO；未知键/类型错误回 422。
+pub fn parse_body_strict<T: serde::de::DeserializeOwned>(
+    body: serde_json::Value,
+    allowed_keys: &[&str],
+) -> Result<T, ApiError> {
+    if let Some(obj) = body.as_object() {
+        for key in obj.keys() {
+            if !allowed_keys.contains(&key.as_str()) {
+                return Err(ApiError::new(
+                    iptv_dto::ErrorCode::ValidationFailed,
+                    format!("unknown field: {key}"),
+                ));
+            }
+        }
+    }
+    serde_json::from_value(body).map_err(|e| {
+        ApiError::new(
+            iptv_dto::ErrorCode::ValidationFailed,
+            format!("invalid request body: {e}"),
+        )
+    })
+}
+
+/// A42-M4/A44-L12：分页钳制——page 上限 1000（旧版
+/// 10000×100 仍允许 offset 近 100 万深页扫）、page_size
+/// 1..=100。返回钳制后的 PageQuery。
 pub fn clamp_page_query(page: &iptv_dto::PageQuery) -> iptv_dto::PageQuery {
     iptv_dto::PageQuery {
-        page: page.page.clamp(1, 10_000),
+        page: page.page.clamp(1, 1_000),
         page_size: page.page_size.clamp(1, 100),
         q: page.q.clone(),
     }
 }
 
-/// A42-L14：display_name 校验——≤200 字符且无控制/双向
-/// 控制字符（bidi 伪装名防冒充）。
+/// A42-L14/A44-L10：display_name 校验——≤200 字符且无
+/// 控制/双向控制/零宽/变体选择符等伪装字符（bidi 伪装
+/// 名防冒充；ZWJ U+200D 保留，emoji/印度系连字合法用）。
 pub fn display_name_ok(name: &str) -> bool {
     name.chars().count() <= 200
         && !name.chars().any(|c| {
             c.is_control()
                 || matches!(
                     c,
-                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}' | '\u{feff}'
+                    '\u{061c}' | '\u{200b}' | '\u{200c}' | '\u{200e}' | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2060}'
+                        | '\u{2066}'..='\u{2069}' | '\u{180e}'
+                        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
                 )
         })
 }
@@ -713,21 +962,26 @@ pub fn display_name_ok(name: &str) -> bool {
 /// A42-L4：改/重置订阅 Token、停用/删用户后失效该用户
 /// 订阅 known-good 缓存——旧 Token 哈希不再绕失败桶。
 pub fn forget_sub_token_good(state: &AppState, user_id: i64) {
+    // A44-L13：按 user 索引直删，不再全表 retain。
     state
         .sub_token_good_cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|_, (_, owner)| *owner != user_id);
+        .forget_user(user_id);
 }
 
 /// A42-L11：吊销某管理员此前签发的全部会话 Cookie
-/// （改角色/TOTP 重置/删管理员时调用；进程内记账）。
+/// （改角色/TOTP 重置/删管理员时调用；进程内记账，
+/// 重启/多实例不共享，12 小时过期兜底）。
+/// A44-L7：cutoff 记毫秒——旧版秒级精度，吊销同一秒内
+/// 重新登录签发的 Cookie（iat=cutoff）被判吊销且 12
+/// 小时内恒拒。iat 同步改毫秒（见 sign_admin_cookie）。
 pub fn revoke_admin_sessions(state: &AppState, admin_id: i64) {
     state
         .admin_revoked_before
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(admin_id, chrono::Utc::now().timestamp());
+        .insert(admin_id, chrono::Utc::now().timestamp_millis());
 }
 
 /// v0.1.26（中1）：审计写统一入口——失败打 error 日志 + 指标
@@ -1206,17 +1460,68 @@ impl FromRequestParts<Arc<AppState>> for PortalAuth {
         let cookie = request_cookie(headers, "iptv_portal_sid")
             .ok_or_else(|| ApiError::new(ErrorCode::SessionExpired, "missing portal session"))?;
         let hash = sha256_hex(cookie.as_bytes());
+        // A44-L12：无效 Cookie 负缓存 + 按 IP 失败桶前置——
+        // 洪泛不再每请求打 DB。桶阈值 300/分钟（同 NAT
+        // 合法用户误伤面小，网关 per-IP 桶另有兜底）。
+        let peer = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|c| c.0);
+        let auth_fail_key = client_ip(headers, peer).map(|ip| format!("portal-auth-fail:{ip}"));
+        if state
+            .portal_invalid_cookie_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&hash)
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(60))
+        {
+            return Err(ApiError::new(
+                ErrorCode::SessionExpired,
+                "session not found",
+            ));
+        }
+        if auth_fail_key
+            .as_deref()
+            .is_some_and(|k| state.portal_auth_fail_limiter.is_limited(k))
+        {
+            return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+        }
+        let record_auth_failure = |state: &Arc<AppState>, hash: &str| {
+            if let Some(k) = &auth_fail_key {
+                state.portal_auth_fail_limiter.record_failure(k);
+            }
+            let mut cache = state
+                .portal_invalid_cookie_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= 10_000 {
+                cache.retain(|_, at| at.elapsed() < std::time::Duration::from_secs(60));
+            }
+            if cache.len() < 10_000 {
+                cache.insert(hash.to_string(), std::time::Instant::now());
+            }
+        };
         let hash_bytes: [u8; 32] = hex::decode(&hash)
             .unwrap_or_default()
             .try_into()
             .unwrap_or([0u8; 32]);
-        let session = state
+        let session = match state
             .store
             .find_portal_session_by_hash(&hash_bytes)
             .await
             .map_err(ApiError::from)?
-            .ok_or_else(|| ApiError::new(ErrorCode::SessionExpired, "session not found"))?;
+        {
+            Some(session) => session,
+            None => {
+                record_auth_failure(state, &hash);
+                return Err(ApiError::new(
+                    ErrorCode::SessionExpired,
+                    "session not found",
+                ));
+            }
+        };
         if session.revoked_at.is_some() || session.expires_at < chrono::Utc::now() {
+            record_auth_failure(state, &hash);
             return Err(ApiError::new(ErrorCode::SessionExpired, "session expired"));
         }
         if session.user_id <= 0 {
@@ -1239,6 +1544,7 @@ impl FromRequestParts<Arc<AppState>> for PortalAuth {
         if user.status != iptv_dto::UserStatus::Active
             || user.expires_at.is_some_and(|exp| exp <= chrono::Utc::now())
         {
+            record_auth_failure(state, &hash);
             return Err(ApiError::new(
                 ErrorCode::SessionExpired,
                 "account disabled or expired",
@@ -1254,6 +1560,21 @@ impl FromRequestParts<Arc<AppState>> for PortalAuth {
             .store
             .get_setting_i64("remember_device_ttl_days")
             .await;
+        // N10/A44-L8：设置值域先验（写侧限幅 1..=3650，
+        // 库里存量超大值 fail-closed 回 500 不 panic）——
+        // 下方 cap 钳制不得把超大设置静默吞掉。
+        if !(1..=3650).contains(&slide_days) {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "portal_session_ttl_days out of range",
+            ));
+        }
+        if !(1..=3650).contains(&cap_days) {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "remember_device_ttl_days out of range",
+            ));
+        }
         // N10：设置值须能换算成 Duration——库里若是旧的超大值（限幅前写入），
         // 返回 500 而不是 panic（chrono `Duration::days` 毫秒溢出即 panic）。
         // A42-L11：非 remember 会话总有效期钳在 portal TTL
@@ -1271,6 +1592,13 @@ impl FromRequestParts<Arc<AppState>> for PortalAuth {
         } else {
             slide_days.max(1)
         };
+        // A44-L8：总上限再钳到会话当前 expires-created——
+        // 管理员调小 portal TTL 后，非 remember 会话旧
+        // initial 超过新 slide+1 被误判 remember 续到 cap；
+        // 调大 cap 也不再延长存量会话。代价：调大 slide
+        // 时存量会话上限不跟随放大（保守口径）。根治需
+        // remember 标志落库（store 范围）。
+        let effective_cap_days = effective_cap_days.min(initial_days.max(1));
         let cap = session.created_at
             + chrono::Duration::try_days(effective_cap_days).ok_or_else(|| {
                 ApiError::new(ErrorCode::Internal, "remember_device_ttl_days out of range")
@@ -1376,7 +1704,8 @@ impl FromRequestParts<Arc<AppState>> for AdminAuth {
 pub fn sign_admin_cookie(secret: &str, admin_id: i64, exp_epoch: i64) -> String {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
-    let iat = chrono::Utc::now().timestamp();
+    // A44-L7：iat 记毫秒，与吊销 cutoff 同精度。
+    let iat = chrono::Utc::now().timestamp_millis();
     let msg = format!("{admin_id}|{iat}|{exp_epoch}");
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac key");
     mac.update(msg.as_bytes());
@@ -1387,9 +1716,10 @@ pub fn sign_admin_cookie(secret: &str, admin_id: i64, exp_epoch: i64) -> String 
     )
 }
 
-/// 验签管理员会话 Cookie，返回 (admin_id, iat)（角色以
-/// DB 为准，调用方再查）。A42-L11：签名后多余段拒绝
-/// （旧版忽略，拼接变体与原 Cookie 等效）。
+/// 验签管理员会话 Cookie，返回 (admin_id, iat 毫秒)（角色
+/// 以 DB 为准，调用方再查）。A42-L11：签名后多余段拒绝
+/// （旧版忽略，拼接变体与原 Cookie 等效）。A44-L7：iat
+/// 为毫秒；旧格式/旧 iat 秒值自动放大到毫秒比对。
 pub fn verify_admin_cookie(secret: &str, cookie: &str) -> Option<(i64, i64)> {
     use base64::Engine;
     use hmac::{Hmac, Mac};
@@ -1405,17 +1735,30 @@ pub fn verify_admin_cookie(secret: &str, cookie: &str) -> Option<(i64, i64)> {
     let (admin_id, iat, exp, sig, msg) = match parts.as_slice() {
         [id, iat, exp, sig] => {
             let admin_id: i64 = id.parse().ok()?;
-            let iat: i64 = iat.parse().ok()?;
+            let iat_raw: i64 = iat.parse().ok()?;
             let exp: i64 = exp.parse().ok()?;
-            (admin_id, iat, exp, *sig, format!("{admin_id}|{iat}|{exp}"))
+            // A44-L7：旧版 iat 为秒（<1e12），放大到毫秒；
+            // 新版 iat 本身为毫秒。msg 用原始值验签。
+            let iat = if iat_raw < 1_000_000_000_000 {
+                iat_raw.saturating_mul(1000)
+            } else {
+                iat_raw
+            };
+            (
+                admin_id,
+                iat,
+                exp,
+                *sig,
+                format!("{admin_id}|{iat_raw}|{exp}"),
+            )
         }
-        // 旧格式 admin|exp|sig：iat 近似 exp-12h。
+        // 旧格式 admin|exp|sig：iat 近似 exp-12h（毫秒）。
         [id, exp, sig] => {
             let admin_id: i64 = id.parse().ok()?;
             let exp: i64 = exp.parse().ok()?;
             (
                 admin_id,
-                exp - 12 * 3600,
+                (exp - 12 * 3600).saturating_mul(1000),
                 exp,
                 *sig,
                 format!("{admin_id}|{exp}"),
@@ -1423,7 +1766,8 @@ pub fn verify_admin_cookie(secret: &str, cookie: &str) -> Option<(i64, i64)> {
         }
         _ => return None,
     };
-    if chrono::Utc::now().timestamp() > exp || iat > chrono::Utc::now().timestamp() + 300 {
+    if chrono::Utc::now().timestamp() > exp || iat > chrono::Utc::now().timestamp_millis() + 300_000
+    {
         return None;
     }
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).ok()?;
@@ -2483,6 +2827,46 @@ mod csrf_tests {
     }
 
     #[test]
+    fn client_ip_gateway_aligned_xff() {
+        // A44-M3：多 XFF 头合并、非法跳截断、全可信取倒数第二。
+        let loopback: std::net::SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        // append 式反代独立头追加真实 IP：首头客户端自带
+        // 9.9.9.9，第二头反代追加 1.2.3.4，取 1.2.3.4。
+        let mut h = HeaderMap::new();
+        h.append("x-forwarded-for", "9.9.9.9".parse().unwrap());
+        h.append("x-forwarded-for", "1.2.3.4".parse().unwrap());
+        assert_eq!(client_ip(&h, Some(loopback)).as_deref(), Some("1.2.3.4"));
+        // fake, garbage, 可信跳：非法截断后只剩可信链，
+        // 取倒数第二（127.0.0.2）而非 fake。
+        let h = headers(&[("x-forwarded-for", "9.9.9.9, garbage, 127.0.0.2")]);
+        assert_eq!(client_ip(&h, Some(loopback)).as_deref(), Some("127.0.0.2"));
+        // 全可信链：最左自报不采信，取倒数第二。
+        let h = headers(&[("x-forwarded-for", "127.0.0.9, 127.0.0.2")]);
+        assert_eq!(client_ip(&h, Some(loopback)).as_deref(), Some("127.0.0.2"));
+        // 正常链：首个不可信跳。
+        let h = headers(&[("x-forwarded-for", "9.9.9.9, 1.2.3.4, 127.0.0.2")]);
+        assert_eq!(client_ip(&h, Some(loopback)).as_deref(), Some("1.2.3.4"));
+    }
+
+    #[test]
+    fn fold_login_identifier_indic_marks() {
+        // A44-L14：天城文非间距标记变体同桶，Mc 间距标记保留。
+        assert_eq!(
+            fold_login_identifier("admin\u{0902}"),
+            fold_login_identifier("admin")
+        );
+        assert_ne!(
+            fold_login_identifier("admin\u{093e}"),
+            fold_login_identifier("admin"),
+            "Mc 间距标记不得剥（过度折叠）"
+        );
+        // 超长标识大小写变体同桶。
+        let big_a = "A".repeat(300);
+        let big_b = "a".repeat(300);
+        assert_eq!(fold_login_identifier(&big_a), fold_login_identifier(&big_b));
+    }
+
+    #[test]
     fn admin_cookie_rejects_extra_segments() {
         // A42-L11：签名后多余段拒绝；新格式带 iat。
         let exp = chrono::Utc::now().timestamp() + 3600;
@@ -2490,7 +2874,7 @@ mod csrf_tests {
         let (id, iat) =
             verify_admin_cookie("test-secret-test-secret-test-secret", &cookie).unwrap();
         assert_eq!(id, 7);
-        assert!(iat <= chrono::Utc::now().timestamp());
+        assert!(iat <= chrono::Utc::now().timestamp_millis());
         use base64::Engine;
         let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(&cookie)

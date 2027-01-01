@@ -8,7 +8,9 @@
 // 作者: Passwd Word
 use chrono::Utc;
 use iptv_dto::{
-    CreateChannelRequest, CreateSourceRequest, CreateUserRequest, OnMissing, PageQuery,
+    AdminRole, BatchDeleteChannelsRequest, BatchMoveChannelsRequest, CreateChannelRequest,
+    CreateGroupRequest, CreatePlanRequest, CreateSourceRequest, CreateUserRequest, OnMissing,
+    PageQuery, UpdateGroupRequest, UpdateUserRequest,
 };
 use iptv_store::{ChargeOutcome, Store};
 
@@ -243,6 +245,178 @@ async fn contract_core() {
         .unwrap()
         .ended_at
         .is_some());
+
+    // B44-L9：本轮新 SQL 契约覆盖——groups GROUP BY
+    // （MySQL ONLY_FULL_GROUP_BY）、batch 组选择器
+    // 双条件、distribute、clear_*、admin 锁行更新、
+    // current_programs ROW_NUMBER、Token 大小写精确。
+    let group_name = format!("ContractGroup-{suffix}");
+    let group = store
+        .create_group(&CreateGroupRequest {
+            name: group_name.clone(),
+            sort_weight: None,
+            icon: None,
+            is_default: None,
+        })
+        .await
+        .unwrap();
+    let renamed = store
+        .update_group(
+            group.id,
+            &UpdateGroupRequest {
+                name: Some(format!("{group_name}-R")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(renamed.name, format!("{group_name}-R"));
+    let plan = store
+        .create_plan(&CreatePlanRequest {
+            name: format!("contract-plan-{suffix}"),
+            duration_days: 30,
+            price_cents: 100,
+            currency: None,
+        })
+        .await
+        .unwrap();
+    assert!(plan.id > 0);
+    // 源内分组统计 + 公开分组（大小写变体组并存时
+    // BINARY 分组不合并；MySQL ci 唯一约束只约束
+    // channel_group 名，channel.group_title 无唯一）。
+    let src_ch = store
+        .upsert_channels(
+            source.id,
+            vec![iptv_m3u::NormalizedChannel {
+                tvg_id: Some(format!("SRC-{suffix}")),
+                name: format!("SRC-{suffix}"),
+                logo: None,
+                group: Some(group_name.clone()),
+                url: format!("https://x.example/src-{suffix}.m3u8"),
+                catchup: None,
+                catchup_source: None,
+                vlc_opts: Vec::new(),
+                kodi_props: Vec::new(),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(src_ch.added, 1);
+    let source_groups = store.list_source_groups(source.id).await.unwrap();
+    assert!(source_groups
+        .iter()
+        .any(|g| g.group_title == group_name && g.count >= 1));
+    let public_groups = store.list_public_channel_groups().await.unwrap();
+    assert!(public_groups.contains(&group_name));
+    // batch 按组选择器搬移/删除（过滤器路径）。
+    let moved = store
+        .batch_move_channels(&BatchMoveChannelsRequest {
+            channel_ids: Vec::new(),
+            group_title: Some(group_name.clone()),
+            source_id: Some(source.id),
+            q: None,
+            target_group: format!("{group_name}-Moved"),
+        })
+        .await
+        .unwrap();
+    assert_eq!(moved, 1);
+    let deleted = store
+        .batch_delete_channels(&BatchDeleteChannelsRequest {
+            channel_ids: Vec::new(),
+            group_title: Some(format!("{group_name}-Moved")),
+            source_id: Some(source.id),
+            q: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+    // current_programs 空集与无节目频道不报错
+    // （ROW_NUMBER SQL 方言面）。
+    assert!(store
+        .current_programs(&[c1.id], Utc::now())
+        .await
+        .unwrap()
+        .is_empty());
+    // Token 大小写变体不命中（BINARY 精确）。
+    let mut flipped = account.subscription_token.clone();
+    if let Some(first) = flipped.get_mut(0..1) {
+        let upper = first.to_ascii_uppercase();
+        if upper != *first {
+            first.make_ascii_uppercase();
+            assert!(store
+                .find_user_by_subscription_token(&flipped)
+                .await
+                .unwrap()
+                .is_none());
+        }
+    }
+    // clear_email/clear_plan/clear_expires_at 真清空
+    // + phone 空串真清 NULL。
+    let cleared = store
+        .update_user(
+            user.id,
+            &UpdateUserRequest {
+                username: None,
+                display_name: None,
+                email: None,
+                phone: Some(String::new()),
+                plan_id: None,
+                status: None,
+                locale: None,
+                theme: None,
+                remark: None,
+                expires_at: None,
+                points_delta: None,
+                clear_email: true,
+                clear_plan: true,
+                clear_expires_at: true,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(cleared.email.is_none());
+    assert!(cleared.plan_id.is_none());
+    assert!(cleared.expires_at.is_none());
+    assert!(cleared.phone.is_none());
+    // distribute 全员 +1（余额断言在上方已完成）。
+    let before = store
+        .get_user(user.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .points_balance;
+    let distributed = store.distribute_points(1).await.unwrap();
+    assert!(distributed >= 1);
+    assert_eq!(
+        store
+            .get_user(user.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .points_balance,
+        before + 1
+    );
+    // admin 锁行更新/删除（非超管单行路径）。
+    let admin_name = format!("contract-admin-{suffix}");
+    let admin = store
+        .create_admin(
+            &admin_name,
+            "argon2id-contract-hash",
+            AdminRole::Operator,
+            false,
+        )
+        .await
+        .unwrap();
+    let updated_admin = store
+        .update_admin(admin.id, None, Some(true))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(updated_admin.totp_required);
+    assert!(store.delete_admin(admin.id).await.unwrap());
+    assert!(store.get_admin_by_id(admin.id).await.unwrap().is_none());
 
     // 审计 + 设置往返。
     store

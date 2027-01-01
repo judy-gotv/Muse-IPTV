@@ -617,12 +617,16 @@ impl Store {
             match result {
                 Ok(n) => match tx.commit().await {
                     Ok(()) => return Ok(n),
-                    Err(e) if is_deadlock_error(&e) && attempt < 3 => {
-                        attempt += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(50 * attempt as u64))
-                            .await;
+                    // B44-L2：commit 阶段错误不重试——
+                    // 落库不确定时整批重跑会双发积分；
+                    // 明确报错由管理员核对余额后决定
+                    // 是否重发。语句阶段死锁（事务确定
+                    // 回滚）仍走下方重试。
+                    Err(e) => {
+                        return Err(anyhow::anyhow!(
+                            "distribute commit uncertain, verify balances before retrying: {e}"
+                        ))
                     }
-                    Err(e) => return Err(e),
                 },
                 Err(e) => {
                     let _ = tx.rollback().await;

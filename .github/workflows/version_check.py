@@ -97,6 +97,40 @@ def check_first_line(errors, rel, version):
         fail(errors, "%s first line must contain exact %s: %r" % (rel, token, first))
 
 
+def check_body_versions(errors, rel, version):
+    # B44-L7: the first-line check alone let a stale "current
+    # version" mention deeper in the file ship. Historical
+    # version mentions are legitimate (changelogs, acceptance
+    # matrices), so only two shapes fail: a version NEWER than
+    # the workspace version anywhere (docs ahead of the code),
+    # and a different version on a line that claims to name
+    # the current/latest release.
+    try:
+        text = read(rel)
+    except ReadError as exc:
+        fail(errors, str(exc))
+        return
+    cur = tuple(int(x) for x in version.split("."))
+    for lineno, line in enumerate(text.splitlines(), 1):
+        for other in re.findall(r"(?<![0-9A-Za-z.])v(\d+)\.(\d+)\.(\d+)(?![0-9.])", line):
+            found = tuple(int(x) for x in other)
+            if found > cur:
+                fail(errors, "%s:%d mentions v%s newer than workspace v%s"
+                     % (rel, lineno, ".".join(other), version))
+    # A line that directly names a version as current/latest
+    # ("当前版本 vX", "latest release: vX") must name this one;
+    # merely mentioning both words and a historical version on
+    # one line is not a claim.
+    claim = re.compile(
+        r"(?:current version|latest release|当前版本|最新版本|最新版)"
+        r"\s*(?:is|:|：|为|是)?\s*v(\d+)\.(\d+)\.(\d+)", re.I)
+    for lineno, line in enumerate(text.splitlines(), 1):
+        for other in claim.findall(line):
+            if tuple(int(x) for x in other) != cur:
+                fail(errors, "%s:%d names v%s as current/latest, workspace is v%s"
+                     % (rel, lineno, ".".join(other), version))
+
+
 def check_tauri(errors, version):
     rel = "deploy/tauri-shell/tauri.conf.json"
     try:
@@ -106,6 +140,14 @@ def check_tauri(errors, version):
         return
     if data.get("version") != version:
         fail(errors, "%s version %r != %r" % (rel, data.get("version"), version))
+    # B44-L7: identity fields are part of the template contract;
+    # a silent identifier/productName drift would change the
+    # installed app's identity. CSP stays a known template
+    # limitation (B44-L23) until a real Tauri build exists.
+    if data.get("identifier") != "com.passwdword.muse-iptv":
+        fail(errors, "%s identifier %r drifted" % (rel, data.get("identifier")))
+    if data.get("productName") != "Muse-IPTV":
+        fail(errors, "%s productName %r drifted" % (rel, data.get("productName")))
 
 
 def check_cargo_lock(errors, version):
@@ -245,6 +287,8 @@ def main(argv):
     check_first_line(errors, "README.md", version)
     check_first_line(errors, ".env.example", version)
     check_first_line(errors, "docs/ACCEPTANCE.md", version)
+    for rel in ("README.md", ".env.example", "docs/ACCEPTANCE.md"):
+        check_body_versions(errors, rel, version)
     check_tauri(errors, version)
     check_cargo_lock(errors, version)
     check_openapi(errors, version)

@@ -19,6 +19,10 @@ services:
     image: ghcr.io/judy-gotv/muse-iptv:${IPTV_IMAGE_TAG:-latest}
     container_name: muse-iptv
     restart: unless-stopped
+    # B44-M16: gateway drain defaults to 60s; Docker's default
+    # 10s stop grace force-killed in-flight requests. Keep this
+    # above GATEWAY_DRAIN_SECS if you raise that.
+    stop_grace_period: 75s
     # 对外只暴露网关一个端口 :8081（门户 /、后台 /admin、API /api/* 与 /healthz 全走它）。
     # 前面有 nginx/Caddy 反代时，在 .env 里设 IPTV_BIND=127.0.0.1
     # 只绑本机，不把 8081 直接暴露到公网。
@@ -59,6 +63,17 @@ services:
       GATEWAY_MAX_PER_IP_HEALTHZ: ${GATEWAY_MAX_PER_IP_HEALTHZ:-}
       GATEWAY_MAX_PER_IP_METRICS: ${GATEWAY_MAX_PER_IP_METRICS:-}
       GATEWAY_MAX_PER_IP_SERVERFN: ${GATEWAY_MAX_PER_IP_SERVERFN:-}
+      GATEWAY_MAX_AUTH_REQUESTS: ${GATEWAY_MAX_AUTH_REQUESTS:-}
+      GATEWAY_MAX_PER_IP_AUTH: ${GATEWAY_MAX_PER_IP_AUTH:-}
+      GATEWAY_RATE_GENERAL_PER_SEC: ${GATEWAY_RATE_GENERAL_PER_SEC:-}
+      GATEWAY_RATE_P_PER_SEC: ${GATEWAY_RATE_P_PER_SEC:-}
+      GATEWAY_RATE_STATIC_PER_SEC: ${GATEWAY_RATE_STATIC_PER_SEC:-}
+      GATEWAY_RATE_UPLOAD_PER_SEC: ${GATEWAY_RATE_UPLOAD_PER_SEC:-}
+      GATEWAY_RATE_PRIORITY_PER_SEC: ${GATEWAY_RATE_PRIORITY_PER_SEC:-}
+      GATEWAY_RATE_AUTH_PER_SEC: ${GATEWAY_RATE_AUTH_PER_SEC:-}
+      GATEWAY_RATE_HEALTHZ_PER_SEC: ${GATEWAY_RATE_HEALTHZ_PER_SEC:-}
+      GATEWAY_RATE_METRICS_PER_SEC: ${GATEWAY_RATE_METRICS_PER_SEC:-}
+      GATEWAY_RATE_SERVERFN_PER_SEC: ${GATEWAY_RATE_SERVERFN_PER_SEC:-}
       GATEWAY_MAX_CONN_PER_IP: ${GATEWAY_MAX_CONN_PER_IP:-}
       GATEWAY_MAX_CONNECTIONS: ${GATEWAY_MAX_CONNECTIONS:-}
       GATEWAY_HEADER_TIMEOUT_SECS: ${GATEWAY_HEADER_TIMEOUT_SECS:-}
@@ -73,6 +88,18 @@ services:
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:-}
       S3_SECRET_KEY: ${S3_SECRET_KEY:-}
       S3_PUBLIC_BASE_URL: ${S3_PUBLIC_BASE_URL:-}
+      # B44-M6: code-read variables that were documented nowhere
+      # and swallowed by this whitelist (same class as the
+      # API_TRUSTED_PROXIES incident). RUST_LOG/TZ defaults
+      # preserve current behaviour (error / UTC) when unset.
+      IPTV_NAT64_PREFIXES: ${IPTV_NAT64_PREFIXES:-}
+      IPTV_ARGON2_CONCURRENCY: ${IPTV_ARGON2_CONCURRENCY:-}
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      ALL_PROXY: ${ALL_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-}
+      RUST_LOG: ${RUST_LOG:-error}
+      TZ: ${TZ:-UTC}
     volumes:
       - iptv-data:/app/data
     # N3-B12 容器加固：根文件系统只读（数据只写 iptv-data 卷，
@@ -110,7 +137,10 @@ services:
       # more than the old 5s budget.
       timeout: 15s
       retries: 3
-      start_period: 20s
+      # B44-M18: large-DB first-boot migration can exceed 20s;
+      # a short start_period marked the container unhealthy
+      # (and misled monitoring) while migration was healthy.
+      start_period: 120s
 
   # 可选：PostgreSQL（生产推荐）。启用时把 DATABASE_URL 改成
   # postgres://iptv:iptv@postgres:5432/iptv 并取消下面注释。

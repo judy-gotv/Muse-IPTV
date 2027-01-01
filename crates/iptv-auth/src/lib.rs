@@ -172,7 +172,11 @@ pub async fn hash_password_async(password: &str) -> anyhow::Result<String> {
 /// 立即释放，不占许可；与真实校验之间存在竞态窗口，但过载
 /// 持续期间两条路径的响应类别一致。
 pub fn argon2_is_overloaded() -> bool {
-    argon2_semaphore().try_acquire().is_err()
+    // A44-L5：探针同时看验密等待队列——有等待者说明许可
+    // 持续被占，未知账号走 dummy 立即回 401 而已知账号
+    // 排队 1 秒回 503 的时序差收窄（竞态窗口仍在，见记录）。
+    argon2_verify_waiters().load(std::sync::atomic::Ordering::SeqCst) > 0
+        || argon2_semaphore().try_acquire().is_err()
 }
 
 /// 异步校验密码：信号量满时返回 `Argon2Outcome::Overloaded`（不抛错，
@@ -261,22 +265,43 @@ pub async fn verify_dummy_password_async(password: &str) {
     let started = Instant::now();
     // A42-M5：4096 次 HMAC 移到 blocking 池——旧版在 async
     // worker 上跑，dummy 洪泛可饱和执行线程拖垮整站。
-    let password = password.to_string();
-    let _ = tokio::task::spawn_blocking(move || {
-        use hmac::Mac as _;
-        // 固定成本 CPU 填充（与密码长度无关的迭代次数）。
-        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(DUMMY_PASSWORD_HASH.as_bytes())
-            .expect("hmac key");
-        mac.update(password.as_bytes());
-        let mut acc = mac.finalize().into_bytes();
-        for _ in 0..4096 {
-            let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&acc).expect("hmac key");
-            mac.update(DUMMY_PASSWORD_HASH.as_bytes());
-            acc = mac.finalize().into_bytes();
+    // A44-L5：dummy 阻塞任务有界（64 路）——旧版队列无界，
+    // 分布式 dummy 洪泛可堆积 blocking 队列；满时跳过 CPU
+    // 填充只睡满目标时长，时序口径不变。密码只截前 1024
+    // 字节进 HMAC（成本固定，超长串不再整串克隆进队列）。
+    static DUMMY_INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    struct DummyGuard;
+    impl Drop for DummyGuard {
+        fn drop(&mut self) {
+            DUMMY_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
-        std::hint::black_box(acc);
-    })
-    .await;
+    }
+    let guard = if DUMMY_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 64 {
+        Some(DummyGuard)
+    } else {
+        DUMMY_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        None
+    };
+    let password: String = password.chars().take(1024).collect();
+    if guard.is_some() {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            use hmac::Mac as _;
+            // 固定成本 CPU 填充（与密码长度无关的迭代次数）。
+            let mut mac =
+                hmac::Hmac::<sha2::Sha256>::new_from_slice(DUMMY_PASSWORD_HASH.as_bytes())
+                    .expect("hmac key");
+            mac.update(password.as_bytes());
+            let mut acc = mac.finalize().into_bytes();
+            for _ in 0..4096 {
+                let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&acc).expect("hmac key");
+                mac.update(DUMMY_PASSWORD_HASH.as_bytes());
+                acc = mac.finalize().into_bytes();
+            }
+            std::hint::black_box(acc);
+        })
+        .await;
+    }
     // 睡到校准后的总时长，拉平与真实校验的响应时间量级。
     let target = dummy_target_duration().await;
     if let Some(rest) = target.checked_sub(started.elapsed()) {
@@ -581,6 +606,9 @@ struct RateLimiterInner {
     last_prune: Instant,
     /// check 计数（抽样清理节拍）。
     checks: u64,
+    /// A44-L2：抽样窗口轮转游标——旧版恒扫迭代前 1024
+    /// 桶，样本外过期桶可长期滞留使表恒满。
+    sample_cursor: usize,
 }
 
 /// M-J（v0.1.19）：桶数上限——窗口内不同 key 无界堆积（分布式
@@ -611,6 +639,7 @@ impl RateLimiter {
                 buckets: HashMap::new(),
                 last_prune: Instant::now(),
                 checks: 0,
+                sample_cursor: 0,
             }),
             max_buckets,
         }
@@ -629,6 +658,15 @@ impl RateLimiter {
     /// 且表已满时，计数落在共享溢出桶，peek 必须能感知
     /// （旧版 is_limited/failure_count 对溢出不可见：失败桶
     /// 被洪泛填满后受害者渐进延迟失效、订阅预记退不回）。
+    /// A44-M2：溢出桶独立衰减——窗口取正常窗口的 1/4
+    /// （下限 5 秒）。旧版溢出桶与正常桶同窗口，填满后
+    /// 单 IP 约 6 次/分钟轮换标识即可把溢出维持在上限、
+    /// 集体锁死所有无自身桶的标识；加速衰减后维持成本
+    /// 约 4 倍，逼近 IP 聚合桶上限。
+    fn overflow_window(window: Duration) -> Duration {
+        (window / 4).max(Duration::from_secs(5)).min(window)
+    }
+
     fn effective_locked(
         inner: &RateLimiterInner,
         hashed_key: &str,
@@ -641,7 +679,7 @@ impl RateLimiter {
         }
         if inner.buckets.len() >= max_buckets {
             if let Some(overflow) = inner.buckets.get(OVERFLOW_BUCKET) {
-                return overflow.effective(now, window);
+                return overflow.effective(now, Self::overflow_window(window));
             }
         }
         0.0
@@ -652,12 +690,21 @@ impl RateLimiter {
     fn prune_sample(inner: &mut RateLimiterInner, now: Instant, window: Duration) {
         inner.checks = inner.checks.wrapping_add(1);
         if inner.checks % 256 == 0 {
+            // A44-L2：样本窗口轮转（游标每轮推进 1024），
+            // 全表桶最终都会被扫到，不再恒看迭代前 1024。
+            let len = inner.buckets.len().max(1);
+            let start = inner.sample_cursor % len;
+            inner.sample_cursor = start.wrapping_add(1024);
             let expired: Vec<String> = inner
                 .buckets
                 .iter()
-                .take(1024)
-                .filter(|(_, b)| b.expired(now, window))
-                .map(|(k, _)| k.clone())
+                .enumerate()
+                .filter(|(i, _)| {
+                    let rel = (i + len - start) % len;
+                    rel < 1024
+                })
+                .filter(|(_, (_, b))| b.expired(now, window))
+                .map(|(_, (k, _))| k.clone())
                 .collect();
             for k in expired {
                 inner.buckets.remove(&k);
@@ -686,7 +733,19 @@ impl RateLimiter {
         if inner.buckets.len() >= max_buckets {
             let mut victim: Option<(String, f64)> = None;
             let mut expired: Vec<String> = Vec::new();
-            for (k, b) in inner.buckets.iter().take(1024) {
+            // A44-L2/M2：淘汰样本轮转；可淘汰阈值随 limit
+            // 放宽（max(2, limit/4)）——旧版恒 ≤2，攻击者把
+            // 20k 桶各填 3 次即无可淘汰、新 key 全落溢出；
+            // 放宽后填满成本约 limit/4 倍，高计数受害者桶
+            // （接近 limit）仍受保护不被淘汰重置。
+            let evict_cap = (limit as f64 / 4.0).max(2.0);
+            let len = inner.buckets.len().max(1);
+            let start = inner.sample_cursor % len;
+            inner.sample_cursor = start.wrapping_add(1024);
+            for (i, (k, b)) in inner.buckets.iter().enumerate() {
+                if (i + len - start) % len >= 1024 {
+                    continue;
+                }
                 if k == OVERFLOW_BUCKET {
                     continue;
                 }
@@ -694,7 +753,7 @@ impl RateLimiter {
                     expired.push(k.clone());
                 } else {
                     let eff = b.effective(now, window);
-                    if eff <= 2.0 && victim.as_ref().is_none_or(|(_, ve)| eff < *ve) {
+                    if eff <= evict_cap && victim.as_ref().is_none_or(|(_, ve)| eff < *ve) {
                         victim = Some((k.clone(), eff));
                     }
                 }
@@ -708,11 +767,12 @@ impl RateLimiter {
                         inner.buckets.remove(&k);
                     }
                     None => {
+                        // A44-M2：溢出桶按加速衰减窗口记账。
                         return Self::record_in(
                             &mut inner.buckets,
                             OVERFLOW_BUCKET,
                             now,
-                            window,
+                            Self::overflow_window(window),
                             limit,
                         )
                         .then(|| OVERFLOW_BUCKET.to_string());
@@ -763,6 +823,22 @@ impl RateLimiter {
             if Self::effective_locked(&inner, &hashed, now, self.window, self.max_buckets)
                 >= self.limit as f64
                 || Self::effective_locked(&inner, &other_hashed, now, self.window, self.max_buckets)
+                    >= self.limit as f64
+            {
+                return false;
+            }
+            // A44-L1：两 key 落同一桶（同 key，或双双无自身
+            // 桶落溢出）时须预留两笔——旧版 peek 双过、首记
+            // 成功次记失败，返回 false 却已消耗首桶。
+            let target = |inner: &RateLimiterInner, hashed: &str| -> String {
+                if inner.buckets.contains_key(hashed) || inner.buckets.len() < self.max_buckets {
+                    hashed.to_string()
+                } else {
+                    OVERFLOW_BUCKET.to_string()
+                }
+            };
+            if target(&inner, &hashed) == target(&inner, &other_hashed)
+                && Self::effective_locked(&inner, &hashed, now, self.window, self.max_buckets) + 1.0
                     >= self.limit as f64
             {
                 return false;
@@ -871,17 +947,20 @@ impl RateLimiter {
     pub fn refund_reserved(&self, reservation: &RateReservation) {
         let now = Instant::now();
         let mut inner = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        // A44-M2：溢出桶窗口与正常桶不同，退还按落桶窗口算。
+        let window = if reservation.bucket == OVERFLOW_BUCKET {
+            Self::overflow_window(self.window)
+        } else {
+            self.window
+        };
         if let Some(bucket) = inner.buckets.get_mut(&reservation.bucket) {
             // 窗口已滚动（起点变了）：预记属于上一窗口，
             // 退 prev 折算部分；跨 ≥2 窗已过期无操作。
             if bucket.window_start == reservation.window_start {
-                if now.duration_since(bucket.window_start) < self.window {
-                    bucket.curr = bucket.curr.saturating_sub(1);
-                } else if now.duration_since(bucket.window_start) < self.window * 2 {
-                    // 尚未 roll：curr 即上一窗口计数。
+                if now.duration_since(bucket.window_start) < window * 2 {
                     bucket.curr = bucket.curr.saturating_sub(1);
                 }
-            } else if bucket.window_start == reservation.window_start + self.window {
+            } else if bucket.window_start == reservation.window_start + window {
                 bucket.prev = bucket.prev.saturating_sub(1);
             }
         }
@@ -934,40 +1013,43 @@ impl RateLimiter {
         let _ = self.check(key);
     }
 
-    /// A37-L3/A42-M2：退还一笔预记计数。优先退自身桶当前
-    /// 窗口；自身无桶/当前窗口为 0 且溢出桶有计数时退溢出
-    /// 桶（预记落溢出桶时退得回）。跨窗口精确退还请用
-    /// `check_reserved`/`refund_reserved`（A42-L3）。
-    pub fn refund(&self, key: &str) {
-        let now = Instant::now();
-        let mut inner = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        let hashed = Self::bucket_key(key);
-        let mut refunded = false;
-        if let Some(bucket) = inner.buckets.get_mut(&hashed) {
-            if now.duration_since(bucket.window_start) < self.window && bucket.curr > 0 {
-                bucket.curr -= 1;
-                refunded = true;
-            } else if now.duration_since(bucket.window_start) >= self.window
-                && now.duration_since(bucket.window_start) < self.window * 2
-                && bucket.curr > 0
-            {
-                // 未 roll 的上一窗口计数。
-                bucket.curr -= 1;
-                refunded = true;
-            }
-        }
-        if !refunded {
-            if let Some(bucket) = inner.buckets.get_mut(OVERFLOW_BUCKET) {
-                bucket.roll(now, self.window);
-                bucket.curr = bucket.curr.saturating_sub(1);
-            }
-        }
-    }
-
     /// m25：清掉某 key 的计数（成功登录后调用，成功不占限流桶）。
+    /// A44-M2：自身无桶且表满时建自身零桶豁免——旧版计数
+    /// 落在溢出桶时 reset 清不掉，成功登录者仍被溢出集体
+    /// 锁死。建桶优先淘汰样本内低计数桶；无可淘汰者直接
+    /// 插入（reset 只在验密成功后调用，增长受成功认证
+    /// 钳制，过期桶由抽样清理回收）。
     pub fn reset(&self, key: &str) {
+        let now = Instant::now();
+        let hashed = Self::bucket_key(key);
         let mut inner = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        inner.buckets.remove(&Self::bucket_key(key));
+        if inner.buckets.remove(&hashed).is_some() {
+            // 原有自身桶：清掉即恢复零计数；表满时下次记账
+            // 可能落溢出，故同样建零桶占位豁免。
+            if inner.buckets.len() < self.max_buckets {
+                return;
+            }
+        } else if inner.buckets.len() < self.max_buckets {
+            return;
+        }
+        if inner.buckets.len() >= self.max_buckets {
+            let evict_cap = (self.limit as f64 / 4.0).max(2.0);
+            let victim = inner
+                .buckets
+                .iter()
+                .take(1024)
+                .filter(|(k, b)| {
+                    *k != OVERFLOW_BUCKET
+                        && (b.expired(now, self.window)
+                            || b.effective(now, self.window) <= evict_cap)
+                })
+                .map(|(k, _)| k.clone())
+                .next();
+            if let Some(victim) = victim {
+                inner.buckets.remove(&victim);
+            }
+        }
+        inner.buckets.insert(hashed, Bucket::new(now));
     }
 
     /// v0.1.26（中7 账号失败桶渐进延迟）：当前窗口内该 key 的
@@ -1263,10 +1345,11 @@ mod tests {
         assert!(rl.check("sub-fail:1.2.3.4"));
         assert!(rl.check("sub-fail:1.2.3.4"));
         assert!(rl.is_limited("sub-fail:1.2.3.4"));
-        rl.refund("sub-fail:1.2.3.4");
-        assert!(!rl.is_limited("sub-fail:1.2.3.4"));
-        assert_eq!(rl.failure_count("sub-fail:1.2.3.4"), 1);
-        rl.refund("never-seen");
+        // A44-L1：无生产调用的 refund(key) 已删（自身桶
+        // curr=0 时误退溢出桶），退还只走预记令牌。
+        let reservation = rl.check_reserved("sub-fail:9.9.9.9").unwrap();
+        rl.refund_reserved(&reservation);
+        assert_eq!(rl.failure_count("sub-fail:9.9.9.9"), 0);
         // A37-L9：桶满且已有桶计数都 >2 时新 key 落溢出桶
         // 集体限流，已有高计数桶不被淘汰重置。
         let rl = RateLimiter::with_max_buckets(5, 60, 4);
@@ -1307,9 +1390,11 @@ mod tests {
         rl.refund_reserved(&reservation);
         assert!(!rl.is_limited("never-seen"));
         assert_eq!(rl.failure_count("never-seen"), 2);
-        // refund(key) 无自身桶时退溢出桶。
-        rl.refund("never-seen");
-        assert_eq!(rl.failure_count("never-seen"), 1);
+        // A44-M2：reset 无自身桶且表满时建零桶豁免，不再
+        // 被溢出计数锁死；他人新 key 仍看溢出计数。
+        rl.reset("never-seen");
+        assert_eq!(rl.failure_count("never-seen"), 0);
+        assert_eq!(rl.failure_count("someone-else"), 2);
     }
 
     #[test]
@@ -1325,6 +1410,45 @@ mod tests {
         assert!(c.check_pair("x", &c, "y"));
         assert!(!c.check_pair("x", &c, "z"));
         assert_eq!(c.failure_count("z"), 0);
+    }
+
+    #[test]
+    fn rate_limiter_check_pair_same_overflow_no_partial() {
+        // A44-L1：两 key 同落溢出且只剩一格时整笔拒绝，
+        // 不消耗首笔。
+        let rl = RateLimiter::with_max_buckets(3, 60, 1);
+        for _ in 0..3 {
+            rl.record_failure("victim");
+        }
+        assert!(rl.check("new-1"));
+        assert!(rl.check("new-2"));
+        // 溢出有效计数 2，limit 3：双记需两格，只剩一格。
+        assert!(!rl.check_pair("new-3", &rl, "new-4"));
+        assert_eq!(rl.failure_count("new-5"), 2, "首笔不得被消耗");
+        // 单记仍可吃掉最后一格。
+        assert!(rl.check("new-3"));
+        assert!(rl.is_limited("new-6"));
+    }
+
+    #[test]
+    fn rate_limiter_overflow_decays_faster() {
+        // A44-M2：溢出桶窗口为正常窗口 1/4（60s→15s），
+        // 16 秒后溢出计数已滚入 prev 折算大幅衰减，正常
+        // 桶同期仍接近满。
+        let rl = RateLimiter::with_max_buckets(5, 60, 1);
+        for _ in 0..5 {
+            rl.record_failure("victim");
+        }
+        for i in 0..5 {
+            assert!(rl.check(&format!("new-{i}")));
+        }
+        assert!(rl.is_limited("never-seen"));
+        let later = Instant::now() + Duration::from_secs(16);
+        assert!(
+            !rl.is_limited_at("never-seen", later),
+            "溢出计数应已衰减到上限以下"
+        );
+        assert!(rl.is_limited_at("victim", later), "正常桶仍满");
     }
 
     #[test]

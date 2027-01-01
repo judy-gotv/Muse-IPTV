@@ -135,6 +135,23 @@ ensure_secret() {
   esac
   _from_env=0
   if [ -n "$_val" ]; then _from_env=1; fi
+  if [ "$_from_env" = "1" ]; then
+    # B44-L14: validate env-supplied secrets with the same shape
+    # rules as file values BEFORE syncing into .secrets. A
+    # trailing space/quote used to run once, then fail its own
+    # file-shape check on the next boot; a newline corrupted
+    # the file format outright.
+    _tab="$(printf '\t')"
+    _cr="$(printf '\r')"
+    _nl="$(printf '\n.')"
+    _nl="${_nl%.}"
+    case "$_val" in
+      *"$_nl"*|*"$_cr"*|'"'*|"'"*|' '*|*' '|*'"'|*"'"|"$_tab"*|*"$_tab")
+        echo "error: $_key from the environment is quote-wrapped or space/tab/newline-padded; set it as a plain value with no surrounding quotes or whitespace." >&2
+        exit 1
+        ;;
+    esac
+  fi
   if [ "$_from_env" = "0" ] && [ -f "$SECRETS_FILE" ]; then
     chmod 600 "$SECRETS_FILE"
     # B37-L9: parse like env_parse (last line wins, CR
@@ -268,8 +285,11 @@ case "${MODE:-all}" in
     # gateway and healthcheck use: permanent 502/unhealthy.
     /usr/local/bin/iptv-worker & WORKER_PID=$!
     BIND_ADDR=127.0.0.1:8080 /usr/local/bin/iptv-api & API_PID=$!
-    IPTV_PORTAL_ADDR=127.0.0.1:18081 LEPTOS_SITE_ADDR=127.0.0.1:18081 /usr/local/bin/iptv-portal & PORTAL_PID=$!
-    IPTV_ADMIN_ADDR=127.0.0.1:18082 LEPTOS_SITE_ADDR=127.0.0.1:18082 /usr/local/bin/iptv-admin & ADMIN_PID=$!
+    # B44-M14: pin IPTV_API_BASE (and site root) for portal/admin
+    # too. A stray IPTV_API_BASE in --env-file left the gateway
+    # healthy while every server function called the wrong API.
+    IPTV_PORTAL_ADDR=127.0.0.1:18081 LEPTOS_SITE_ADDR=127.0.0.1:18081 IPTV_API_BASE=http://127.0.0.1:8080 LEPTOS_SITE_ROOT=/app/site /usr/local/bin/iptv-portal & PORTAL_PID=$!
+    IPTV_ADMIN_ADDR=127.0.0.1:18082 LEPTOS_SITE_ADDR=127.0.0.1:18082 IPTV_API_BASE=http://127.0.0.1:8080 LEPTOS_SITE_ROOT=/app/site /usr/local/bin/iptv-admin & ADMIN_PID=$!
     # B42-M14: pin the gateway bind too. A user --env-file
     # carrying GATEWAY_BIND_ADDR=127.0.0.1:9999 (or colliding
     # with the API on 8080) left the compose-mapped 8081 with
@@ -282,9 +302,12 @@ case "${MODE:-all}" in
     stop_children() {
       for _pid in $CHILD_PIDS; do kill -TERM "$_pid" 2>/dev/null || true; done
     }
-    # L9: TERM, wait up to 10s, then KILL survivors (a child
-    # ignoring SIGTERM previously hung `wait` until Docker's own
-    # grace period force-killed the whole container).
+    # L9/B44-M16: TERM, wait up to 70s, then KILL survivors.
+    # The gateway drain defaults to 60s (GATEWAY_DRAIN_SECS);
+    # the old 10s budget force-killed in-flight requests long
+    # before drain finished. Compose stop_grace_period is 75s;
+    # plain docker run needs --stop-timeout 75 to match. If you
+    # raise GATEWAY_DRAIN_SECS past 60, raise both budgets.
     pid_alive() {
       # A zombie still answers kill -0 until reaped; treat it as dead
       # so a clean shutdown does not burn the full 10s grace period.
@@ -297,7 +320,7 @@ case "${MODE:-all}" in
     stop_children_and_wait() {
       stop_children
       _wait_i=0
-      while [ "$_wait_i" -lt 10 ]; do
+      while [ "$_wait_i" -lt 70 ]; do
         _alive=0
         for _pid in $CHILD_PIDS; do
           pid_alive "$_pid" && _alive=1
@@ -308,7 +331,7 @@ case "${MODE:-all}" in
       done
       for _pid in $CHILD_PIDS; do
         if pid_alive "$_pid"; then
-          echo "child process $_pid ignored SIGTERM for 10s, sending SIGKILL"
+          echo "child process $_pid ignored SIGTERM for 70s, sending SIGKILL"
           kill -KILL "$_pid" 2>/dev/null || true
         fi
       done

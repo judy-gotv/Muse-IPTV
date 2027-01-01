@@ -21,7 +21,9 @@ port_of() { # port_of 地址 默认端口
     *) echo "$_p" ;;
   esac
 }
-fetch() { wget -q --timeout=3 --tries=1 -O - "$1" 2>/dev/null; }
+# B44-L15: never route the loopback probe through a proxy from
+# the environment (HTTP_PROXY etc. are now passable via compose).
+fetch() { env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY wget -q --no-proxy --timeout=3 --tries=1 -O - "$1" 2>/dev/null; }
 host_of() { # host_of 地址 -> 绑定主机（通配则空）
   # B42-L17: a gateway bound to a specific non-loopback IP
   # (or IPv6) used to be probed on 127.0.0.1 forever and
@@ -97,6 +99,12 @@ case "${MODE:-all}" in
     # let any same-name process in the container fake health.
     _found=0
     for _exe in /proc/[0-9]*/exe; do
+      # B44-L15: a zombie worker is dead, not healthy; its exe
+      # link/comm linger until reaped.
+      _pid_dir="${_exe%/exe}"
+      if [ -r "$_pid_dir/status" ] && grep -q '^State:[[:space:]]*Z' "$_pid_dir/status" 2>/dev/null; then
+        continue
+      fi
       _target="$(readlink "$_exe" 2>/dev/null || true)"
       _target="${_target% (deleted)}"
       case "$_target" in

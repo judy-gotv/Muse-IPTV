@@ -142,9 +142,12 @@ async fn main() {
         .with_state(leptos_options);
     tracing::info!("admin listening on {addr}");
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-    axum::serve(listener, app.into_make_service())
-        .await
-        .unwrap();
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .unwrap();
 }
 
 /// 静态文件 fallback（N2-G2）：leptos_axum 的 `file_and_error_handler`
@@ -209,25 +212,64 @@ async fn load_i18n_overrides() {
 
 /// m22：`load_i18n_overrides` 的可测形态（单测传临时库 URL）。
 async fn load_i18n_overrides_from(database_url: &str) {
-    match iptv_store::Store::connect(database_url).await {
-        Ok(store) => {
-            // F42-L10：系统默认/可用语言装入进程镜像，
-            // SSR 协商与 API 同口径。
-            let default_locale = store.get_setting_string("default_locale").await;
-            iptv_i18n::I18n::set_system_default_locale(Some(&default_locale));
-            iptv_i18n::I18n::set_available_locales(
-                store.get_setting_string_list("available_locales").await,
-            );
-            match store.i18n_overrides_map().await {
-                Ok(map) => {
-                    let n = map.len();
-                    iptv_i18n::I18n::set_overrides(map);
-                    tracing::info!("loaded {n} i18n overrides");
+    // F44-L9：复用 Store 连接池（此前每 60 秒新建池
+    // 全量重读）；按 URL 缓存单例，测试传不同临时库时换池。
+    type StoreSlot = std::sync::OnceLock<
+        tokio::sync::Mutex<Option<(String, std::sync::Arc<iptv_store::Store>)>>,
+    >;
+    static STORE: StoreSlot = std::sync::OnceLock::new();
+    let slot = STORE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let store = {
+        let mut guard = slot.lock().await;
+        match &*guard {
+            Some((url, store)) if url == database_url => store.clone(),
+            _ => match iptv_store::Store::connect(database_url).await {
+                Ok(store) => {
+                    let store = std::sync::Arc::new(store);
+                    *guard = Some((database_url.to_string(), store.clone()));
+                    store
                 }
-                Err(e) => tracing::warn!("failed to load i18n overrides: {e}"),
+                Err(e) => {
+                    tracing::warn!("failed to connect database for i18n overrides: {e}");
+                    return;
+                }
+            },
+        }
+    };
+    // F44-L9：读失败保留旧镜像——此前 get_setting_string
+    // 回落代码默认值并覆盖进程镜像，DB 瞬时故障把系统
+    // 默认语言/可用表打回默认（覆盖表 Err 保留旧值，
+    // 两处口径不一致）。Ok(None)=设置不存在才回落默认。
+    match store.get_setting("default_locale").await {
+        Ok(Some(v)) => {
+            if let Some(loc) = v.as_str() {
+                iptv_i18n::I18n::set_system_default_locale(Some(loc));
             }
         }
-        Err(e) => tracing::warn!("failed to connect database for i18n overrides: {e}"),
+        Ok(None) => iptv_i18n::I18n::set_system_default_locale(None),
+        Err(e) => tracing::warn!("failed to load default_locale, keeping previous: {e}"),
+    }
+    match store.get_setting("available_locales").await {
+        Ok(Some(v)) => {
+            if let Some(arr) = v.as_array() {
+                iptv_i18n::I18n::set_available_locales(
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect(),
+                );
+            }
+        }
+        Ok(None) => iptv_i18n::I18n::set_available_locales(Vec::new()),
+        Err(e) => tracing::warn!("failed to load available_locales, keeping previous: {e}"),
+    }
+    match store.i18n_overrides_map().await {
+        Ok(map) => {
+            let n = map.len();
+            iptv_i18n::I18n::set_overrides(map);
+            // F44-L9：周期刷新日志降 debug，不每分钟刷屏。
+            tracing::debug!("loaded {n} i18n overrides");
+        }
+        Err(e) => tracing::warn!("failed to load i18n overrides: {e}"),
     }
 }
 
@@ -289,10 +331,19 @@ fn upload_client() -> reqwest::Client {
 const UPLOAD_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn cookie_header(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
+    // F44-L7：扫全部 Cookie 头（h2 可拆多个）与 API
+    // request_cookie 同口径——会话/csrf 在第二个头时
+    // 此前 SSR 判无会话。同名异值由 cookie_value 拒绝。
+    let parts: Vec<&str> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
 }
 
 fn admin_sid(headers: &HeaderMap) -> Option<String> {
@@ -338,6 +389,8 @@ fn normalize_host_for_origin(host: &str, scheme: &str) -> String {
         }
     };
     let name = name.trim_end_matches('.').to_string();
+    // F44-L7：端口前导零归一（:0443 与 :443 同源不误拒）。
+    let port = port.map(|p| p.parse::<u32>().map(|n| n.to_string()).unwrap_or(p));
     let is_default_port = matches!(
         (scheme, port.as_deref()),
         ("http", Some("80")) | ("https", Some("443"))
@@ -359,7 +412,7 @@ fn normalize_host_for_origin(host: &str, scheme: &str) -> String {
 /// - 带会话且 Origin 与 Sec-Fetch-Site 两头皆无拒（老 WebView/
 ///   剥头环境下 same-site 子域表单的 fail-open 边角）；无会话
 ///   两头皆无仍放行（老浏览器登录表单）。
-fn csrf_origin_rejected(headers: &HeaderMap, has_session: bool) -> bool {
+fn csrf_origin_rejected(headers: &HeaderMap, has_session: bool, trust_forwarded: bool) -> bool {
     let sec_fetch = headers
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
@@ -390,6 +443,7 @@ fn csrf_origin_rejected(headers: &HeaderMap, has_session: bool) -> bool {
             // 降级：入口是 https 而 Origin 是 http，不是本站
             // https 页面发出的请求。
             if scheme == "http"
+                && trust_forwarded
                 && headers
                     .get("x-forwarded-proto")
                     .and_then(|v| v.to_str().ok())
@@ -401,17 +455,24 @@ fn csrf_origin_rejected(headers: &HeaderMap, has_session: bool) -> bool {
             {
                 return true;
             }
-            let host = headers
-                .get("x-forwarded-host")
-                .and_then(|v| v.to_str().ok())
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.trim().to_string())
-                .or_else(|| {
-                    headers
-                        .get(header::HOST)
-                        .and_then(|v| v.to_str().ok())
-                        .map(|s| s.to_string())
-                });
+            // F44-L7：X-Forwarded-Host 只在对端 loopback
+            // （网关同机转发）时采信，SSR 直连暴露时伪造
+            // XFH 不能把跨源 Origin 洗成同源。
+            let host = if trust_forwarded {
+                headers
+                    .get("x-forwarded-host")
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().to_string())
+            } else {
+                None
+            }
+            .or_else(|| {
+                headers
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string())
+            });
             match host {
                 Some(host) => {
                     normalize_host_for_origin(origin_host, &scheme)
@@ -439,6 +500,12 @@ fn csrf_origin_rejected(headers: &HeaderMap, has_session: bool) -> bool {
 /// 浏览器补发 token（旧会话无需重新登录）。退出时 `logout` 清掉该 Cookie。
 async fn csrf_middleware(req: Request, next: Next) -> Response {
     let headers = req.headers().clone();
+    // F44-L7：转发头只信任 loopback 对端（单端口网关
+    // 同机转发）；无 ConnectInfo 时不信任。
+    let trust_forwarded = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .is_some_and(|ci| ci.0.ip().is_loopback());
     if matches!(
         *req.method(),
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
@@ -451,7 +518,7 @@ async fn csrf_middleware(req: Request, next: Next) -> Response {
             // main.rs 注释）。同源 fetch 带 Origin/same-origin
             // 不受影响。
             let has_session = admin_sid(&headers).is_some_and(|v| !v.trim().is_empty());
-            if csrf_origin_rejected(&headers, has_session) {
+            if csrf_origin_rejected(&headers, has_session, trust_forwarded) {
                 return (StatusCode::FORBIDDEN, "cross-site write rejected").into_response();
             }
             let ok = csrf_token(&headers).is_some_and(|c| {
@@ -469,15 +536,13 @@ async fn csrf_middleware(req: Request, next: Next) -> Response {
             }
         } else {
             let has_session = admin_sid(&headers).is_some_and(|v| !v.trim().is_empty());
-            if csrf_origin_rejected(&headers, has_session) {
+            if csrf_origin_rejected(&headers, has_session, trust_forwarded) {
                 return (StatusCode::FORBIDDEN, "cross-site write rejected").into_response();
             }
         }
     }
-    let had_session = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|c| cookie_value(c, "iptv_admin_sid"))
+    let had_session = cookie_header(&headers)
+        .and_then(|c| cookie_value(&c, "iptv_admin_sid"))
         .is_some_and(|v| !v.trim().is_empty());
     let had_csrf = csrf_token(&headers).is_some();
     let mut resp = next.run(req).await;
@@ -1212,6 +1277,18 @@ struct UserUpdateForm {
     expires_at: Option<String>,
     // F42-M1：积分增量（可正可负；空串即不改）。
     points_delta: Option<String>,
+    // F44-M3：字段初始值快照（hidden orig_*）——服务端
+    // 只提交与快照不同的字段，陈旧页保存不再覆盖他人
+    // 刚改的值、空字段不再误清。旧表单无快照时回落
+    // 全字段绝对值提交（兼容）。
+    orig_username: Option<String>,
+    orig_display_name: Option<String>,
+    orig_email: Option<String>,
+    orig_phone: Option<String>,
+    orig_remark: Option<String>,
+    orig_plan_id: Option<String>,
+    orig_status: Option<String>,
+    orig_expires_at: Option<String>,
 }
 
 async fn update_user(
@@ -1224,30 +1301,103 @@ async fn update_user(
     else {
         return ok_redirect("/admin/users", &form_parse_error(), &headers);
     };
-    // F42-M2：表单恒带全部字段——email/plan/expires 为空
-    // 即用户明确清空/解绑，发 clear_* 标志（字段缺失才
-    // 是不改，行内编辑表单不会缺失）。
-    let email = clearable_str(&f.email);
-    let clear_email = email.as_deref().is_some_and(|v| v.is_empty());
+    // F44-L2：已有用户名被清空是明确错误，不假成功
+    // （username 无 clear 语义，空串此前按不改报已保存）。
+    let orig_username = f.orig_username.as_deref().unwrap_or("").trim();
+    if !orig_username.is_empty() && f.username.as_deref().unwrap_or("").trim().is_empty() {
+        return ok_redirect("/admin/users", &form_parse_error(), &headers);
+    }
+    let has_snapshot = f.orig_username.is_some()
+        || f.orig_email.is_some()
+        || f.orig_plan_id.is_some()
+        || f.orig_expires_at.is_some();
+    // F44-M3：diff 提交——与快照相同的字段不进 body
+    // （API 侧缺失=不改），陈旧页只调积分时不再把他人
+    // 刚改的邮箱/套餐/到期覆盖回旧值或清空。
+    let changed = |cur: &Option<String>, orig: &Option<String>| -> bool {
+        !has_snapshot || cur.as_deref().unwrap_or("").trim() != orig.as_deref().unwrap_or("").trim()
+    };
+    let mut body = serde_json::Map::new();
+    if changed(&f.username, &f.orig_username) {
+        if let Some(v) = opt_str(&f.username) {
+            body.insert("username".into(), v.into());
+        }
+    }
+    if changed(&f.display_name, &f.orig_display_name) {
+        body.insert("display_name".into(), clearable_str(&f.display_name).into());
+    }
+    if changed(&f.email, &f.orig_email) {
+        let email = clearable_str(&f.email);
+        let clear_email = email.as_deref().is_some_and(|v| v.is_empty());
+        body.insert(
+            "email".into(),
+            if clear_email {
+                serde_json::Value::Null
+            } else {
+                email.into()
+            },
+        );
+        body.insert("clear_email".into(), clear_email.into());
+    }
+    if changed(&f.phone, &f.orig_phone) {
+        body.insert("phone".into(), clearable_str(&f.phone).into());
+    }
+    if changed(&f.remark, &f.orig_remark) {
+        body.insert("remark".into(), clearable_str(&f.remark).into());
+    }
+    let orig_plan_id = parse_opt_i64(&f.orig_plan_id).unwrap_or(None);
+    if !has_snapshot || plan_id != orig_plan_id {
+        body.insert("plan_id".into(), plan_id.into());
+        body.insert(
+            "clear_plan".into(),
+            (plan_id.is_none() && f.plan_id.is_some()).into(),
+        );
+    }
+    if changed(&f.status, &f.orig_status) {
+        if let Some(v) = opt_str(&f.status) {
+            body.insert("status".into(), v.into());
+        }
+    }
+    // 到期按瞬间比对：JS 换算形态与快照 RFC3339 同一
+    // 瞬间即未改动（DST 重复小时未改动保存不偏移，
+    // F44-L6 服务端侧；JS 侧另有 dirty 直交原值）。
     let expires_at = parse_expires_at(&f.expires_at);
-    let body = serde_json::json!({
-        "username": opt_str(&f.username),
-        "display_name": clearable_str(&f.display_name),
-        "email": if clear_email { None } else { email },
-        "clear_email": clear_email,
-        "phone": clearable_str(&f.phone),
-        "remark": clearable_str(&f.remark),
-        "plan_id": plan_id,
-        "clear_plan": plan_id.is_none() && f.plan_id.is_some(),
-        "status": opt_str(&f.status),
-        "expires_at": expires_at,
-        "clear_expires_at": expires_at.is_none() && f.expires_at.is_some(),
-        "points_delta": points_delta,
-    });
+    let orig_expires = f
+        .orig_expires_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let expires_changed = if !has_snapshot {
+        true
+    } else {
+        match (expires_at.as_deref(), orig_expires) {
+            (None, None) => false,
+            (Some(cur), Some(orig)) => {
+                match (
+                    cur.parse::<chrono::DateTime<chrono::Utc>>(),
+                    orig.parse::<chrono::DateTime<chrono::Utc>>(),
+                ) {
+                    (Ok(a), Ok(b)) => a != b,
+                    _ => cur != orig,
+                }
+            }
+            _ => true,
+        }
+    };
+    if expires_changed {
+        body.insert("expires_at".into(), expires_at.clone().into());
+        body.insert(
+            "clear_expires_at".into(),
+            (expires_at.is_none() && f.expires_at.is_some()).into(),
+        );
+    }
+    if points_delta.is_some() {
+        body.insert("points_delta".into(), points_delta.into());
+    }
     let r = backend_json(
         reqwest::Method::PATCH,
         &format!("/api/v1/admin/users/{id}"),
-        Some(body),
+        Some(serde_json::Value::Object(body)),
         admin_sid(&headers).as_deref(),
         forwarded_for(&headers).as_deref(),
         csrf_token(&headers).as_deref(),
@@ -1455,6 +1605,9 @@ async fn create_channel(headers: HeaderMap, Form(f): Form<ChannelForm>) -> (Head
 struct SourceUpdateForm {
     name: Option<String>,
     url: Option<String>,
+    // F44-L2：原 URL 快照——原有 URL 被清空明确报错
+    // （上传型源原 URL 为空，空提交照常放行）。
+    orig_url: Option<String>,
     sync_interval_sec: Option<String>,
     epg_url: Option<String>,
     on_missing: Option<String>,
@@ -1469,6 +1622,11 @@ async fn update_source(
     let Ok(sync_interval_sec) = parse_opt_i64(&f.sync_interval_sec) else {
         return ok_redirect("/admin/sources", &form_parse_error(), &headers);
     };
+    if f.orig_url.as_deref().is_some_and(|v| !v.trim().is_empty())
+        && f.url.as_deref().unwrap_or("").trim().is_empty()
+    {
+        return ok_redirect("/admin/sources", &form_parse_error(), &headers);
+    }
     let body = serde_json::json!({
         "name": opt_str(&f.name),
         "url": opt_str(&f.url),
@@ -2292,7 +2450,7 @@ fn upload_progress_page_n(
     // F-L10：轮询串行化——上一次完成才排下一次（setTimeout
     // 链），慢响应不再重叠乱序覆盖新进度；无 JS 时 noscript
     // meta refresh 每 5 秒整页刷新并明示结果去向。
-    const PROGRESS_PAGE: &str = r##"<!DOCTYPE html><html lang="__LOCALE__"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><noscript><meta http-equiv="refresh" content="__REFRESH_SECS__;url=__REFRESH_URL__"></noscript><link rel="stylesheet" href="/design.css"><title>__TITLE__</title></head><body><div class="page"><div class="card"><h1>__TITLE__</h1><div id="upload-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="__PCT__" style="border:1px solid #888;border-radius:6px;overflow:hidden"><div id="upload-bar" style="width:__PCT__%;height:12px;background:#2f7cf6"></div></div><p id="upload-status">__STATUS_TEXT__</p><noscript><p>__NOSCRIPT__</p></noscript><p><a class="btn btn-filled" href="/admin/sources">__BACK__</a></p></div></div><script>const TASK_ID = __TASK_ID_JSON__; const L = __LABELS_JSON__; const bar = document.getElementById('upload-bar'); const prog = document.getElementById('upload-progress'); const statusEl = document.getElementById('upload-status'); function setPct(pct) { bar.style.width = pct + '%'; prog.setAttribute('aria-valuenow', String(pct)); } let stopped = false; function fmt(p) { return p.total_lines + ' ' + L.lines + ' · ' + p.channels_parsed + ' ' + L.channels + ' · ' + p.channels_imported + ' ' + L.imported + ' · ' + p.error_count + ' ' + L.errors; } async function poll() { if (stopped) { return; } let res; try { res = await fetch('/admin/upload-tasks/' + encodeURIComponent(TASK_ID)); } catch (e) { setTimeout(poll, 1000); return; } let env; try { env = await res.json(); } catch (e) { setTimeout(poll, 1000); return; } const p = env && env.data; if (!p) { statusEl.textContent = L.failed + ': ' + (env && env.message ? env.message : ''); stopped = true; return; } if (p.status === 'done') { setPct(100); statusEl.textContent = L.done + ' — ' + fmt(p); stopped = true; return; } if (p.status === 'failed') { setPct(100); statusEl.textContent = L.failed + ': ' + (p.error || ''); stopped = true; return; } if (p.status === 'running') { setPct(Math.min(90, 10 + Math.floor(p.total_lines / 2000))); statusEl.textContent = L.running + ' ' + fmt(p); } else { setPct(5); statusEl.textContent = L.queued; } setTimeout(poll, 1000); } poll();</script></body></html>"##;
+    const PROGRESS_PAGE: &str = r##"<!DOCTYPE html><html lang="__LOCALE__"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><noscript><meta http-equiv="refresh" content="__REFRESH_SECS__;url=__REFRESH_URL__"></noscript><link rel="stylesheet" href="/design.css"><title>__TITLE__</title></head><body><div class="page"><div class="card"><h1>__TITLE__</h1><div id="upload-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="__PCT__" style="border:1px solid #888;border-radius:6px;overflow:hidden"><div id="upload-bar" style="width:__PCT__%;height:12px;background:#2f7cf6"></div></div><p id="upload-status">__STATUS_TEXT__</p><noscript><p>__NOSCRIPT__</p></noscript><p><a class="btn btn-filled" href="/admin/sources">__BACK__</a></p></div></div><script>const TASK_ID = __TASK_ID_JSON__; const L = __LABELS_JSON__; const bar = document.getElementById('upload-bar'); const prog = document.getElementById('upload-progress'); const statusEl = document.getElementById('upload-status'); function setPct(pct) { bar.style.width = pct + '%'; prog.setAttribute('aria-valuenow', String(pct)); } let stopped = __STOPPED__; function fmt(p) { return p.total_lines + ' ' + L.lines + ' · ' + p.channels_parsed + ' ' + L.channels + ' · ' + p.channels_imported + ' ' + L.imported + ' · ' + p.error_count + ' ' + L.errors; } async function poll() { if (stopped) { return; } let res; try { res = await fetch('/admin/upload-tasks/' + encodeURIComponent(TASK_ID)); } catch (e) { setTimeout(poll, 1000); return; } let env; try { env = await res.json(); } catch (e) { setTimeout(poll, 1000); return; } const p = env && env.data; if (!p) { statusEl.textContent = L.failed + ': ' + (env && env.message ? env.message : ''); stopped = true; return; } if (p.status === 'done') { setPct(100); statusEl.textContent = L.done + ' — ' + fmt(p); stopped = true; return; } if (p.status === 'failed') { setPct(100); statusEl.textContent = L.failed + ': ' + (p.error || ''); stopped = true; return; } if (p.status === 'running') { setPct(Math.min(90, 10 + Math.floor(p.total_lines / 2000))); statusEl.textContent = L.running + ' ' + fmt(p); } else { setPct(5); statusEl.textContent = L.queued; } setTimeout(poll, 1000); } poll();</script></body></html>"##;
     // F-L4：单次扫描替换——链式 replace 会把文案内容里字面
     // 出现的占位符二次替换成 JSON 文本。替换值不再被扫描。
     let refresh_url = if terminal || refresh_count >= 120 {
@@ -2307,7 +2465,7 @@ fn upload_progress_page_n(
             refresh_count + 1
         )
     };
-    let replacements: [(&str, String); 10] = [
+    let replacements: [(&str, String); 11] = [
         ("__LOCALE__", html_escape(&locale)),
         ("__TITLE__", html_escape(&title)),
         ("__STATUS_TEXT__", html_escape(&status_text)),
@@ -2320,6 +2478,16 @@ fn upload_progress_page_n(
         ("__LABELS_JSON__", json_for_script(&labels_json)),
         ("__NOSCRIPT__", html_escape(&labels[8].1)),
         ("__REFRESH_URL__", html_escape(&refresh_url)),
+        // F44-L11：服务端已直出终态时 JS 不再 poll，
+        // 瞬时失败不把终态文案改写成 failed。
+        (
+            "__STOPPED__",
+            if terminal {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            },
+        ),
         (
             "__REFRESH_SECS__",
             if terminal || refresh_count >= 120 {
@@ -2951,6 +3119,10 @@ async fn update_plan(
     ) else {
         return ok_redirect("/admin/plans", &form_parse_error(), &headers);
     };
+    // F44-L2：currency 在场但清空明确报错，不假成功。
+    if f.currency.as_deref().is_some_and(|v| v.trim().is_empty()) {
+        return ok_redirect("/admin/plans", &form_parse_error(), &headers);
+    }
     let body = serde_json::json!({
         "name": opt_str(&f.name),
         "duration_days": duration_days,
@@ -3320,32 +3492,42 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(header::HOST, "example.com".parse().unwrap());
         // 带会话两头皆无拒；无会话放行（老浏览器登录）。
-        assert!(csrf_origin_rejected(&h, true));
-        assert!(!csrf_origin_rejected(&h, false));
+        assert!(csrf_origin_rejected(&h, true, true));
+        assert!(!csrf_origin_rejected(&h, false, true));
         // same-site / Origin:null 无会话也拒（login CSRF）。
         let mut h2 = h.clone();
         h2.insert("sec-fetch-site", "same-site".parse().unwrap());
-        assert!(csrf_origin_rejected(&h2, false));
+        assert!(csrf_origin_rejected(&h2, false, true));
         let mut h3 = h.clone();
         h3.insert(header::ORIGIN, "null".parse().unwrap());
-        assert!(csrf_origin_rejected(&h3, false));
+        assert!(csrf_origin_rejected(&h3, false, true));
         // 同源归一：大小写/尾点/默认端口不误拒。
         let mut h4 = h.clone();
         h4.insert(header::ORIGIN, "https://Example.COM.:443".parse().unwrap());
-        assert!(!csrf_origin_rejected(&h4, true));
+        assert!(!csrf_origin_rejected(&h4, true, true));
         // F-L1：无 Origin + Sec-Fetch-Site none 拒、
         // same-origin 放行。
         let mut h6 = h.clone();
         h6.insert("sec-fetch-site", "none".parse().unwrap());
-        assert!(csrf_origin_rejected(&h6, true));
-        assert!(csrf_origin_rejected(&h6, false));
+        assert!(csrf_origin_rejected(&h6, true, true));
+        assert!(csrf_origin_rejected(&h6, false, true));
         let mut h7 = h.clone();
         h7.insert("sec-fetch-site", "same-origin".parse().unwrap());
-        assert!(!csrf_origin_rejected(&h7, true));
+        assert!(!csrf_origin_rejected(&h7, true, true));
         // 跨源拒。
         let mut h5 = h.clone();
         h5.insert(header::ORIGIN, "https://evil.com".parse().unwrap());
-        assert!(csrf_origin_rejected(&h5, true));
+        assert!(csrf_origin_rejected(&h5, true, true));
+        // F44-L7：端口前导零归一；不信任转发头时伪造
+        // XFH 不能洗白跨源 Origin，信任时才认 XFH。
+        let mut h8 = h.clone();
+        h8.insert(header::ORIGIN, "https://example.com:0443".parse().unwrap());
+        assert!(!csrf_origin_rejected(&h8, true, true));
+        let mut h9 = h.clone();
+        h9.insert(header::ORIGIN, "https://evil.com".parse().unwrap());
+        h9.insert("x-forwarded-host", "evil.com".parse().unwrap());
+        assert!(csrf_origin_rejected(&h9, true, false));
+        assert!(!csrf_origin_rejected(&h9, true, true));
     }
     #[test]
     fn cookie_value_rejects_conflicting_duplicates() {

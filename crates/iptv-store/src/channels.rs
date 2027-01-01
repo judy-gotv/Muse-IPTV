@@ -441,8 +441,11 @@ fn batch_filter_sql(
     if let Some(g) = group.as_ref().filter(|g| !g.trim().is_empty()) {
         // B42-L9：MySQL ci 下按组批量会连带大小写变体
         // 组，与级联 BINARY 口径不一致——强制字节精确。
+        // B44-M2：双条件，ci 等值先走 idx_channel_group
+        // 收窄，纯 BINARY 快照扫描全表扫 channel。
         if dialect == Dialect::MySql {
-            sql.push_str(" AND BINARY group_title = BINARY ?");
+            sql.push_str(" AND group_title = ? AND BINARY group_title = BINARY ?");
+            binds.push(BatchBind::S(g.clone()));
         } else {
             sql.push_str(" AND group_title = ?");
         }
@@ -468,6 +471,25 @@ fn batch_filter_sql(
 /// 选择器单语句），非空按 `BATCH_ID_CHUNK` 切分逐块执行。
 impl Store {
     pub async fn create_channel(&self, req: &CreateChannelRequest) -> anyhow::Result<Channel> {
+        // B44-M1：锚行锁等待超时/死锁有界重试（旧版无
+        // 重试，排队超 lock_timeout 直接 500；事务整批
+        // 回滚后重跑不建重复台）。
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match self.create_channel_once(req).await {
+                Ok(v) => return Ok(v),
+                Err(e) if attempt < 2 && is_deadlock_error(&e) => {
+                    last_err = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)))
+                        .await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("create_channel retry exhausted")))
+    }
+
+    async fn create_channel_once(&self, req: &CreateChannelRequest) -> anyhow::Result<Channel> {
         let now = Utc::now();
         let visibility = req
             .visibility
@@ -516,22 +538,29 @@ impl Store {
                         .await?;
                 }
             }
-            Ok::<i64, anyhow::Error>(id)
+            // B44-L5：事务内回读随提交返回——旧版提交后
+            // 另查，并发删除间隙成功却报回查失败、诱发
+            // 重试建重复台。
+            let row = sqlx::query(&ph(
+                &format!("SELECT {CHANNEL_COLS} FROM channel WHERE id = ?"),
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            row_to_channel(&row)
         }
         .await;
-        let id = match result {
-            Ok(id) => {
+        match result {
+            Ok(ch) => {
                 tx.commit().await?;
-                id
+                Ok(ch)
             }
             Err(e) => {
                 let _ = tx.rollback().await;
-                return Err(e);
+                Err(e)
             }
-        };
-        self.get_channel(id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("新建频道后回查失败 id={id}"))
+        }
     }
 
     pub async fn get_channel(&self, id: i64) -> anyhow::Result<Option<Channel>> {
@@ -1040,47 +1069,32 @@ impl Store {
         &self,
         source_id: i64,
     ) -> anyhow::Result<Vec<SourceGroupCount>> {
-        // B42-L20：group_title 游标分页全量后内存排序，
-        // 不再 LIMIT 1000 截断组。
-        let mut out = Vec::new();
-        let mut after: Option<String> = None;
-        loop {
-            let (cond, order) = if self.dialect == Dialect::MySql {
-                (
-                    " AND (? IS NULL OR BINARY group_title > BINARY ?)",
-                    "BINARY group_title ASC",
-                )
-            } else {
-                (" AND (? IS NULL OR group_title > ?)", "group_title ASC")
-            };
-            let group_by = if self.dialect == Dialect::MySql {
-                "BINARY group_title"
-            } else {
-                "group_title"
-            };
-            let raw = format!(
-                "SELECT group_title, COUNT(*) AS n FROM channel WHERE source_id = ? AND group_title IS NOT NULL AND group_title <> ''{cond} GROUP BY {group_by} ORDER BY {order} LIMIT 1000"
-            );
-            let rows = sqlx::query(&ph(&raw, self.dialect))
-                .bind(source_id)
-                .bind(after.clone())
-                .bind(after.clone())
-                .fetch_all(&self.pool)
-                .await?;
-            if rows.is_empty() {
-                break;
-            }
-            for r in &rows {
-                let group_title = r_string(r, "group_title")?;
-                after = Some(group_title.clone());
-                out.push(SourceGroupCount {
-                    group_title,
-                    count: clamp_u64(r_i64(r, "n")?),
-                });
-            }
-            if rows.len() < 1000 {
-                break;
-            }
+        // B44-M2/L7：单语句 GROUP BY 全量后内存排序——
+        // 旧版 BINARY 游标每页 1000 组都全表扫+分组
+        // （BINARY 表达式废 idx_channel_group），组多时
+        // N 页 N 次全扫；单语句一次扫描（source_id 走
+        // idx_channel_source 收窄）且天然单快照、不漏
+        // 不重。MAX(group_title) 满足 MySQL
+        // ONLY_FULL_GROUP_BY（BINARY 分组内值字节
+        // 一致，MAX 不改变结果）。
+        let group_by = if self.dialect == Dialect::MySql {
+            "BINARY group_title"
+        } else {
+            "group_title"
+        };
+        let raw = format!(
+            "SELECT MAX(group_title) AS group_title, COUNT(*) AS n FROM channel WHERE source_id = ? AND group_title IS NOT NULL AND group_title <> '' GROUP BY {group_by}"
+        );
+        let rows = sqlx::query(&ph(&raw, self.dialect))
+            .bind(source_id)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            out.push(SourceGroupCount {
+                group_title: r_string(r, "group_title")?,
+                count: clamp_u64(r_i64(r, "n")?),
+            });
         }
         out.sort_by(|a, b| {
             b.count
@@ -1168,11 +1182,18 @@ impl Store {
             batch_filter_sql(self.dialect, &[], &req.group_title, &req.source_id, &req.q);
         // B42-M3：快照+块事务双连接，限 2 路防 5 路
         // 并发自死锁（见 Store::batch_filter_semaphore）。
-        let _batch_permit = self
-            .batch_filter_semaphore
-            .acquire()
-            .await
-            .map_err(|_| anyhow::anyhow!("batch semaphore closed"))?;
+        // B44-L1：排队有界——第 3 路起旧版无限等持
+        // HTTP 请求；60 秒拿不到许可明确报错重试，
+        // 不再靠网关/客户端超时断开。
+        let _batch_permit = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            self.batch_filter_semaphore.acquire(),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("batch busy: too many concurrent batch operations, retry later")
+        })?
+        .map_err(|_| anyhow::anyhow!("batch semaphore closed"))?;
         let mut snapshot = self.begin_read_snapshot().await?;
         let mut after: i64 = i64::MIN; // B42-L20：id<=0 行不漏
         let scan_result: anyhow::Result<()> = async {
@@ -1385,11 +1406,18 @@ impl Store {
         let (where_sql, binds) =
             batch_filter_sql(self.dialect, &[], &req.group_title, &req.source_id, &req.q);
         // B42-M3：同 batch_move，双连接限 2 路。
-        let _batch_permit = self
-            .batch_filter_semaphore
-            .acquire()
-            .await
-            .map_err(|_| anyhow::anyhow!("batch semaphore closed"))?;
+        // B44-L1：排队有界——第 3 路起旧版无限等持
+        // HTTP 请求；60 秒拿不到许可明确报错重试，
+        // 不再靠网关/客户端超时断开。
+        let _batch_permit = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            self.batch_filter_semaphore.acquire(),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("batch busy: too many concurrent batch operations, retry later")
+        })?
+        .map_err(|_| anyhow::anyhow!("batch semaphore closed"))?;
         // B37-L9：选择器扫描走只读快照，执行期间移入
         // 选择器的频道不被卷入删除。
         let mut snapshot = self.begin_read_snapshot().await?;
@@ -1819,43 +1847,28 @@ impl Store {
 
     /// 公开频道实际存在的分组（频道页筛选，不是授权分组）。
     pub async fn list_public_channel_groups(&self) -> anyhow::Result<Vec<String>> {
-        // B42-L20：游标分页全量，不再 LIMIT 1000 截断。
-        let mut out = Vec::new();
-        let mut after: Option<String> = None;
-        loop {
-            let (cond, order) = if self.dialect == Dialect::MySql {
-                (
-                    " AND (? IS NULL OR BINARY group_title > BINARY ?)",
-                    "BINARY group_title ASC",
-                )
-            } else {
-                (" AND (? IS NULL OR group_title > ?)", "group_title ASC")
-            };
-            let group_by = if self.dialect == Dialect::MySql {
-                "BINARY group_title"
-            } else {
-                "group_title"
-            };
-            let raw = format!(
-                "SELECT group_title FROM channel WHERE status = 'active' AND visibility = 'public' AND group_title IS NOT NULL AND group_title <> ''{cond} GROUP BY {group_by} ORDER BY {order} LIMIT 1000"
-            );
-            let rows: Vec<Option<String>> = sqlx::query_scalar(&ph(&raw, self.dialect))
-                .bind(after.clone())
-                .bind(after.clone())
-                .fetch_all(&self.pool)
-                .await?;
-            if rows.is_empty() {
-                break;
-            }
-            let page_len = rows.len();
-            for title in rows.into_iter().flatten() {
-                after = Some(title.clone());
+        // B44-M2/L7：同 list_source_groups——单语句
+        // GROUP BY 一次扫描后内存字节序排序，旧版
+        // BINARY 游标每页全表扫+分组。MAX 同理满足
+        // ONLY_FULL_GROUP_BY。
+        let group_by = if self.dialect == Dialect::MySql {
+            "BINARY group_title"
+        } else {
+            "group_title"
+        };
+        let raw = format!(
+            "SELECT MAX(group_title) AS group_title FROM channel WHERE status = 'active' AND visibility = 'public' AND group_title IS NOT NULL AND group_title <> '' GROUP BY {group_by}"
+        );
+        let rows = sqlx::query(&ph(&raw, self.dialect))
+            .fetch_all(&self.pool)
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            if let Some(title) = r_opt_string(r, "group_title")? {
                 out.push(title);
             }
-            if page_len < 1000 {
-                break;
-            }
         }
+        out.sort();
         Ok(out)
     }
 
@@ -2230,36 +2243,181 @@ impl Store {
         seen_keys: &mut HashSet<String>,
         outcome: &mut SyncOutcome,
     ) -> anyhow::Result<()> {
+        // B44-M1：批事务死锁/锁等待超时有界重试（旧版
+        // 无重试，锚行排队超 lock_timeout 整轮同步
+        // 失败）。重试前必须回滚内存状态：seen/outcome
+        // 走增量、成功才合并；snap 受影响行/端点存
+        // 前像、失败恢复，新补登行截断——否则重试把
+        // 已回滚的新行当存量走更新分支永不落库、
+        // 计数双计。commit 阶段错误不重试（落库
+        // 不确定，重跑 URL 键行可能重复插入）。
+        let mut last_err = None;
+        for attempt in 0..3 {
+            let channels_len = snap.channels.len();
+            let mut saved_channels: Vec<(usize, SnapChannel)> = Vec::new();
+            let mut saved_endpoints: Vec<(i64, Option<SnapEndpoint>)> = Vec::new();
+            let mut new_keys: Vec<String> = Vec::new();
+            {
+                let mut saved_idx: HashSet<usize> = HashSet::new();
+                for item in chunk {
+                    let tvg = item.tvg_id.as_deref().filter(|t| !t.trim().is_empty());
+                    let key = match tvg {
+                        Some(t) => tvg_key(self.dialect, t),
+                        None => format!("url:{}", normalize_play_url(&item.url)),
+                    };
+                    match snap.by_key.get(key.as_str()).copied() {
+                        Some(idx) => {
+                            if saved_idx.insert(idx) {
+                                saved_channels.push((idx, snap.channels[idx].clone()));
+                                let cid = snap.channels[idx].id;
+                                saved_endpoints.push((cid, snap.endpoints.get(&cid).cloned()));
+                            }
+                        }
+                        None => new_keys.push(key),
+                    }
+                }
+            }
+            let mut seen_delta: HashSet<String> = HashSet::new();
+            let mut outcome_delta = SyncOutcome::default();
+            let sample_caps = (
+                OUTCOME_SAMPLE_CAP.saturating_sub(outcome.metadata_changed.len()),
+                OUTCOME_SAMPLE_CAP.saturating_sub(outcome.url_changed.len()),
+            );
+            let result = self
+                .apply_upsert_batch_once(
+                    source,
+                    chunk,
+                    now,
+                    snap,
+                    &mut seen_delta,
+                    &mut outcome_delta,
+                    sample_caps,
+                )
+                .await;
+            match result {
+                Ok(()) => {
+                    seen_keys.extend(seen_delta);
+                    outcome.added += outcome_delta.added;
+                    outcome.updated += outcome_delta.updated;
+                    outcome.metadata_changed_count += outcome_delta.metadata_changed_count;
+                    outcome.url_changed_count += outcome_delta.url_changed_count;
+                    for ch in outcome_delta.added_channels {
+                        push_outcome_sample(&mut outcome.added_channels, ch);
+                    }
+                    for ch in outcome_delta.metadata_changed {
+                        push_outcome_sample(&mut outcome.metadata_changed, ch);
+                    }
+                    for ch in outcome_delta.url_changed {
+                        push_outcome_sample(&mut outcome.url_changed, ch);
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    // 恢复 snap 前像（seen/outcome 增量
+                    // 直接丢弃）。
+                    for ch in snap.channels.drain(channels_len..) {
+                        snap.endpoints.remove(&ch.id);
+                    }
+                    for key in &new_keys {
+                        if snap
+                            .by_key
+                            .get(key.as_str())
+                            .is_some_and(|idx| *idx >= channels_len)
+                        {
+                            snap.by_key.remove(key.as_str());
+                        }
+                    }
+                    for (idx, saved) in saved_channels {
+                        snap.channels[idx] = saved;
+                    }
+                    for (cid, saved) in saved_endpoints {
+                        match saved {
+                            Some(ep) => {
+                                snap.endpoints.insert(cid, ep);
+                            }
+                            None => {
+                                snap.endpoints.remove(&cid);
+                            }
+                        }
+                    }
+                    if attempt < 2
+                        && is_deadlock_error(&e)
+                        && !e.to_string().starts_with("upsert commit uncertain")
+                    {
+                        last_err = Some(e);
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            50 * (attempt as u64 + 1),
+                        ))
+                        .await;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("apply_upsert_batch retry exhausted")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_upsert_batch_once(
+        &self,
+        source: &PlaylistSource,
+        chunk: &[NormalizedChannel],
+        now: DateTime<Utc>,
+        snap: &mut UpsertSnapshot,
+        seen_keys: &mut HashSet<String>,
+        outcome: &mut SyncOutcome,
+        sample_caps: (usize, usize),
+    ) -> anyhow::Result<()> {
         if self.dialect == Dialect::Sqlite {
-            // SQLite 必须 `BEGIN IMMEDIATE`：deferred 事务先读后写，在 WAL
-            // 下会取读快照，并发 PATCH 在快照后提交时，首次写入立即报
-            // `SQLITE_BUSY_SNAPSHOT`（code 517），`busy_timeout` 对快照
-            // 错误无效——实测并发测试 0.33 秒即失败。IMMEDIATE 开局即持
-            // RESERVED 写锁，不取读快照；并发写方等 busy_timeout（M-B 15 秒）
-            // 后串行进事务。手动 BEGIN/COMMIT/ROLLBACK 在同一池连接上做；
-            // 任何 `?` 返回都走 ROLLBACK 分支，不留半开事务。
             let mut conn = WriteTx::begin(&self.pool, self.dialect).await?;
             let r = self
-                .apply_upsert_batch_tx(source, chunk, now, snap, seen_keys, outcome, &mut conn)
+                .apply_upsert_batch_tx(
+                    source,
+                    chunk,
+                    now,
+                    snap,
+                    seen_keys,
+                    outcome,
+                    sample_caps,
+                    &mut conn,
+                )
                 .await;
             match r {
-                Ok(()) => {
-                    conn.commit().await?;
-                    Ok(())
-                }
+                Ok(()) => conn
+                    .commit()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("upsert commit uncertain: {e}")),
                 Err(e) => {
                     let _ = conn.rollback().await;
                     Err(e)
                 }
             }
         } else {
-            // PG/MySQL 无快照升级问题：MVCC/行锁下 deferred 事务可直接写。
             let mut tx = self.pool.begin().await?;
             let conn: &mut AnyConn = &mut tx;
-            self.apply_upsert_batch_tx(source, chunk, now, snap, seen_keys, outcome, conn)
-                .await?;
-            tx.commit().await?;
-            Ok(())
+            let r = self
+                .apply_upsert_batch_tx(
+                    source,
+                    chunk,
+                    now,
+                    snap,
+                    seen_keys,
+                    outcome,
+                    sample_caps,
+                    conn,
+                )
+                .await;
+            match r {
+                Ok(()) => tx
+                    .commit()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("upsert commit uncertain: {e}")),
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    Err(e)
+                }
+            }
         }
     }
 
@@ -2276,6 +2434,7 @@ impl Store {
         snap: &mut UpsertSnapshot,
         seen_keys: &mut HashSet<String>,
         outcome: &mut SyncOutcome,
+        sample_caps: (usize, usize),
         conn: &mut AnyConn,
     ) -> anyhow::Result<()> {
         let source_id = source.id;
@@ -2413,7 +2572,7 @@ impl Store {
                             if reenabled {
                                 snap.channels[idx].status = ChannelStatus::Active;
                             }
-                            if outcome.metadata_changed.len() < OUTCOME_SAMPLE_CAP {
+                            if outcome.metadata_changed.len() < sample_caps.0 {
                                 if let Some(full) =
                                     fetch_channel_tx(conn, self.dialect, cur.id).await?
                                 {
@@ -2556,12 +2715,17 @@ impl Store {
                     if reenabled {
                         snap.channels[idx].status = ChannelStatus::Active;
                     }
+                    let sample_cap = if url_changed {
+                        sample_caps.1
+                    } else {
+                        sample_caps.0
+                    };
                     let sample_list = if url_changed {
                         &mut outcome.url_changed
                     } else {
                         &mut outcome.metadata_changed
                     };
-                    if sample_list.len() < OUTCOME_SAMPLE_CAP {
+                    if sample_list.len() < sample_cap {
                         if let Some(full) = fetch_channel_tx(conn, self.dialect, cur.id).await? {
                             push_outcome_sample(sample_list, full);
                         }

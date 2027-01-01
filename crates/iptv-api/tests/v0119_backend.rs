@@ -219,7 +219,7 @@ async fn points_and_log_retention_limits() {
         State(state.clone()),
         super_admin(),
         HeaderMap::new(),
-        Json(DistributePointsRequest { amount: i64::MAX }),
+        Json(serde_json::json!({ "amount": i64::MAX })),
     )
     .await
     .expect_err("huge distribute must err");

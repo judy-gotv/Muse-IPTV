@@ -472,18 +472,22 @@ impl Store {
         // （改列 collation 需新迁移，留待版本决策；
         // 查询精确后熵不再打折）。回查再做 Rust 侧
         // 精确比对兜底任何方言排序规则。
+        // B44-M2：双条件——纯 BINARY 是对列的表达式，
+        // uq_app_user_subscription_token 不可用、每次
+        // 订阅鉴权全表扫；ci 等值先走唯一索引收窄到
+        // ≤1 行，BINARY 再精确复核。
         let cond = if self.dialect == Dialect::MySql {
-            "BINARY subscription_token = BINARY ?"
+            "subscription_token = ? AND BINARY subscription_token = BINARY ?"
         } else {
             "subscription_token = ?"
         };
-        let row = sqlx::query(&ph(
-            &format!("SELECT {USER_COLS} FROM app_user WHERE {cond}"),
-            self.dialect,
-        ))
-        .bind(token)
-        .fetch_optional(&self.pool)
-        .await?;
+        let raw = format!("SELECT {USER_COLS} FROM app_user WHERE {cond}");
+        let sql = ph(&raw, self.dialect);
+        let mut q = sqlx::query(&sql).bind(token);
+        if self.dialect == Dialect::MySql {
+            q = q.bind(token);
+        }
+        let row = q.fetch_optional(&self.pool).await?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -677,6 +681,37 @@ impl Store {
         if !(-MAX_POINTS_DELTA..=MAX_POINTS_DELTA).contains(&points_delta) {
             anyhow::bail!("points delta out of range: {points_delta}");
         }
+        // B44-L4：空串不再假清空——username/display_name/
+        // locale/theme 为 NOT NULL 或登录标识，传空明确
+        // 报错（旧版 username 空被 filter 静默不改、
+        // 其余写空串假成功）；phone/remark 可空列传空
+        // 真写 NULL 清空。
+        if req.username.is_some()
+            && req
+                .username
+                .as_deref()
+                .map(iptv_core::normalize_username)
+                .is_none_or(|v| v.is_empty())
+        {
+            anyhow::bail!("username must not be empty");
+        }
+        for (field, value) in [
+            ("display_name", &req.display_name),
+            ("locale", &req.locale),
+            ("theme", &req.theme),
+        ] {
+            if value.as_ref().is_some_and(|v| v.trim().is_empty()) {
+                anyhow::bail!("{field} must not be empty");
+            }
+        }
+        let phone = req
+            .phone
+            .as_ref()
+            .map(|v| (!v.trim().is_empty()).then(|| v.clone()));
+        let remark = req
+            .remark
+            .as_ref()
+            .map(|v| (!v.trim().is_empty()).then(|| v.clone()));
         let username = req
             .username
             .as_deref()
@@ -738,7 +773,7 @@ impl Store {
             // 与扣费/删用户一致）。
             let cur_row = sqlx::query(&ph(
                 &format!(
-                    "SELECT email, email_normalized FROM app_user WHERE id = ?{}",
+                    "SELECT email, email_normalized, plan_id, expires_at FROM app_user WHERE id = ?{}",
                     for_update(self.dialect)
                 ),
                 self.dialect,
@@ -750,6 +785,20 @@ impl Store {
                 return Ok(UpdateUserOutcome::NotFound);
             };
             let cur_email = r_opt_string(&cur_row, "email")?;
+            // B44-L4：解绑/清到期的在飞影响——clear_plan
+            // 真解绑时结束在飞租约（旧套餐并发额度不
+            // 再播到租约过期，新播放按无套餐额度重新
+            // acquire）；clear_expires_at 把已过期用户
+            // 复活时递增凭据版本，过期前签发的旧播放
+            // 地址不随复活重新生效（未过期用户清到期
+            // 不动版本、不误杀在播地址）。
+            let cur_plan_id = r_opt_i64(&cur_row, "plan_id")?;
+            let cur_expires_at = r_opt_i64(&cur_row, "expires_at")?;
+            let clear_plan_transition =
+                req.clear_plan && req.plan_id.is_none() && cur_plan_id.is_some();
+            let clear_expires_revive = req.clear_expires_at
+                && req.expires_at.is_none()
+                && cur_expires_at.is_some_and(|exp| exp <= epoch(Utc::now()));
             // 存量重复邮箱只有首行保留 email_normalized；
             // 邮箱未变时保留现值，无关编辑不撞唯一索引。
             let email_normalized = match &email {
@@ -778,7 +827,7 @@ impl Store {
                     anyhow::bail!("plan not found: {plan_id}");
                 }
             }
-            if revoke_needed
+            if (revoke_needed || clear_expires_revive)
                 && self
                     .has_play_credential_column(tx.conn_mut())
                     .await?
@@ -798,7 +847,7 @@ impl Store {
                 q = q.bind(email);
                 q = q.bind(email_normalized);
             }
-            if let Some(v) = &req.phone {
+            if let Some(v) = &phone {
                 q = q.bind(v.clone());
             }
             if req.plan_id.is_some() || req.clear_plan {
@@ -813,7 +862,7 @@ impl Store {
             if let Some(v) = &req.theme {
                 q = q.bind(v.clone());
             }
-            if let Some(v) = &req.remark {
+            if let Some(v) = &remark {
                 q = q.bind(v.clone());
             }
             if req.expires_at.is_some() || req.clear_expires_at {
@@ -889,6 +938,11 @@ impl Store {
             if revoke_needed {
                 self.revoke_all_portal_sessions_tx(&mut tx, id, None)
                     .await?;
+                self.end_active_playback_leases_tx(&mut tx, id).await?;
+            } else if clear_plan_transition {
+                // B44-L4：只结束租约不吊销门户会话——
+                // 用户仍可登录，新播放按解绑后额度
+                // 重新 acquire。
                 self.end_active_playback_leases_tx(&mut tx, id).await?;
             }
             // B42-L5：事务内回读更新后行并随提交返回——

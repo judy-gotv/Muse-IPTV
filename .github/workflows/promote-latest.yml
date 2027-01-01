@@ -7,6 +7,11 @@
 # workflow_dispatch job re-attaches GitHub latest to an
 # existing, complete, stable release and retags the Docker
 # image :<tag> as :latest, with anti-downgrade checks.
+# B44-M1/M2/M17: completeness means the asset set is
+# self-consistent with SHA256SUMS (partial releases allowed,
+# half-uploaded drafts are not), the anti-downgrade lookup
+# fails closed, and latest is re-checked before the Docker
+# retag so a newer release winning mid-run is not pulled back.
 name: Promote latest
 
 on:
@@ -45,20 +50,16 @@ jobs:
           TAG: ${{ inputs.tag }}
           FORCE: ${{ inputs.force }}
         run: |
-          case "$TAG" in
-            v[0-9]*.[0-9]*.[0-9]*) ;;
-            *) echo "::error::tag must look like vX.Y.Z: $TAG"; exit 1 ;;
-          esac
-          case "$TAG" in
-            *-*) echo "::error::prerelease tags never become latest: $TAG"; exit 1 ;;
-          esac
-          # Release must exist, be published (a complete draft
-          # left by a failed publish flip is published here),
-          # and carry SHA256SUMS + the linux-x86_64 package.
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::tag must be a stable vX.Y.Z (prereleases never become latest): $TAG"
+            exit 1
+          fi
+          # Release must exist (a complete draft left by a
+          # failed publish flip is published here).
           view_ok=0
           attempt=1
           while [ "$attempt" -le 5 ]; do
-            if gh release view "$TAG" --json isDraft,isPrerelease,assets > release.json 2> view-error.txt; then
+            if timeout 120 gh release view "$TAG" --json isDraft,isPrerelease,assets > release.json 2> view-error.txt; then
               view_ok=1
               break
             fi
@@ -71,52 +72,155 @@ jobs:
             attempt=$((attempt + 1))
           done
           [ "$view_ok" = "1" ] || { echo "::error::release $TAG not found or unreadable"; cat view-error.txt; exit 1; }
+          # B44-M1: completeness is self-consistency with
+          # SHA256SUMS, not just "SHA256SUMS + linux present".
+          # A half-uploaded draft whose SHA256SUMS lists
+          # packages that never arrived (or carrying package
+          # assets SHA256SUMS does not list) is refused. A
+          # partial release whose SHA256SUMS matches its asset
+          # set exactly is promotable.
+          rm -rf promote-check && mkdir promote-check
+          timeout 120 gh release download "$TAG" --pattern SHA256SUMS --dir promote-check --clobber
           python3 - "$TAG" <<'PY'
-          import json, sys
+          import json, re, sys
           tag = sys.argv[1]
           data = json.load(open("release.json"))
           if data.get("isPrerelease"):
               print("::error::release " + tag + " is a prerelease; refusing to promote")
               sys.exit(1)
-          names = [a["name"] for a in data.get("assets", [])]
-          need = ["SHA256SUMS", "muse-iptv-" + tag + "-linux-x86_64.tar.gz"]
-          missing = [n for n in need if n not in names]
-          if missing:
-              print("::error::release " + tag + " is incomplete, missing " + ", ".join(missing) + "; refusing to promote a partial release to latest")
+          assets = data.get("assets", [])
+          names = [a["name"] for a in assets]
+          if len(names) != len(set(names)):
+              print("::error::release " + tag + " has duplicate asset names; refusing")
               sys.exit(1)
-          print("release assets ok: " + ", ".join(sorted(names)))
+          for a in assets:
+              state = a.get("state")
+              if state and state != "uploaded":
+                  print("::error::asset %s state=%s (not uploaded); refusing" % (a["name"], state))
+                  sys.exit(1)
+              if not a.get("size"):
+                  print("::error::asset %s has zero/unknown size; refusing" % a["name"])
+                  sys.exit(1)
+          if "SHA256SUMS" not in names:
+              print("::error::release " + tag + " has no SHA256SUMS; refusing")
+              sys.exit(1)
+          listed = []
+          for line in open("promote-check/SHA256SUMS", encoding="utf-8"):
+              line = line.strip()
+              if not line:
+                  continue
+              m = re.match(r"^([0-9a-f]{64})\s+\*?(\S+)$", line)
+              if not m:
+                  print("::error::unparseable SHA256SUMS line: " + line)
+                  sys.exit(1)
+              listed.append(m.group(2))
+          if not listed or len(listed) != len(set(listed)):
+              print("::error::SHA256SUMS is empty or lists duplicates; refusing")
+              sys.exit(1)
+          linux = "muse-iptv-" + tag + "-linux-x86_64.tar.gz"
+          if linux not in listed:
+              print("::error::SHA256SUMS does not list the linux-x86_64 package; refusing")
+              sys.exit(1)
+          missing = [n for n in listed if n not in names]
+          if missing:
+              print("::error::SHA256SUMS lists assets not present (half-uploaded?): "
+                    + ", ".join(missing) + "; refusing to promote")
+              sys.exit(1)
+          extra = [n for n in names
+                   if n not in listed and n != "SHA256SUMS"
+                   and n.startswith("muse-iptv-")
+                   and (n.endswith(".tar.gz") or n.endswith(".zip"))]
+          if extra:
+              print("::error::package assets not listed in SHA256SUMS: "
+                    + ", ".join(extra) + "; refusing to promote")
+              sys.exit(1)
+          print("release assets self-consistent with SHA256SUMS: "
+                + ", ".join(sorted(names)))
           PY
-          # Anti-downgrade: refuse to move latest backwards
-          # unless force was explicitly chosen.
+          # Anti-downgrade, fail-closed (B44-M2): only a 404
+          # with a reachable repo means "no latest yet". Any
+          # other lookup failure aborts; an unparseable current
+          # latest aborts unless force was chosen.
           current=""
-          if current="$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>latest-error.txt)"; then
-            echo "current latest: $current; promoting: $TAG"
-            verdict="$(python3 - "$TAG" "$current" <<'PY'
+          latest_ok=0
+          attempt=1
+          while [ "$attempt" -le 5 ]; do
+            if current="$(timeout 120 gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>latest-error.txt)"; then
+              latest_ok=1
+              break
+            fi
+            if grep -qiE 'HTTP 404' latest-error.txt; then
+              if timeout 120 gh api "repos/$GH_REPO" --jq '.full_name' > /dev/null 2>repo-error.txt; then
+                current=""
+                latest_ok=1
+              else
+                echo "::error::releases/latest 404 and repo check failed; refusing to guess"
+                cat repo-error.txt
+              fi
+              break
+            fi
+            if grep -qiE 'HTTP 401|HTTP 403' latest-error.txt; then
+              break
+            fi
+            echo "gh api releases/latest attempt $attempt failed; retrying"
+            cat latest-error.txt
+            [ "$attempt" -lt 5 ] && sleep $((attempt * 10))
+            attempt=$((attempt + 1))
+          done
+          if [ "$latest_ok" != "1" ]; then
+            echo "::error::could not read current latest; refusing to promote blind"
+            cat latest-error.txt
+            exit 1
+          fi
+          echo "current latest: ${current:-none}; promoting: $TAG"
+          verdict="$(python3 - "$TAG" "$current" <<'PY'
           import re, sys
           def parse(tag):
               m = re.match(r"^v(\d+)\.(\d+)\.(\d+)$", tag or "")
               return tuple(int(x) for x in m.groups()) if m else None
           new, cur = parse(sys.argv[1]), parse(sys.argv[2])
-          print("downgrade" if (new and cur and new < cur) else "ok")
+          if sys.argv[2] and cur is None:
+              print("unparseable")
+          elif cur is not None and new < cur:
+              print("downgrade")
+          else:
+              print("ok")
           PY
-            )"
-            if [ "$verdict" = "downgrade" ] && [ "$FORCE" != "true" ]; then
-              echo "::error::$TAG is older than current latest $current; refusing to downgrade latest (rerun with force=true if intended)"
-              exit 1
-            fi
-          else
-            echo "no current latest readable (treating as none):"
-            cat latest-error.txt
+          )"
+          if [ "$verdict" != "ok" ] && [ "$FORCE" != "true" ]; then
+            echo "::error::$TAG vs current latest $current: $verdict; refusing (rerun with force=true if intended)"
+            exit 1
           fi
       - name: publish (if draft) and attach latest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
         run: |
+          # B44-M17: re-check anti-downgrade right before the
+          # flip; a newer release may have won since validate.
+          if [ "$FORCE" != "true" ]; then
+            current="$(timeout 120 gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>latest-recheck-error.txt || true)"
+            if [ -n "$current" ] && [ "$current" != "$TAG" ]; then
+              verdict="$(python3 - "$TAG" "$current" <<'PY'
+          import re, sys
+          def parse(tag):
+              m = re.match(r"^v(\d+)\.(\d+)\.(\d+)$", tag or "")
+              return tuple(int(x) for x in m.groups()) if m else None
+          new, cur = parse(sys.argv[1]), parse(sys.argv[2])
+          print("downgrade" if (cur is None or new < cur) else "ok")
+          PY
+              )"
+              if [ "$verdict" = "downgrade" ]; then
+                echo "::error::latest moved to $current since validation; refusing to pull it back to $TAG"
+                exit 1
+              fi
+            fi
+          fi
           attempt=1
           while [ "$attempt" -le 5 ]; do
-            if gh release edit "$TAG" --draft=false --latest=true; then
+            if timeout 120 gh release edit "$TAG" --draft=false --latest=true; then
               echo "release $TAG published and marked latest"
               break
             fi
@@ -129,9 +233,38 @@ jobs:
             fi
           done
           # Verify by effect, not by the edit's exit code.
-          current="$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name')"
+          current="$(timeout 120 gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name')"
           echo "releases/latest now: $current"
           [ "$current" = "$TAG" ] || { echo "::error::latest verification failed: expected $TAG, got $current"; exit 1; }
+          # B44-L2: the body may still carry the degradation
+          # disclosure ("not latest, use promote-latest");
+          # replace it with the补挂 fact instead of leaving
+          # stale instructions on the now-latest release.
+          timeout 120 gh release view "$TAG" --json body --jq '.body' > release-body.txt
+          python3 - "$TAG" <<'PY'
+          import sys
+          tag = sys.argv[1]
+          lines = open("release-body.txt", encoding="utf-8").read().splitlines()
+          kept = [ln for ln in lines
+                  if "未挂 GitHub latest" not in ln and "promote-latest workflow 补挂" not in ln]
+          note = "✅ GitHub latest 已补挂本版 " + tag + "（promote-latest workflow）；不带 --version / -Version 的一键安装装到的即本版。"
+          body = "\n".join(kept).rstrip() + "\n\n" + note + "\n"
+          open("release-body.txt", "w", encoding="utf-8").write(body)
+          PY
+          attempt=1
+          while [ "$attempt" -le 5 ]; do
+            if timeout 120 gh release edit "$TAG" --notes-file release-body.txt; then
+              echo "release body updated with promote note"
+              break
+            fi
+            echo "gh release edit (body) attempt $attempt failed; retrying"
+            [ "$attempt" -lt 5 ] && sleep $((attempt * 10))
+            attempt=$((attempt + 1))
+            if [ "$attempt" -gt 5 ]; then
+              echo "::error::latest attached but updating the release body failed; body may still say not-latest"
+              exit 1
+            fi
+          done
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
@@ -140,23 +273,53 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: retag docker image as latest
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
         run: |
-          # Docker latest follows the stable release tag
-          # (B42-M6); keep it in step with GitHub latest. A
-          # missing image (docker build still running/failed)
-          # warns instead of failing the GitHub promotion,
-          # which is the install-critical half.
+          # B44-M17: if a newer release took GitHub latest
+          # while this job ran, do not pull docker latest back.
+          current="$(timeout 120 gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name')"
+          if [ "$current" != "$TAG" ]; then
+            echo "::error::GitHub latest is now $current, not $TAG; refusing to retag docker latest backwards"
+            exit 1
+          fi
+          src="ghcr.io/judy-gotv/muse-iptv:$TAG"
+          # B44-L3: verify the source image before retagging:
+          # both architectures, version label == tag, revision
+          # label present. A wrong/missing image fails the run
+          # (GitHub latest is already promoted; the red run is
+          # the signal that docker latest lags).
+          timeout 300 docker buildx imagetools inspect "$src" > src-manifest.txt
+          cat src-manifest.txt
+          grep -q "linux/amd64" src-manifest.txt || { echo "::error::source image missing linux/amd64"; exit 1; }
+          grep -q "linux/arm64" src-manifest.txt || { echo "::error::source image missing linux/arm64"; exit 1; }
+          src_digest="$(awk '/^Digest:/ { print $2; exit }' src-manifest.txt)"
+          [ -n "$src_digest" ] || { echo "::error::could not read source manifest digest"; exit 1; }
+          timeout 600 docker pull "$src"
+          version_label="$(docker image inspect "$src" --format '{{ index .Config.Labels "org.opencontainers.image.version" }}')"
+          revision_label="$(docker image inspect "$src" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')"
+          echo "source labels: version=$version_label revision=$revision_label digest=$src_digest"
+          [ "$version_label" = "${TAG#v}" ] || { echo "::error::source image version label $version_label != ${TAG#v}; refusing to retag"; exit 1; }
+          [ -n "$revision_label" ] || { echo "::error::source image has no revision label; refusing to retag"; exit 1; }
           attempt=1
           while [ "$attempt" -le 3 ]; do
-            if docker buildx imagetools create \
+            if timeout 300 docker buildx imagetools create \
                 -t "ghcr.io/judy-gotv/muse-iptv:latest" \
-                "ghcr.io/judy-gotv/muse-iptv:$TAG"; then
+                "$src"; then
               echo "docker latest retagged to $TAG"
-              exit 0
+              break
             fi
             echo "imagetools create attempt $attempt failed; retrying"
             [ "$attempt" -lt 3 ] && sleep $((attempt * 10))
             attempt=$((attempt + 1))
+            if [ "$attempt" -gt 3 ]; then
+              echo "::error::could not retag $src as latest; GitHub latest was promoted, docker latest unchanged"
+              exit 1
+            fi
           done
-          echo "::warning::could not retag ghcr.io/judy-gotv/muse-iptv:$TAG as latest (image may not exist yet); GitHub latest was promoted, docker latest unchanged"
+          timeout 300 docker buildx imagetools inspect "ghcr.io/judy-gotv/muse-iptv:latest" > latest-manifest.txt
+          latest_digest="$(awk '/^Digest:/ { print $2; exit }' latest-manifest.txt)"
+          echo "docker latest digest: $latest_digest (source: $src_digest)"
+          [ "$latest_digest" = "$src_digest" ] || { echo "::error::docker latest digest != source digest after retag"; exit 1; }
+          echo "docker latest verified at $TAG ($src_digest)"

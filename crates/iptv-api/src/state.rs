@@ -125,6 +125,139 @@ pub struct Metrics {
     pub audit_write_failures: AtomicU64,
 }
 
+/// A44-M1/C44-M4/M5：订阅清单缓存状态。`entry` 为
+/// (加载开始时刻, 清单)；`failed_at` 为最近加载失败时刻
+/// （负缓存窗内不再重试全量加载）；`waiters` 为无 stale
+/// 可回时等单飞加载的请求数（有界）；`generations` 为
+/// 在飞流钉住的清单代数计数（key=Arc 指针，限代数防
+/// 慢读流多代 Arc 同时驻留放大内存）。
+#[derive(Default)]
+pub struct SubChannelsCache {
+    pub entry: Option<(
+        std::time::Instant,
+        Arc<Vec<iptv_store::SubscriptionChannel>>,
+    )>,
+    pub failed_at: Option<std::time::Instant>,
+    pub waiters: usize,
+    pub generations: std::collections::HashMap<usize, usize>,
+}
+
+/// A44-M5/L13：known-good 缓存（条目 + owner 二级索引）。
+#[derive(Default)]
+pub struct KnownGoodCache {
+    /// sha256(精确键|IP) → (过期时刻, sha256(精确键), 账号 id)。
+    pub entries: std::collections::HashMap<String, (std::time::Instant, String, i64)>,
+    /// sha256(精确键) → 条目 key 集（失效按 owner 直删）。
+    pub by_owner: std::collections::HashMap<String, std::collections::HashSet<String>>,
+}
+
+impl KnownGoodCache {
+    pub fn insert(
+        &mut self,
+        entry_key: String,
+        exp: std::time::Instant,
+        owner_hash: String,
+        account_id: i64,
+    ) {
+        if let Some((_, old_owner, _)) = self.entries.get(&entry_key) {
+            if *old_owner != owner_hash {
+                if let Some(set) = self.by_owner.get_mut(old_owner) {
+                    set.remove(&entry_key);
+                }
+            }
+        }
+        self.by_owner
+            .entry(owner_hash.clone())
+            .or_default()
+            .insert(entry_key.clone());
+        self.entries
+            .insert(entry_key, (exp, owner_hash, account_id));
+    }
+
+    pub fn forget_owner(&mut self, owner_hash: &str) {
+        if let Some(keys) = self.by_owner.remove(owner_hash) {
+            for key in keys {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    pub fn retain_unexpired(&mut self, now: std::time::Instant) {
+        let expired: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, (exp, _, _))| *exp <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in expired {
+            if let Some((_, owner, _)) = self.entries.remove(&key) {
+                if let Some(set) = self.by_owner.get_mut(&owner) {
+                    set.remove(&key);
+                    if set.is_empty() {
+                        self.by_owner.remove(&owner);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A44-L13：订阅 Token known-good 缓存（条目 + user 索引）。
+#[derive(Default)]
+pub struct SubTokenGoodCache {
+    /// sha256(token) → (过期时刻, user_id)。
+    pub entries: std::collections::HashMap<String, (std::time::Instant, i64)>,
+    pub by_user: std::collections::HashMap<i64, std::collections::HashSet<String>>,
+}
+
+impl SubTokenGoodCache {
+    pub fn insert(&mut self, token_hash: String, exp: std::time::Instant, user_id: i64) {
+        if let Some((_, old_user)) = self.entries.get(&token_hash) {
+            if *old_user != user_id {
+                if let Some(set) = self.by_user.get_mut(old_user) {
+                    set.remove(&token_hash);
+                }
+            }
+        }
+        self.by_user
+            .entry(user_id)
+            .or_default()
+            .insert(token_hash.clone());
+        self.entries.insert(token_hash, (exp, user_id));
+    }
+
+    pub fn remove(&mut self, token_hash: &str) {
+        if let Some((_, user_id)) = self.entries.remove(token_hash) {
+            if let Some(set) = self.by_user.get_mut(&user_id) {
+                set.remove(token_hash);
+                if set.is_empty() {
+                    self.by_user.remove(&user_id);
+                }
+            }
+        }
+    }
+
+    pub fn forget_user(&mut self, user_id: i64) {
+        if let Some(keys) = self.by_user.remove(&user_id) {
+            for key in keys {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    pub fn retain_unexpired(&mut self, now: std::time::Instant) {
+        let expired: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, (exp, _))| *exp <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in expired {
+            self.remove(&key);
+        }
+    }
+}
+
 pub struct AppState {
     pub store: Arc<Store>,
     pub i18n: Arc<I18n>,
@@ -210,18 +343,19 @@ pub struct AppState {
     /// → (过期时刻, user_id)；带 user_id 供改/重置 Token、
     /// 停用时按用户整表失效）。失败桶满时只有缓存命中的合法 Token 才
     /// 继续查 DB，其余直接 429 不打 DB；缓存只绕过失败桶
-    /// 门、仍查 DB 鉴权，Token 撤销即时生效。
-    pub sub_token_good_cache:
-        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, i64)>>,
-    /// A32-M1：近期成功登录过的 (账号失败桶 key, IP) 哈希集
-    /// （sha256 → (过期时刻, sha256(桶 key))，7 天）。分布式
-    /// 刷满串行许可队列时，常用 IP 的合法登录走优先通道
-    /// （不排队、不吃渐进延迟），不被 429 锁死；新 IP 仍走
-    /// 串行+延迟。只存哈希，不存标识/IP 明文。A35-L1：
-    /// 值带桶 key 哈希，改密时可按账号整表失效该账号的
-    /// 已知好 IP（旧 IP 不再绕队列）。
-    pub login_known_good_ips:
-        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, String)>>,
+    /// 门、仍查 DB 鉴权，Token 撤销即时生效。A44-L13：
+    /// 带 owner→keys 二级索引，失效不再全表 retain。
+    pub sub_token_good_cache: std::sync::Mutex<SubTokenGoodCache>,
+    /// A32-M1：近期成功登录过的 (精确标识, IP) 哈希集
+    /// （sha256 → (过期时刻, sha256(精确键), 账号 id)，7 天）。
+    /// 分布式刷满串行许可队列时，常用 IP 的合法登录走优先
+    /// 通道（不排队、不吃渐进延迟），不被 429 锁死；新 IP
+    /// 仍走串行+延迟。只存哈希，不存标识/IP 明文。A35-L1：
+    /// 值带精确键哈希，改密时可按账号整表失效该账号的
+    /// 已知好 IP（旧 IP 不再绕队列）。A44-M5：值绑账号 id，
+    /// 标识被新账号复用时旧条目不给新账号优先通道。
+    /// A44-L13：owner→keys 二级索引，失效不再全表 retain。
+    pub login_known_good_ips: std::sync::Mutex<KnownGoodCache>,
     /// A35-M2：改密/补设尝试桶（按 user 与按 IP 双 key，
     /// 成功失败都计数）——已登录账号循环改密烧 Argon2
     /// 此前不限速。user 5 次/分钟、IP 30 次/分钟共用一桶
@@ -249,16 +383,19 @@ pub struct AppState {
     /// 只有分块，慢读占许可不再让全站订阅 429（旧版 4 路
     /// 慢读即可占满）；许可在清单加载后取得、持有到下载结束。
     pub sub_global_semaphore: Arc<tokio::sync::Semaphore>,
-    /// A42-M3：订阅频道清单共享缓存（15 秒 TTL，单飞加载）
-    /// ——旧版每次订阅全量物化 49.5 万台占 DB 池+内存，
+    /// A42-M3/A44-M1：订阅频道清单共享缓存（15 秒 TTL，
+    /// 单飞加载+失败负缓存+stale-if-error，见 me.rs）——
+    /// 旧版每次订阅全量物化 49.5 万台占 DB 池+内存，
     /// 4 路并发即占池大半；现全站共用一份 Arc 清单，
-    /// 频道变更最迟 15 秒反映到订阅。
-    pub sub_channels_cache: tokio::sync::Mutex<
-        Option<(
-            std::time::Instant,
-            Arc<Vec<iptv_store::SubscriptionChannel>>,
-        )>,
-    >,
+    /// 频道变更最迟 15 秒反映到订阅。状态锁为 std Mutex
+    /// 只罩字段读写，加载走独立单飞锁不持状态锁。
+    pub sub_channels_cache: std::sync::Mutex<SubChannelsCache>,
+    /// A44-M1：订阅清单单飞加载锁（try_lock 判 leader，
+    /// 等待者有界且优先回 stale，不串行重试全量加载）。
+    pub sub_channels_load_lock: tokio::sync::Mutex<()>,
+    /// A44-L13：串行信号量等待者计数（key 哈希 → 等待数）
+    /// ——同 key 等待队列有界，洪泛不再无界堆积 handler。
+    pub keyed_semaphore_waiters: std::sync::Mutex<std::collections::HashMap<String, usize>>,
     /// A42-L8/L9：管理员 hash 路径（建用户/重置密码/建
     /// 管理员）与 Token 明文查看限流（按管理员 id 分 key
     /// 前缀，30 次/分钟）——旧版无限流，低权限管理员可
@@ -278,6 +415,14 @@ pub struct AppState {
     /// 进内存且无并发钳制，多管理员并发导出可叠内存与
     /// 连接池占用。
     pub audit_export_semaphore: Arc<tokio::sync::Semaphore>,
+    /// A44-L12：门户无效 Cookie 按 IP 失败桶（300 次/分钟）
+    /// ——旧版无效 Cookie 洪泛每请求打 DB（会话+用户+设置
+    /// 查询）无 IP 桶，API 直连面残余。
+    pub portal_auth_fail_limiter: Arc<iptv_auth::RateLimiter>,
+    /// A44-L12：无效会话 Cookie 哈希负缓存（60 秒）——同一
+    /// 无效 Cookie 重复请求不打 DB。
+    pub portal_invalid_cookie_cache:
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
 /// v0.1.26（H-4）：播放代理全局并发上限（清单+分片在途请求）。
@@ -404,8 +549,8 @@ impl AppState {
             upload_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
             account_verify_semaphores: std::sync::Mutex::new(std::collections::HashMap::new()),
             charge_audit_semaphores: std::sync::Mutex::new(std::collections::HashMap::new()),
-            sub_token_good_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
-            login_known_good_ips: std::sync::Mutex::new(std::collections::HashMap::new()),
+            sub_token_good_cache: std::sync::Mutex::new(SubTokenGoodCache::default()),
+            login_known_good_ips: std::sync::Mutex::new(KnownGoodCache::default()),
             password_change_user_limiter: Arc::new(iptv_auth::RateLimiter::new(5, 60)),
             password_change_ip_limiter: Arc::new(iptv_auth::RateLimiter::new(30, 60)),
             sub_user_limiter: Arc::new(iptv_auth::RateLimiter::new(30, 60)),
@@ -413,11 +558,15 @@ impl AppState {
             login_fail_audit_limiter: Arc::new(iptv_auth::RateLimiter::new(300, 60)),
             login_fail_audit_ip_limiter: Arc::new(iptv_auth::RateLimiter::new(20, 60)),
             sub_global_semaphore: Arc::new(tokio::sync::Semaphore::new(32)),
-            sub_channels_cache: tokio::sync::Mutex::new(None),
+            sub_channels_cache: std::sync::Mutex::new(SubChannelsCache::default()),
+            sub_channels_load_lock: tokio::sync::Mutex::new(()),
+            keyed_semaphore_waiters: std::sync::Mutex::new(std::collections::HashMap::new()),
             admin_action_limiter: Arc::new(iptv_auth::RateLimiter::new(30, 60)),
             admin_revoked_before: std::sync::Mutex::new(std::collections::HashMap::new()),
             channel_search_limiter: Arc::new(iptv_auth::RateLimiter::new(120, 60)),
             audit_export_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+            portal_auth_fail_limiter: Arc::new(iptv_auth::RateLimiter::new(300, 60)),
+            portal_invalid_cookie_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 }

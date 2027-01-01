@@ -226,34 +226,45 @@ impl Store {
     /// B37-L16：设置全量游标分页装载（缓存用），内部键
     /// SQL 层过滤；单页 1000、总数不限。
     async fn load_all_settings(&self) -> anyhow::Result<Vec<SystemSetting>> {
-        let mut out = Vec::new();
-        let mut cursor = String::new();
-        loop {
-            let rows = sqlx::query(&ph(
-                "SELECT setting_key, setting_value, updated_at FROM system_setting WHERE substr(setting_key, 1, 25) <> '__group_rename_pending__:' AND setting_key <> '__group_rename_mutex__' AND setting_key NOT IN ('default_max_concurrent_sessions', 'default_max_bound_devices', 'single_ip_token_limit', 'ticket_ttl_sec') AND setting_key > ? ORDER BY setting_key ASC LIMIT 1000",
-                self.dialect,
-            ))
-            .bind(&cursor)
-            .fetch_all(&self.pool)
-            .await?;
-            if rows.is_empty() {
-                break;
+        // B44-L7：只读快照分页 + 游标从无界起——旧版
+        // 游标从 '' 起，存量空键行永不出现；分页间
+        // 并发改键可漏行/重复。
+        let mut snapshot = self.begin_read_snapshot().await?;
+        let result = async {
+            let mut out = Vec::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                let rows = sqlx::query(&ph(
+                    "SELECT setting_key, setting_value, updated_at FROM system_setting WHERE substr(setting_key, 1, 25) <> '__group_rename_pending__:' AND setting_key <> '__group_rename_mutex__' AND setting_key NOT IN ('default_max_concurrent_sessions', 'default_max_bound_devices', 'single_ip_token_limit', 'ticket_ttl_sec') AND (? IS NULL OR setting_key > ?) ORDER BY setting_key ASC LIMIT 1000",
+                    self.dialect,
+                ))
+                .bind(cursor.clone())
+                .bind(cursor.clone())
+                .fetch_all(&mut **snapshot)
+                .await?;
+                if rows.is_empty() {
+                    break;
+                }
+                for r in &rows {
+                    let key: String = r.try_get("setting_key")?;
+                    cursor = Some(key.clone());
+                    let value = r_string(r, "setting_value")?;
+                    out.push(SystemSetting {
+                        key,
+                        value: serde_json::from_str(&value)
+                            .unwrap_or(serde_json::Value::Null),
+                        updated_at: r_ts(r, "updated_at")?,
+                    });
+                }
+                if rows.len() < 1000 {
+                    break;
+                }
             }
-            for r in &rows {
-                let key: String = r.try_get("setting_key")?;
-                cursor = key.clone();
-                let value = r_string(r, "setting_value")?;
-                out.push(SystemSetting {
-                    key,
-                    value: serde_json::from_str(&value).unwrap_or(serde_json::Value::Null),
-                    updated_at: r_ts(r, "updated_at")?,
-                });
-            }
-            if rows.len() < 1000 {
-                break;
-            }
+            Ok::<Vec<SystemSetting>, anyhow::Error>(out)
         }
-        Ok(out)
+        .await;
+        self.end_read_snapshot(snapshot).await;
+        result
     }
 
     pub async fn list_settings(&self) -> anyhow::Result<Vec<SystemSetting>> {

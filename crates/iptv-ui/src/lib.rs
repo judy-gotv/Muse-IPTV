@@ -313,10 +313,25 @@ pub fn fmt_dt_in_tz(dt: DateTime<Utc>, tz_name: &str) -> String {
 /// 不按字节切片（多字节字符中间切片曾 panic 整页）。
 fn normalize_logo_url(u: &str) -> Option<String> {
     let u = u.trim();
-    // F42-L9：同源相对路径放行（管理员手填 /logo.png）；
-    // 协议相对 // 与反斜杠形态仍拒。
-    if u.starts_with('/') && !u.starts_with("//") && !u.contains('\\') {
-        return Some(u.to_string());
+    // F44-M2：任何控制字符/空白一律拒（浏览器剥 tab/LF/CR
+    // 后形态与判定不一致，绝对 URL 同理）。
+    if u.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    // F42-L9：同源相对路径放行（管理员手填 /logo.png）。
+    // F44-M2：只放行静态资源形态 ^/[A-Za-z0-9._~%/-]+$
+    // 且拒 .. 段——tab/LF/CR 会被浏览器 URL 解析剥除，
+    // /<TAB>/evil.com 等价协议相对 //evil.com 绕过白名单；
+    // ?/# 查询串可指向同源带副作用 GET，一并拒（logo
+    // 相对路径无需 query/fragment）。
+    if u.starts_with('/') {
+        let ok = u.len() > 1
+            && !u.contains("//")
+            && u.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'~' | b'%' | b'-')
+            })
+            && !u.split('/').any(|seg| seg == ".." || seg == ".");
+        return if ok { Some(u.to_string()) } else { None };
     }
     let (scheme, rest) = u.split_once("://")?;
     // F42-L9：rest 为空（http://）或 authority 含内嵌
@@ -630,22 +645,41 @@ fn is_high_risk_action(action: &str) -> bool {
         None => action,
     };
     let path = path.split(['?', '#']).next().unwrap_or(path);
-    matches!(path, "/admin/users" | "/admin/admins")
-        || [
-            "/delete",
-            "/batch-delete",
-            "/batch-move",
-            "/points/distribute",
-            "/subscription-token/reset",
-            "/password/reset",
-            "/reset-totp",
-            "/kick",
-            "/sync",
-            "/import-groups",
-        ]
-        .iter()
-        .any(|suffix| path.ends_with(suffix))
+    // F44-L3：paste 导入与各 create 表单、注册同列——
+    // 慢 POST 超 60 秒恢复按钮等于放行重复导入/重复建行/
+    // 重复建号（此前只有建用户/建管理员在表内）。
+    matches!(
+        path,
+        "/admin/users"
+            | "/admin/admins"
+            | "/admin/sources/paste"
+            | "/admin/channels"
+            | "/admin/groups"
+            | "/admin/plans"
+            | "/admin/sources"
+            | "/admin/epg/sources"
+            | "/admin/epg/maps"
+            | "/register"
+    ) || [
+        "/delete",
+        "/batch-delete",
+        "/batch-move",
+        "/points/distribute",
+        "/subscription-token/reset",
+        "/password/reset",
+        "/reset-totp",
+        "/kick",
+        "/sync",
+        "/import-groups",
+    ]
+    .iter()
+    .any(|suffix| path.ends_with(suffix))
 }
+
+/// F44-L4：提交标识递增计数（与毫秒时刻拼唯一 id，
+/// 同毫秒重交不被旧定时器误恢复）。
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+static SUBMIT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 防重复提交（N-F3 共用，hydrate 时装一次）：document 级 submit
 /// 监听（冒泡阶段，在表单自身的 on:submit 确认之后跑——confirm
@@ -669,6 +703,7 @@ pub fn install_submit_guard() {
             let _ = form.remove_attribute("data-submitting-at");
             // 用户编辑表单的换算标记一并清（见 admin expires handler）。
             let _ = form.remove_attribute("data-expires-ready");
+            let _ = form.remove_attribute("data-went-offline");
             if let Ok(buttons) = form.query_selector_all("[data-guard-disabled]") {
                 for i in 0..buttons.length() {
                     if let Some(el) = buttons.item(i) {
@@ -710,7 +745,11 @@ pub fn install_submit_guard() {
             // 设最短间隔（刚提交就抖动恢复会重复导入）。
             // F42-L8：超时回调比对本时刻，旧定时器不提前
             // 恢复第二次提交。
-            let submitted_at = format!("{}", js_sys::Date::now() as i64);
+            let submitted_at = format!(
+                "{}-{}",
+                js_sys::Date::now() as i64,
+                SUBMIT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
             let _ = form.set_attribute("data-submitting-at", &submitted_at);
             if let Ok(buttons) = form.query_selector_all(
                 "button[type=\"submit\"], input[type=\"submit\"], button:not([type])",
@@ -809,11 +848,21 @@ pub fn install_submit_guard() {
                                 .is_some();
                             let submitted_at_raw =
                                 form.get_attribute("data-submitting-at").unwrap_or_default();
-                            let submitted_at = submitted_at_raw.parse::<f64>().unwrap_or(0.0);
+                            let submitted_at = submitted_at_raw
+                                .split('-')
+                                .next()
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .unwrap_or(0.0);
                             let elapsed = js_sys::Date::now() - submitted_at;
-                            if has_file && elapsed >= 30_000.0 {
+                            // F44-M1：只有本次提交期间真经历过
+                            // offline 才武装 online 恢复——上传
+                            // 进行中的 online 抖动（未曾离线）
+                            // 不再到点无条件恢复按钮放行重复
+                            // 导入；真离线后恢复仍走 30 秒门槛。
+                            let went_offline = form.get_attribute("data-went-offline").is_some();
+                            if has_file && went_offline && elapsed >= 30_000.0 {
                                 restore_form(&form);
-                            } else if has_file {
+                            } else if has_file && went_offline {
                                 // F42-M4：online 早于 30 秒门槛
                                 // 到达时排到点复查，不再锁死
                                 // 到 30 分钟超时；复查时仍是
@@ -840,6 +889,26 @@ pub fn install_submit_guard() {
         let _ =
             window.add_event_listener_with_callback("online", on_online.as_ref().unchecked_ref());
         on_online.forget();
+        // F44-M1：offline 事件给在飞文件表单打标记，
+        // online 恢复只认带标记的表单（见上）。
+        let on_offline =
+            wasm_bindgen::closure::Closure::wrap(Box::new(move |_ev: web_sys::Event| {
+                let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+                    return;
+                };
+                if let Ok(forms) = document.query_selector_all("form[data-submitting]") {
+                    for i in 0..forms.length() {
+                        if let Some(node) = forms.item(i) {
+                            if let Ok(form) = node.dyn_into::<web_sys::HtmlFormElement>() {
+                                let _ = form.set_attribute("data-went-offline", "1");
+                            }
+                        }
+                    }
+                }
+            }) as Box<dyn FnMut(web_sys::Event)>);
+        let _ =
+            window.add_event_listener_with_callback("offline", on_offline.as_ref().unchecked_ref());
+        on_offline.forget();
     }
 }
 
@@ -1291,23 +1360,26 @@ struct StableSignals {
     token: RwSignal<u64>,
     paused: RwSignal<bool>,
     failed: RwSignal<bool>,
+    /// F44-L5：连续冻结枪数 / 冻结重连请求计数（Effect 转 schedule_retry）。
+    frozen_strikes: RwSignal<u32>,
+    frozen_retry: RwSignal<u32>,
     video_ref: NodeRef<leptos::html::Video>,
 }
 
 /// 结算自锚点以来的播放进度（F37-L2 口径）。
-fn settle_stable(sig: StableSignals) {
+fn settle_stable(sig: StableSignals) -> f64 {
     let anchor = sig.anchor_ct.get_untracked();
     if anchor < 0.0 {
-        return;
+        return 0.0;
     }
     sig.anchor_ct.set(-1.0);
     let Some(ct) = sig.video_ref.get_untracked().map(|v| v.current_time()) else {
-        return;
+        return 0.0;
     };
     let elapsed = ((now_ms() - sig.anchor_ms.get_untracked()) / 1000.0).max(0.0);
     let delta = (ct - anchor).clamp(0.0, elapsed + 2.0);
     if delta <= 0.0 {
-        return;
+        return 0.0;
     }
     sig.segment_progress.update(|v| *v += delta);
     let total = sig.stable_progress.get_untracked() + delta;
@@ -1317,6 +1389,7 @@ fn settle_stable(sig: StableSignals) {
     } else {
         sig.stable_progress.set(total);
     }
+    delta
 }
 
 /// F42-L5：稳定窗口定时器续武装——本枪结算未满 30 秒
@@ -1331,14 +1404,32 @@ fn arm_stable_timer(gen: u64, sig: StableSignals, tok: u64) {
         {
             return;
         }
-        settle_stable(sig);
+        let delta = settle_stable(sig);
+        let element_paused = sig
+            .video_ref
+            .get_untracked()
+            .map(|v| v.paused() || v.ended())
+            .unwrap_or(true);
         if let Some(video) = sig.video_ref.get_untracked() {
             sig.anchor_ct.set(video.current_time());
             sig.anchor_ms.set(now_ms());
         }
-        if sig.attempts.get_untracked() > 0 || sig.stable_progress.get_untracked() > 0.0 {
-            arm_stable_timer(gen, sig, tok);
+        // F44-L5：冻结无事件（解码器挂死，不发 waiting/
+        // stalled/error）时连续 2 枪（60 秒）delta=0 转
+        // 重连；attempts=0 同样监控（此前 attempts=0 且无
+        // 累计时定时器停摆，冻结永不自愈）。有进展清枪数。
+        if delta > 0.0 {
+            sig.frozen_strikes.set(0);
+        } else if !element_paused {
+            let strikes = sig.frozen_strikes.get_untracked() + 1;
+            if strikes >= 2 {
+                sig.frozen_strikes.set(0);
+                sig.frozen_retry.update(|v| *v += 1);
+                return;
+            }
+            sig.frozen_strikes.set(strikes);
         }
+        arm_stable_timer(gen, sig, tok);
     });
 }
 
@@ -1484,6 +1575,8 @@ pub fn Player(
     // F37-L2：结算自锚点以来的播放进度（currentTime 前进量
     // 以墙钟 elapsed+2s 封顶，seek 跳跃不虚增），累计满
     // 30 秒清 attempts。暂停/缓冲/ended 时调用。
+    let frozen_strikes = RwSignal::new(0u32);
+    let frozen_retry = RwSignal::new(0u32);
     let stable_sig = StableSignals {
         attempts,
         stable_progress,
@@ -1493,6 +1586,8 @@ pub fn Player(
         token: stable_token,
         paused,
         failed,
+        frozen_strikes,
+        frozen_retry,
         video_ref,
     };
     let accumulate_stable = move || settle_stable(stable_sig);
@@ -1705,6 +1800,13 @@ pub fn Player(
             }
         });
     };
+    // F44-L5：冻结重连请求转 schedule_retry（稳定定时器
+    // 闭包拿不到 schedule_retry，经计数信号转一手）。
+    Effect::new(move |_| {
+        if frozen_retry.get() > 0 && !paused.get_untracked() && !failed.get_untracked() {
+            schedule_retry();
+        }
+    });
     // 刷新结果处理：成功换新 play_url/session 并重载、重新武装
     // 主动续签；失败时重试场景重载旧 URL，主动续签场景 10 秒后
     // 再试（连续 3 次失败转入退避重连计数）。
@@ -2160,6 +2262,15 @@ mod tests {
             normalize_logo_url("https://user:pass@cdn.example.com/a.png"),
             None
         );
+        // F44-M2：tab/换行绕协议相对、同源副作用 GET、.. 段全拒。
+        assert_eq!(normalize_logo_url("/\t/evil.example.com/x.png"), None);
+        assert_eq!(normalize_logo_url("/\n/evil.example.com/x.png"), None);
+        assert_eq!(normalize_logo_url("/admin/audit/export?x=1"), None);
+        assert_eq!(normalize_logo_url("/../etc/logo.png"), None);
+        assert_eq!(
+            normalize_logo_url("/static/logo-1_v2.png").as_deref(),
+            Some("/static/logo-1_v2.png")
+        );
     }
 
     #[test]
@@ -2176,6 +2287,15 @@ mod tests {
             "/admin/users/3/password/reset",
             "/admin/sources/batch-delete",
             "/admin/sources/batch-move",
+            // F44-L3：paste/create/register 入表。
+            "/admin/sources/paste",
+            "/admin/channels",
+            "/admin/groups",
+            "/admin/plans",
+            "/admin/sources",
+            "/admin/epg/sources",
+            "/admin/epg/maps",
+            "/register",
         ] {
             assert!(is_high_risk_action(a), "{a}");
         }

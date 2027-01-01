@@ -971,21 +971,73 @@ impl Store {
                     break;
                 }
             }
-            if !cols_present || !self.index_exists(conn, name, Some(table)).await? {
+            if !cols_present {
                 continue;
             }
-            let unique = self.index_is_unique(conn, name, table).await?;
-            let actual = self.index_columns(conn, name, table).await?;
+            let main_exists = self.index_exists(conn, name, Some(table)).await?;
             let expected: Vec<String> = cols.iter().map(|c| c.to_string()).collect();
             // B37-L3：形状（谓词/前缀/DESC/排序规则）不对
             // 同样 drop 重建。
             let expect_partial =
                 *name == "uq_channel_group_default" && self.dialect != Dialect::MySql;
-            let shape_ok = self
-                .index_shape_ok(conn, name, table, expect_partial)
-                .await?;
-            if unique && actual == expected && shape_ok {
+            if main_exists {
+                let unique = self.index_is_unique(conn, name, table).await?;
+                let actual = self.index_columns(conn, name, table).await?;
+                let shape_ok = self
+                    .index_shape_ok(conn, name, table, expect_partial)
+                    .await?;
+                if unique && actual == expected && shape_ok {
+                    // B44-M3：主索引已正确时清掉上次修复
+                    // 残留的临时索引（冗余唯一约束无害但
+                    // 长期拖慢写入）。
+                    if self.dialect == Dialect::MySql {
+                        let tmp = format!("{name}__repair_tmp");
+                        if self.index_exists(conn, &tmp, Some(table)).await? {
+                            let _ = sqlx::query(&format!("DROP INDEX {tmp} ON {table}"))
+                                .execute(&mut **conn)
+                                .await;
+                        }
+                    }
+                    continue;
+                }
+            } else if self.dialect != Dialect::MySql {
+                // 主索引缺失由各版本 repair/apply 路径
+                // 补建；MySQL 缺失可能是上次修复在
+                // drop 旧、RENAME 前被杀，见下 tmp 恢复。
                 continue;
+            }
+            // B44-M3：MySQL 临时索引恢复——上次修复中途
+            // 被杀时可能只剩 {name}__repair_tmp 一份
+            // 唯一约束。旧版入口无条件先 DROP tmp 再
+            // 重建，窗口内唯一约束全失、滚动升级旧进程
+            // 插入重复后 CREATE 失败且每轮启动重复
+            // 失败。tmp 形状正确直接 RENAME 顶上
+            // （其唯一约束在位即证明无重复值，无需
+            // 再跑去重预检）；主索引缺失也由此恢复，
+            // 不再 continue 跳过致唯一永久缺失。
+            let tmp = format!("{name}__repair_tmp");
+            let mut tmp_leftover_wrong = false;
+            if self.dialect == Dialect::MySql && self.index_exists(conn, &tmp, Some(table)).await? {
+                let tmp_ok = self.index_is_unique(conn, &tmp, table).await?
+                    && self.index_columns(conn, &tmp, table).await? == expected
+                    && self.index_shape_ok(conn, &tmp, table, false).await?;
+                if tmp_ok {
+                    repaired = true;
+                    tracing::warn!("recovering unique index {name} on {table} from leftover {tmp}");
+                    if main_exists {
+                        sqlx::query(&format!("DROP INDEX {name} ON {table}"))
+                            .execute(&mut **conn)
+                            .await?;
+                    }
+                    sqlx::query(&format!("ALTER TABLE {table} RENAME INDEX {tmp} TO {name}"))
+                        .execute(&mut **conn)
+                        .await?;
+                    continue;
+                }
+                // tmp 形状不对：不先 drop（主索引缺失时
+                // 它可能是唯一一份约束），下面用备用
+                // 临时名建正确索引顶上后再清它。
+                tmp_leftover_wrong = true;
             }
             repaired = true;
             // B35-L2：drop 前先查重复值——MySQL 先 drop 后
@@ -999,6 +1051,19 @@ impl Store {
                 )
                 .execute(&mut **conn)
                 .await?;
+                // B44-M3：收敛后仍重复（生成列异常等）
+                // 明确报错指明人工处理，不裸抛建索引错。
+                let col = cols[0];
+                let dup: i64 = sqlx::query_scalar(&format!(
+                    "SELECT COUNT(*) FROM (SELECT {col} FROM {table} WHERE {col} IS NOT NULL AND {col} <> 0 GROUP BY {col} HAVING COUNT(*) > 1) AS dup_groups"
+                ))
+                .fetch_one(&mut **conn)
+                .await?;
+                if dup > 0 {
+                    anyhow::bail!(
+                        "唯一索引 {name} 无法重建：{table}.{col} 仍有 {dup} 组重复默认标记，请人工去重后重启（原索引未动）"
+                    );
+                }
             } else if *name == "uq_app_user_email_normalized" {
                 // B37-L4：先去重后 drop——旧版先 drop 再跑
                 // finish 去重，finish 失败时索引已丢、每轮
@@ -1006,6 +1071,20 @@ impl Store {
                 // 建索引因同名已存在被容忍跳过，随后 drop
                 // 旧索引再建正确唯一索引。
                 self.finish_v12_migration(conn).await?;
+                // B44-M3：finish 后仍有 ci 等值重复
+                // （生僻 unicode_ci 等值 fold 未覆盖）
+                // 时明确报错指明人工去重，不裸抛建
+                // 索引错、也不先 drop 旧索引。
+                let dup: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM (SELECT email_normalized FROM app_user WHERE email_normalized IS NOT NULL GROUP BY email_normalized HAVING COUNT(*) > 1) AS dup_groups",
+                )
+                .fetch_one(&mut **conn)
+                .await?;
+                if dup > 0 {
+                    anyhow::bail!(
+                        "唯一索引 {name} 无法重建：app_user.email_normalized 仍有 {dup} 组重复值，请人工去重后重启（原索引未动）"
+                    );
+                }
             } else {
                 let col = cols[0];
                 let dup: i64 = sqlx::query_scalar(&format!(
@@ -1019,9 +1098,7 @@ impl Store {
                     );
                 }
             }
-            tracing::warn!(
-                "repairing unique index {name} on {table} (unique={unique}, cols={actual:?})"
-            );
+            tracing::warn!("repairing unique index {name} on {table}");
             if self.dialect == Dialect::MySql {
                 // B42-L7：MySQL DDL 隐式提交、无迁移事务
                 // 兜底——旧版先 drop 后建，窗口内滚动升级
@@ -1029,24 +1106,51 @@ impl Store {
                 // 永久丢失。改先建临时名唯一索引（建失败
                 // 原索引还在、错误浮现），再 drop 旧索引
                 // 并 RENAME 临时索引顶上：任一时刻至少
-                // 一份唯一约束在位。临时名残留（上次中途
-                // 被杀）先清掉再建。
-                let tmp = format!("{name}__repair_tmp");
-                let _ = sqlx::query(&format!("DROP INDEX {tmp} ON {table}"))
-                    .execute(&mut **conn)
-                    .await;
+                // 一份唯一约束在位。B44-M3：形状不对的
+                // 残留 tmp 不先 drop，改用备用临时名。
+                let mut build_tmp = tmp.clone();
+                if tmp_leftover_wrong {
+                    let mut picked = None;
+                    for suffix in 2..=5 {
+                        let candidate = format!("{name}__repair_tmp{suffix}");
+                        if !self.index_exists(conn, &candidate, Some(table)).await? {
+                            picked = Some(candidate);
+                            break;
+                        }
+                    }
+                    build_tmp = picked.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "唯一索引 {name} 修复临时名均被残留索引占用，请人工清理 {name}__repair_tmp* 后重启"
+                        )
+                    })?;
+                }
                 sqlx::query(&format!(
-                    "CREATE UNIQUE INDEX {tmp} ON {table}({})",
+                    "CREATE UNIQUE INDEX {build_tmp} ON {table}({})",
                     cols.join(", ")
                 ))
                 .execute(&mut **conn)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "唯一索引 {name} 无法重建：{table}({}) 可能有重复值，请人工去重后重启（原索引未动）：{e}",
+                        cols.join(", ")
+                    )
+                })?;
+                if main_exists {
+                    sqlx::query(&format!("DROP INDEX {name} ON {table}"))
+                        .execute(&mut **conn)
+                        .await?;
+                }
+                sqlx::query(&format!(
+                    "ALTER TABLE {table} RENAME INDEX {build_tmp} TO {name}"
+                ))
+                .execute(&mut **conn)
                 .await?;
-                sqlx::query(&format!("DROP INDEX {name} ON {table}"))
-                    .execute(&mut **conn)
-                    .await?;
-                sqlx::query(&format!("ALTER TABLE {table} RENAME INDEX {tmp} TO {name}"))
-                    .execute(&mut **conn)
-                    .await?;
+                if tmp_leftover_wrong {
+                    let _ = sqlx::query(&format!("DROP INDEX {tmp} ON {table}"))
+                        .execute(&mut **conn)
+                        .await;
+                }
                 continue;
             }
             sqlx::query(&format!("DROP INDEX IF EXISTS {name}"))
@@ -2424,15 +2528,148 @@ impl Store {
     ///   随后建唯一索引（MySQL 无 `IF NOT EXISTS`，重复名容忍）。
     /// - SQLite 把旧 `token_id` 改为可空需重建表；PG/MySQL 已在 V12
     ///   脚本里 ALTER。历史值保留，新行只写 `user_id`。
+    ///
+    /// B44-L3：MySQL utf8mb4_unicode_ci 等值近似
+    /// fold——finish email 去重的 seen 键。旧版 seen
+    /// 按字节判重，`é@x` 与 `e@x`、`Ä@x` 与 `ä@x`
+    /// desired 字节不同不合并，MySQL ci 唯一索引视
+    /// 为等值，建索引/写 desired 撞键后每轮启动
+    /// 重跑死循环。fold 做 Unicode 小写 + 去组合
+    /// 记号 + 常见带音符拉丁字母归基字母（ß=ss、
+    /// æ=ae 等 unicode_ci 展开一并覆盖）；生僻
+    /// 等值未覆盖时 repair 的重复预检明确报错
+    /// 指明人工去重，不再裸抛。desired 值本身
+    /// 不变，只影响谁保留、谁清 NULL。
+    fn ci_fold_key(value: &str) -> String {
+        let mut out = String::with_capacity(value.len());
+        for ch in value.chars() {
+            for lower in ch.to_lowercase() {
+                match lower {
+                    '\u{0300}'..='\u{036f}' => {}
+                    'à'..='å'
+                    | 'ā'
+                    | 'ă'
+                    | 'ą'
+                    | 'ǎ'
+                    | 'ȁ'
+                    | 'ȃ'
+                    | 'ạ'
+                    | 'ả'
+                    | 'ấ'
+                    | 'ầ'
+                    | 'ẩ'
+                    | 'ẫ'
+                    | 'ậ'
+                    | 'ắ'
+                    | 'ằ'
+                    | 'ẳ'
+                    | 'ẵ'
+                    | 'ặ' => out.push('a'),
+                    'æ' | 'ǽ' => out.push_str("ae"),
+                    'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => out.push('c'),
+                    'ď' | 'đ' | 'ð' => out.push('d'),
+                    'è'..='ë'
+                    | 'ē'
+                    | 'ĕ'
+                    | 'ė'
+                    | 'ę'
+                    | 'ě'
+                    | 'ȅ'
+                    | 'ȇ'
+                    | 'ẹ'
+                    | 'ẻ'
+                    | 'ẽ'
+                    | 'ế'
+                    | 'ề'
+                    | 'ể'
+                    | 'ễ'
+                    | 'ệ' => out.push('e'),
+                    'ĝ' | 'ğ' | 'ġ' | 'ģ' => out.push('g'),
+                    'ĥ' | 'ħ' => out.push('h'),
+                    'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ǐ' | 'ȉ' | 'ȋ' | 'ị' | 'ỉ' => {
+                        out.push('i')
+                    }
+                    'ĵ' => out.push('j'),
+                    'ķ' => out.push('k'),
+                    'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => out.push('l'),
+                    'ñ' | 'ń' | 'ņ' | 'ň' | 'ŋ' => out.push('n'),
+                    'ò'..='ö'
+                    | 'ø'
+                    | 'ō'
+                    | 'ŏ'
+                    | 'ő'
+                    | 'ǒ'
+                    | 'ȍ'
+                    | 'ȏ'
+                    | 'ọ'
+                    | 'ỏ'
+                    | 'ố'
+                    | 'ồ'
+                    | 'ổ'
+                    | 'ỗ'
+                    | 'ộ'
+                    | 'ớ'
+                    | 'ờ'
+                    | 'ở'
+                    | 'ỡ'
+                    | 'ợ' => out.push('o'),
+                    'œ' => out.push_str("oe"),
+                    'ŕ' | 'ŗ' | 'ř' | 'ȑ' | 'ȓ' => out.push('r'),
+                    'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => out.push('s'),
+                    'ß' => out.push_str("ss"),
+                    'ţ' | 'ť' | 'ŧ' | 'ț' => out.push('t'),
+                    'þ' => out.push_str("th"),
+                    'ù'..='ü'
+                    | 'ũ'
+                    | 'ū'
+                    | 'ŭ'
+                    | 'ů'
+                    | 'ű'
+                    | 'ų'
+                    | 'ǔ'
+                    | 'ȕ'
+                    | 'ȗ'
+                    | 'ụ'
+                    | 'ủ'
+                    | 'ứ'
+                    | 'ừ'
+                    | 'ử'
+                    | 'ữ'
+                    | 'ự' => out.push('u'),
+                    'ý' | 'ÿ' | 'ŷ' | 'ỳ' | 'ỵ' | 'ỷ' | 'ỹ' => out.push('y'),
+                    'ź' | 'ż' | 'ž' => out.push('z'),
+                    other => out.push(other),
+                }
+            }
+        }
+        out
+    }
+
     async fn finish_v12_migration(
         &self,
         conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
     ) -> anyhow::Result<()> {
-        let missing: Vec<i64> = sqlx::query_scalar(
-            "SELECT id FROM app_user WHERE subscription_token IS NULL OR subscription_token = '' ORDER BY id",
-        )
-        .fetch_all(&mut **conn)
-        .await?;
+        // B44-L3：缺 Token id 游标分页，不全量物化。
+        let mut missing: Vec<i64> = Vec::new();
+        let mut last_missing_id: i64 = i64::MIN;
+        loop {
+            let page: Vec<i64> = sqlx::query_scalar(&ph(
+                "SELECT id FROM app_user WHERE (subscription_token IS NULL OR subscription_token = '') AND id > ? ORDER BY id LIMIT 1000",
+                self.dialect,
+            ))
+            .bind(last_missing_id)
+            .fetch_all(&mut **conn)
+            .await?;
+            if page.is_empty() {
+                break;
+            }
+            last_missing_id = *page.last().unwrap();
+            let page_len = page.len();
+            missing.extend(page);
+            if page_len < 1000 {
+                break;
+            }
+        }
         for user_id in missing {
             let mut filled = false;
             for _ in 0..16 {
@@ -2498,8 +2735,11 @@ impl Store {
                         .map(|e| e.trim().to_ascii_lowercase())
                         .filter(|e| !e.is_empty());
                     let current = r_opt_string(row, "email_normalized")?;
+                    // B44-L3：seen 按 ci fold 键判重
+                    // （见 ci_fold_key），desired 值
+                    // 本身保持原规范化结果。
                     let desired = match normalized {
-                        Some(value) if seen.insert(value.clone()) => Some(value),
+                        Some(value) if seen.insert(Self::ci_fold_key(&value)) => Some(value),
                         _ => None,
                     };
                     let write = if pass == 0 {

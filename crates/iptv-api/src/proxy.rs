@@ -303,10 +303,6 @@ pub async fn proxy_manifest(
     headers: HeaderMap,
     Query(q): Query<PlayQuery>,
 ) -> Result<Response, ApiError> {
-    // C42-M4：API 侧预热自有地址表（worker 之外 API 进程
-    // 冷启动/idle 后首请求）——后台刷新与验签/查库并行，
-    // 到 resolve 时表多半已就绪，不等 collect 被 5 秒包取消。
-    iptv_core::ssrf::warm_self_addresses();
     let channel_id: i64 = rest
         .strip_suffix(".m3u8")
         .and_then(|s| s.parse().ok())
@@ -375,6 +371,10 @@ pub async fn proxy_manifest(
             account
         }
     };
+    // C42-M4/C44-L6：验签通过后预热自有地址表（旧版验签
+    // 前每请求取锁，未授权洪泛只剩锁竞争；现未授权请求
+    // 不触自有地址表）。后台刷新与查库并行。
+    iptv_core::ssrf::warm_self_addresses();
     let channel = ensure_public_channel(&state, channel_id).await?;
     // v0.1.17：清单限流（用户+IP，600/分钟）——签名/鉴权之后、建租约
     // （扣费前）之前；超限返回 42903。
@@ -552,19 +552,22 @@ async fn fetch_manifest_rewritten(
     segment_exp: i64,
     deadline: tokio::time::Instant,
 ) -> Result<String, ApiError> {
-    // C42-M3：清单槽前置到回源之前——旧版 fetch 拿到响应
-    // 头后才取槽，过载时每请求先烧一次上游拉取+持连接等
-    // 槽 5 秒才 429，重试重复回源放大。现槽满快速失败
-    // （429）不回源；槽持有到改写结束（C35-M2 两段许可
-    // 语义不变：慢读只占槽不占改写许可）。
-    let _slot = acquire_manifest_slot(deadline).await?;
+    // C42-M3/C44-M2：槽拆 fetch/读体两段——旧版单一清单
+    // 槽（8）前置到回源之前并持有到改写结束，8 路慢源
+    // （逐跳 DNS+每跳 15 秒头超时）即占满槽饿死全站清单。
+    // 现 fetch 段另设更宽许可（24，短等 2 秒快速失败不
+    // 回源，防过载烧上游），读体槽（8）拿到响应头后才取。
+    let fetch_permit = acquire_manifest_fetch_permit(deadline).await?;
     let (resp, final_url) = fetch_checked(upstream, anchor_origin, src_headers, deadline).await?;
+    // fetch 段结束即释放（读体/改写只占读体槽+改写许可）。
+    drop(fetch_permit);
     if !resp.status().is_success() {
         return Err(ApiError::new(
             ErrorCode::SourceUnavailable,
             "upstream manifest unavailable",
         ));
     }
+    let _slot = acquire_manifest_slot(deadline).await?;
     let encoding = manifest_encoding(&resp);
     let bytes = read_capped(resp, MANIFEST_MAX_BYTES, deadline).await?;
     let permit = acquire_rewrite_permit(deadline).await?;
@@ -608,10 +611,15 @@ async fn acquire_manifest_slot(
     acquire_semaphore_bounded(manifest_slot_semaphore(), deadline).await
 }
 
-/// C42-M3：嗅探确认清单后取槽的快速失败版——回源已发生，
-/// 持连接等槽 5 秒再 429 只放大重试回源；短等 500ms
-/// 仍忙即 429 让播放器稍后重试。
-async fn acquire_manifest_slot_fast(
+/// C44-M2：清单 fetch 段许可（24）——钳同时回源的清单
+/// 请求数，慢回源只占 fetch 许可不占读体槽；短等 2 秒
+/// 仍满回 429 不回源（C42-M3 防过载烧上游语义保留）。
+fn manifest_fetch_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(24)))
+}
+
+async fn acquire_manifest_fetch_permit(
     deadline: tokio::time::Instant,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -622,7 +630,31 @@ async fn acquire_manifest_slot_fast(
         ));
     }
     tokio::time::timeout(
-        remaining.min(Duration::from_millis(500)),
+        remaining.min(Duration::from_secs(2)),
+        manifest_fetch_semaphore().clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| ApiError::new(ErrorCode::RateLimited, "upstream manifest fetch busy"))?
+    .map_err(|_| ApiError::new(ErrorCode::Internal, "internal error"))
+}
+
+/// C42-M3：嗅探确认清单后取槽的快速失败版——回源已发生，
+/// 持连接等槽 5 秒再 429 只放大重试回源；短等 500ms
+/// 仍忙即 429 让播放器稍后重试。
+async fn acquire_manifest_slot_fast(
+    deadline: tokio::time::Instant,
+) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    // C44-L11：deadline 剩余不足 500ms 是上游超时而非
+    // 本地 busy，回 502 不回 429。
+    if remaining < Duration::from_millis(500) {
+        return Err(ApiError::new(
+            ErrorCode::SourceUnavailable,
+            "upstream fetch timed out",
+        ));
+    }
+    tokio::time::timeout(
+        Duration::from_millis(500),
         manifest_slot_semaphore().clone().acquire_owned(),
     )
     .await
@@ -914,13 +946,21 @@ fn looks_like_hls_body(bytes: &[u8]) -> bool {
             })
             .any(|l| {
                 let l = l.trim();
-                !l.is_empty() && (l.starts_with("#EXT") || !l.starts_with('#'))
+                // C44-L8：URI 行须像地址（含 / 或 .）——文本
+                // 分片 `#EXTM3U\n任意行` 不再被当清单改写。
+                !l.is_empty()
+                    && (l.starts_with("#EXT")
+                        || (!l.starts_with('#') && (l.contains('/') || l.contains('.'))))
             })
 }
 
-/// C42-L9：编码体首部试解压（部分字节）——取解压输出
-/// 前缀供嗅探判定，截断错误忽略（输出已够判首行）。
-/// 链式编码逐层试解。输出封顶 64KB。
+/// C42-L9/C44-L8：编码体首部试解压（部分字节）——取解压
+/// 输出前缀供嗅探判定，截断错误忽略。链式编码逐层试解。
+/// 输出封顶 SNIFF_PLAIN_CAP。
+/// C44-L8：嗅探解压输出上限 1MB——gzip 清单前导空白
+/// 超 64KB 时旧版判定恒 None 按分片透传泄上游地址。
+const SNIFF_PLAIN_CAP: usize = 1024 * 1024;
+
 fn decompress_head(bytes: &[u8], encoding: &ManifestEncoding) -> Vec<u8> {
     use std::io::Read as _;
     fn read_prefix(mut r: Box<dyn std::io::Read + '_>) -> Vec<u8> {
@@ -931,13 +971,13 @@ fn decompress_head(bytes: &[u8], encoding: &ManifestEncoding) -> Vec<u8> {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     out.extend_from_slice(&buf[..n]);
-                    if out.len() >= 64 * 1024 {
+                    if out.len() >= SNIFF_PLAIN_CAP {
                         break;
                     }
                 }
             }
         }
-        out.truncate(64 * 1024);
+        out.truncate(SNIFF_PLAIN_CAP);
         out
     }
     match encoding {
@@ -1074,10 +1114,32 @@ where
     }))
 }
 
-/// C42-L8：本跳请求是否可在头超时后换 IP 重发——无
-/// query/userinfo 且源头全为跨源安全头才允许。
-fn allow_timeout_fallback(url: &reqwest::Url, has_sensitive: bool) -> bool {
-    !has_sensitive && url.query().is_none() && url.username().is_empty() && url.password().is_none()
+/// C42-L8/C44-L7：本跳请求是否可在头超时后换 IP 重发——
+/// 无 query/userinfo、path 无疑似一次性 token 段、且本跳
+/// 实际发送的头全为跨源安全头才允许（旧版按源头全集
+/// 判定，跨源已被剥离的敏感头也禁回退，纯可用性损失；
+/// path 内嵌 token 旧版仍换 IP 重发可被消费）。
+fn allow_timeout_fallback(url: &reqwest::Url, hop_headers: &[(String, String)]) -> bool {
+    let hop_sensitive = hop_headers.iter().any(|(n, _)| {
+        is_sensitive_header(n)
+            || !is_cross_origin_safe_header(n)
+            || n.eq_ignore_ascii_case("referer")
+    });
+    // path 段疑似 token：≥32 字符的字母数字/-/_ 段，或含
+    // '=' 的长段（base64/签名形态）。普通频道路径段远短于此。
+    let path_has_token = url.path_segments().is_some_and(|mut segments| {
+        segments.any(|seg| {
+            seg.len() >= 32
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '=' | '.'))
+        })
+    });
+    !hop_sensitive
+        && !path_has_token
+        && url.query().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
 }
 
 async fn fetch_checked(
@@ -1127,7 +1189,7 @@ async fn fetch_checked(
             &parsed,
             &ips,
             deadline,
-            allow_timeout_fallback(&parsed, has_sensitive),
+            allow_timeout_fallback(&parsed, &hop_headers),
             |client| {
                 let mut req = client
                     .get(&current)
@@ -1846,7 +1908,6 @@ pub async fn proxy_segment(
     headers: HeaderMap,
     Query(q): Query<SegQuery>,
 ) -> Result<Response, ApiError> {
-    iptv_core::ssrf::warm_self_addresses();
     let now = Utc::now();
     // 中2（v0.1.27）：先纯计算验签、失败才记桶——旧版验签前
     // 查失败桶，同 IP（NAT/CGNAT）任一攻击者刷满 30 次伪造
@@ -1886,6 +1947,8 @@ pub async fn proxy_segment(
         &q.t,
     )
     .ok_or_else(|| ApiError::new(ErrorCode::SessionExpired, "invalid or expired segment url"))?;
+    // C44-L6：验签通过后才预热自有地址表。
+    iptv_core::ssrf::warm_self_addresses();
     let account = load_playable_account(&state, q.u, q.v).await?;
     let channel = ensure_public_channel(&state, q.ch).await?;
     let lease = state
@@ -1948,17 +2011,18 @@ pub async fn proxy_segment(
     let deadline = tokio::time::Instant::now() + MANIFEST_TOTAL_BUDGET;
     let has_range = range.is_some();
     let range_zero = range_starts_at_zero(range.as_ref());
-    // C42-M3：目标 URL 已显清单后缀时槽前置到回源之前
-    // （同顶层清单），槽满 429 不烧上游；无后缀者靠嗅探
-    // 确认后快速取槽（acquire_manifest_slot_fast）。
-    let mut sniff_slot: Option<tokio::sync::OwnedSemaphorePermit> =
-        if is_manifest_response(&target, None) {
-            Some(acquire_manifest_slot(deadline).await?)
-        } else {
-            None
-        };
+    // C42-M3/C44-M2：目标 URL 已显清单后缀时 fetch 许可
+    // 前置到回源之前（同顶层清单两段槽），读体槽拿到
+    // 响应头后取；无后缀者靠嗅探确认后快速取槽。
+    let fetch_permit = if is_manifest_response(&target, None) {
+        Some(acquire_manifest_fetch_permit(deadline).await?)
+    } else {
+        None
+    };
     let (mut resp, final_url) =
         fetch_segment_checked(&upstream_url, target, range, &src_headers, deadline).await?;
+    drop(fetch_permit);
+    let mut sniff_slot: Option<tokio::sync::OwnedSemaphorePermit> = None;
     let status = resp.status();
     let raw_content_type = resp
         .headers()
@@ -1979,6 +2043,10 @@ pub async fn proxy_segment(
     let mut prefix: Vec<Bytes> = Vec::new();
     let mut sniffed_manifest: Option<Vec<u8>> = None;
     let manifest_hint = is_manifest_response(&final_url, raw_content_type.as_deref());
+    // C44-M2：hint 确认后取读体槽（fetch 许可已罩回源段）。
+    if manifest_hint && status.is_success() {
+        sniff_slot = Some(acquire_manifest_slot(deadline).await?);
+    }
     let sniff_encoding = manifest_encoding(&resp);
     let sniff_candidate = status.is_success()
         && !manifest_hint
@@ -1987,6 +2055,11 @@ pub async fn proxy_segment(
     if sniff_candidate {
         let mut head: Vec<u8> = Vec::new();
         let mut eof = false;
+        // C44-M3：编码体逐 chunk 全量重解压是二次方 CPU
+        // 放大（1 字节滴流数万次重解压同步烧 async
+        // worker）——head 增量达几何阈值（4KB 起翻倍）
+        // 才重试解压，总解压量 O(n)。
+        let mut next_sniff_at = 0usize;
         let decision = loop {
             // 无 CE 头但 gzip 魔数开头按 gzip 试解压判定。
             let eff_encoding =
@@ -1996,11 +2069,16 @@ pub async fn proxy_segment(
                     sniff_encoding.clone()
                 };
             if eff_encoding != ManifestEncoding::None {
-                let plain_head = decompress_head(&head, &eff_encoding);
-                if let Some(d) = sniff_head_decision(&plain_head, eof) {
-                    break d;
+                if eof || head.len() >= next_sniff_at {
+                    next_sniff_at = (head.len() * 2).max(head.len() + 4096);
+                    let plain_head = decompress_head(&head, &eff_encoding);
+                    if let Some(d) = sniff_head_decision(&plain_head, eof) {
+                        break d;
+                    }
                 }
-                if head.len() >= 64 * 1024 || eof {
+                // C44-L8：压缩 head 上限 256KB（配合 1MB
+                // 解压输出上限，前导空白清单可判定）。
+                if head.len() >= 256 * 1024 || eof {
                     break false;
                 }
             } else {
@@ -2361,7 +2439,7 @@ async fn fetch_segment_checked(
             &current,
             &ips,
             deadline,
-            allow_timeout_fallback(&current, has_sensitive),
+            allow_timeout_fallback(&current, &hop_headers),
             |client| {
                 let mut req = client
                     .get(current.clone())
@@ -2899,10 +2977,13 @@ mod tests {
         assert_eq!(sniff_head_decision(&head, false), Some(true));
         // C42-L8：带 query/凭证不允许头超时换 IP 重发。
         let plain = reqwest::Url::parse("https://cdn.example.com/seg.ts").unwrap();
-        assert!(allow_timeout_fallback(&plain, false));
+        assert!(allow_timeout_fallback(&plain, &[]));
         let tokened = reqwest::Url::parse("https://cdn.example.com/seg.ts?token=abc").unwrap();
-        assert!(!allow_timeout_fallback(&tokened, false));
-        assert!(!allow_timeout_fallback(&plain, true));
+        assert!(!allow_timeout_fallback(&tokened, &[]));
+        assert!(!allow_timeout_fallback(
+            &plain,
+            &[("Authorization".to_string(), "Bearer x".to_string())]
+        ));
     }
 
     #[test]

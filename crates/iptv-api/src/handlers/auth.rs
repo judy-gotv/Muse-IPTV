@@ -106,11 +106,13 @@ fn json_response<T: serde::Serialize>(
     (status, headers, Json(data)).into_response()
 }
 
-fn device_id(req_device: Option<&str>, headers: &HeaderMap) -> String {
+fn device_id(req_device: Option<&str>, headers: &HeaderMap, peer: std::net::SocketAddr) -> String {
+    // A44-L4：指纹带真实 peer——旧版 peer=None 无条件采信
+    // XFF，公网直连可自选 device_id 哈希前缀（仅展示面）。
     req_device
         .map(|s| s.trim().chars().take(128).collect::<String>())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| crate::client_fingerprint(headers, None)[..16].to_string())
+        .unwrap_or_else(|| crate::client_fingerprint(headers, Some(peer))[..16].to_string())
 }
 
 /// POST /api/v1/auth/login：用户名或邮箱 + 密码。
@@ -160,7 +162,8 @@ pub async fn login(
     // 401（不区分格式问题与密码错误）。
     if identifier.len() > 254 || req.password.len() > 1024 {
         // A-M2：串行+前置延迟（排队超时 429 同口径）。
-        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key, &exact_key, &ip).await
+        let Some(_permit) =
+            crate::begin_account_attempt(&state, &acct_key, &exact_key, &ip, None).await
         else {
             return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
         };
@@ -189,7 +192,8 @@ pub async fn login(
     };
     let Some(account) = account else {
         // A-M2：未知标识同样串行+前置延迟。
-        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key, &exact_key, &ip).await
+        let Some(_permit) =
+            crate::begin_account_attempt(&state, &acct_key, &exact_key, &ip, None).await
         else {
             return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
         };
@@ -216,7 +220,8 @@ pub async fn login(
     // A32-M2：已知账号与未知标识同 ident 桶同许可，
     // 不切 id 桶（双桶时序预言机，见 lib.rs）。
     let Some(_attempt_permit) =
-        crate::begin_account_attempt(&state, &acct_key, &exact_key, &ip).await
+        crate::begin_account_attempt(&state, &acct_key, &exact_key, &ip, Some(account.user.id))
+            .await
     else {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     };
@@ -268,7 +273,7 @@ pub async fn login(
     let (value, max_age) = create_portal_session(
         &state,
         account.user.id,
-        &device_id(req.device_fingerprint.as_deref(), &headers),
+        &device_id(req.device_fingerprint.as_deref(), &headers, peer),
         Some(ip.as_str()),
         ua,
         req.remember_device,
@@ -285,7 +290,7 @@ pub async fn login(
     if identifier_is_exact {
         crate::reset_login_limit(&state, &limit_key);
         crate::reset_account_fail(&state, &acct_key);
-        crate::mark_login_known_good(&state, &exact_key, &ip);
+        crate::mark_login_known_good(&state, &exact_key, &ip, account.user.id);
     }
     let mut h = HeaderMap::new();
     h.insert(
@@ -379,19 +384,18 @@ pub async fn register(
     // A42-L7：同用户名注册串行化（查重→hash→建号全程持
     // 许可）——旧版并发同名都过查重、各烧一次 argon2 才
     // 冲突；现第二个等第一个完成后在查重处直接 409。
-    let register_sem = crate::AppState::keyed_semaphore_with_permits(
+    // A44-L13：等待队列有界（同用户名 64）。
+    let _register_permit = match crate::acquire_keyed_bounded(
+        &state,
         &state.account_verify_semaphores,
         &format!("register:{username}"),
         1,
-    );
-    let _register_permit = match tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        register_sem.acquire_owned(),
     )
     .await
     {
-        Ok(Ok(permit)) => permit,
-        _ => return Err(ApiError::new(ErrorCode::RateLimited, "too many requests")),
+        Some(permit) => permit,
+        None => return Err(ApiError::new(ErrorCode::RateLimited, "too many requests")),
     };
     // 低9（v0.1.26）：邮箱规范化（trim+小写）后查重/入库，
     // 大小写/空白变体不再绕唯一性；长度上限 254。
@@ -492,7 +496,7 @@ pub async fn register(
     let (value, max_age) = create_portal_session(
         &state,
         user.id,
-        &device_id(req.device_fingerprint.as_deref(), &headers),
+        &device_id(req.device_fingerprint.as_deref(), &headers, peer),
         Some(ip.as_str()),
         ua,
         false,

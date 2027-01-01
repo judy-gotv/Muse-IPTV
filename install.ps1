@@ -85,6 +85,40 @@ if (-not $InstallDir) {
   }
 }
 
+# B44-M13: refuse a dangerous -InstallDir before anything writes
+# there or rewrites its ACL. Protect-InstallDirAcl on C:\ or
+# C:\Windows would re-own a system directory; a relative path
+# would land wherever the caller's cwd happens to be.
+if (-not $Uninstall) {
+  if ($InstallDir -match '%') {
+    throw "InstallDir must not contain % (unexpanded environment variable?): $InstallDir"
+  }
+  if (-not [System.IO.Path]::IsPathRooted($InstallDir) -or $InstallDir -match '^[A-Za-z]:[^\\]') {
+    throw "InstallDir must be an absolute path (for example C:\\Program Files\\Muse-IPTV): $InstallDir"
+  }
+  $fullInstallDir = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+  $installRoot = [System.IO.Path]::GetPathRoot($fullInstallDir).TrimEnd('\')
+  $belowRoot = @($fullInstallDir.Substring($installRoot.Length).Trim('\') -split '\\' | Where-Object { $_ })
+  if ($belowRoot.Count -lt 1) {
+    throw "InstallDir must not be a drive root: $InstallDir"
+  }
+  $protectedExact = @(
+    $installRoot, $env:USERPROFILE, $env:ProgramFiles,
+    ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA, $env:APPDATA,
+    $env:SystemRoot, $env:ProgramData, $env:PUBLIC
+  ) | Where-Object { $_ } | ForEach-Object { [System.IO.Path]::GetFullPath($_).TrimEnd('\') }
+  if ($protectedExact -contains $fullInstallDir) {
+    throw "InstallDir is a system/profile directory, refusing to install into it: $InstallDir"
+  }
+  if ($env:SystemRoot) {
+    $sysRootFull = [System.IO.Path]::GetFullPath($env:SystemRoot).TrimEnd('\')
+    if ($fullInstallDir.StartsWith($sysRootFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+      throw "InstallDir is inside the Windows directory, refusing: $InstallDir"
+    }
+  }
+  $InstallDir = $fullInstallDir
+}
+
 # 计划任务以 SYSTEM 身份开机自启，注册需要管理员权限；用法本就要求管理员 PowerShell。
 $__isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $__isAdmin) { throw "请用管理员身份运行 PowerShell 再执行本脚本（右键 PowerShell → 以管理员身份运行）。" }
@@ -139,12 +173,12 @@ function Write-Utf8NoBom($File, $Lines) {
     # every secret in that window, or persistently after a
     # kill/power loss before Protect-InstallDirAcl ran.
     New-Item -ItemType File -Path $tmp | Out-Null
-    if (Test-Path $File) {
-      $existingAcl = Get-Acl -Path $File
-      Set-Acl -Path $tmp -AclObject $existingAcl
-    } else {
-      Set-RestrictedAcl $tmp $false
-    }
+    # B44-M12: always restrict the temp file; copying the target
+    # ACL propagated a previously loosened .env ACL onto the
+    # secret-bearing temp file. The moved-in file keeps the
+    # restricted ACL; Protect-InstallDirAcl re-applies the
+    # intended per-file ACL afterwards.
+    Set-RestrictedAcl $tmp $false
     [System.IO.File]::WriteAllLines($tmp, [string[]]$Lines, $enc)
     Move-Item $tmp $File -Force
   } catch {
@@ -249,7 +283,7 @@ function Set-EnvValue($File, $Key, $Value) {
 function Test-ValidVersion($V) {
   # L6: strict vX.Y.Z with optional prerelease suffix (aligned
   # with install.sh valid_version).
-  return ($V -match '^v\d+\.\d+\.\d+([.-][0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$')
+  return ($V -match '^v\d+\.\d+\.\d+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$')
 }
 function Test-ValidCredential($V) {
   # L4: .env is parsed by dotenvy and may be sourced by sh in
@@ -267,10 +301,6 @@ function Split-Version($V) {
     $s = $s.Substring(0, $idx)
   }
   $nums = @($s -split '\.')
-  if ($nums.Count -gt 3) {
-    $pre = ($nums[3..($nums.Count - 1)] -join '.')
-    $nums = $nums[0..2]
-  }
   # B42-L13: keep segments as normalized digit strings; an
   # over-long segment used to throw on [int] cast instead of
   # comparing (downgrade check crashed).
@@ -292,7 +322,27 @@ function Test-VersionLess($A, $B) {
   }
   if ($a.Pre -and -not $b.Pre) { return $true }
   if (-not $a.Pre -and $b.Pre) { return $false }
-  if ($a.Pre -and $b.Pre) { return ($a.Pre -lt $b.Pre) }
+  if ($a.Pre -and $b.Pre) {
+    # B44-L19: alpha/numeric run compare so rc10 > rc2.
+    $ta = @([regex]::Matches($a.Pre, '\d+|[^\d.-]+|[.-]') | ForEach-Object { $_.Value })
+    $tb = @([regex]::Matches($b.Pre, '\d+|[^\d.-]+|[.-]') | ForEach-Object { $_.Value })
+    $n = [Math]::Min($ta.Count, $tb.Count)
+    for ($i = 0; $i -lt $n; $i++) {
+      $x = [string]$ta[$i]; $y = [string]$tb[$i]
+      if ($x -eq $y) { continue }
+      $xNum = $x -match '^\d+$'; $yNum = $y -match '^\d+$'
+      if ($xNum -and $yNum) {
+        $xn = $x.TrimStart('0'); if (-not $xn) { $xn = "0" }
+        $yn = $y.TrimStart('0'); if (-not $yn) { $yn = "0" }
+        if ($xn.Length -ne $yn.Length) { return ($xn.Length -lt $yn.Length) }
+        return ($xn -lt $yn)
+      }
+      if ($xNum) { return $true }
+      if ($yNum) { return $false }
+      return ([string]::Compare($x, $y, $false) -lt 0)
+    }
+    return ($ta.Count -lt $tb.Count)
+  }
   return $false
 }
 function Get-RandomHex($Bytes) {
@@ -348,8 +398,10 @@ function Stop-TasksAndWait {
   foreach ($t in $TaskNames) {
     Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue | Out-Null
   }
-  if (-not (Wait-ProcessesExit 30)) {
-    throw "停止计划任务后 30 秒内仍有 Muse-IPTV 进程在运行，已中止（未覆盖文件）。请检查任务管理器后重试。"
+  # B44-M16: gateway drain defaults to 60s; the stop budget
+  # must exceed it or in-flight requests are force-killed.
+  if (-not (Wait-ProcessesExit 75)) {
+    throw "Muse-IPTV processes still running 75s after stopping tasks; aborted (nothing overwritten). Check Task Manager and rerun."
   }
 }
 function Invoke-DownloadRetry($Uri, $OutFile) {
@@ -403,18 +455,25 @@ function Test-AttestationCannotCheck($Output) {
 function Update-FirewallRule($Port) {
   # B-L7: gateway port needs an inbound rule or LAN clients cannot
   # reach it; replace any previous Muse-IPTV rule for old ports.
+  # B44-L22: a loopback-bound gateway (reverse-proxy hardening)
+  # must not keep an inbound allow rule; remove and skip.
   try {
     Get-NetFirewallRule -DisplayName "Muse-IPTV Gateway*" -ErrorAction SilentlyContinue |
       Remove-NetFirewallRule -ErrorAction SilentlyContinue
+    $bindHost = Get-GatewayBindHost
+    if ($bindHost -in @("127.0.0.1", "::1", "[::1]", "localhost")) {
+      Write-Host "Gateway binds loopback only ($bindHost); no inbound firewall rule created."
+      return
+    }
     New-NetFirewallRule -DisplayName "Muse-IPTV Gateway $Port" -Direction Inbound `
       -Protocol TCP -LocalPort $Port -Action Allow | Out-Null
   } catch {
-    Write-Host "警告：创建防火墙规则失败（端口 $Port），局域网访问可能不通，请手动放行。"
+    Write-Host "warning: firewall rule creation failed (port $Port); LAN access may not work, allow it manually."
   }
 }
 function Write-VersionFile($V) {
   # B-L16: atomic version write (tmp + move).
-  $tmpFile = "$VersionFile.tmp"
+  $tmpFile = "$VersionFile.tmp-" + [guid]::NewGuid().ToString("N")
   Write-Utf8NoBom $tmpFile @($V)
   Move-Item $tmpFile $VersionFile -Force
 }
@@ -503,7 +562,13 @@ function Test-Health($Port, $ExpectedVersion = "") {
   # L3: require two consecutive full passes; one instantaneous
   # pass can catch a crash-looping worker in its active moment.
   $passes = 0
-  for ($i = 0; $i -lt 15; $i++) {
+  # B44-M18: large-DB migration can exceed the old ~15s window;
+  # failing it triggered rollback so migration never finished.
+  $healthMax = 120
+  if ($env:IPTV_INSTALL_HEALTH_SECS -match '^\d+$') {
+    $healthMax = [Math]::Max(15, [Math]::Min(1800, [int]$env:IPTV_INSTALL_HEALTH_SECS))
+  }
+  for ($i = 0; $i -lt $healthMax; $i++) {
     try {
       $gw = Invoke-RestMethod "http://127.0.0.1:$Port/healthz" -TimeoutSec 3
       if ($gw.status -ne "ok") { throw "gateway status $($gw.status)" }
@@ -532,10 +597,17 @@ function Test-Health($Port, $ExpectedVersion = "") {
       Start-Sleep -Seconds 1
     } catch {
       $passes = 0
+      if ((($i + 1) % 15) -eq 0 -and ($i + 1) -lt $healthMax) {
+        if (Test-InstallProcessesRunning) {
+          Write-Host "health check: still waiting ($($i + 1)s/${healthMax}s); processes running, DB migration may still be in progress..."
+        } else {
+          Write-Host "health check: still waiting ($($i + 1)s/${healthMax}s); no Muse-IPTV process detected..."
+        }
+      }
       Start-Sleep -Seconds 1
     }
   }
-  Write-Host "健康检查未通过（端口 $Port$(if ($expect) { "，期望版本 $expect" })，门户/后台直连与 worker 也须通过），请检查计划任务 Muse-IPTV Gateway / Muse-IPTV Worker"
+  Write-Host "health check failed after ${healthMax}s (port $Port$(if ($expect) { ", expected version $expect" }); portal/admin direct probes and worker must also pass). For a longer migration rerun with IPTV_INSTALL_HEALTH_SECS set. Check scheduled tasks Muse-IPTV Gateway / Muse-IPTV Worker."
   return $false
 }
 function Restart-Tasks {
@@ -717,6 +789,20 @@ function Backup-UpgradeInstall {
   else { $script:BackupMissing += "site" }
   if (Test-Path $EnvFile) { Copy-Item $EnvFile (Join-Path $dir "env.bak") -Force }
   else { $script:BackupMissing += ".env" }
+  # B44-L22: back up scheduled-task definitions too; Register
+  # -Force on upgrade used to discard operator customizations
+  # with no way back on rollback.
+  $tasksDir = Join-Path $dir "tasks"
+  New-Item -ItemType Directory -Path $tasksDir | Out-Null
+  foreach ($t in $TaskNames) {
+    $task = Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue
+    if ($task) {
+      $xml = Export-ScheduledTask -TaskName $t
+      Write-Utf8NoBom (Join-Path $tasksDir "$t.xml") @($xml)
+    } else {
+      Write-Utf8NoBom (Join-Path $tasksDir "$t.absent") @("absent")
+    }
+  }
   $script:BackupDir = $dir
   $script:BackupComplete = $true
   if ($script:BackupMissing.Count -gt 0) {
@@ -772,48 +858,57 @@ function Snapshot-Db($DestDir, $DbPathOverride = "") {
     # -SkipDbSnapshot is the explicit opt-out.
     throw "DATABASE_URL 解析出的数据库文件 $db 不存在，无法做升级前 DB 快照，已中止（未覆盖任何文件）。请核对 $EnvFile 的 DATABASE_URL（相对路径按安装目录 $InstallDir 解析，计划任务 WorkingDirectory 与之一致）；数据库确实尚未创建时加 -SkipDbSnapshot 重跑。"
   }
-  # B42-L10: refuse a pre-planted junction/symlink at the
-  # snapshot path; create without -Force reuse.
+  # B44-M11: never reuse an existing destination (random-suffix
+  # callers should never collide; reuse mixed a stale trio in),
+  # and never write through a junction/symlink.
   if (Test-Path $DestDir) {
-    $destItem = Get-Item $DestDir -Force
-    if ($destItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-      throw "DB 快照目录 $DestDir 是 junction/符号链，拒绝写入，已中止。"
-    }
+    throw "DB snapshot destination $DestDir already exists; refusing to reuse it, aborted."
   }
-  $destExisted = Test-Path $DestDir
+  $sqlite3 = Get-Command sqlite3 -ErrorAction SilentlyContinue
+  $snapFile = Join-Path $DestDir "iptv.db"
+  $usedSqliteBackup = $false
   try {
-    if (-not $destExisted) {
-      New-Item -ItemType Directory -Path $DestDir | Out-Null
+    New-Item -ItemType Directory -Path $DestDir | Out-Null
+    Set-RestrictedAcl $DestDir $false
+    if ($sqlite3) {
+      # Consistent online snapshot (install.sh .backup twin):
+      # VACUUM INTO writes a clean copy even while a process
+      # holds the DB (-NoService / first-install keep).
+      $escaped = $snapFile.Replace("'", "''")
+      & $sqlite3.Source $db "VACUUM INTO '$escaped';" 2>$null | Out-Null
+      if ($LASTEXITCODE -eq 0 -and (Test-Path $snapFile)) {
+        $usedSqliteBackup = $true
+      } else {
+        Remove-Item $snapFile -Force -ErrorAction SilentlyContinue
+        Write-Host "warning: sqlite3 VACUUM INTO failed; falling back to file trio copy."
+      }
     }
-    # L9: clear any stale trio first, so a leftover -wal from an
-    # earlier partial snapshot cannot pair with this main file.
-    foreach ($sfx in @("", "-wal", "-shm")) {
-      Remove-Item (Join-Path $DestDir "iptv.db$sfx") -Force -ErrorAction SilentlyContinue
+    if (-not $usedSqliteBackup) {
+      # A trio copy under a live writer can tear, and the torn
+      # copy would be trusted as the rollback snapshot: refuse.
+      if (Test-InstallProcessesRunning) {
+        throw "Muse-IPTV processes are running and no sqlite3 online backup is available; a file-copy snapshot could tear. Stop the services/tasks or install sqlite3, then rerun (nothing overwritten yet)."
+      }
+      Copy-Item $db $snapFile -Force
+      foreach ($sfx in @("-wal", "-shm")) {
+        if (Test-Path "$db$sfx") { Copy-Item "$db$sfx" (Join-Path $DestDir "iptv.db$sfx") -Force }
+      }
     }
-    Copy-Item $db (Join-Path $DestDir "iptv.db") -Force
-    foreach ($sfx in @("-wal", "-shm")) {
-      if (Test-Path "$db$sfx") { Copy-Item "$db$sfx" (Join-Path $DestDir "iptv.db$sfx") -Force }
+    # Verify integrity when sqlite3 is available; a failed
+    # check cleans the partial snapshot up (B44-M11) instead of
+    # leaving a torn trio for prune/manual restore to misuse.
+    if ($sqlite3) {
+      $ic = & $sqlite3.Source $snapFile "PRAGMA integrity_check;" 2>$null | Select-Object -First 1
+      if ($ic -ne "ok") {
+        throw "DB snapshot integrity_check failed ($ic); aborted, nothing overwritten."
+      }
     }
   } catch {
-    # L16: no partial DB copy left behind on failure.
     foreach ($sfx in @("", "-wal", "-shm")) {
       Remove-Item (Join-Path $DestDir "iptv.db$sfx") -Force -ErrorAction SilentlyContinue
     }
-    if (-not $destExisted) {
-      Remove-Item $DestDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
+    Remove-TreeNoReparse $DestDir
     throw
-  }
-  # B42-L10: verify the snapshot opens and passes
-  # integrity_check when sqlite3 is available (install.sh
-  # already did; ps1 never checked).
-  $sqlite3 = Get-Command sqlite3 -ErrorAction SilentlyContinue
-  if ($sqlite3) {
-    $snapFile = Join-Path $DestDir "iptv.db"
-    $ic = & $sqlite3.Source $snapFile "PRAGMA integrity_check;" 2>$null | Select-Object -First 1
-    if ($ic -ne "ok") {
-      throw "DB 快照完整性校验未通过（integrity_check: $ic），已中止升级，未覆盖任何文件。"
-    }
   }
   $script:DbSnapshotDir = $DestDir
   $script:DbSnapshotDb = $db
@@ -845,7 +940,7 @@ function Restore-DbSnapshot {
   }
   # B37-L13: copy to temp names first, then move into place; a
   # copy failure midway leaves the current DB untouched.
-  $tmpDb = "$target.restore-$PID"
+  $tmpDb = "$target.restore-" + [guid]::NewGuid().ToString("N")
   Remove-Item $tmpDb, "$tmpDb-wal", "$tmpDb-shm" -Force -ErrorAction SilentlyContinue
   Copy-Item $snap $tmpDb -Force
   foreach ($sfx in @("-wal", "-shm")) {
@@ -869,6 +964,9 @@ function Restore-DbSnapshot {
 function Restore-UpgradeBackup {
   # Best-effort restore; every step is guarded so one failure
   # does not mask the rest or the original install error.
+  # B44-M15: track partial failure and restore via temp+move;
+  # direct Copy-Item over live exe/.env could truncate them.
+  $restoreFailed = $false
   Write-Host "正在还原升级前备份 $($script:BackupDir) 并重启旧版本…"
   # B37-M4: only restore the DB when exit is confirmed; a live
   # process would keep writing the restored snapshot.
@@ -888,34 +986,79 @@ function Restore-UpgradeBackup {
   foreach ($b in @("iptv-api.exe", "iptv-worker.exe", "iptv-portal.exe", "iptv-admin.exe", "iptv-gateway.exe")) {
     $src = Join-Path $script:BackupDir $b
     if (Test-Path $src) {
-      try { Copy-Item $src (Join-Path $InstallDir $b) -Force }
-      catch { Write-Host "警告：还原 $b 失败，请手动从 $($script:BackupDir) 恢复。" }
+      $tmpExe = Join-Path $InstallDir (".new-$b-" + [guid]::NewGuid().ToString("N"))
+      try {
+        Copy-Item $src $tmpExe -Force
+        Move-Item $tmpExe (Join-Path $InstallDir $b) -Force
+      } catch {
+        $restoreFailed = $true
+        Remove-Item $tmpExe -Force -ErrorAction SilentlyContinue
+        Write-Host "warning: restore of $b failed; restore manually from $($script:BackupDir)."
+      }
     }
   }
   $siteBak = Join-Path $script:BackupDir "site"
   if (Test-Path $siteBak) {
+    $tmpSite = Join-Path $InstallDir (".new-site-" + [guid]::NewGuid().ToString("N"))
     try {
+      Copy-Item $siteBak $tmpSite -Recurse -Force
       $siteDst = Join-Path $InstallDir "site"
       if (Test-Path $siteDst) { Remove-TreeNoReparse $siteDst }
-      Copy-Item $siteBak $InstallDir -Recurse -Force
-    } catch { Write-Host "警告：还原 site 失败，请手动从 $($script:BackupDir) 恢复。" }
+      Move-Item $tmpSite $siteDst -Force
+    } catch {
+      $restoreFailed = $true
+      Remove-TreeNoReparse $tmpSite
+      Write-Host "warning: restore of site failed; restore manually from $($script:BackupDir)."
+    }
   }
   $envBak = Join-Path $script:BackupDir "env.bak"
   if (Test-Path $envBak) {
-    try { Copy-Item $envBak $EnvFile -Force }
-    catch { Write-Host "警告：还原 .env 失败，请手动从 $envBak 恢复。" }
+    $tmpEnv = Join-Path $InstallDir (".env.restore-" + [guid]::NewGuid().ToString("N"))
+    try {
+      Copy-Item $envBak $tmpEnv -Force
+      Set-RestrictedAcl $tmpEnv $false
+      Move-Item $tmpEnv $EnvFile -Force
+    } catch {
+      $restoreFailed = $true
+      Remove-Item $tmpEnv -Force -ErrorAction SilentlyContinue
+      Write-Host "warning: restore of .env failed; restore manually from $envBak."
+    }
+  }
+  # B44-L22: restore backed-up task definitions (absent marker
+  # means the task did not exist before the upgrade).
+  $tasksBak = Join-Path $script:BackupDir "tasks"
+  if (-not $NoService -and (Test-Path $tasksBak)) {
+    foreach ($t in $TaskNames) {
+      $xmlFile = Join-Path $tasksBak "$t.xml"
+      $absentFile = Join-Path $tasksBak "$t.absent"
+      try {
+        if (Test-Path $xmlFile) {
+          $xml = [System.IO.File]::ReadAllText($xmlFile)
+          Register-ScheduledTask -TaskName $t -Xml $xml -Force | Out-Null
+        } elseif (Test-Path $absentFile) {
+          Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+        }
+      } catch {
+        $restoreFailed = $true
+        Write-Host "warning: restore of scheduled task $t failed: $($_.Exception.Message)"
+      }
+    }
   }
   if ($script:OverwriteStarted -and $script:DbSnapshotDir -and -not $stopConfirmed) {
+    $restoreFailed = $true
     Write-Host "警告：进程未确认退出，已跳过 DB 快照自动恢复（快照保留在 $($script:DbSnapshotDir)）。请先停掉全部 Muse-IPTV 进程，再手动把快照 iptv.db（及 -wal/-shm）拷回 $($script:DbSnapshotDb)。"
   } elseif ($script:OverwriteStarted -and $script:DbSnapshotDir) {
     Write-Host "正在恢复升级前 DB 快照（新版运行期间写入的数据随回滚一并撤销，快照副本保留）…"
     try {
       if (Restore-DbSnapshot) { Write-Host "数据库已恢复到升级前快照。" }
-      else { Write-Host "警告：DB 快照不存在或恢复失败，请手动从 $($script:DbSnapshotDir) 恢复。" }
-    } catch { Write-Host "警告：DB 快照恢复失败：$($_.Exception.Message)，请手动从 $($script:DbSnapshotDir) 恢复。" }
+      else { $restoreFailed = $true; Write-Host "警告：DB 快照不存在或恢复失败，请手动从 $($script:DbSnapshotDir) 恢复。" }
+    } catch { $restoreFailed = $true; Write-Host "警告：DB 快照恢复失败：$($_.Exception.Message)，请手动从 $($script:DbSnapshotDir) 恢复。" }
   }
   if ($script:BackupMissing.Count -gt 0) {
     Write-Host "警告：以下文件升级前就缺失、备份里没有旧版可回，现保留新版或缺失状态（新旧混版），请手动核对：$($script:BackupMissing -join ', ')"
+  }
+  if ($restoreFailed -or $script:BackupMissing.Count -gt 0) {
+    Write-Host "warning: rollback was PARTIAL (some files/tasks were not restored); backup kept at $($script:BackupDir), verify manually before trusting this install."
   }
   if ($NoService) {
     Write-Host "已还原旧版本文件（-NoService，未重启任务，请手动启动验证）。"
@@ -941,14 +1084,16 @@ function Prune-Backups {
     if ($dirs.Count -gt 2) {
       foreach ($d in $dirs[2..($dirs.Count - 1)]) {
         Write-Host "清理旧备份：$($d.FullName)"
-        Remove-Item $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        # B44-L21: never Remove-Item -Recurse a possible junction.
+        Remove-TreeNoReparse $d.FullName
+        if (Test-Path $d.FullName) { Write-Host "warning: could not delete old backup $($d.FullName); delete it manually." }
       }
     }
   } catch {
     Write-Host "警告：旧备份清理未完成，请手动清理 $InstallDir\.bak-*"
   }
 }
-function Set-RestrictedAcl($Path, $AllowUsersRx) {
+function Set-RestrictedAcl($Path, $AllowUsersRx, $UsersNoInherit = $false) {
   # M1: build a brand-new ACL instead of icacls /grant:r, which
   # left the legacy owner (a standard user holding WRITE_DAC
   # could take the directory back) and every other explicit ACE
@@ -980,7 +1125,13 @@ function Set-RestrictedAcl($Path, $AllowUsersRx) {
   $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($systemSid, "FullControl", $inherit, $propagate, $allow)))
   $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, "FullControl", $inherit, $propagate, $allow)))
   if ($AllowUsersRx) {
-    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usersSid, "ReadAndExecute", $inherit, $propagate, $allow)))
+    # B44-M12: for the install root, Users RX must not inherit:
+    # files SYSTEM creates there later (custom DB path, wal/shm)
+    # would otherwise be readable by every local user. Known
+    # payload gets its own explicit RX from Protect.
+    $usersInherit = $inherit
+    if ($UsersNoInherit) { $usersInherit = [System.Security.AccessControl.InheritanceFlags]::None }
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usersSid, "ReadAndExecute", $usersInherit, $propagate, $allow)))
   }
   Set-Acl -Path $Path -AclObject $acl
   # Read back and assert: owner is Administrators and no other
@@ -1033,7 +1184,7 @@ function Protect-InstallDirAcl {
   # (secrets + DB snapshots): SYSTEM + Administrators only.
   # Fails closed: if the ACL cannot be set, do not proceed.
   if (-not (Test-Path $InstallDir)) { return }
-  Set-RestrictedAcl $InstallDir $true
+  Set-RestrictedAcl $InstallDir $true $true
   # Known payload only: a custom -InstallDir may contain
   # unrelated files whose ACLs are not ours to rewrite. Legacy
   # explicit ACEs on the exe/site are the SYSTEM-execution
@@ -1053,11 +1204,31 @@ function Protect-InstallDirAcl {
   }
   $restricted = @()
   if (Test-Path $EnvFile) { $restricted += $EnvFile }
+  # B44-M12: the resolved DB trio (custom DATABASE_URL may put
+  # it in the install root) is secret-bearing; restrict it and
+  # any root-level db trio files explicitly.
+  try {
+    $dbPathForAcl = Get-DbPath
+    if ($dbPathForAcl) {
+      foreach ($sfx in @("", "-wal", "-shm")) {
+        if (Test-Path "$dbPathForAcl$sfx") { $restricted += "$dbPathForAcl$sfx" }
+      }
+    }
+  } catch { }
+  $restricted += @(Get-ChildItem -Path $InstallDir -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '\.db(-wal|-shm)?$' } |
+    ForEach-Object { $_.FullName })
   $dataDir = Join-Path $InstallDir "data"
   if (Test-Path $dataDir) { $restricted += $dataDir }
   $restricted += @(Get-ChildItem -Path $InstallDir -Directory -Filter ".bak-*" -ErrorAction SilentlyContinue |
     ForEach-Object { $_.FullName })
-  foreach ($target in $restricted) {
+  foreach ($target in @($restricted | Select-Object -Unique)) {
+    $targetItem = Get-Item $target -Force -ErrorAction SilentlyContinue
+    if (-not $targetItem) { continue }
+    if ($targetItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+      Write-Host "warning: $target is a junction/symlink; its ACL was not tightened. Check the link target permissions manually."
+      continue
+    }
     Set-RestrictedAcl $target $false
     if ((Get-Item $target).PSIsContainer) {
       foreach ($item in @(Get-ChildItemsNoReparse $target)) {
@@ -1101,7 +1272,7 @@ function Invoke-FirstInstallCleanup {
       Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
     }
   }
-  $fiStopConfirmed = Wait-ProcessesExit 30
+  $fiStopConfirmed = Wait-ProcessesExit 75
   foreach ($b in @("iptv-api.exe", "iptv-worker.exe", "iptv-portal.exe", "iptv-admin.exe", "iptv-gateway.exe")) {
     Remove-Item (Join-Path $InstallDir $b) -Force -ErrorAction SilentlyContinue
   }
@@ -1216,7 +1387,7 @@ if ($Uninstall) {
     Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue | Out-Null
     Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
   }
-  $processesExited = Wait-ProcessesExit 15
+  $processesExited = Wait-ProcessesExit 75
   # B37-L18: purge under a live (manually started) process
   # would let it recreate the DB in the deleted directory.
   if (-not $processesExited -and $Purge) {
@@ -1340,6 +1511,18 @@ if (-not (Test-ValidVersion $Version)) { throw "版本无效：$Version（须形
 
 # --- 已是最新版 ---
 if ($installed -and $Version -eq $installedVersion -and -not $Reinstall) {
+  # B44-L24: version equality does not prove payload integrity.
+  $missingPayload = @()
+  foreach ($b in @("iptv-api.exe", "iptv-worker.exe", "iptv-portal.exe", "iptv-admin.exe", "iptv-gateway.exe")) {
+    if (-not (Test-Path (Join-Path $InstallDir $b))) { $missingPayload += $b }
+  }
+  foreach ($f in @("iptv-portal.js", "iptv-portal.wasm", "iptv-admin.js", "iptv-admin.wasm")) {
+    if (-not (Test-Path (Join-Path $InstallDir "site\pkg\$f"))) { $missingPayload += "site\pkg\$f" }
+  }
+  if ($missingPayload.Count -gt 0) {
+    Release-InstallMutex
+    throw "version file says $Version but payload under $InstallDir is incomplete (missing: $($missingPayload -join ', ')). Rerun with -Reinstall to repair."
+  }
   if ($Port) {
     if ($Port -ne $currentPort) {
       Write-Host "已是最新版本 $Version。"
@@ -1598,6 +1781,7 @@ $script:OverwriteStarted = $true
 # temp copy intact and the old exe untouched.
 foreach ($b in @("iptv-api.exe", "iptv-worker.exe", "iptv-portal.exe", "iptv-admin.exe", "iptv-gateway.exe")) {
   $newExe = Join-Path $InstallDir ".new-$b"
+  Remove-TreeNoReparse $newExe
   Copy-Item (Join-Path $PkgDir $b) $newExe -Force
   try {
     Move-Item $newExe (Join-Path $InstallDir $b) -Force
@@ -1615,11 +1799,13 @@ foreach ($doc in @("README.md", ".env.example")) {
 $siteDst = Join-Path $InstallDir "site"
 $newSite = Join-Path $InstallDir ".new-site"
 $oldSite = Join-Path $InstallDir ".old-site"
-Remove-Item $newSite, $oldSite -Recurse -Force -ErrorAction SilentlyContinue
+# B44-L21: junction-safe deletes for the site swap dirs.
+Remove-TreeNoReparse $newSite
+Remove-TreeNoReparse $oldSite
 Copy-Item (Join-Path $PkgDir "site") $newSite -Recurse -Force
 if (Test-Path $siteDst) { Move-Item $siteDst $oldSite -Force }
 Move-Item $newSite $siteDst -Force
-Remove-Item $oldSite -Recurse -Force -ErrorAction SilentlyContinue
+Remove-TreeNoReparse $oldSite
 foreach ($f in @("iptv-portal.js", "iptv-portal.wasm", "iptv-admin.js", "iptv-admin.wasm")) {
   if (-not (Test-Path (Join-Path $InstallDir "site\pkg\$f"))) {
     throw "错误：安装后缺少前端产物 site\pkg\$f。"
@@ -1807,10 +1993,19 @@ if (-not $NoService) {
   Write-Host "  健康检查：Invoke-RestMethod http://127.0.0.1:$Port/healthz（status ok 且 version 为 $($Version -replace '^v','')）"
   Write-Host "  验证通过后记录版本：Set-Content $VersionFile $Version"
 }
-if ($installed) {
+if ($NoService) {
+  # B44-M10: no health check ran, so keep every rollback
+  # material (aligned with install.sh --no-service): do not
+  # prune backups or delete the pre-install DB snapshot until
+  # the operator has started and verified the new version.
+  Write-Host "note: -NoService install was not health-checked; upgrade backups under $InstallDir\.bak-* and any DB snapshot are kept. After manual verification you may delete old backups/snapshot yourself."
+  if ($script:DbSnapshotDir) {
+    Write-Host "note: pre-install DB snapshot kept at $($script:DbSnapshotDir); delete it after verification."
+  }
+} elseif ($installed) {
   Prune-Backups
 } elseif ($script:DbSnapshotDir) {
-  Remove-Item $script:DbSnapshotDir -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-TreeNoReparse $script:DbSnapshotDir
   $script:DbSnapshotDir = ""
 }
 } catch {
@@ -1836,13 +2031,13 @@ if ($installed) {
   } elseif ($installed) {
     Write-Host "尚未覆盖任何文件，无须回滚（-NoService 未停止已有任务）。"
   }
-  Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-TreeNoReparse $Tmp
   Release-InstallMutex
   throw $installError
 }
 Show-Summary $Port
 if ($installed) { Write-Host "升级完成：Muse-IPTV $Version" } else { Write-Host "安装完成：Muse-IPTV $Version" }
-Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
+Remove-TreeNoReparse $Tmp
 Release-InstallMutex
 } finally {
   Release-InstallMutex

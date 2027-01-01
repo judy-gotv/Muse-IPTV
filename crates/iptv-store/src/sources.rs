@@ -44,6 +44,41 @@ pub(crate) fn row_to_sync_log(row: &AnyRow) -> anyhow::Result<SyncLog> {
     })
 }
 
+/// 事务内取新行 id（与 plans.rs insert_id_tx_group 同款：
+/// PG RETURNING，其余同连接 last_insert_id）。
+macro_rules! insert_id_tx_source {
+    ($tx:expr, $dialect:expr, $sql:literal, $($arg:expr),* $(,)?) => {{
+        match $dialect {
+            Dialect::Postgres => {
+                sqlx::query_scalar::<_, i64>(&ph(
+                    concat!($sql, " RETURNING id"),
+                    $dialect,
+                ))
+                    $(.bind($arg))*
+                    .fetch_one(&mut *$tx)
+                    .await
+                    .map_err(anyhow::Error::from)
+            }
+            _ => {
+                sqlx::query($sql)
+                    $(.bind($arg))*
+                    .execute(&mut *$tx)
+                    .await?;
+                match $dialect {
+                    Dialect::MySql => sqlx::query_scalar("SELECT LAST_INSERT_ID()")
+                        .fetch_one(&mut *$tx)
+                        .await
+                        .map_err(anyhow::Error::from),
+                    _ => sqlx::query_scalar("SELECT last_insert_rowid()")
+                        .fetch_one(&mut *$tx)
+                        .await
+                        .map_err(anyhow::Error::from),
+                }
+            }
+        }
+    }};
+}
+
 const SOURCE_COLS: &str = "id, name, url, sync_interval_sec, http_headers, epg_url, on_missing, auto_enable_new, enabled, last_sync_at, last_status, last_error, next_sync_at, created_at";
 const SYNC_LOG_COLS: &str =
     "id, source_id, started_at, finished_at, status, added, updated, removed, error";
@@ -53,30 +88,51 @@ impl Store {
         let now = Utc::now();
         // §7.4：同步周期最小 300 秒。
         let interval = req.sync_interval_sec.unwrap_or(3600).max(300);
-        let id = insert_id!(
-            self,
-            "INSERT INTO playlist_source (name, url, sync_interval_sec, http_headers, epg_url, on_missing, auto_enable_new, enabled, last_sync_at, last_status, last_error, next_sync_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            &req.name,
-            req.url.clone(),
-            interval,
-            json_text(&req.http_headers.clone().unwrap_or(serde_json::json!({}))),
-            req.epg_url.clone(),
-            match req.on_missing.clone().unwrap_or(OnMissing::Disable) {
-                OnMissing::Disable => "disable",
-                OnMissing::Delete => "delete",
-            },
-            i64::from(req.auto_enable_new.unwrap_or(true)),
-            i64::from(req.enabled.unwrap_or(true)),
-            None::<i64>,
-            None::<String>,
-            None::<String>,
-            None::<i64>,
-            epoch(now),
-            epoch(now)
-        )?;
-        self.get_source(id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("新建订阅源后回查失败 id={id}"))
+        // B44-L5：插入+回读同事务（同 create_plan）。
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            let id = insert_id_tx_source!(
+                tx,
+                self.dialect,
+                "INSERT INTO playlist_source (name, url, sync_interval_sec, http_headers, epg_url, on_missing, auto_enable_new, enabled, last_sync_at, last_status, last_error, next_sync_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                &req.name,
+                req.url.clone(),
+                interval,
+                json_text(&req.http_headers.clone().unwrap_or(serde_json::json!({}))),
+                req.epg_url.clone(),
+                match req.on_missing.clone().unwrap_or(OnMissing::Disable) {
+                    OnMissing::Disable => "disable",
+                    OnMissing::Delete => "delete",
+                },
+                i64::from(req.auto_enable_new.unwrap_or(true)),
+                i64::from(req.enabled.unwrap_or(true)),
+                None::<i64>,
+                None::<String>,
+                None::<String>,
+                None::<i64>,
+                epoch(now),
+                epoch(now)
+            )?;
+            let row = sqlx::query(&ph(
+                &format!("SELECT {SOURCE_COLS} FROM playlist_source WHERE id = ?"),
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            row_to_source(&row)
+        }
+        .await;
+        match result {
+            Ok(source) => {
+                tx.commit().await?;
+                Ok(source)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     pub async fn get_source(&self, id: i64) -> anyhow::Result<Option<PlaylistSource>> {
@@ -93,6 +149,17 @@ impl Store {
     pub async fn list_sources(&self) -> anyhow::Result<Vec<PlaylistSource>> {
         // 中26：游标分页读（每页 1000）——单查询结果有界，
         // 源总数不受限（worker 每轮要全量判到期）。
+        // B44-L7：分页走只读快照，不漏源/重复源。
+        let mut snapshot = self.begin_read_snapshot().await?;
+        let result = self.list_sources_snapshot(&mut snapshot).await;
+        self.end_read_snapshot(snapshot).await;
+        result
+    }
+
+    async fn list_sources_snapshot(
+        &self,
+        snapshot: &mut ConnGuard,
+    ) -> anyhow::Result<Vec<PlaylistSource>> {
         let mut out = Vec::new();
         let mut after: i64 = i64::MIN; // B42-L20
         loop {
@@ -103,7 +170,7 @@ impl Store {
                 self.dialect,
             ))
             .bind(after)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut ***snapshot)
             .await?;
             if rows.is_empty() {
                 break;
@@ -127,9 +194,6 @@ impl Store {
         id: i64,
         req: &UpdateSourceRequest,
     ) -> anyhow::Result<Option<PlaylistSource>> {
-        if self.get_source(id).await?.is_none() {
-            return Ok(None);
-        }
         let mut sets: Vec<&str> = Vec::new();
         if req.name.is_some() {
             sets.push("name = ?");
@@ -156,44 +220,77 @@ impl Store {
             sets.push("enabled = ?");
         }
         sets.push("updated_at = ?");
-        let sql = format!(
-            "UPDATE playlist_source SET {} WHERE id = ?",
-            sets.join(", ")
-        );
-        let sql = ph(&sql, self.dialect);
-        let mut q = sqlx::query(&sql);
-        if let Some(v) = &req.name {
-            q = q.bind(v.clone());
-        }
-        if let Some(v) = &req.url {
-            q = q.bind(v.clone());
-        }
-        if let Some(v) = req.sync_interval_sec {
-            q = q.bind(v.max(300));
-        }
-        if let Some(v) = &req.http_headers {
-            q = q.bind(json_text(v));
-        }
-        if let Some(v) = &req.epg_url {
-            q = q.bind(v.clone());
-        }
-        if let Some(v) = &req.on_missing {
-            q = q.bind(match v {
-                OnMissing::Disable => "disable",
-                OnMissing::Delete => "delete",
-            });
-        }
-        if let Some(v) = req.auto_enable_new {
-            q = q.bind(i64::from(v));
-        }
-        if let Some(v) = req.enabled {
-            q = q.bind(i64::from(v));
-        }
-        q.bind(epoch(Utc::now()))
+        // B44-L5：锁行判定+更新+回读同事务（同
+        // update_plan），并发删除不再成功却误 404。
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            let exists: Option<i64> = sqlx::query_scalar(&ph(
+                &format!(
+                    "SELECT id FROM playlist_source WHERE id = ?{}",
+                    for_update(self.dialect)
+                ),
+                self.dialect,
+            ))
             .bind(id)
-            .execute(&self.pool)
+            .fetch_optional(&mut *tx)
             .await?;
-        self.get_source(id).await
+            if exists.is_none() {
+                return Ok::<Option<PlaylistSource>, anyhow::Error>(None);
+            }
+            let sql = format!(
+                "UPDATE playlist_source SET {} WHERE id = ?",
+                sets.join(", ")
+            );
+            let sql = ph(&sql, self.dialect);
+            let mut q = sqlx::query(&sql);
+            if let Some(v) = &req.name {
+                q = q.bind(v.clone());
+            }
+            if let Some(v) = &req.url {
+                q = q.bind(v.clone());
+            }
+            if let Some(v) = req.sync_interval_sec {
+                q = q.bind(v.max(300));
+            }
+            if let Some(v) = &req.http_headers {
+                q = q.bind(json_text(v));
+            }
+            if let Some(v) = &req.epg_url {
+                q = q.bind(v.clone());
+            }
+            if let Some(v) = &req.on_missing {
+                q = q.bind(match v {
+                    OnMissing::Disable => "disable",
+                    OnMissing::Delete => "delete",
+                });
+            }
+            if let Some(v) = req.auto_enable_new {
+                q = q.bind(i64::from(v));
+            }
+            if let Some(v) = req.enabled {
+                q = q.bind(i64::from(v));
+            }
+            q.bind(epoch(Utc::now())).bind(id).execute(&mut *tx).await?;
+            let row = sqlx::query(&ph(
+                &format!("SELECT {SOURCE_COLS} FROM playlist_source WHERE id = ?"),
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            Ok::<Option<PlaylistSource>, anyhow::Error>(Some(row_to_source(&row)?))
+        }
+        .await;
+        match result {
+            Ok(source) => {
+                tx.commit().await?;
+                Ok(source)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     /// M19c：删订阅源——先清其同步日志（已删源的日志无处展示），再删源行；

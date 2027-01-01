@@ -29,230 +29,19 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: install/release consistency (B-H1/B-L13/B-L14/B-L15)
-        # 真实产物名是 iptv-portal.wasm / iptv-admin.wasm（cargo-leptos
-        # 把 _bg.wasm 改名）；install.sh 曾误查 _bg.wasm 致真实包必失败
-        # （B-H1），此步断言 install.sh / install.ps1 / release.yml /
-        # Dockerfile 引用的 site/pkg 文件名与真实产物一致，出现
-        # _bg.wasm（.d.ts 除外）直接失败；并校验版本多处一致与
-        # release matrix / expected 清单不漂移。输出纯 ASCII。
+      - name: install/release consistency (B44-M8)
+        # B44-M8: the consistency block (site/pkg names, version,
+        # matrix/expected, pinned actions, toolchain, compose
+        # passthrough incl. code env vars, create-release retry
+        # parity, YAML duplicate keys) lives in
+        # consistency_check.py, shared with release/docker
+        # preflight so a tag-only commit cannot ship what CI
+        # would have caught. static_check.py is the shared
+        # shell/pwsh gate. Output pure ASCII.
         shell: bash
         run: |
-          python3 - <<'PY'
-          import pathlib, re, sys
-          root = pathlib.Path(".")
-          want = ["iptv-portal.js", "iptv-portal.wasm",
-                  "iptv-admin.js", "iptv-admin.wasm"]
-          bad = []
-          def code_lines(text):
-              # L14: assertions must match non-comment lines; a
-              # needle surviving only in a comment must not pass.
-              return "\n".join(
-                  ln for ln in text.splitlines()
-                  if not ln.lstrip().startswith("#"))
-          for name in ["install.sh", "install.ps1",
-                       ".github/workflows/release.yml", "Dockerfile"]:
-              text = code_lines((root / name).read_text(encoding="utf-8"))
-              scrubbed = text.replace("_bg.wasm.d.ts", "")
-              if "_bg.wasm" in scrubbed:
-                  bad.append(name + " references _bg.wasm (real name is .wasm)")
-              for f in want:
-                  if f not in text:
-                      bad.append(name + " missing site/pkg reference " + f)
-          # L13: presence of a filename (even in a comment) used
-          # to pass; require the actual assertion statements, so
-          # deleting the real check turns this step red.
-          # B37-L26: needles are line-start code forms; a needle
-          # surviving only in a trailing comment or a string
-          # literal no longer passes.
-          assertions = {
-              "install.sh": ['[ -f "$PKG_DIR/site/pkg/$_f" ]',
-                             '[ -f "$BIN_DIR/site/pkg/$_f" ]'],
-              "install.ps1": ['if (-not (Test-Path (Join-Path $PkgDir "site\\pkg\\$f")))',
-                              'if (-not (Test-Path (Join-Path $InstallDir "site\\pkg\\$f")))'],
-              ".github/workflows/release.yml": ['test -f "$PKG/site/pkg/$f"',
-                                                'if (-not (Test-Path "$Pkg/site/pkg/$f"))'],
-              "Dockerfile": ['do test -f "/out/site/pkg/$f"'],
-          }
-          for name, needles in assertions.items():
-              lines = (root / name).read_text(encoding="utf-8").splitlines()
-              code = [ln.lstrip() for ln in lines
-                      if not ln.lstrip().startswith("#")]
-              for needle in needles:
-                  # B42-L20: the needle must sit in code position
-                  # (line start, or right after ; / && / do), not
-                  # inside a trailing comment or a quoted string
-                  # earlier on the line.
-                  def needle_in_code(ln, needle=needle):
-                      idx = ln.find(needle)
-                      while idx >= 0:
-                          before = ln[:idx]
-                          if "#" not in before and before.count('"') % 2 == 0 \
-                                  and before.count("'") % 2 == 0:
-                              head = before.rstrip()
-                              if head == "" or head.endswith(";") \
-                                      or head.endswith("&&") or head.endswith("do"):
-                                  return True
-                          idx = ln.find(needle, idx + 1)
-                      return False
-                  if not any(needle_in_code(ln) for ln in code):
-                      bad.append(name + " missing site assertion: " + needle)
-          cargo = (root / "Cargo.toml").read_text(encoding="utf-8")
-          m = re.search(r"(?ms)^\[workspace\.package\].*?^version\s*=\s*\"([^\"]+)\"", cargo)
-          if not m:
-              bad.append("Cargo.toml workspace version not found")
-              version = ""
-          else:
-              version = m.group(1)
-          # B-M4/B-L10: exact seven-place version check lives
-          # in version_check.py (shared with release/docker
-          # preflight); substring checks here are gone.
-          if version:
-              import subprocess
-              r = subprocess.run(
-                  ["python3", ".github/workflows/version_check.py"],
-                  capture_output=True, text=True)
-              if r.returncode != 0:
-                  bad.append("version_check.py failed:\n" + r.stdout + r.stderr)
-          rel = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
-          pairs = re.findall(r"pkg_os:\s*(\w+)\s*\n\s*pkg_arch:\s*(\w+)", rel)
-          if len(pairs) != 6:
-              bad.append("release matrix pairs != 6: " + repr(pairs))
-          for os_, arch in pairs:
-              ext = "zip" if os_ == "windows" else "tar.gz"
-              fname = "muse-iptv-$REF_NAME-%s-%s.%s" % (os_, arch, ext)
-              if fname not in rel:
-                  bad.append("release expected list missing " + fname)
-          # M7/L14: every action stays pinned to a 40-hex SHA,
-          # and the Dockerfile rust base matches rust-toolchain
-          # (a dependabot docker bump must not desync them; the
-          # dependabot-pr job below also builds the image).
-          for wf in sorted((root / ".github/workflows").glob("*.yml")):
-              for ln in wf.read_text(encoding="utf-8").splitlines():
-                  m = re.match(r"\s*-?\s*uses:\s*(\S+)", ln)
-                  if m and not re.search(r"@[0-9a-f]{40}$", m.group(1)):
-                      bad.append(str(wf) + " unpinned action: " + m.group(1))
-          dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
-          m = re.search(r"(?m)^FROM rust:([0-9]+\.[0-9]+)", dockerfile)
-          toolchain = (root / "rust-toolchain.toml").read_text(encoding="utf-8")
-          t = re.search(r'channel\s*=\s*"([0-9]+\.[0-9]+)"', toolchain)
-          if not m or not t or m.group(1) != t.group(1):
-              bad.append("Dockerfile rust base != rust-toolchain channel")
-          # B42-L6: workflow toolchain inputs are the fourth
-          # hardcoding; a toolchain bump that misses one makes
-          # CI/release build with the old compiler while Docker
-          # uses the new one.
-          if t:
-              for wf in sorted((root / ".github/workflows").glob("*.yml")):
-                  for ln in wf.read_text(encoding="utf-8").splitlines():
-                      tm = re.match(r'\s*toolchain:\s*"?([0-9]+\.[0-9]+)"?', ln)
-                      if tm and tm.group(1) != t.group(1):
-                          bad.append(str(wf) + " toolchain " + tm.group(1)
-                                     + " != rust-toolchain " + t.group(1))
-          # M8/gateway-M5: compose must pass the gateway limit
-          # variables through and docs must point at deploy/.env.
-          compose = (root / "deploy/docker-compose.yml").read_text(encoding="utf-8")
-          # B37-L7: full-set comparison -- every variable
-          # .env.example documents (active or commented) must
-          # either pass through compose or be in the pinned/
-          # interpolation list, so a new variable cannot be
-          # silently swallowed by the whitelist again.
-          env_example = (root / ".env.example").read_text(encoding="utf-8")
-          documented = set(re.findall(
-              r"(?m)^#?\s*([A-Z][A-Z0-9_]+)=", env_example))
-          # B42-L20: indent-agnostic (the old fixed 6-space
-          # pattern false-alarmed on any reformat).
-          compose_keys = set(re.findall(
-              r"(?m)^\s+([A-Z][A-Z0-9_]+):\s", compose))
-          # MODE=all entrypoint pins these internal addresses;
-          # IPTV_PORT/IPTV_BIND/IPTV_IMAGE_TAG are compose
-          # interpolation variables, not container env.
-          pinned = {"BIND_ADDR", "GATEWAY_BIND_ADDR",
-                    "IPTV_PORTAL_ADDR", "IPTV_ADMIN_ADDR",
-                    "IPTV_API_BASE", "IPTV_PORTAL_BASE",
-                    "IPTV_ADMIN_BASE", "IPTV_PORT", "IPTV_BIND",
-                    "IPTV_IMAGE_TAG", "LEPTOS_SITE_ROOT", "MODE"}
-          for var in sorted(documented - compose_keys - pinned):
-              bad.append("deploy/docker-compose.yml swallows "
-                         ".env.example variable " + var)
-          for var in ["GATEWAY_MAX_STATIC_REQUESTS",
-                      "GATEWAY_MAX_UPLOAD_REQUESTS",
-                      "GATEWAY_MAX_PRIORITY_REQUESTS"]:
-              if var not in compose_keys:
-                  bad.append("deploy/docker-compose.yml missing " + var)
-          readme = (root / "README.md").read_text(encoding="utf-8")
-          if "cp .env.example deploy/.env" not in readme:
-              bad.append("README compose .env path != deploy/.env")
-          if bad:
-              for b in bad:
-                  print("::error::" + b)
-              sys.exit(1)
-          print("consistency ok: site/pkg names, version " + version + ", matrix/expected")
-          PY
-          # B42-M12/L5: one shared static gate (also run by
-          # release/docker preflight): sh -n + shellcheck
-          # warning on install/deploy scripts, pwsh parse of
-          # install.ps1, and bash -n/shellcheck/pwsh parse of
-          # every workflow run block. Missing shellcheck/pwsh
-          # is a failure inside the script, not a skip.
+          python3 .github/workflows/consistency_check.py
           python3 .github/workflows/static_check.py
-          # M7: workflow/compose/dependabot YAML must parse, so a
-          # dependabot action bump with broken syntax is red on
-          # the PR, not at tag time. Ruby YAML is on the runner.
-          if command -v ruby >/dev/null 2>&1; then
-            # B37-L5: parse + duplicate-key detection (Psych AST
-            # walk; plain load silently keeps the last duplicate).
-            ruby -ryaml -e '
-              def check(node, file)
-                case node
-                when Psych::Nodes::Mapping
-                  keys = node.children.each_slice(2).map { |k, _| k.value }
-                  dup = keys.tally.select { |_, n| n > 1 }.keys
-                  unless dup.empty?
-                    warn "yaml duplicate keys in #{file}: #{dup.join(",")}"
-                    exit 1
-                  end
-                  node.children.each { |c| check(c, file) }
-                when Psych::Nodes::Sequence, Psych::Nodes::Document
-                  node.children.each { |c| check(c, file) }
-                end
-              end
-              ARGV.each do |f|
-                check(Psych.parse_file(f), f)
-                YAML.load_file(f)
-                puts "yaml ok: #{f}"
-              end' .github/workflows/ci.yml .github/workflows/docker.yml .github/workflows/release.yml .github/workflows/promote-latest.yml .github/dependabot.yml deploy/docker-compose.yml
-          elif python3 -c 'import yaml' 2>/dev/null; then
-            # B42-L20: the fallback used to silently lose
-            # duplicate-key detection; walk the node tree and
-            # say plainly that ruby was missing.
-            echo "::warning::ruby not available; YAML duplicate-key check via python-yaml fallback"
-            python3 - <<'PY'
-          import sys, yaml
-          def check(node, file):
-              if isinstance(node, yaml.MappingNode):
-                  keys = [k.value for k, _ in node.value]
-                  dup = sorted({k for k in keys if keys.count(k) > 1})
-                  if dup:
-                      print("yaml duplicate keys in %s: %s" % (file, ",".join(dup)))
-                      sys.exit(1)
-                  for k, v in node.value:
-                      check(k, file); check(v, file)
-              elif isinstance(node, yaml.SequenceNode):
-                  for item in node.value:
-                      check(item, file)
-          for f in [".github/workflows/ci.yml", ".github/workflows/docker.yml",
-                    ".github/workflows/release.yml",
-                    ".github/workflows/promote-latest.yml",
-                    ".github/dependabot.yml", "deploy/docker-compose.yml"]:
-              with open(f, encoding="utf-8") as fh:
-                  check(yaml.compose(fh), f)
-              print("yaml ok: " + f)
-          PY
-          else
-            echo "::error::no YAML parser (ruby/python-yaml) on runner"
-            exit 1
-          fi
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch pinned 2026-12-27
         with:
           toolchain: "1.100"
@@ -411,7 +200,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          files="$(gh api "repos/${{ github.repository }}/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename' 2>/dev/null || echo unknown)"
+          files="$(timeout 120 gh api "repos/${{ github.repository }}/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename' 2>/dev/null || echo unknown)"
           echo "changed files:"; echo "$files"
           # B42-L4: dependabot.yml itself, the toolchain pin
           # and Cargo.lock/Cargo.toml security bumps also change

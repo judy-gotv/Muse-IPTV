@@ -358,19 +358,35 @@ async fn distribute_points_with_audit(
 }
 
 /// 低8（v0.1.26）：用户字符串字段长度校验（建/改共用）。
+/// A44-L10：locale/theme 一并校验——旧版 update_user 的
+/// locale/theme、create_user 的 locale 无长度校验，可写
+/// 近 body 上限入库存审计。locale 须可规范化、theme 须
+/// 为 system/light/dark（与门户 patch_settings 同口径）。
 fn validate_user_field_lengths(
     display_name: Option<&str>,
     email: Option<&str>,
     phone: Option<&str>,
     remark: Option<&str>,
+    locale: Option<&str>,
+    theme: Option<&str>,
 ) -> Result<(), ApiError> {
     let too_long = |v: Option<&str>, max: usize| v.is_some_and(|s| s.chars().count() > max);
+    if locale.is_some_and(|l| !l.trim().is_empty() && iptv_i18n::normalize_locale(l).is_none())
+        || theme.is_some_and(|t| !matches!(t, "system" | "light" | "dark"))
+    {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "locale or theme invalid",
+        ));
+    }
     // A42-L14：display_name 另拒控制/bidi 字符。
     if display_name.is_some_and(|n| !crate::display_name_ok(n))
         || too_long(display_name, 200)
         || too_long(email, 254)
         || too_long(phone, 32)
         || too_long(remark, 500)
+        || too_long(locale, 35)
+        || too_long(theme, 32)
     {
         return Err(ApiError::new(
             ErrorCode::ValidationFailed,
@@ -473,7 +489,8 @@ pub async fn login(
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     }
     if req.username.len() > 254 || req.password.len() > 1024 {
-        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key, &exact_key, &ip).await
+        let Some(_permit) =
+            crate::begin_account_attempt(&state, &acct_key, &exact_key, &ip, None).await
         else {
             return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
         };
@@ -498,7 +515,8 @@ pub async fn login(
             .map_err(ApiError::from)?;
     }
     let Some((admin, password_hash, totp_secret)) = found else {
-        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key, &exact_key, &ip).await
+        let Some(_permit) =
+            crate::begin_account_attempt(&state, &acct_key, &exact_key, &ip, None).await
         else {
             return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
         };
@@ -523,7 +541,7 @@ pub async fn login(
     // A32-M2：同 ident 桶（见 lib.rs），许可持有跨密码
     // 与 TOTP 校验。
     let Some(_attempt_permit) =
-        crate::begin_account_attempt(&state, &acct_key, &exact_key, &ip).await
+        crate::begin_account_attempt(&state, &acct_key, &exact_key, &ip, Some(admin.id)).await
     else {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     };
@@ -550,14 +568,18 @@ pub async fn login(
     let _totp_permit = if admin.totp_enabled
         || (admin.totp_required && req.totp_code.as_deref().is_some_and(|c| !c.is_empty()))
     {
-        let sem = crate::AppState::keyed_semaphore_with_permits(
+        // A44-L13：等待队列有界。
+        match crate::acquire_keyed_bounded(
+            &state,
             &state.account_verify_semaphores,
             &format!("admin-totp-serial:{}", admin.id),
             1,
-        );
-        match tokio::time::timeout(std::time::Duration::from_secs(15), sem.acquire_owned()).await {
-            Ok(Ok(permit)) => Some(permit),
-            _ => return Err(ApiError::new(ErrorCode::RateLimited, "too many requests")),
+            std::time::Duration::from_secs(15),
+        )
+        .await
+        {
+            Some(permit) => Some(permit),
+            None => return Err(ApiError::new(ErrorCode::RateLimited, "too many requests")),
         }
     } else {
         None
@@ -664,7 +686,7 @@ pub async fn login(
     if normalized_username == admin.username {
         crate::reset_login_limit(&state, &limit_key);
         crate::reset_account_fail(&state, &acct_key);
-        crate::mark_login_known_good(&state, &exact_key, &ip);
+        crate::mark_login_known_good(&state, &exact_key, &ip, admin.id);
     }
     crate::reset_account_fail(&state, &totp_key);
     // 低6（v0.1.26）：管理员登录成功写审计。
@@ -752,12 +774,29 @@ pub async fn create_user(
     State(state): State<Arc<AppState>>,
     admin: AdminAuth,
     headers: HeaderMap,
-    Json(req): Json<CreateUserRequest>,
+    Json(body): Json<serde_json::Value>,
 ) -> ApiResult<AppUser> {
     require(
         &admin,
         &[AdminRole::SuperAdmin, AdminRole::Operator],
         "create users",
+    )?;
+    // A44-L9：未知字段 422（传 points_delta 应为
+    // points_balance 时不再静默建 0 积分用户）。
+    let req: CreateUserRequest = crate::parse_body_strict(
+        body,
+        &[
+            "username",
+            "password",
+            "display_name",
+            "email",
+            "phone",
+            "plan_id",
+            "points_balance",
+            "locale",
+            "remark",
+            "expires_at",
+        ],
     )?;
     let username = req
         .username
@@ -799,6 +838,8 @@ pub async fn create_user(
         req.email.as_deref(),
         req.phone.as_deref(),
         req.remark.as_deref(),
+        req.locale.as_deref(),
+        None,
     )?;
     // 低9：邮箱规范化后查重/入库。
     let email = normalize_email(req.email.as_deref());
@@ -940,7 +981,20 @@ pub async fn update_user(
         req.email.as_deref(),
         req.phone.as_deref(),
         req.remark.as_deref(),
+        req.locale.as_deref(),
+        req.theme.as_deref(),
     )?;
+    // A44-L9：clear_* 与对应字段同传回 422（旧版值优先
+    // 静默忽略 clear，调用方拼错仍假成功）。
+    if (req.clear_email && req.email.is_some())
+        || (req.clear_plan && req.plan_id.is_some())
+        || (req.clear_expires_at && req.expires_at.is_some())
+    {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "clear_* cannot be combined with the corresponding field",
+        ));
+    }
     // 低9：邮箱规范化后查重/入库（空串保持原语义：不改）。
     if let Some(email) = normalize_email(req.email.as_deref()) {
         if !email_format_ok(&email) {
@@ -1005,6 +1059,27 @@ pub async fn update_user(
     if user.status != iptv_dto::UserStatus::Active {
         crate::forget_sub_token_good(&state, id);
     }
+    // A44-M5：用户名/邮箱变更后失效旧标识 known-good
+    // （id 绑定已挡复用，此处再清旧条目不留残余）。
+    if let Some(before) = &before {
+        for (old, new) in [
+            (&before.username, &user.username),
+            (&before.email, &user.email),
+        ] {
+            if old != new {
+                if let Some(old) = old {
+                    crate::forget_login_known_good(
+                        &state,
+                        &crate::known_good_exact_key("user", old),
+                    );
+                    crate::forget_login_known_good(
+                        &state,
+                        &crate::known_good_exact_key("user", &old.to_ascii_lowercase()),
+                    );
+                }
+            }
+        }
+    }
     audit(
         &state,
         &admin,
@@ -1039,6 +1114,16 @@ pub async fn delete_user(
         return Err(ApiError::new(ErrorCode::NotFound, "user not found"));
     }
     crate::forget_sub_token_good(&state, id);
+    // A44-M5：删用户失效其标识 known-good。
+    if let Some(before) = &before {
+        for ident in [&before.username, &before.email].into_iter().flatten() {
+            crate::forget_login_known_good(&state, &crate::known_good_exact_key("user", ident));
+            crate::forget_login_known_good(
+                &state,
+                &crate::known_good_exact_key("user", &ident.to_ascii_lowercase()),
+            );
+        }
+    }
     audit(
         &state,
         &admin,
@@ -1062,9 +1147,11 @@ pub async fn distribute_points(
     State(state): State<Arc<AppState>>,
     admin: AdminAuth,
     headers: HeaderMap,
-    Json(req): Json<DistributePointsRequest>,
+    Json(body): Json<serde_json::Value>,
 ) -> ApiResult<serde_json::Value> {
     require(&admin, &[AdminRole::SuperAdmin], "distribute points")?;
+    // A44-L9：未知字段 422。
+    let req: DistributePointsRequest = crate::parse_body_strict(body, &["amount"])?;
     // M-G（v0.1.19）：分发量限幅，防 i64 溢出转 REAL 污染全表。
     if !(1..=MAX_POINTS_DELTA).contains(&req.amount) {
         return Err(ApiError::new(
@@ -1493,6 +1580,19 @@ pub async fn update_channel(
         None,
         None,
     )?;
+    // A44-L10：visibility 同步 create 的 ≤32 校验
+    // （UpdateChannelRequest 无 language/country/protocol
+    // 字段，无可同步项）。
+    if req
+        .visibility
+        .as_deref()
+        .is_some_and(|v| v.chars().count() > 32)
+    {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "channel field too long",
+        ));
+    }
     let before = state.store.get_channel(id).await.map_err(ApiError::from)?;
     // A32-L8：端点合并下沉 store 事务内（旧版事务外读旧
     // 端点再整组替换，并发编辑 lost-update；备地址与主
@@ -3523,9 +3623,11 @@ pub async fn update_admin(
     admin: AdminAuth,
     headers: HeaderMap,
     Path(id): Path<i64>,
-    Json(req): Json<UpdateAdminRequest>,
+    Json(body): Json<serde_json::Value>,
 ) -> ApiResult<AdminUser> {
     require(&admin, &[AdminRole::SuperAdmin], "update admins")?;
+    // A44-L9：未知字段 422（拼错键不再走无操作更新还吊销会话）。
+    let req: UpdateAdminRequest = crate::parse_body_strict(body, &["role", "totp_required"])?;
     // 不改自己的角色（否则可能把自己踢出超管）；不把最后一个超管降级。
     if admin.admin_id == id && req.role.is_some() {
         return Err(ApiError::new(
@@ -3596,8 +3698,12 @@ pub async fn update_admin(
             .map_err(ApiError::from)?
             .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "admin not found"))?
     };
-    // A42-L11：角色/TOTP 变更吊销该管理员旧会话。
-    crate::revoke_admin_sessions(&state, id);
+    // A42-L11/A44-L7：角色/TOTP 真变更才吊销旧会话——
+    // 无操作 PATCH（空 body/同值）不再踢人下线（改自己
+    // totp_required 同值旧版即踢自己）。
+    if before.role != updated.role || before.totp_required != updated.totp_required {
+        crate::revoke_admin_sessions(&state, id);
+    }
     audit(
         &state,
         &admin,
@@ -3650,6 +3756,15 @@ pub async fn delete_admin(
         }
     }
     crate::revoke_admin_sessions(&state, id);
+    // A44-M5：删管理员失效其标识 known-good。
+    crate::forget_login_known_good(
+        &state,
+        &crate::known_good_exact_key("admin", &before.username),
+    );
+    crate::forget_login_known_good(
+        &state,
+        &crate::known_good_exact_key("admin", &before.username.to_ascii_lowercase()),
+    );
     audit(
         &state,
         &admin,
@@ -4156,7 +4271,20 @@ fn validate_setting_value(key: &str, v: &serde_json::Value) -> Result<(), ApiErr
             };
             // A42-L14：cdn_domain 只许 host[:port]（旧版允许
             // 斜杠，可拼出路径注入订阅地址）。空串=未配置。
+            // A44-L10：接受 IPv6 字面量 host（[::1] / [::1]:port，
+            // 存量配置用 IPv6 主机时改设置不再被拒）。
+            let ipv6_ok = s.len() <= 255
+                && s.strip_prefix('[').is_some_and(|rest| {
+                    rest.split_once(']').is_some_and(|(ip, tail)| {
+                        ip.parse::<std::net::Ipv6Addr>().is_ok()
+                            && (tail.is_empty()
+                                || tail
+                                    .strip_prefix(':')
+                                    .is_some_and(|p| p.parse::<u16>().is_ok()))
+                    })
+                });
             let host_ok = s.is_empty()
+                || ipv6_ok
                 || (s.len() <= 255
                     && !s.chars().any(|c| {
                         c.is_whitespace()

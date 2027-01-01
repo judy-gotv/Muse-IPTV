@@ -87,9 +87,12 @@ async fn main() {
         .with_state(leptos_options);
     tracing::info!("portal listening on {addr}");
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-    axum::serve(listener, app.into_make_service())
-        .await
-        .unwrap();
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .unwrap();
 }
 
 /// 静态文件 fallback（N2-G2）：leptos_axum 的 `file_and_error_handler`
@@ -154,25 +157,64 @@ async fn load_i18n_overrides() {
 
 /// m22：`load_i18n_overrides` 的可测形态（单测传临时库 URL）。
 async fn load_i18n_overrides_from(database_url: &str) {
-    match iptv_store::Store::connect(database_url).await {
-        Ok(store) => {
-            // F42-L10：系统默认/可用语言装入进程镜像，
-            // SSR 协商与 API 同口径。
-            let default_locale = store.get_setting_string("default_locale").await;
-            iptv_i18n::I18n::set_system_default_locale(Some(&default_locale));
-            iptv_i18n::I18n::set_available_locales(
-                store.get_setting_string_list("available_locales").await,
-            );
-            match store.i18n_overrides_map().await {
-                Ok(map) => {
-                    let n = map.len();
-                    iptv_i18n::I18n::set_overrides(map);
-                    tracing::info!("loaded {n} i18n overrides");
+    // F44-L9：复用 Store 连接池（此前每 60 秒新建池
+    // 全量重读）；按 URL 缓存单例，测试传不同临时库时换池。
+    type StoreSlot = std::sync::OnceLock<
+        tokio::sync::Mutex<Option<(String, std::sync::Arc<iptv_store::Store>)>>,
+    >;
+    static STORE: StoreSlot = std::sync::OnceLock::new();
+    let slot = STORE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let store = {
+        let mut guard = slot.lock().await;
+        match &*guard {
+            Some((url, store)) if url == database_url => store.clone(),
+            _ => match iptv_store::Store::connect(database_url).await {
+                Ok(store) => {
+                    let store = std::sync::Arc::new(store);
+                    *guard = Some((database_url.to_string(), store.clone()));
+                    store
                 }
-                Err(e) => tracing::warn!("failed to load i18n overrides: {e}"),
+                Err(e) => {
+                    tracing::warn!("failed to connect database for i18n overrides: {e}");
+                    return;
+                }
+            },
+        }
+    };
+    // F44-L9：读失败保留旧镜像——此前 get_setting_string
+    // 回落代码默认值并覆盖进程镜像，DB 瞬时故障把系统
+    // 默认语言/可用表打回默认（覆盖表 Err 保留旧值，
+    // 两处口径不一致）。Ok(None)=设置不存在才回落默认。
+    match store.get_setting("default_locale").await {
+        Ok(Some(v)) => {
+            if let Some(loc) = v.as_str() {
+                iptv_i18n::I18n::set_system_default_locale(Some(loc));
             }
         }
-        Err(e) => tracing::warn!("failed to connect database for i18n overrides: {e}"),
+        Ok(None) => iptv_i18n::I18n::set_system_default_locale(None),
+        Err(e) => tracing::warn!("failed to load default_locale, keeping previous: {e}"),
+    }
+    match store.get_setting("available_locales").await {
+        Ok(Some(v)) => {
+            if let Some(arr) = v.as_array() {
+                iptv_i18n::I18n::set_available_locales(
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect(),
+                );
+            }
+        }
+        Ok(None) => iptv_i18n::I18n::set_available_locales(Vec::new()),
+        Err(e) => tracing::warn!("failed to load available_locales, keeping previous: {e}"),
+    }
+    match store.i18n_overrides_map().await {
+        Ok(map) => {
+            let n = map.len();
+            iptv_i18n::I18n::set_overrides(map);
+            // F44-L9：周期刷新日志降 debug，不每分钟刷屏。
+            tracing::debug!("loaded {n} i18n overrides");
+        }
+        Err(e) => tracing::warn!("failed to load i18n overrides: {e}"),
     }
 }
 
@@ -220,10 +262,19 @@ fn client() -> reqwest::Client {
 }
 
 fn cookie_header(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
+    // F44-L7：扫全部 Cookie 头（h2 可拆多个）与 API
+    // request_cookie 同口径——会话/csrf 在第二个头时
+    // 此前 SSR 判无会话。同名异值由 cookie_value 拒绝。
+    let parts: Vec<&str> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
 }
 
 fn portal_sid(headers: &HeaderMap) -> Option<String> {
@@ -258,6 +309,8 @@ fn normalize_host_for_origin(host: &str, scheme: &str) -> String {
         }
     };
     let name = name.trim_end_matches('.').to_string();
+    // F44-L7：端口前导零归一（:0443 与 :443 同源不误拒）。
+    let port = port.map(|p| p.parse::<u32>().map(|n| n.to_string()).unwrap_or(p));
     let is_default_port = matches!(
         (scheme, port.as_deref()),
         ("http", Some("80")) | ("https", Some("443"))
@@ -279,7 +332,7 @@ fn normalize_host_for_origin(host: &str, scheme: &str) -> String {
 /// - 带会话且 Origin 与 Sec-Fetch-Site 两头皆无拒（老 WebView/
 ///   剥头环境下 same-site 子域表单的 fail-open 边角）；无会话
 ///   两头皆无仍放行（老浏览器登录表单）。
-fn csrf_origin_rejected(headers: &HeaderMap, has_session: bool) -> bool {
+fn csrf_origin_rejected(headers: &HeaderMap, has_session: bool, trust_forwarded: bool) -> bool {
     let sec_fetch = headers
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
@@ -310,6 +363,7 @@ fn csrf_origin_rejected(headers: &HeaderMap, has_session: bool) -> bool {
             // 降级：入口是 https 而 Origin 是 http，不是本站
             // https 页面发出的请求。
             if scheme == "http"
+                && trust_forwarded
                 && headers
                     .get("x-forwarded-proto")
                     .and_then(|v| v.to_str().ok())
@@ -321,17 +375,24 @@ fn csrf_origin_rejected(headers: &HeaderMap, has_session: bool) -> bool {
             {
                 return true;
             }
-            let host = headers
-                .get("x-forwarded-host")
-                .and_then(|v| v.to_str().ok())
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.trim().to_string())
-                .or_else(|| {
-                    headers
-                        .get(header::HOST)
-                        .and_then(|v| v.to_str().ok())
-                        .map(|s| s.to_string())
-                });
+            // F44-L7：X-Forwarded-Host 只在对端 loopback
+            // （网关同机转发）时采信，SSR 直连暴露时伪造
+            // XFH 不能把跨源 Origin 洗成同源。
+            let host = if trust_forwarded {
+                headers
+                    .get("x-forwarded-host")
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().to_string())
+            } else {
+                None
+            }
+            .or_else(|| {
+                headers
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string())
+            });
             match host {
                 Some(host) => {
                     normalize_host_for_origin(origin_host, &scheme)
@@ -371,6 +432,12 @@ fn csrf_origin_rejected(headers: &HeaderMap, has_session: bool) -> bool {
 /// 退出时由各 logout handler 清掉该 Cookie（见下）。
 async fn csrf_middleware(req: Request, next: Next) -> Response {
     let headers = req.headers().clone();
+    // F44-L7：转发头只信任 loopback 对端（单端口网关
+    // 同机转发）；无 ConnectInfo 时不信任。
+    let trust_forwarded = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .is_some_and(|ci| ci.0.ip().is_loopback());
     if matches!(
         *req.method(),
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
@@ -383,7 +450,7 @@ async fn csrf_middleware(req: Request, next: Next) -> Response {
             // 对带会话两头皆无放行以容 SSR 转发）。同源 fetch
             // 带 Origin/same-origin 不受影响。
             let has_session = portal_sid(&headers).is_some_and(|v| !v.trim().is_empty());
-            if csrf_origin_rejected(&headers, has_session) {
+            if csrf_origin_rejected(&headers, has_session, trust_forwarded) {
                 return (StatusCode::FORBIDDEN, "cross-site write rejected").into_response();
             }
             let ok = csrf_token(&headers).is_some_and(|c| {
@@ -401,15 +468,13 @@ async fn csrf_middleware(req: Request, next: Next) -> Response {
             }
         } else {
             let has_session = portal_sid(&headers).is_some_and(|v| !v.trim().is_empty());
-            if csrf_origin_rejected(&headers, has_session) {
+            if csrf_origin_rejected(&headers, has_session, trust_forwarded) {
                 return (StatusCode::FORBIDDEN, "cross-site write rejected").into_response();
             }
         }
     }
-    let had_session = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|c| cookie_value(c, "iptv_portal_sid"))
+    let had_session = cookie_header(&headers)
+        .and_then(|c| cookie_value(&c, "iptv_portal_sid"))
         .is_some_and(|v| !v.trim().is_empty());
     let had_csrf = csrf_token(&headers).is_some();
     let mut resp = next.run(req).await;
@@ -787,15 +852,22 @@ async fn login(headers: HeaderMap, Form(form): Form<LoginForm>) -> (HeaderMap, R
     // F42-L10：新设备登录后界面语言跟账号设置——用新
     // 会话查 /me 的 locale 落 iptv_locale Cookie（§12.2
     // 用户设置优先于浏览器语言）；查不到不阻塞登录。
-    if let Some(sid) = set_cookie
-        .as_deref()
-        .and_then(|sc| cookie_value(sc, "iptv_portal_sid"))
-        .filter(|v| !v.is_empty())
-    {
-        if let Some(loc) = fetch_account_locale(&sid).await {
-            cookies.push(format!(
-                "iptv_locale={loc}; Path=/; SameSite=Lax; Max-Age=31536000"
-            ));
+    // F44-L10：设备上已明确选过语言（iptv_locale
+    // Cookie 在场）时不被账号 locale 无条件覆盖。
+    let has_locale_cookie = cookie_header(&headers)
+        .and_then(|h| cookie_value(&h, "iptv_locale"))
+        .is_some_and(|v| iptv_i18n::normalize_locale(&v).is_some());
+    if !has_locale_cookie {
+        if let Some(sid) = set_cookie
+            .as_deref()
+            .and_then(|sc| cookie_value(sc, "iptv_portal_sid"))
+            .filter(|v| !v.is_empty())
+        {
+            if let Some(loc) = fetch_account_locale(&sid).await {
+                cookies.push(format!(
+                    "iptv_locale={loc}; Path=/; SameSite=Lax; Max-Age=31536000"
+                ));
+            }
         }
     }
     redirect_with_cookies("/me", &cookies)
@@ -804,8 +876,10 @@ async fn login(headers: HeaderMap, Form(form): Form<LoginForm>) -> (HeaderMap, R
 /// F42-L10：以新会话查账号 locale（规范化后返回）。
 async fn fetch_account_locale(sid: &str) -> Option<String> {
     let url = format!("{}/api/v1/me", api_base());
+    // F44-L10：短超时——后端慢时登录跳转不多等 15 秒。
     let res = client()
         .get(&url)
+        .timeout(std::time::Duration::from_secs(2))
         .header("Cookie", format!("iptv_portal_sid={sid}"))
         .send()
         .await
@@ -871,6 +945,11 @@ async fn register(headers: HeaderMap, Form(form): Form<RegisterForm>) -> (Header
         let e = localize_login_error(&locale, err);
         return flash_redirect("/register", Some(&e), &cookies);
     }
+    // F44-L10：注册成功同登录落 iptv_locale Cookie，
+    // 新账号语言跟随一致（此前只写库不落 Cookie）。
+    cookies.push(format!(
+        "iptv_locale={locale}; Path=/; SameSite=Lax; Max-Age=31536000"
+    ));
     redirect_with_cookies("/me", &cookies)
 }
 
@@ -1391,32 +1470,42 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(header::HOST, "example.com".parse().unwrap());
         // 带会话两头皆无拒；无会话放行（老浏览器登录）。
-        assert!(csrf_origin_rejected(&h, true));
-        assert!(!csrf_origin_rejected(&h, false));
+        assert!(csrf_origin_rejected(&h, true, true));
+        assert!(!csrf_origin_rejected(&h, false, true));
         // same-site / Origin:null 无会话也拒（login CSRF）。
         let mut h2 = h.clone();
         h2.insert("sec-fetch-site", "same-site".parse().unwrap());
-        assert!(csrf_origin_rejected(&h2, false));
+        assert!(csrf_origin_rejected(&h2, false, true));
         let mut h3 = h.clone();
         h3.insert(header::ORIGIN, "null".parse().unwrap());
-        assert!(csrf_origin_rejected(&h3, false));
+        assert!(csrf_origin_rejected(&h3, false, true));
         // 同源归一：大小写/尾点/默认端口不误拒。
         let mut h4 = h.clone();
         h4.insert(header::ORIGIN, "https://Example.COM.:443".parse().unwrap());
-        assert!(!csrf_origin_rejected(&h4, true));
+        assert!(!csrf_origin_rejected(&h4, true, true));
         // F-L1：无 Origin + Sec-Fetch-Site none/未知拒，
         // same-origin 放行（无会话亦然）。
         let mut h6 = h.clone();
         h6.insert("sec-fetch-site", "none".parse().unwrap());
-        assert!(csrf_origin_rejected(&h6, true));
-        assert!(csrf_origin_rejected(&h6, false));
+        assert!(csrf_origin_rejected(&h6, true, true));
+        assert!(csrf_origin_rejected(&h6, false, true));
         let mut h7 = h.clone();
         h7.insert("sec-fetch-site", "same-origin".parse().unwrap());
-        assert!(!csrf_origin_rejected(&h7, true));
+        assert!(!csrf_origin_rejected(&h7, true, true));
         // 跨源拒。
         let mut h5 = h.clone();
         h5.insert(header::ORIGIN, "https://evil.com".parse().unwrap());
-        assert!(csrf_origin_rejected(&h5, true));
+        assert!(csrf_origin_rejected(&h5, true, true));
+        // F44-L7：端口前导零归一；不信任转发头时伪造
+        // XFH 不能洗白跨源 Origin，信任时才认 XFH。
+        let mut h8 = h.clone();
+        h8.insert(header::ORIGIN, "https://example.com:0443".parse().unwrap());
+        assert!(!csrf_origin_rejected(&h8, true, true));
+        let mut h9 = h.clone();
+        h9.insert(header::ORIGIN, "https://evil.com".parse().unwrap());
+        h9.insert("x-forwarded-host", "evil.com".parse().unwrap());
+        assert!(csrf_origin_rejected(&h9, true, false));
+        assert!(!csrf_origin_rejected(&h9, true, true));
     }
     #[test]
     fn cookie_value_rejects_conflicting_duplicates() {

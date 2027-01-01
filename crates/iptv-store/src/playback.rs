@@ -809,6 +809,21 @@ impl Store {
         user_id: i64,
     ) -> anyhow::Result<Vec<PlaybackSession>> {
         // B42-L20：(started_at, id) 游标分页全量。
+        // B44-L7：分页走只读快照，started_at 并发
+        // 改动不漏行/重复。
+        let mut snapshot = self.begin_read_snapshot().await?;
+        let result = self
+            .active_sessions_for_user_snapshot(user_id, &mut snapshot)
+            .await;
+        self.end_read_snapshot(snapshot).await;
+        result
+    }
+
+    async fn active_sessions_for_user_snapshot(
+        &self,
+        user_id: i64,
+        snapshot: &mut ConnGuard,
+    ) -> anyhow::Result<Vec<PlaybackSession>> {
         let mut out = Vec::new();
         let mut after: Option<(i64, i64)> = None;
         loop {
@@ -821,7 +836,7 @@ impl Store {
                         self.dialect,
                     ))
                     .bind(user_id)
-                    .fetch_all(&self.pool)
+                    .fetch_all(&mut ***snapshot)
                     .await?
                 }
                 Some((started, id)) => {
@@ -835,7 +850,7 @@ impl Store {
                     .bind(started)
                     .bind(started)
                     .bind(id)
-                    .fetch_all(&self.pool)
+                    .fetch_all(&mut ***snapshot)
                     .await?
                 }
             };
@@ -1155,7 +1170,14 @@ impl Store {
         // B42-L13：单轮清理时长预算 120 秒——积压百万
         // 行时不再单轮长占，预算耗尽返回已清计数，
         // 下一轮续清（各表按序，前表积压先排空）。
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        // B44-L8：120 秒预算按表分子预算（累积
+        // 截止点）——旧版前表积压每轮吃满预算，
+        // 后表长期不清可无限期饿死；前表提前清完
+        // 时剩余预算顺延给后表（截止点只增不减）。
+        let budget_start = std::time::Instant::now();
+        let table_deadline =
+            |idx: u32| budget_start + std::time::Duration::from_secs(120 * u64::from(idx + 1) / 7);
+        let deadline = table_deadline(0);
         // 中16：前四表同样分批删（id IN (SELECT id ... LIMIT
         // 1000) 循环）——旧版无界单条 DELETE 长持写锁；keep
         // 保留集不再拼 NOT IN 全量绑定（见 delete_old_sync_logs）。
@@ -1167,7 +1189,7 @@ impl Store {
                 "playback_lease",
                 "status <> 'active' AND last_activity_at < ?",
                 &[cutoff],
-                deadline,
+                table_deadline(1),
             )
             .await?;
         let playback_sessions = self
@@ -1177,7 +1199,7 @@ impl Store {
                 // 双分支走 (status, ended_at)/(status, started_at)。
                 "status <> 'active' AND (ended_at < ? OR (ended_at IS NULL AND started_at < ?))",
                 &[cutoff, cutoff],
-                deadline,
+                table_deadline(2),
             )
             .await?;
         let portal_sessions = self
@@ -1185,18 +1207,20 @@ impl Store {
                 "portal_session",
                 "expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)",
                 &[cutoff, cutoff],
-                deadline,
+                table_deadline(3),
             )
             .await?;
         // 低21：EPG 节目过期清理（此前只增不删）——stop_at 过
         // 保留期（30 天，远超节目单窗口）分批删。
         let epg_programs = self
-            .delete_batched_where("epg_program", "stop_at < ?", &[cutoff], deadline)
+            .delete_batched_where("epg_program", "stop_at < ?", &[cutoff], table_deadline(4))
             .await?;
         let playback_events = self
-            .delete_old_playback_events(log_cutoff, deadline)
+            .delete_old_playback_events(log_cutoff, table_deadline(5))
             .await?;
-        let sync_logs = self.delete_old_sync_logs(log_cutoff, deadline).await?;
+        let sync_logs = self
+            .delete_old_sync_logs(log_cutoff, table_deadline(6))
+            .await?;
         Ok(CleanupOutcome {
             point_charges,
             playback_leases,

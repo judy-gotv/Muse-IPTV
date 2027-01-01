@@ -31,6 +31,17 @@ impl Store {
     pub async fn list_i18n_overrides(&self) -> anyhow::Result<Vec<iptv_dto::I18nOverride>> {
         // B42-L20：(locale, key, id) 游标分页全量，
         // 不再 10000 截断（覆盖表装载缺项静默失效）。
+        // B44-L7：分页走只读快照不漏行/重复。
+        let mut snapshot = self.begin_read_snapshot().await?;
+        let result = self.list_i18n_overrides_snapshot(&mut snapshot).await;
+        self.end_read_snapshot(snapshot).await;
+        result
+    }
+
+    async fn list_i18n_overrides_snapshot(
+        &self,
+        snapshot: &mut ConnGuard,
+    ) -> anyhow::Result<Vec<iptv_dto::I18nOverride>> {
         let kc = key_col(self.dialect);
         let mut out = Vec::new();
         let mut after: Option<(String, String, i64)> = None;
@@ -40,7 +51,7 @@ impl Store {
                     sqlx::query(&format!(
                         "SELECT id, locale, {kc}, value, updated_at FROM i18n_override ORDER BY locale ASC, {kc} ASC, id ASC LIMIT 1000"
                     ))
-                    .fetch_all(&self.pool)
+                    .fetch_all(&mut ***snapshot)
                     .await?
                 }
                 Some((locale, key, id)) => {
@@ -56,7 +67,7 @@ impl Store {
                     .bind(locale)
                     .bind(key)
                     .bind(id)
-                    .fetch_all(&self.pool)
+                    .fetch_all(&mut ***snapshot)
                     .await?
                 }
             };

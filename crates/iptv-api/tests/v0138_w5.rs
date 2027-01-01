@@ -78,7 +78,7 @@ async fn admin_user_email_ascii_only() {
         State(state.clone()),
         super_admin(None),
         HeaderMap::new(),
-        Json(user_req("w5-non-ascii", Some("admịn@example.com"))),
+        Json(serde_json::to_value(user_req("w5-non-ascii", Some("admịn@example.com"))).unwrap()),
     )
     .await
     .unwrap_err();
@@ -88,7 +88,7 @@ async fn admin_user_email_ascii_only() {
         State(state.clone()),
         super_admin(None),
         HeaderMap::new(),
-        Json(user_req("w5-ascii", Some("admin@example.com"))),
+        Json(serde_json::to_value(user_req("w5-ascii", Some("admin@example.com"))).unwrap()),
     )
     .await
     .unwrap()
@@ -240,7 +240,7 @@ async fn admin_audit_ip_uses_peer() {
         State(state.clone()),
         super_admin(Some(peer)),
         headers,
-        Json(user_req("w5-peer", None)),
+        Json(serde_json::to_value(user_req("w5-peer", None)).unwrap()),
     )
     .await
     .unwrap();

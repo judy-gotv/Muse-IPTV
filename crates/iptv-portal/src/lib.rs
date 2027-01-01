@@ -74,12 +74,18 @@ pub fn cookie_value(header: &str, name: &str) -> Option<String> {
 #[cfg(feature = "ssr")]
 fn parts_cookie(name: &str) -> Option<String> {
     let parts = use_context::<axum::http::request::Parts>()?;
+    // F44-L7：扫全部 Cookie 头与 main/API 同口径。
     let header = parts
         .headers
-        .get(axum::http::header::COOKIE)?
-        .to_str()
-        .ok()?;
-    cookie_value(header, name)
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect::<Vec<_>>()
+        .join("; ");
+    if header.is_empty() {
+        return None;
+    }
+    cookie_value(&header, name)
 }
 
 /// WASM 侧读 Cookie：`document.cookie`。hydrate 后与 SSR 渲染的 locale /

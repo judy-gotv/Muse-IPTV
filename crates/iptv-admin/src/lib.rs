@@ -76,12 +76,18 @@ pub fn cookie_value(header: &str, name: &str) -> Option<String> {
 #[cfg(feature = "ssr")]
 fn parts_cookie(name: &str) -> Option<String> {
     let parts = use_context::<axum::http::request::Parts>()?;
+    // F44-L7：扫全部 Cookie 头与 main/API 同口径。
     let header = parts
         .headers
-        .get(axum::http::header::COOKIE)?
-        .to_str()
-        .ok()?;
-    cookie_value(header, name)
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect::<Vec<_>>()
+        .join("; ");
+    if header.is_empty() {
+        return None;
+    }
+    cookie_value(&header, name)
 }
 
 /// WASM 侧读 Cookie：`document.cookie`。hydrate 后与 SSR 渲染的 locale /
@@ -1428,8 +1434,13 @@ fn ExpiresAtField(
                     if let Some(local) = utc_to_local_datetime(&utc) {
                         input.set_value(&local);
                     }
+                    // F44-L6：记未改动基准（本地墙钟）并保留
+                    // data-utc——提交时未改动直接交原 UTC，
+                    // DST 重复小时/不存在墙钟不再偏移。
+                    input
+                        .set_attribute("data-initial-local", &input.value())
+                        .ok();
                 }
-                input.remove_attribute("data-utc").ok();
             }
         }
     });
@@ -1576,7 +1587,17 @@ fn expires_submit_handler(ev: web_sys::SubmitEvent) {
         if let Ok(Some(el)) = form.query_selector("input.expires-local") {
             if let Ok(input) = el.dyn_into::<HtmlInputElement>() {
                 let value = input.value();
-                let utc = if value.trim().is_empty() {
+                // F44-L6：未改动（与 hydrate 基准规范化相等）
+                // 直接提交原 data-utc，不做本地换算。
+                let unchanged = input
+                    .get_attribute("data-initial-local")
+                    .is_some_and(|initial| {
+                        normalize_datetime_local_value(&value)
+                            == normalize_datetime_local_value(&initial)
+                    });
+                let utc = if unchanged {
+                    Some(input.get_attribute("data-utc").unwrap_or_default())
+                } else if value.trim().is_empty() {
                     Some(String::new())
                 } else {
                     local_to_utc_rfc3339(&value)
@@ -1980,8 +2001,17 @@ fn UsersPage() -> impl IntoView {
                                                                     <details>
                                                                         <summary>{t_or("admin.edit-user", "Edit user")}</summary>
                                                                         <form method="post" action=format!("/admin/users/{uid}/update") on:submit=expires_submit_handler>
+                                                                            // F44-M3：初始值快照，服务端 diff 提交。
+                                                                            <input type="hidden" name="orig_username" value=username.clone()/>
+                                                                            <input type="hidden" name="orig_display_name" value=display_name.clone()/>
+                                                                            <input type="hidden" name="orig_email" value=email.clone()/>
+                                                                            <input type="hidden" name="orig_phone" value=phone.clone()/>
+                                                                            <input type="hidden" name="orig_remark" value=remark.clone()/>
+                                                                            <input type="hidden" name="orig_plan_id" value=plan_id.map(|v| v.to_string()).unwrap_or_default()/>
+                                                                            <input type="hidden" name="orig_status" value=match &status { UserStatus::Active => "active", UserStatus::Suspended => "suspended", UserStatus::Expired => "expired" }/>
+                                                                            <input type="hidden" name="orig_expires_at" value=expires_at.clone().unwrap_or_default()/>
                                                                             <div class="form-grid">
-                                                                                <div class="field"><label for=format!("user-username-{uid}")>{t_or("portal.username-label", "Username")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-username-{uid}") name="username" value=username.clone()/></div>
+                                                                                <div class="field"><label for=format!("user-username-{uid}")>{t_or("portal.username-label", "Username")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-username-{uid}") name="username" value=username.clone() required=!username.is_empty()/></div>
                                                                                 <div class="field"><label for=format!("user-display-{uid}")>{t_or("portal.display-name", "Display name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-display-{uid}") name="display_name" value=display_name.clone()/></div>
                                                                                 <div class="field"><label for=format!("user-email-{uid}")>{t_or("common.email", "Email")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-email-{uid}") type="email" name="email" value=email.clone()/></div>
                                                                                 <div class="field"><label for=format!("user-phone-{uid}")>{t_or("common.phone", "Phone")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-phone-{uid}") name="phone" value=phone.clone()/></div>
@@ -2668,9 +2698,10 @@ fn SourcesPage() -> impl IntoView {
                                                                     <details>
                                                                         <summary>{t_or("admin.edit-source", "Edit source")}</summary>
                                                                         <form method="post" action=format!("/admin/sources/{sid}/update")>
+                                                                            <input type="hidden" name="orig_url" value=src_url.clone()/>
                                                                             <div class="form-grid">
                                                                                 <div class="field"><label for=format!("src-name-{sid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("src-name-{sid}") name="name" value=src_name.clone()/></div>
-                                                                                <div class="field"><label for=format!("src-url-{sid}")>{t_or("common.url", "URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("src-url-{sid}") name="url" value=src_url.clone()/></div>
+                                                                                <div class="field"><label for=format!("src-url-{sid}")>{t_or("common.url", "URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("src-url-{sid}") name="url" value=src_url.clone() required=!src_url.is_empty()/></div>
                                                                                 <div class="field"><label for=format!("src-interval-{sid}")>{t_or("common.sync-interval", "Sync interval (sec, min 300)")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("src-interval-{sid}") name="sync_interval_sec" type="number" value=s.sync_interval_sec.to_string()/></div>
                                                                                 <div class="field"><label for=format!("src-epg-{sid}")>{t_or("common.epg-url", "EPG URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("src-epg-{sid}") name="epg_url" value=src_epg_url.clone()/></div>
                                                                                 <div class="field"><label for=format!("src-on-missing-{sid}")>{t_or("common.on-missing", "On missing")}</label><select id=format!("src-on-missing-{sid}") name="on_missing" class="textfield"><option value="disable" selected=format!("{:?}", src_on_missing) == "Disable">{t_or("common.disable", "Disable")}</option><option value="delete" selected=format!("{:?}", src_on_missing) == "Delete">{t_or("common.delete", "Delete")}</option></select></div>
@@ -3227,7 +3258,7 @@ fn PlansPage() -> impl IntoView {
                                                                                 <div class="field"><label for=format!("plan-name-{pid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("plan-name-{pid}") name="name" value=plan_name.clone()/></div>
                                                                                 <div class="field"><label for=format!("plan-duration-{pid}")>{t_or("common.duration-days", "Duration (days)")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("plan-duration-{pid}") name="duration_days" type="number" value=p.duration_days.to_string()/></div>
                                                                                 <div class="field"><label for=format!("plan-price-{pid}")>{t_or("common.price-cents", "Price (cents)")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("plan-price-{pid}") name="price_cents" type="number" value=p.price_cents.to_string()/></div>
-                                                                                <div class="field"><label for=format!("plan-currency-{pid}")>{t_or("common.currency", "Currency")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("plan-currency-{pid}") name="currency" value=plan_currency.clone()/></div>
+                                                                                <div class="field"><label for=format!("plan-currency-{pid}")>{t_or("common.currency", "Currency")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("plan-currency-{pid}") name="currency" value=plan_currency.clone() required=true/></div>
                                                                             </div>
                                                                             <button class="btn" type="submit">{t_or("common.save", "Save")}</button>
                                                                         </form>

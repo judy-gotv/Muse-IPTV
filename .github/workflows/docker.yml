@@ -56,6 +56,12 @@ jobs:
       # install.ps1 / shellcheck-red script in the image tag.
       - name: static gate (shellcheck + pwsh parse + workflow run blocks)
         run: python3 .github/workflows/static_check.py
+      # B44-M8: same consistency gate as CI (compose passthrough
+      # incl. code env vars, matrix/pins/toolchain, YAML dup
+      # keys). A tag-only commit used to skip it entirely and
+      # ship a compose file swallowing documented variables.
+      - name: consistency gate (compose/env/matrix/pins/YAML)
+        run: python3 .github/workflows/consistency_check.py
 
   build-amd64:
     needs: preflight
@@ -406,6 +412,7 @@ jobs:
             type=raw,value=latest,enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
             type=sha,prefix=sha-
       - name: Create multi-arch manifest
+        id: manifest
         # N3-B11：digest 经 env 传入、标签逐个引号拼数组，不再
         # 未引号命令替换拼命令行（与 ref_name 经 env 规范一致）。
         env:
@@ -417,26 +424,39 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
         run: |
           mapfile -t tags < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
-          # B42-M5/M6: never move docker latest backwards. If
-          # GitHub latest is already a newer stable tag than
-          # this build (an older tag's manifest finishing late),
-          # drop :latest from this create; the version/sha tags
-          # still publish. If the latest lookup itself fails,
-          # drop :latest too (fail-safe: latest lags, recover
-          # via promote-latest) rather than risk a downgrade.
+          # B42-M5/M6 + B44-M4: never move docker latest
+          # backwards. Compare against BOTH GitHub latest and
+          # the current docker latest image's own version
+          # label: during a make_latest degradation window
+          # docker latest can be ahead of GitHub latest, and
+          # comparing only GitHub latest let an old tag rerun
+          # pull docker latest back. Any lookup failure or
+          # unparseable version drops :latest (fail-safe:
+          # latest lags, recover via promote-latest); the
+          # version/sha tags still publish.
           want_latest=0
           for t in "${tags[@]}"; do
             [ "$t" = "ghcr.io/judy-gotv/muse-iptv:latest" ] && want_latest=1
           done
+          drop_latest=0
           if [ "$want_latest" = "1" ] && [ "$REF_TYPE" = "tag" ]; then
             current=""
             attempt=1
             while [ "$attempt" -le 3 ]; do
-              if current="$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>docker-latest-error.txt)"; then
+              if current="$(timeout 120 gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>docker-latest-error.txt)"; then
                 break
               fi
               if grep -qiE 'HTTP 404' docker-latest-error.txt; then
-                current=""
+                # B44-M4: a bare 404 cannot distinguish "no
+                # latest release yet" from repo/permission
+                # trouble; verify the repo resolves first.
+                if timeout 120 gh api "repos/$GH_REPO" --jq '.full_name' > /dev/null 2>repo-error.txt; then
+                  current=""
+                else
+                  echo "::warning::releases/latest 404 and repo check failed; not moving docker latest"
+                  cat repo-error.txt
+                  current="__lookup_failed__"
+                fi
                 break
               fi
               echo "gh api releases/latest attempt $attempt failed; retrying"
@@ -445,7 +465,6 @@ jobs:
               attempt=$((attempt + 1))
               current="__lookup_failed__"
             done
-            drop_latest=0
             if [ "$current" = "__lookup_failed__" ]; then
               echo "::warning::could not read GitHub latest; publishing version/sha tags without moving docker latest"
               drop_latest=1
@@ -456,11 +475,47 @@ jobs:
               m = re.match(r"^v(\d+)\.(\d+)\.(\d+)$", tag or "")
               return tuple(int(x) for x in m.groups()) if m else None
           new, cur = parse(sys.argv[1]), parse(sys.argv[2])
-          print("downgrade" if (new and cur and new < cur) else "ok")
+          if cur is None:
+              print("unparseable")
+          elif new is not None and new < cur:
+              print("downgrade")
+          else:
+              print("ok")
           PY
               )"
-              if [ "$verdict" = "downgrade" ]; then
-                echo "::warning::$REF_NAME is older than GitHub latest $current; not moving docker latest backwards"
+              if [ "$verdict" != "ok" ]; then
+                echo "::warning::$REF_NAME vs GitHub latest $current: $verdict; not moving docker latest"
+                drop_latest=1
+              fi
+            fi
+            # Current docker latest's own version label.
+            if [ "$drop_latest" = "0" ]; then
+              if timeout 600 docker pull "ghcr.io/judy-gotv/muse-iptv:latest" > docker-pull-latest.txt 2>&1; then
+                docker_version="$(docker image inspect "ghcr.io/judy-gotv/muse-iptv:latest" --format '{{ index .Config.Labels "org.opencontainers.image.version" }}')"
+                echo "current docker latest version label: ${docker_version:-none}"
+                verdict="$(python3 - "$REF_NAME" "$docker_version" <<'PY'
+          import re, sys
+          def parse(tag):
+              m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)$", tag or "")
+              return tuple(int(x) for x in m.groups()) if m else None
+          new, cur = parse(sys.argv[1]), parse(sys.argv[2])
+          if cur is None:
+              print("unparseable")
+          elif new is not None and new < cur:
+              print("downgrade")
+          else:
+              print("ok")
+          PY
+                )"
+                if [ "$verdict" != "ok" ]; then
+                  echo "::warning::$REF_NAME vs docker latest $docker_version: $verdict; not moving docker latest backwards"
+                  drop_latest=1
+                fi
+              elif grep -qiE 'manifest unknown|not found|NAME_UNKNOWN' docker-pull-latest.txt; then
+                echo "no docker latest image yet; this build establishes it"
+              else
+                echo "::warning::could not pull current docker latest to compare; not moving it"
+                cat docker-pull-latest.txt
                 drop_latest=1
               fi
             fi
@@ -472,6 +527,11 @@ jobs:
               tags=("${kept[@]}")
             fi
           fi
+          latest_moved=0
+          for t in "${tags[@]}"; do
+            [ "$t" = "ghcr.io/judy-gotv/muse-iptv:latest" ] && latest_moved=1
+          done
+          echo "latest_moved=$latest_moved" >> "$GITHUB_OUTPUT"
           echo "manifest tags: ${tags[*]}"
           args=()
           for t in "${tags[@]}"; do
@@ -482,7 +542,7 @@ jobs:
           # tags that may already have moved.
           attempt=1
           while [ "$attempt" -le 3 ]; do
-            if docker buildx imagetools create "${args[@]}" \
+            if timeout 300 docker buildx imagetools create "${args[@]}" \
                 "ghcr.io/judy-gotv/muse-iptv@$AMD64_DIGEST" \
                 "ghcr.io/judy-gotv/muse-iptv@$ARM64_DIGEST"; then
               echo "manifest created for: ${tags[*]}"
@@ -502,13 +562,71 @@ jobs:
       - name: inspect manifest and pull-smoke pushed image
         env:
           REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          SHA: ${{ github.sha }}
+          LATEST_MOVED: ${{ steps.manifest.outputs.latest_moved }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           ref="ghcr.io/judy-gotv/muse-iptv:$REF_NAME"
-          docker buildx imagetools inspect "$ref" > /tmp/manifest.txt
+          timeout 300 docker buildx imagetools inspect "$ref" > /tmp/manifest.txt
           cat /tmp/manifest.txt
           grep -q "linux/amd64" /tmp/manifest.txt || { echo "::error::manifest missing linux/amd64"; exit 1; }
           grep -q "linux/arm64" /tmp/manifest.txt || { echo "::error::manifest missing linux/arm64"; exit 1; }
-          docker pull "$ref"
+          ref_digest="$(awk '/^Digest:/ { print $2; exit }' /tmp/manifest.txt)"
+          [ -n "$ref_digest" ] || { echo "::error::could not read manifest digest for $ref"; exit 1; }
+          # B44-M5: verify :sha-* and (when this build moved
+          # it) :latest actually point at this manifest; the
+          # old step only ever inspected :$REF_NAME, so a
+          # latest pulled back by a racing older tag, or a
+          # dropped latest, still ran green.
+          sha_ref="ghcr.io/judy-gotv/muse-iptv:sha-$(printf '%s' "$SHA" | cut -c1-7)"
+          timeout 300 docker buildx imagetools inspect "$sha_ref" > /tmp/manifest-sha.txt
+          sha_digest="$(awk '/^Digest:/ { print $2; exit }' /tmp/manifest-sha.txt)"
+          echo "digests: $REF_NAME=$ref_digest $sha_ref=$sha_digest"
+          [ "$sha_digest" = "$ref_digest" ] || { echo "::error::sha tag digest != $REF_NAME digest"; exit 1; }
+          if [ "$LATEST_MOVED" = "1" ]; then
+            timeout 300 docker buildx imagetools inspect "ghcr.io/judy-gotv/muse-iptv:latest" > /tmp/manifest-latest.txt
+            latest_digest="$(awk '/^Digest:/ { print $2; exit }' /tmp/manifest-latest.txt)"
+            echo "docker latest digest: $latest_digest"
+            if [ "$latest_digest" != "$ref_digest" ]; then
+              echo "::error::docker latest digest != $REF_NAME digest after create (racing tag?)"
+              exit 1
+            fi
+            # B44-M5/M17 cross-tag race: if GitHub latest is
+            # already a NEWER tag than this build, this create
+            # may have pulled docker latest back after the
+            # newer build moved it. Re-attach docker latest
+            # to the GitHub-latest image when it exists.
+            if [ "$REF_TYPE" = "tag" ]; then
+              gh_latest="$(timeout 120 gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>/dev/null || true)"
+              if [ -n "$gh_latest" ] && [ "$gh_latest" != "$REF_NAME" ]; then
+                verdict="$(python3 - "$REF_NAME" "$gh_latest" <<'PY'
+          import re, sys
+          def parse(tag):
+              m = re.match(r"^v(\d+)\.(\d+)\.(\d+)$", tag or "")
+              return tuple(int(x) for x in m.groups()) if m else None
+          new, cur = parse(sys.argv[1]), parse(sys.argv[2])
+          print("behind" if (new is not None and cur is not None and new < cur) else "ok")
+          PY
+                )"
+                if [ "$verdict" = "behind" ]; then
+                  echo "::warning::GitHub latest is $gh_latest, newer than $REF_NAME; re-attaching docker latest to $gh_latest"
+                  if timeout 300 docker buildx imagetools create \
+                      -t "ghcr.io/judy-gotv/muse-iptv:latest" \
+                      "ghcr.io/judy-gotv/muse-iptv:$gh_latest"; then
+                    echo "docker latest re-attached to $gh_latest"
+                  else
+                    echo "::error::could not re-attach docker latest to $gh_latest; it may point at older $REF_NAME -- run promote-latest for $gh_latest"
+                    exit 1
+                  fi
+                fi
+              fi
+            fi
+          else
+            echo "docker latest not moved by this build (main/prerelease/downgrade guard); digest check skipped"
+          fi
+          timeout 600 docker pull "$ref"
           docker run -d --name muse-iptv-pull-smoke --read-only --cap-drop ALL \
             --security-opt no-new-privileges:true --tmpfs /tmp:size=1g \
             --pids-limit 512 -p 127.0.0.1:8081:8081 "$ref"

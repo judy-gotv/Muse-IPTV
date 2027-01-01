@@ -143,23 +143,54 @@ fn parse_pending_block(key: &str, value: &str) -> Option<PendingRenameBlock> {
 impl Store {
     pub async fn create_plan(&self, req: &CreatePlanRequest) -> anyhow::Result<Plan> {
         let now = Utc::now();
-        let id = insert_id!(
-            self,
-            "INSERT INTO plan (name, duration_days, price_cents, currency, created_at) VALUES (?, ?, ?, ?, ?)",
-            &req.name,
-            i64::from(req.duration_days),
-            req.price_cents,
-            req.currency.clone().unwrap_or_else(|| "CNY".to_string()),
-            epoch(now)
-        )?;
-        self.get_plan(id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("新建套餐后回查失败 id={id}"))
+        // B44-L5：插入+回读同事务——旧版 autocommit
+        // 插入后另查，并发删除间隙成功却报回查失败、
+        // 诱发重试建重复套餐。
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            let id = insert_id_tx_group!(
+                tx,
+                self.dialect,
+                "INSERT INTO plan (name, duration_days, price_cents, currency, created_at) VALUES (?, ?, ?, ?, ?)",
+                &req.name,
+                i64::from(req.duration_days),
+                req.price_cents,
+                req.currency.clone().unwrap_or_else(|| "CNY".to_string()),
+                epoch(now)
+            )?;
+            let row = sqlx::query(&ph(
+                &format!("SELECT {PLAN_COLS} FROM plan WHERE id = ?"),
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            row_to_plan(&row)
+        }
+        .await;
+        match result {
+            Ok(plan) => {
+                tx.commit().await?;
+                Ok(plan)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     pub async fn list_plans(&self) -> anyhow::Result<Vec<Plan>> {
         // B42-L20：游标分页全量，不再 1000 截断；游标
-        // i64::MIN 起 id<=0 行不漏。
+        // i64::MIN 起 id<=0 行不漏。B44-L7：分页走
+        // 只读快照，扫描期间并发改动不漏行/重复。
+        let mut snapshot = self.begin_read_snapshot().await?;
+        let result = self.list_plans_snapshot(&mut snapshot).await;
+        self.end_read_snapshot(snapshot).await;
+        result
+    }
+
+    async fn list_plans_snapshot(&self, snapshot: &mut ConnGuard) -> anyhow::Result<Vec<Plan>> {
         let mut out = Vec::new();
         let mut after: i64 = i64::MIN;
         loop {
@@ -168,7 +199,7 @@ impl Store {
                 self.dialect,
             ))
             .bind(after)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut ***snapshot)
             .await?;
             if rows.is_empty() {
                 break;
@@ -289,27 +320,28 @@ impl Store {
                 req.icon.clone(),
                 i64::from(req.is_default.unwrap_or(false))
             )?;
-            Ok::<i64, anyhow::Error>(id)
+            // B44-L5：事务内回读随提交返回（同
+            // create_plan）。
+            let row = sqlx::query(&ph(
+                &format!("SELECT {GROUP_COLS} FROM channel_group WHERE id = ?"),
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            row_to_group(&row)
         }
         .await;
-        let id = match result {
-            Ok(id) => {
+        match result {
+            Ok(group) => {
                 tx.commit().await?;
-                id
+                Ok(group)
             }
             Err(e) => {
                 let _ = tx.rollback().await;
-                return Err(e);
+                Err(e)
             }
-        };
-        let row = sqlx::query(&ph(
-            &format!("SELECT {GROUP_COLS} FROM channel_group WHERE id = ?"),
-            self.dialect,
-        ))
-        .bind(id)
-        .fetch_one(&self.pool)
-        .await?;
-        row_to_group(&row)
+        }
     }
 
     /// v0.1.10（问题 5）：按名取分组，不存在才新建（新建时排序排到最后：
@@ -379,7 +411,18 @@ impl Store {
 
     pub async fn list_groups(&self) -> anyhow::Result<Vec<ChannelGroup>> {
         // B42-L20：(sort_weight, id) 复合游标分页全量，
-        // 不再 1000 截断静默缺组。
+        // 不再 1000 截断静默缺组。B44-L7：分页走只读
+        // 快照——sort_weight 并发改动不再漏组/重复组。
+        let mut snapshot = self.begin_read_snapshot().await?;
+        let result = self.list_groups_snapshot(&mut snapshot).await;
+        self.end_read_snapshot(snapshot).await;
+        result
+    }
+
+    async fn list_groups_snapshot(
+        &self,
+        snapshot: &mut ConnGuard,
+    ) -> anyhow::Result<Vec<ChannelGroup>> {
         let mut out = Vec::new();
         let mut after: Option<(i64, i64)> = None;
         loop {
@@ -391,7 +434,7 @@ impl Store {
                         ),
                         self.dialect,
                     ))
-                    .fetch_all(&self.pool)
+                    .fetch_all(&mut ***snapshot)
                     .await?
                 }
                 Some((weight, id)) => {
@@ -404,7 +447,7 @@ impl Store {
                     .bind(weight)
                     .bind(weight)
                     .bind(id)
-                    .fetch_all(&self.pool)
+                    .fetch_all(&mut ***snapshot)
                     .await?
                 }
             };
@@ -440,9 +483,6 @@ impl Store {
         id: i64,
         req: &UpdatePlanRequest,
     ) -> anyhow::Result<Option<Plan>> {
-        if self.get_plan(id).await?.is_none() {
-            return Ok(None);
-        }
         let mut sets: Vec<&str> = Vec::new();
         if req.name.is_some() {
             sets.push("name = ?");
@@ -456,26 +496,62 @@ impl Store {
         if req.currency.is_some() {
             sets.push("currency = ?");
         }
-        if sets.is_empty() {
-            return self.get_plan(id).await;
+        // B44-L5：锁行判定存在+更新+回读同事务——旧版
+        // 事务外预查、autocommit 更新、提交后另查，
+        // 并发删除间隙成功却返回 None 误 404。
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            let exists: Option<i64> = sqlx::query_scalar(&ph(
+                &format!(
+                    "SELECT id FROM plan WHERE id = ?{}",
+                    for_update(self.dialect)
+                ),
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if exists.is_none() {
+                return Ok::<Option<Plan>, anyhow::Error>(None);
+            }
+            if !sets.is_empty() {
+                let sql = format!("UPDATE plan SET {} WHERE id = ?", sets.join(", "));
+                let sql = ph(&sql, self.dialect);
+                let mut q = sqlx::query(&sql);
+                if let Some(v) = &req.name {
+                    q = q.bind(v.clone());
+                }
+                if let Some(v) = req.duration_days {
+                    q = q.bind(i64::from(v));
+                }
+                if let Some(v) = req.price_cents {
+                    q = q.bind(v);
+                }
+                if let Some(v) = &req.currency {
+                    q = q.bind(v.clone());
+                }
+                q.bind(id).execute(&mut *tx).await?;
+            }
+            let row = sqlx::query(&ph(
+                &format!("SELECT {PLAN_COLS} FROM plan WHERE id = ?"),
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            Ok::<Option<Plan>, anyhow::Error>(Some(row_to_plan(&row)?))
         }
-        let sql = format!("UPDATE plan SET {} WHERE id = ?", sets.join(", "));
-        let sql = ph(&sql, self.dialect);
-        let mut q = sqlx::query(&sql);
-        if let Some(v) = &req.name {
-            q = q.bind(v.clone());
+        .await;
+        match result {
+            Ok(plan) => {
+                tx.commit().await?;
+                Ok(plan)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
         }
-        if let Some(v) = req.duration_days {
-            q = q.bind(i64::from(v));
-        }
-        if let Some(v) = req.price_cents {
-            q = q.bind(v);
-        }
-        if let Some(v) = &req.currency {
-            q = q.bind(v.clone());
-        }
-        q.bind(id).execute(&self.pool).await?;
-        self.get_plan(id).await
     }
 
     /// M19d：删套餐。B42-L11：引用守卫下沉 store 且
@@ -562,46 +638,37 @@ impl Store {
         let Some(current) = self.get_group(id).await? else {
             return Ok(None);
         };
-        // B37-L7：同名「改名」不是改名——pending 在飞时
-        // 附带同名更新排序/图标不再被 fail-closed 误挡
-        // （级联续跑已在上方 resume 尝试过）。
-        let want_rename = req.name.as_ref().is_some_and(|n| n != &current.name);
-        let mut sets: Vec<&str> = Vec::new();
-        // B42-M6：非改名路径 SET 不带 name——旧版同名
-        // 更新直写 name=事务外读到的旧名，多实例下另一
-        // 进程刚改名成功、本请求就把组名写回旧名且不写
-        // pending，组名与频道永久脱钩。不带 name 后
-        // 排序/图标更新与并发改名互不干扰。
-        if want_rename {
-            sets.push("name = ?");
-        }
-        if req.sort_weight.is_some() {
-            sets.push("sort_weight = ?");
-        }
-        if req.icon.is_some() {
-            sets.push("icon = ?");
-        }
-        if req.is_default.is_some() {
-            sets.push("is_default = ?");
-        }
-        if sets.is_empty() {
-            return self.get_group(id).await;
-        }
-        // B35-M1/M2：改名与未完成 pending 相关（同组或
-        // 目标名撞 old/new）时 fail-closed，不覆盖 pending；
-        // 非改名更新（排序/图标）不受影响。
-        if want_rename {
+        // B44-L6：是否改名以事务内锁行重读的现名为准，
+        // 不再按事务外 current 判定——多实例下另一进程
+        // 刚 A→B、本请求带 name=A（改回）时旧版
+        // want_rename=false 走直写不带 name，改回被
+        // 静默忽略只改排序。带 name 的请求一律走事务
+        // 路径在锁内判定；不带 name 的排序/图标/取消
+        // 默认走直写（SET 不带 name，B42-M6 不回滚
+        // 并发改名）。
+        let want_rename_hint = req.name.as_ref().is_some_and(|n| n != &current.name);
+        if want_rename_hint {
+            // B35-M1/M2：改名与未完成 pending 相关时
+            // fail-closed（事务内还会以现名复核）。
             check_pending_blocks(&blocks, Some(id), req.name.as_deref())?;
         }
-        if req.is_default != Some(true) && !want_rename {
+        if req.name.is_none() && req.is_default != Some(true) {
+            let mut sets: Vec<&str> = Vec::new();
+            if req.sort_weight.is_some() {
+                sets.push("sort_weight = ?");
+            }
+            if req.icon.is_some() {
+                sets.push("icon = ?");
+            }
+            if req.is_default.is_some() {
+                sets.push("is_default = ?");
+            }
+            if sets.is_empty() {
+                return self.get_group(id).await;
+            }
             let sql = format!("UPDATE channel_group SET {} WHERE id = ?", sets.join(", "));
             let sql = ph(&sql, self.dialect);
             let mut q = sqlx::query(&sql);
-            if want_rename {
-                if let Some(v) = &req.name {
-                    q = q.bind(v.clone());
-                }
-            }
             if let Some(v) = req.sort_weight {
                 q = q.bind(i64::from(v));
             }
@@ -618,7 +685,7 @@ impl Store {
         // 提交后分批级联。B-L2：撞默认唯一/死锁整事务重试。
         let mut last_err = None;
         for attempt in 0..3 {
-            match self.update_group_tx(id, req, &sets).await {
+            match self.update_group_tx(id, req).await {
                 Ok(rename) => {
                     if rename.is_some() {
                         // B32-M6：经 CAS 认领续跑本组 pending
@@ -669,7 +736,6 @@ impl Store {
         &self,
         id: i64,
         req: &UpdateGroupRequest,
-        sets: &[&str],
     ) -> anyhow::Result<Option<(String, String)>> {
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
@@ -699,31 +765,52 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
             }
-            let sql = format!("UPDATE channel_group SET {} WHERE id = ?", sets.join(", "));
-            let sql = ph(&sql, self.dialect);
-            let mut q = sqlx::query(&sql);
-            // B42-M6：与 sets 口径一致（非改名不绑 name）。
-            if sets.contains(&"name = ?") {
-                if let Some(v) = &req.name {
-                    q = q.bind(v.clone());
-                }
-            }
-            if let Some(v) = req.sort_weight {
-                q = q.bind(i64::from(v));
-            }
-            if let Some(v) = &req.icon {
-                q = q.bind(v.clone());
-            }
-            if let Some(v) = req.is_default {
-                q = q.bind(i64::from(v));
-            }
-            q.bind(id).execute(&mut *tx).await?;
+            // B44-L6：锁内现名判定改名并组 SET——name 与
+            // 现名相同不写 name 列（不回滚并发改名），
+            // 不同才写并写 pending。
             let rename = req
                 .name
                 .as_ref()
                 .filter(|n| *n != &current_name)
-                .map(|n| (current_name, n.clone()));
+                .map(|n| (current_name.clone(), n.clone()));
+            let mut sets: Vec<&str> = Vec::new();
             if rename.is_some() {
+                sets.push("name = ?");
+            }
+            if req.sort_weight.is_some() {
+                sets.push("sort_weight = ?");
+            }
+            if req.icon.is_some() {
+                sets.push("icon = ?");
+            }
+            if req.is_default.is_some() {
+                sets.push("is_default = ?");
+            }
+            if !sets.is_empty() {
+                let sql = format!("UPDATE channel_group SET {} WHERE id = ?", sets.join(", "));
+                let sql = ph(&sql, self.dialect);
+                let mut q = sqlx::query(&sql);
+                if rename.is_some() {
+                    if let Some(v) = &req.name {
+                        q = q.bind(v.clone());
+                    }
+                }
+                if let Some(v) = req.sort_weight {
+                    q = q.bind(i64::from(v));
+                }
+                if let Some(v) = &req.icon {
+                    q = q.bind(v.clone());
+                }
+                if let Some(v) = req.is_default {
+                    q = q.bind(i64::from(v));
+                }
+                q.bind(id).execute(&mut *tx).await?;
+            }
+            // B44-L6：纯同名请求（无其他字段）视为改名
+            // 重试——pending 未完成时明确报错，不再
+            // rename 塌缩为 None 后报成功；附带排序/
+            // 图标的同名更新保持 B37-L7 不误挡。
+            if rename.is_some() || (req.name.is_some() && sets.is_empty()) {
                 // B35-M1/M2：事务内复核——已有 pending
                 // （未级联完）时不覆盖，报错重试。
                 self.check_pending_in_tx(&mut tx, Some(id), req.name.as_deref())
@@ -836,9 +923,16 @@ impl Store {
         &self,
         conn: &mut AnyConn,
     ) -> anyhow::Result<()> {
+        // B44-M1：MySQL 不用 INSERT IGNORE——锚行已存在
+        // 时它对重复键行取共享锁，紧接着 SELECT FOR
+        // UPDATE 升级排他锁，两写者交错/排队后同时升级
+        // 必死锁 1213（频道写全量锁锚行后并发同步必
+        // 撞）。ON DUPLICATE KEY UPDATE 同值更新一步取
+        // 排他锁排队，无 S→X 升级。PG/SQLite 的
+        // ON CONFLICT DO NOTHING 不留共享锁，保持原样。
         let insert_sql = match self.dialect {
             Dialect::MySql => {
-                "INSERT IGNORE INTO system_setting (setting_key, setting_value, updated_at) VALUES (?, '1', 0)"
+                "INSERT INTO system_setting (setting_key, setting_value, updated_at) VALUES (?, '1', 0) ON DUPLICATE KEY UPDATE setting_value = setting_value"
             }
             _ => {
                 "INSERT INTO system_setting (setting_key, setting_value, updated_at) VALUES (?, '1', 0) ON CONFLICT(setting_key) DO NOTHING"

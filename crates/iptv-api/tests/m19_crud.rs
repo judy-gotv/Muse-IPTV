@@ -90,7 +90,7 @@ async fn m19a_delete_user_revokes_sessions() {
             State(state.clone()),
             super_admin(),
             HeaderMap::new(),
-            Json(user_req("m19a-user")),
+            Json(serde_json::to_value(user_req("m19a-user")).unwrap()),
         )
         .await
         .unwrap(),

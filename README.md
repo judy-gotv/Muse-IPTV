@@ -1,4 +1,4 @@
-# Muse-IPTV — 全 Rust IPTV 播放平台（v0.1.44）
+# Muse-IPTV — 全 Rust IPTV 播放平台（v0.1.45）
 
 > 基础架构源自开发文档 v1.2（`~/workspace/user/files/IPTV____________Rust.md`）；
 > v0.1.14 的账号、订阅 Token 与积分播放语义以本文件及 `docs/` 为准，
@@ -26,6 +26,14 @@ irm https://raw.githubusercontent.com/judy-gotv/Muse-IPTV/main/install.ps1 | iex
 安装脚本会打印**只显示一次**的管理员账号密码，请妥善保存。
 或从 [Releases](https://github.com/judy-gotv/Muse-IPTV/releases) 下载对应架构包。
 
+升级前脚本自动备份旧二进制/site/.env（Windows 还含计划任务定义）并做
+DB 快照，健康检查失败自动回滚。健康检查默认等 120 秒（大库迁移需要
+更久时设环境变量 `IPTV_INSTALL_HEALTH_SECS=<秒>` 再跑脚本）。
+`--no-service` / `-NoService` 未做健康检查：不写版本号、不清理旧备份
+与 DB 快照，手动启动验证通过后再自行删除。多个 `--prefix` 共用同一
+份配置目录，不支持并行多装。已是最新版时脚本会抽查五二进制与
+site/pkg 完整性，缺失会报错并提示 `--reinstall` / `-Reinstall` 修复。
+
 ## Docker 部署
 
 镜像 `ghcr.io/judy-gotv/muse-iptv:latest`（amd64/arm64），一个容器跑全部五个服务，
@@ -52,7 +60,10 @@ docker run -d \
 - 后台：`http://服务器IP:8081/admin`（管理员登录）
 - 健康检查：`curl http://127.0.0.1:8081/healthz`
 - OpenAPI：`http://服务器IP:8081/api/v1/openapi.json`；指标：`http://服务器IP:8081/metrics`
-- 看日志：`docker logs -f muse-iptv`；停掉：`docker stop muse-iptv`
+- 看日志：`docker logs -f muse-iptv`；停掉：`docker stop -t 75 muse-iptv`
+  （网关排空默认 60 秒，Docker 默认 10 秒停机宽限会强杀在途请求；
+  compose 已设 `stop_grace_period: 75s`，`docker run` 需自带
+  `--stop-timeout 75` 或停机时 `-t 75`）
 - 升级：`docker pull ghcr.io/judy-gotv/muse-iptv:latest` 后 `docker rm -f muse-iptv`，再按上面命令重跑（数据在 volume 里，不丢）。
 
 ### 域名反代（只指一个端口）
@@ -121,6 +132,11 @@ cp .env.example deploy/.env   # 改 IPTV_ADMIN_PASSWORD（注意：Compose 读 d
 docker compose -f deploy/docker-compose.yml up -d
 ```
 
+compose 专属变量写在 `deploy/.env`：`IPTV_PORT`（宿主端口，默认
+8081）、`IPTV_BIND`（宿主绑定地址，默认 `0.0.0.0`，反代时设
+`127.0.0.1`）、`IPTV_IMAGE_TAG`（镜像标签，默认 `latest`，生产
+建议钉发版号）。
+
 ### 环境变量
 
 | 变量 | 默认 | 说明 |
@@ -135,10 +151,15 @@ docker compose -f deploy/docker-compose.yml up -d
 | `GATEWAY_MAX_REQUESTS` / `GATEWAY_MAX_P_REQUESTS` / `GATEWAY_MAX_STATIC_REQUESTS` / `GATEWAY_MAX_UPLOAD_REQUESTS` / `GATEWAY_MAX_PRIORITY_REQUESTS` / `GATEWAY_MAX_PER_IP` | 384 / 512 / 128 / 32 / 128 / 64 | 网关请求级并发上限：普通 / 播放 `/p/` / 静态+订阅 / 上传 / 优先（后台+登录）子池 / 单 IP（每池分别计，子池另有 per-IP 子上限）。未设可信反代时全站共用反代 IP，单 IP 上限即全站上限，须先设上面两个信任变量或调高此值 |
 | `GATEWAY_MAX_CONN_PER_IP` / `GATEWAY_MAX_CONNECTIONS` | 128 / 1024 | 网关连接级上限：单 IP 并发连接 / 全局并发连接（可信反代对端豁免单 IP 连接上限）。大 NAT/未设信任的反代后全部用户共用一个对端 IP，128 即全站连接天花板，须设信任变量或调高。全局连接+各池上限之和须小于进程 nofile 软上限（compose 已设 65536；systemd 直装加 `LimitNOFILE=65536`），网关启动时比对并警告 |
 | `GATEWAY_HEADER_TIMEOUT_SECS` | 10 | HTTP/1 请求头读取超时（秒） |
-| `GATEWAY_DRAIN_SECS` | 30 | 网关优雅停机排空上限（秒） |
+| `GATEWAY_DRAIN_SECS` | 60 | 网关优雅停机排空上限（秒）。停机预算须大于排空：compose `stop_grace_period=75s`、systemd `TimeoutStopSec=75`、entrypoint 等待 70s；排空调到 60 以上须同步调高三处 |
 | `IPTV_PORTAL_ADDR` / `IPTV_ADMIN_ADDR` | `127.0.0.1:18081` / `127.0.0.1:18082` | 门户/后台内部监听地址（.env 方式部署时用） |
 | `S3_ENDPOINT` / `S3_BUCKET` / `S3_ACCESS_KEY` / `S3_SECRET_KEY` | 空（不转存） | 台标转存对象存储（§7.2）：四项全配才启用，转存 128px/256px 两档缩略图，`logo_url` 指 256px 档（`logos/thumbs/<sha256>.<ext>`），原图不另存；SVG 不转存（只留直链），下载字节做魔数校验；缺一即保持上游直链；`S3_REGION` 缺省 `us-east-1`，`S3_PUBLIC_BASE_URL` 可选（公开访问前缀，如 CDN 域名） |
 | `IPTV_CORS_ORIGINS` | 空（只同源） | CORS 允许源，逗号分隔，如 `https://app.example.com`；写请求仍须过 CSRF 双提交/Origin 检查，且永不配 `allow_credentials`（会话 Cookie 只走同源网关） |
+| `IPTV_NAT64_PREFIXES` | 空 | 自定义 NAT64 /96 前缀（逗号分隔），内嵌 IPv4 按私有地址做 SSRF 判定 |
+| `IPTV_ARGON2_CONCURRENCY` | 2 | Argon2 并发许可数（1-8），登录/哈希 CPU 上限 |
+| `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | 空 | 出站代理（拉订阅/EPG/分片/logo）；compose 已透传 |
+| `RUST_LOG` | `error` | 日志级别（tracing EnvFilter 格式）；排查设 `info`/`debug` |
+| `TZ` | `UTC` | 时区，如 `Asia/Shanghai`，影响日志与 EPG 时间 |
 
 
 ## 快速开始（源码）

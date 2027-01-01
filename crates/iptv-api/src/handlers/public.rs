@@ -21,7 +21,9 @@ pub async fn list_channels(
     auth: PortalAuth,
     Query(page): Query<PageQuery>,
 ) -> ApiResult<Paged<Channel>> {
-    // A42-M4：与 /me/channels 同口径——q 限长、列表限流、
+    // A42-M4/A44-L12：与 /me/channels 同口径限长限流，但
+    // 预算分开（旧版共用 channel-search 桶，门户搜索+
+    // 翻页+分组刷新叠加可误伤）——
     // page 钳制（旧版此入口 LIKE 全表扫不限流）。
     if page.q.as_deref().is_some_and(|q| q.chars().count() > 64) {
         return Err(ApiError::new(
@@ -31,7 +33,7 @@ pub async fn list_channels(
     }
     if !state
         .channel_search_limiter
-        .check(&format!("channel-search:{}", auth.user_id))
+        .check(&format!("channel-list:{}", auth.user_id))
     {
         return Err(ApiError::new(
             iptv_dto::ErrorCode::RateLimited,

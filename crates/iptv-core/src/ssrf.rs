@@ -430,22 +430,58 @@ async fn self_addresses() -> Vec<IpAddr> {
         tokio::pin!(notified);
         notified.as_mut().enable();
         let now = Instant::now();
-        {
+        // 判定结果先出锁再 await（MutexGuard 不跨 await，
+        // 否则 future 非 Send）。
+        enum CacheDecision {
+            Fresh(Vec<IpAddr>),
+            Stale(Vec<IpAddr>, bool),
+            Unusable,
+        }
+        let decision = {
             let cache = SELF_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(c) = cache.as_ref() {
-                match self_cache_usable(c, now) {
-                    Some(true) => return c.addrs.clone(),
+            match cache.as_ref() {
+                Some(c) => match self_cache_usable(c, now) {
+                    Some(true) => CacheDecision::Fresh(c.addrs.clone()),
                     Some(false) => {
-                        // C32-M1：过期未超陈旧上限先用旧表+后台
-                        // 刷新，调用方不排队。
-                        let addrs = c.addrs.clone();
-                        drop(cache);
-                        spawn_self_refresh();
+                        // C44-L6：完整表 idle 超 600 秒标记
+                        // idle_long（见下）。
+                        let idle_long = c.stale_deadline.is_none()
+                            && c.fail_streak == 0
+                            && !c.partial_cold
+                            && now.duration_since(c.at) > StdDuration::from_secs(600);
+                        CacheDecision::Stale(c.addrs.clone(), idle_long)
+                    }
+                    None => CacheDecision::Unusable,
+                },
+                None => CacheDecision::Unusable,
+            }
+        };
+        match decision {
+            CacheDecision::Fresh(addrs) => return addrs,
+            CacheDecision::Stale(addrs, idle_long) => {
+                // C32-M1：过期未超陈旧上限先用旧表+后台刷新，
+                // 调用方不排队。C44-L6：完整表 idle 超 600
+                // 秒时例外——idle 期新增的本机公网 IP 不在
+                // 旧表内，立即 SWR 返回会让首请求清单
+                // hairpin 到新 IP。此时等后台刷新完成
+                // （有界 6 秒）再返回新表；刷新超时/失败
+                // 仍回旧表不 502。
+                spawn_self_refresh();
+                if idle_long {
+                    let _ = tokio::time::timeout(StdDuration::from_secs(6), notified).await;
+                    let refreshed = SELF_CACHE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .filter(|c| self_cache_usable(c, std::time::Instant::now()) == Some(true))
+                        .map(|c| c.addrs.clone());
+                    if let Some(addrs) = refreshed {
                         return addrs;
                     }
-                    None => {}
                 }
+                return addrs;
             }
+            CacheDecision::Unusable => {}
         }
         spawn_self_refresh();
         let _ = tokio::time::timeout(StdDuration::from_secs(8), notified).await;
