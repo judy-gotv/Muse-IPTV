@@ -4,6 +4,9 @@
 # B-L9: base images pinned by digest (tag is documentation; bump
 # digest deliberately, floating tag alone can change under a release).
 FROM rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
+# B42-L19: per-architecture cache-mount ids (amd64/arm64 legs
+# previously shared registry/git cache ids on one builder).
+ARG TARGETARCH
 WORKDIR /app
 # L14: toolchain file first (changes rarely), then the tool-install
 # layers below, and only then the source tree. Previously COPY of
@@ -47,10 +50,12 @@ COPY rust-toolchain.toml ./
 # above is the reproducibility anchor.
 RUN apt-get update && apt-get install -y --no-install-recommends binaryen \
     && rm -rf /var/lib/apt/lists/* && wasm-opt --version
-# B37-L10: cargo registry cache mount so source-only changes
-# do not re-download/rebuild every dependency from scratch.
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
+# B37-L10/B42-L19: cargo registry/git cache mounts (per-arch
+# ids) so source-only changes do not re-download dependencies.
+# Honest scope: without a target cache this only saves the
+# download; the build step below mounts target as well.
+RUN --mount=type=cache,id=cargo-registry-$TARGETARCH,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-git-$TARGETARCH,target=/usr/local/cargo/git \
     rustup target add wasm32-unknown-unknown \
     && cargo install cargo-leptos --version "=0.3.12" --locked \
     && cargo install wasm-bindgen-cli --version "=0.2.130"
@@ -59,20 +64,32 @@ COPY crates ./crates
 COPY xtask ./xtask
 COPY locales ./locales
 COPY migrations ./migrations
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
+# B42-L19: target cache mount (per-arch id) so a source-only
+# change does not recompile every dependency; the /out copy
+# must live in the same RUN, since a cache mount's contents
+# are not visible to later layers.
+RUN --mount=type=cache,id=cargo-registry-$TARGETARCH,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-git-$TARGETARCH,target=/usr/local/cargo/git \
+    --mount=type=cache,id=cargo-target-$TARGETARCH,target=/app/target \
     cargo leptos build --release --cargo-locked -p iptv-portal \
     && cargo leptos build --release --cargo-locked -p iptv-admin \
-    && cargo build --release --locked -p iptv-api -p iptv-worker -p iptv-gateway
+    && cargo build --release --locked -p iptv-api -p iptv-worker -p iptv-gateway \
+    && mkdir -p /out /out/site/pkg \
+    && cp target/release/iptv-api target/release/iptv-worker target/release/iptv-portal target/release/iptv-admin target/release/iptv-gateway /out/ \
+    && cp target/site-portal/pkg/* target/site-admin/pkg/* /out/site/pkg/ \
+    && for f in iptv-portal.js iptv-portal.wasm iptv-admin.js iptv-admin.wasm; do test -f "/out/site/pkg/$f" || { echo "missing /out/site/pkg/$f"; exit 1; }; done \
+    && ls -la /out && ls -la /out/site/pkg/
 # 五个二进制 + 前端 site 目录（两项目各用各的 site-root，见各包 Cargo.toml
 # 的 [package.metadata.leptos]，这里把两边的 pkg/ 合并成一个 site/ 供运行时
 # LEPTOS_SITE_ROOT 指向；直接 COPY target/site 会丢其中一个项目，见 B4）。
 # B-L9/B-H1: assert the merged site really has both js + both wasm
 # under their real names; a silent empty merge would ship SSR-only.
-RUN mkdir -p /out /out/site/pkg && cp target/release/iptv-api target/release/iptv-worker target/release/iptv-portal target/release/iptv-admin target/release/iptv-gateway /out/ && cp target/site-portal/pkg/* target/site-admin/pkg/* /out/site/pkg/ && for f in iptv-portal.js iptv-portal.wasm iptv-admin.js iptv-admin.wasm; do test -f "/out/site/pkg/$f" || { echo "missing /out/site/pkg/$f"; exit 1; }; done && ls -la /out && ls -la /out/site/pkg/
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates sqlite3 wget && rm -rf /var/lib/apt/lists/*
+# B42-L18: tzdata so TZ=Asia/Shanghai etc. actually resolve
+# (bookworm-slim ships without it; logs/EPG times fell back
+# to UTC silently).
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates sqlite3 wget tzdata && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=builder /out/iptv-api /usr/local/bin/iptv-api
 COPY --from=builder /out/iptv-worker /usr/local/bin/iptv-worker

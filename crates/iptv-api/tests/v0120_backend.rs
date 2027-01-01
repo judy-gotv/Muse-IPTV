@@ -469,6 +469,9 @@ async fn manifest_preauth_unified_error_and_limit() {
                 remark: None,
                 expires_at: None,
                 points_delta: None,
+                clear_email: false,
+                clear_plan: false,
+                clear_expires_at: false,
             },
         )
         .await

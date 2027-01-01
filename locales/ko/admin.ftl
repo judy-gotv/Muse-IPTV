@@ -57,6 +57,7 @@ admin-add-epg-source = EPG 소스 추가
 admin-program-preview = 프로그램 미리 보기
 admin-points-amount = 지급할 포인트
 admin-points-balance = 포인트 잔액
+admin-points-delta = 포인트 조정(잔액 { $balance }; + 추가, - 차감, 비우면 변경 없음)
 admin-points-distribute = 모든 사용자에게 포인트 지급
 admin-points-distribute-hint = 모든 사용자에게 지정된 포인트를 지급합니다(현재 페이지만 해당되지 않음).
 admin-points-distribute-confirm = 모든 사용자에게 { $amount } 포인트를 지급하시겠습니까? 현재 페이지뿐만 아니라 모든 사용자에게 영향을 미칩니다.

@@ -66,7 +66,7 @@ impl Store {
     pub async fn list_epg_sources(&self) -> anyhow::Result<Vec<EpgSource>> {
         // 中26：游标分页（每页 1000），单查询有界、总数不限。
         let mut out = Vec::new();
-        let mut after: i64 = 0;
+        let mut after: i64 = i64::MIN; // B42-L20
         loop {
             let rows = sqlx::query(&ph(
                 &format!(
@@ -158,7 +158,8 @@ impl Store {
             if let Some(row) = claim {
                 let syncing = r_opt_string(&row, "last_status")?.as_deref() == Some("syncing");
                 let claimed_at = r_opt_i64(&row, "sync_claimed_at")?;
-                let fresh = claimed_at.is_some_and(|at| at >= db_now - 15 * 60);
+                let fresh =
+                    claimed_at.is_some_and(|at| at >= db_now - 15 * 60 && at <= db_now + 60); // B42-M8
                 if syncing && fresh {
                     anyhow::bail!(
                         "{}, delete refused: epg source {id}",
@@ -215,7 +216,7 @@ impl Store {
         // worker 匹配需要本源全部映射，总数不截断。
         let base_sql = sql;
         let mut out = Vec::new();
-        let mut after: i64 = 0;
+        let mut after: i64 = i64::MIN; // B42-L20
         loop {
             let mut page_sql = base_sql.clone();
             if conds.is_empty() {
@@ -279,7 +280,8 @@ impl Store {
         if let Some(v) = channel_id {
             q = q.bind(v);
         }
-        let rows = q.bind(limit).fetch_all(&self.pool).await?;
+        // B42-L12：limit 钳制（负数 PG/MySQL 报错、SQLite 不限量）。
+        let rows = q.bind(limit.clamp(1, 5000)).fetch_all(&self.pool).await?;
         rows.iter().map(row_to_epg_channel_map).collect()
     }
 
@@ -371,13 +373,20 @@ impl Store {
     }
 
     pub async fn update_epg_source_sync(&self, id: i64, status: &str) -> anyhow::Result<()> {
+        // B42-L14：无 token 回写不绕鲜活认领（同源侧）。
+        let now_e = self
+            .db_now_epoch()
+            .await
+            .unwrap_or_else(|_| epoch(Utc::now()));
         sqlx::query(&ph(
-            "UPDATE epg_source SET last_sync_at = ?, last_status = ? WHERE id = ?",
+            "UPDATE epg_source SET last_sync_at = ?, last_status = ? WHERE id = ? AND (sync_claim_token IS NULL OR sync_claimed_at IS NULL OR sync_claimed_at < ? OR sync_claimed_at > ?)",
             self.dialect,
         ))
-        .bind(epoch(Utc::now()))
+        .bind(now_e)
         .bind(status)
         .bind(id)
+        .bind(now_e - 15 * 60)
+        .bind(now_e + 60)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -397,13 +406,15 @@ impl Store {
         let token = iptv_core::generate_subscription_token();
         let stale_before = epoch(now - Duration::seconds(15 * 60));
         let n = sqlx::query(
-            &ph("UPDATE epg_source SET last_sync_at = ?, last_status = 'syncing', sync_claim_token = ?, sync_claimed_at = ? WHERE id = ? AND (last_status IS NULL OR last_status <> 'syncing' OR sync_claimed_at IS NULL OR sync_claimed_at < ?)", self.dialect),
+            // B42-M8：未来认领时间戳视为过期可接管。
+            &ph("UPDATE epg_source SET last_sync_at = ?, last_status = 'syncing', sync_claim_token = ?, sync_claimed_at = ? WHERE id = ? AND (last_status IS NULL OR last_status <> 'syncing' OR sync_claimed_at IS NULL OR sync_claimed_at < ? OR sync_claimed_at > ?)", self.dialect),
         )
         .bind(epoch(now))
         .bind(&token)
         .bind(epoch(now))
         .bind(id)
         .bind(stale_before)
+        .bind(epoch(now) + 60)
         .execute(&self.pool)
         .await?
         .rows_affected();
@@ -582,8 +593,12 @@ impl Store {
         let mut out = std::collections::HashMap::new();
         for chunk in channel_ids.chunks(500) {
             let marks = vec!["?"; chunk.len()].join(",");
+            // B42-L12：窗口函数每频道只取最新一条——
+            // 旧版无 LIMIT，重叠节目海量行全量物化。
+            // ROW_NUMBER 三方言均支持（MySQL 8/MariaDB
+            // 10.2+/PG/SQLite 3.25+）。
             let raw = format!(
-                "SELECT {PROGRAM_COLS} FROM epg_program WHERE channel_id IN ({marks}) AND start_at <= ? AND stop_at > ? ORDER BY channel_id ASC, start_at DESC"
+                "SELECT {PROGRAM_COLS} FROM (SELECT {PROGRAM_COLS}, ROW_NUMBER() OVER (PARTITION BY channel_id ORDER BY start_at DESC, id DESC) AS rn FROM epg_program WHERE channel_id IN ({marks}) AND start_at <= ? AND stop_at > ?) AS ranked WHERE rn = 1"
             );
             let sql = ph(&raw, self.dialect);
             let mut q = sqlx::query(&sql);

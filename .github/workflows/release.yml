@@ -39,6 +39,15 @@ jobs:
         env:
           REF_NAME: ${{ github.ref_name }}
         run: python3 .github/workflows/version_check.py --tag "$REF_NAME"
+      # B42-M12: a tag on a non-main commit used to skip every
+      # static check (fmt/clippy/test live in ci.yml, main/PR
+      # only). The lightweight static gate (shellcheck warning
+      # on install/deploy scripts, pwsh parse of install.ps1,
+      # bash -n/shellcheck/pwsh parse of every workflow run
+      # block) now runs in preflight, so a broken install.ps1
+      # or an SC1087-class shell error cannot ship with a tag.
+      - name: static gate (shellcheck + pwsh parse + workflow run blocks)
+        run: python3 .github/workflows/static_check.py
 
   build:
     needs: preflight
@@ -127,8 +136,16 @@ jobs:
       # 避免日后依赖再抬 MSRV 又红。工具链版本见 rust-toolchain.toml。
       - name: install cargo-leptos + wasm target
         run: |
-          rustup target add wasm32-unknown-unknown
-          cargo install cargo-leptos --version "=0.3.12" --locked
+          # B42-L3: transient registry/network failure retries
+          # instead of killing the leg (cargo install is
+          # idempotent for the same version).
+          for attempt in 1 2 3; do
+            rustup target add wasm32-unknown-unknown && \
+              cargo install cargo-leptos --version "=0.3.12" --locked && break
+            [ "$attempt" = "3" ] && exit 1
+            echo "cargo-leptos install attempt $attempt failed; retrying"
+            sleep $((attempt * 10))
+          done
       - name: install cross toolchain (linux)
         if: matrix.apt != ''
         run: |
@@ -241,8 +258,15 @@ jobs:
           for suite in jammy jammy-updates jammy-backports jammy-security; do
             echo "deb [arch=${{ matrix.deb_arch }}] http://ports.ubuntu.com/ubuntu-ports/ $suite main restricted universe multiverse" | sudo tee -a /etc/apt/sources.list.d/ports-${{ matrix.deb_arch }}.list > /dev/null
           done
-          sudo apt-get update
-          sudo apt-get install -y ${{ matrix.apt }} pkg-config libssl-dev:${{ matrix.deb_arch }}
+          # B42-L3: apt mirror hiccups retry instead of
+          # killing the cross leg.
+          for attempt in 1 2 3; do
+            sudo apt-get update && \
+              sudo apt-get install -y ${{ matrix.apt }} pkg-config libssl-dev:${{ matrix.deb_arch }} && break
+            [ "$attempt" = "3" ] && exit 1
+            echo "apt attempt $attempt failed; retrying"
+            sleep $((attempt * 10))
+          done
           ls -l "/usr/bin/${{ matrix.triple }}-pkg-config" || echo "WARNING: cross pkg-config wrapper missing"
           echo "PKG_CONFIG=${{ matrix.triple }}-pkg-config" >> "$GITHUB_ENV"
           echo "PKG_CONFIG_ALLOW_CROSS=1" >> "$GITHUB_ENV"
@@ -379,11 +403,32 @@ jobs:
       # B-M4: attest this package in the job that built it, so
       # install.sh/install.ps1 `gh attestation verify` proves the
       # build job, not just the release job re-hashing downloads.
+      # B42-M2: attestation is optional at install time (no
+      # proof only warns), so a provenance-service hiccup must
+      # not kill the leg -- on the linux-x86_64 leg it used to
+      # block the whole release. Retry once, then warn and let
+      # the upload proceed without provenance for this package.
       - name: attest package provenance (build job)
+        id: attest_pkg
+        continue-on-error: true
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: ${{ env.PKG }}
+      - name: attest package provenance (retry)
+        id: attest_pkg_retry
+        if: steps.attest_pkg.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: ${{ env.PKG }}
+      - name: warn if package attestation failed
+        if: steps.attest_pkg.outcome == 'failure' && steps.attest_pkg_retry.outcome == 'failure'
+        run: echo "::warning::package provenance attestation failed twice; publishing this package without attestation (install falls back to SHA-256 with a warning)"
+      # B42-L3: upload-artifact transient failure retries once
+      # (overwrite:true makes the retry idempotent).
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: upload_pkg
+        continue-on-error: true
         with:
           name: pkg-${{ matrix.pkg_os }}-${{ matrix.pkg_arch }}
           # B-L15: artifacts are only a hand-off to the release job;
@@ -397,6 +442,17 @@ jobs:
           if-no-files-found: error
           # B37-L25: per-arch SHA256SUMS names; merge-multiple
           # download no longer overwrites them nondeterministically.
+          path: |
+            muse-iptv-*.tar.gz
+            muse-iptv-*.zip
+            SHA256SUMS-*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.upload_pkg.outcome == 'failure'
+        with:
+          name: pkg-${{ matrix.pkg_os }}-${{ matrix.pkg_arch }}
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
           path: |
             muse-iptv-*.tar.gz
             muse-iptv-*.zip
@@ -421,8 +477,18 @@ jobs:
       # B-M3: continue-on-error only so the merge step can print a
       # clear error; any download failure then hard-fails there
       # (no partial publish, no prune from an untrusted set).
+      # B42-L3: one retry on transient download failure; the
+      # merge step still hard-fails if the retry also fails
+      # (outcome below is the retry's when it ran).
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        id: download_first
+        continue-on-error: true
+        with:
+          pattern: pkg-*
+          merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         id: download
+        if: steps.download_first.outcome == 'failure'
         continue-on-error: true
         with:
           pattern: pkg-*
@@ -432,7 +498,7 @@ jobs:
         # N2-B4：ref_name 经 env 传入，不插进 bash。
         env:
           REF_NAME: ${{ github.ref_name }}
-          DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
+          DOWNLOAD_OUTCOME: ${{ steps.download_first.outcome == 'success' && 'success' || steps.download.outcome }}
         run: |
           # 各 build job 的 SHA256SUMS 同名，下载时会互相覆盖，故在此按包文件重新计算汇总。
           ls -la
@@ -468,6 +534,32 @@ jobs:
           test -f "muse-iptv-$REF_NAME-linux-x86_64.tar.gz" || { echo "::error::linux-x86_64 package missing, refusing partial release"; exit 1; }
           count="$(echo $present | wc -w)"
           echo "publishing $count of 6 packages:$present"
+          # B42-L2: verify each package against the SHA256SUMS
+          # its own build leg produced before re-hashing here.
+          # Recomputing alone would happily attest a package
+          # swapped/corrupted in artifact transit.
+          for f in $present; do
+            case "$f" in
+              *-linux-x86_64.tar.gz) sums="SHA256SUMS-linux-x86_64" ;;
+              *-linux-aarch64.tar.gz) sums="SHA256SUMS-linux-aarch64" ;;
+              *-linux-armv7.tar.gz) sums="SHA256SUMS-linux-armv7" ;;
+              *-macos-x86_64.tar.gz) sums="SHA256SUMS-macos-x86_64" ;;
+              *-macos-aarch64.tar.gz) sums="SHA256SUMS-macos-aarch64" ;;
+              *-windows-x86_64.zip) sums="SHA256SUMS-windows-x86_64" ;;
+              *) echo "::error::unexpected package name $f"; exit 1 ;;
+            esac
+            if [ ! -f "$sums" ]; then
+              echo "::error::per-arch checksum file $sums missing for $f; refusing to publish an unverified package"
+              exit 1
+            fi
+            want="$(awk -v f="$f" '$2 == f || $2 == "*" f { print $1; exit }' "$sums")"
+            got="$(sha256sum "$f" | awk '{ print $1 }')"
+            if [ -z "$want" ] || [ "$want" != "$got" ]; then
+              echo "::error::package $f hash $got does not match build-leg $sums entry ${want:-none}"
+              exit 1
+            fi
+            echo "verified $f against $sums"
+          done
           sha256sum $present > SHA256SUMS
           lines="$(wc -l < SHA256SUMS)"
           if [ "$lines" -ne "$count" ]; then
@@ -503,6 +595,7 @@ jobs:
       # at all (rerun the failed jobs instead); shrinking a
       # release is never implicit.
       - name: refuse to shrink existing release
+        id: existing
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -522,12 +615,19 @@ jobs:
             if grep -qi "release not found" view-error.txt; then
               break
             fi
+            # B42-L1: auth/permission errors are deterministic;
+            # retrying them five times only delays the failure.
+            if grep -qiE 'HTTP 401|HTTP 403' view-error.txt; then
+              break
+            fi
             echo "gh release view attempt $attempt failed; retrying"
             cat view-error.txt
-            sleep $((attempt * 10))
+            # B42-L1: no sleep after the final attempt.
+            [ "$attempt" -lt 5 ] && sleep $((attempt * 10))
             attempt=$((attempt + 1))
           done
           if [ "$view_ok" = "1" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
             echo "existing assets:"
             cat existing-assets.txt
             shrink=0
@@ -545,6 +645,7 @@ jobs:
             [ "$shrink" = "0" ] || exit 1
             echo "existing release is a subset of this run; safe to publish"
           elif grep -qi "release not found" view-error.txt; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
             echo "no existing release for $REF_NAME; first publish"
           else
             echo "::error::gh release view failed; cannot verify anti-downgrade preflight"
@@ -579,14 +680,27 @@ jobs:
               latest_ok=1
               break
             fi
-            if grep -qiE 'HTTP 404|Not Found' latest-error.txt; then
-              current=""
-              latest_ok=1
+            if grep -qiE 'HTTP 404' latest-error.txt; then
+              # B42-L1: a bare 404 cannot distinguish "no latest
+              # release yet" from "repo/permission not found".
+              # Verify the repo itself resolves; only then is
+              # this the no-latest case. Otherwise degrade
+              # (make_latest=false) instead of stealing latest.
+              if gh api "repos/$GH_REPO" --jq '.full_name' > /dev/null 2>repo-error.txt; then
+                current=""
+                latest_ok=1
+              else
+                echo "::warning::releases/latest 404 and repo check failed; treating as API failure"
+                cat repo-error.txt
+              fi
+              break
+            fi
+            if grep -qiE 'HTTP 401|HTTP 403' latest-error.txt; then
               break
             fi
             echo "gh api releases/latest attempt $attempt failed; retrying"
             cat latest-error.txt
-            sleep $((attempt * 10))
+            [ "$attempt" -lt 5 ] && sleep $((attempt * 10))
             attempt=$((attempt + 1))
           done
           if [ "$latest_ok" != "1" ]; then
@@ -597,9 +711,19 @@ jobs:
             # never steals latest (the B37-L3 concern) and the
             # assets still ship; install scripts keep following
             # the previous latest until the next release.
+            # B42-M4: the degradation is disclosed in the
+            # release body (latest_note), the one-click commands
+            # there are pinned to this tag, and the
+            # promote-latest workflow can re-attach latest
+            # without rebuilding all six legs.
             echo "::warning::gh api releases/latest failed after retries; publishing with make_latest=false"
             cat latest-error.txt
-            echo "make_latest=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "make_latest=false"
+              echo "latest_note<<EOF_LATEST_NOTE"
+              echo "⚠️ 本版未挂 GitHub latest（发布时查询 latest 失败而降级）：不带 --version / -Version 的一键安装会装到旧版，下方命令已钉本版 $REF_NAME；维护者可用 promote-latest workflow 补挂 latest，无需重建。"
+              echo "EOF_LATEST_NOTE"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "current latest: ${current:-none}; publishing: $REF_NAME"
@@ -616,8 +740,30 @@ jobs:
           # only when it is not behind the current latest.
           make = bool(new) and new[3] == 1 and (cur is None or new >= cur)
           print("make_latest=" + ("true" if make else "false"))
+          # B42-M4: disclose a non-latest publish in the body so
+          # the pinned one-click commands below are not a
+          # surprise; empty when this release becomes latest.
+          print("latest_note<<EOF_LATEST_NOTE")
+          if not make:
+              if new and new[3] == 0:
+                  print("ℹ️ 本版是预发布，未挂 GitHub latest；下方一键命令已钉本版 " + sys.argv[1] + "。")
+              else:
+                  print("ℹ️ 本版未挂 GitHub latest（当前 latest 为 " + (sys.argv[2] or "无") + "）；不带 --version / -Version 的一键安装会装到 latest 版，下方命令已钉本版 " + sys.argv[1] + "。")
+          print("EOF_LATEST_NOTE")
           PY
+      # B42-M1/M4/M5: a first publish goes up as a DRAFT with
+      # make_latest=false, assets upload into the draft, and a
+      # separate publish step flips it live (and latest) only
+      # once every asset is in -- a transient API failure
+      # mid-upload can no longer leave latest pointing at a
+      # half-uploaded release. The create step itself retries
+      # once (softprops updates the same tag/draft
+      # idempotently). A same-tag rerun of an already-published
+      # release updates in place (drafting it would take the
+      # live release down) with the same retry.
       - name: create release
+        id: create_release
+        continue-on-error: true
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           # N2-B5：files 任一 glob 无匹配直接失败。
@@ -626,26 +772,130 @@ jobs:
           # prerelease, or releases/latest selects it and install
           # scripts auto-upgrade everyone to the rc.
           prerelease: ${{ contains(github.ref_name, '-') }}
-          make_latest: ${{ steps.latest.outputs.make_latest }}
+          draft: ${{ steps.existing.outputs.exists != 'true' }}
+          make_latest: ${{ steps.existing.outputs.exists == 'true' && steps.latest.outputs.make_latest || 'false' }}
           tag_name: ${{ github.ref_name }}
           name: Muse-IPTV ${{ github.ref_name }}
           body: |
             Muse-IPTV ${{ github.ref_name }} — 全 Rust IPTV 播放平台（开发文档 v1.2）。
             架构包（linux x86_64/aarch64/armv7、macOS x86_64/arm64、windows x86_64，以下方实际资产为准），每个包 5 个二进制：iptv-api / iptv-worker / iptv-portal / iptv-admin / iptv-gateway（单端口 :8081，门户 /、后台 /admin、API /api/* 与 /healthz 全走它）+ 前端 hydrate 产物 site/（/pkg/*.js，语言切换与全部 WASM 交互由此恢复，v0.1.2 修 B4）。
             ${{ steps.merge.outputs.missing_note }}
-            一键安装（脚本与本版包同 tag，不拉 main 避免错位）：`curl -fsSL https://raw.githubusercontent.com/judy-gotv/Muse-IPTV/${{ github.ref_name }}/install.sh | sh`
-            Windows：`irm https://raw.githubusercontent.com/judy-gotv/Muse-IPTV/${{ github.ref_name }}/install.ps1 | iex`
+            ${{ steps.latest.outputs.latest_note }}
+            一键安装（脚本与本版包同 tag 并钉本版，不跟随 latest，避免 latest 滞后时装到旧版）：`curl -fsSL https://raw.githubusercontent.com/judy-gotv/Muse-IPTV/${{ github.ref_name }}/install.sh | sh -s -- --version ${{ github.ref_name }}`
+            Windows：`& ([scriptblock]::Create((irm https://raw.githubusercontent.com/judy-gotv/Muse-IPTV/${{ github.ref_name }}/install.ps1))) -Version ${{ github.ref_name }}`
             校验构建溯源（可选，需 gh）：`gh attestation verify <包文件> --repo judy-gotv/Muse-IPTV`（install 脚本在 gh 已登录时自动校验）
             Docker：`ghcr.io/judy-gotv/muse-iptv:${{ github.ref_name }}`（amd64/arm64，镜像由 Docker workflow 独立构建，构建完成后可用；若暂时拉不到请稍后重试，进度见 https://github.com/judy-gotv/Muse-IPTV/actions/workflows/docker.yml ）
           # N3-B1：显式清单，不用扩展名 glob。
           files: ${{ steps.merge.outputs.files }}
-      # B37-L25: attest SHA256SUMS only after the release
-      # exists; attesting before create left orphan
-      # attestations when publishing failed.
-      - name: attest build provenance
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+      - name: create release (retry)
+        id: create_release_retry
+        if: steps.create_release.outcome == 'failure'
+        continue-on-error: true
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          subject-path: SHA256SUMS
+          fail_on_unmatched_files: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          draft: ${{ steps.existing.outputs.exists != 'true' }}
+          make_latest: ${{ steps.existing.outputs.exists == 'true' && steps.latest.outputs.make_latest || 'false' }}
+          tag_name: ${{ github.ref_name }}
+          name: Muse-IPTV ${{ github.ref_name }}
+          body: |
+            Muse-IPTV ${{ github.ref_name }} — 全 Rust IPTV 播放平台（开发文档 v1.2）。
+            架构包（linux x86_64/aarch64/armv7、macOS x86_64/arm64、windows x86_64，以下方实际资产为准），每个包 5 个二进制：iptv-api / iptv-worker / iptv-portal / iptv-admin / iptv-gateway（单端口 :8081，门户 /、后台 /admin、API /api/* 与 /healthz 全走它）+ 前端 hydrate 产物 site/（/pkg/*.js，语言切换与全部 WASM 交互由此恢复，v0.1.2 修 B4）。
+            ${{ steps.merge.outputs.missing_note }}
+            ${{ steps.latest.outputs.latest_note }}
+            一键安装（脚本与本版包同 tag 并钉本版，不跟随 latest，避免 latest 滞后时装到旧版）：`curl -fsSL https://raw.githubusercontent.com/judy-gotv/Muse-IPTV/${{ github.ref_name }}/install.sh | sh -s -- --version ${{ github.ref_name }}`
+            Windows：`& ([scriptblock]::Create((irm https://raw.githubusercontent.com/judy-gotv/Muse-IPTV/${{ github.ref_name }}/install.ps1))) -Version ${{ github.ref_name }}`
+            校验构建溯源（可选，需 gh）：`gh attestation verify <包文件> --repo judy-gotv/Muse-IPTV`（install 脚本在 gh 已登录时自动校验）
+            Docker：`ghcr.io/judy-gotv/muse-iptv:${{ github.ref_name }}`（amd64/arm64，镜像由 Docker workflow 独立构建，构建完成后可用；若暂时拉不到请稍后重试，进度见 https://github.com/judy-gotv/Muse-IPTV/actions/workflows/docker.yml ）
+          files: ${{ steps.merge.outputs.files }}
+      - name: fail if create release failed twice
+        if: steps.create_release.outcome == 'failure' && steps.create_release_retry.outcome == 'failure'
+        run: |
+          echo "::error::create release failed twice (transient API error or asset upload failure); a draft may exist for this tag -- rerun failed jobs to resume, latest was not flipped to a partial release"
+          exit 1
+      # B42-M1: flip the draft live only now that all assets
+      # are uploaded; retry the flip, and set latest in the
+      # same edit so there is no published-but-not-latest gap
+      # beyond this step. Existing-release reruns skip this.
+      - name: publish draft release
+        if: steps.existing.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          MAKE_LATEST: ${{ steps.latest.outputs.make_latest }}
+        run: |
+          attempt=1
+          while [ "$attempt" -le 5 ]; do
+            if gh release edit "$REF_NAME" --draft=false --latest="$MAKE_LATEST"; then
+              echo "release $REF_NAME published (make_latest=$MAKE_LATEST)"
+              exit 0
+            fi
+            echo "gh release edit (publish) attempt $attempt failed; retrying"
+            [ "$attempt" -lt 5 ] && sleep $((attempt * 10))
+            attempt=$((attempt + 1))
+          done
+          echo "::error::publishing draft release $REF_NAME failed after retries; the complete draft remains -- publish it manually or via the promote-latest workflow"
+          exit 1
+      # B42-M5: cross-tag TOCTOU correction. Two tags publishing
+      # in parallel both read the old latest and both decide
+      # make_latest=true; the slower older tag could flip
+      # latest backwards. After publishing, re-read latest: if
+      # it is an older tag than this one, re-attach it here; if
+      # a newer tag already won, leave it alone.
+      - name: verify latest did not move backwards
+        if: steps.latest.outputs.make_latest == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          current=""
+          attempt=1
+          while [ "$attempt" -le 5 ]; do
+            if current="$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>latest-verify-error.txt)"; then
+              break
+            fi
+            echo "gh api releases/latest (verify) attempt $attempt failed; retrying"
+            cat latest-verify-error.txt
+            [ "$attempt" -lt 5 ] && sleep $((attempt * 10))
+            attempt=$((attempt + 1))
+          done
+          if [ -z "$current" ]; then
+            echo "::warning::could not verify releases/latest after publish; if latest lagged, use the promote-latest workflow"
+            exit 0
+          fi
+          echo "latest after publish: $current (this release: $REF_NAME)"
+          verdict="$(python3 - "$REF_NAME" "$current" <<'PY'
+          import re, sys
+          def parse(tag):
+              m = re.match(r"^v(\d+)\.(\d+)\.(\d+)(-(.*))?$", tag or "")
+              if not m:
+                  return None
+              return (int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                      0 if m.group(5) else 1)
+          new, cur = parse(sys.argv[1]), parse(sys.argv[2])
+          if cur is not None and new is not None and cur < new:
+              print("reattach")
+          else:
+              print("ok")
+          PY
+          )"
+          if [ "$verdict" = "reattach" ]; then
+            echo "::warning::latest points at older $current after publishing $REF_NAME (cross-tag race); re-attaching latest to $REF_NAME"
+            attempt=1
+            while [ "$attempt" -le 5 ]; do
+              if gh release edit "$REF_NAME" --latest=true; then
+                echo "latest re-attached to $REF_NAME"
+                exit 0
+              fi
+              echo "gh release edit --latest attempt $attempt failed; retrying"
+              [ "$attempt" -lt 5 ] && sleep $((attempt * 10))
+              attempt=$((attempt + 1))
+            done
+            echo "::warning::re-attaching latest to $REF_NAME failed; use the promote-latest workflow"
+          fi
       # B-M3/N3-B2: prune stale assets only AFTER create release
       # succeeded (same-tag rerun / moved tag leftovers would not
       # match the new SHA256SUMS). Pruning before create meant a
@@ -663,17 +913,26 @@ jobs:
           view_ok=0
           attempt=1
           while [ "$attempt" -le 5 ]; do
-            if gh release view "$REF_NAME" --json assets --jq '.assets[].name' > existing-assets.txt; then
+            if gh release view "$REF_NAME" --json assets --jq '.assets[].name' > existing-assets.txt 2> prune-view-error.txt; then
               view_ok=1
               break
             fi
+            # B42-L1: deterministic errors fail fast.
+            if grep -qiE 'HTTP 401|HTTP 403|HTTP 404|release not found' prune-view-error.txt; then
+              break
+            fi
             echo "gh release view attempt $attempt failed; retrying"
-            sleep $((attempt * 10))
+            cat prune-view-error.txt
+            [ "$attempt" -lt 5 ] && sleep $((attempt * 10))
             attempt=$((attempt + 1))
           done
           if [ "$view_ok" != "1" ]; then
-            echo "::error::gh release view failed after create; cannot prune safely"
-            exit 1
+            # B42-M3: prune failure must not block the assert
+            # step's asset-set report; warn and let assert
+            # judge the actual state.
+            echo "::warning::gh release view failed after create; skipping prune, assert step will report the asset set"
+            cat prune-view-error.txt
+            exit 0
           fi
           echo "existing assets:"
           cat existing-assets.txt
@@ -687,7 +946,28 @@ jobs:
               case "$asset" in
                 muse-iptv-*.tar.gz|muse-iptv-*.zip|SHA256SUMS)
                   echo "deleting stale asset $asset"
-                  gh release delete-asset "$REF_NAME" "$asset" --yes
+                  # B42-M3: delete-asset retries and treats
+                  # "not found" (already deleted manually or
+                  # concurrently) as success; one failure no
+                  # longer aborts the remaining prune or the
+                  # assert report.
+                  del_attempt=1
+                  while [ "$del_attempt" -le 5 ]; do
+                    if gh release delete-asset "$REF_NAME" "$asset" --yes 2> delete-error.txt; then
+                      break
+                    fi
+                    if grep -qiE 'not found|HTTP 404' delete-error.txt; then
+                      echo "asset $asset already gone; treating as deleted"
+                      break
+                    fi
+                    echo "delete-asset $asset attempt $del_attempt failed; retrying"
+                    cat delete-error.txt
+                    [ "$del_attempt" -lt 5 ] && sleep $((del_attempt * 10))
+                    del_attempt=$((del_attempt + 1))
+                    if [ "$del_attempt" -gt 5 ]; then
+                      echo "::warning::could not delete stale asset $asset after retries; assert step will report it"
+                    fi
+                  done
                   ;;
                 *)
                   echo "keep manual asset $asset (not a muse-iptv package)"
@@ -707,15 +987,23 @@ jobs:
           view_ok=0
           attempt=1
           while [ "$attempt" -le 5 ]; do
-            if gh release view "$REF_NAME" --json assets --jq '.assets[].name' > actual-unsorted.txt; then
+            if gh release view "$REF_NAME" --json assets --jq '.assets[].name' > actual-unsorted.txt 2> assert-view-error.txt; then
               view_ok=1
               break
             fi
+            if grep -qiE 'HTTP 401|HTTP 403|HTTP 404|release not found' assert-view-error.txt; then
+              break
+            fi
             echo "gh release view attempt $attempt failed; retrying"
-            sleep $((attempt * 10))
+            cat assert-view-error.txt
+            [ "$attempt" -lt 5 ] && sleep $((attempt * 10))
             attempt=$((attempt + 1))
           done
-          [ "$view_ok" = "1" ] || { echo "::error::gh release view failed after retries"; exit 1; }
+          if [ "$view_ok" != "1" ]; then
+            echo "::error::gh release view failed after retries"
+            cat assert-view-error.txt
+            exit 1
+          fi
           sort actual-unsorted.txt > actual-assets.txt
           printf '%s\n' "$ASSET_FILES" | sed '/^$/d' | sort > expected-assets.txt
           echo "expected assets:"; cat expected-assets.txt
@@ -740,3 +1028,25 @@ jobs:
           done < actual-assets.txt
           [ "$fail" = "0" ] || exit 1
           echo "release assets match manifest (manual assets allowed)"
+
+      # B42-M2: attest the merged SHA256SUMS only after prune +
+      # assert, and never let a provenance-service hiccup fail
+      # a release that is already published and verified (the
+      # old position killed prune/assert and left the run red
+      # with latest already flipped). Retry once, then warn.
+      - name: attest build provenance (SHA256SUMS)
+        id: attest_sums
+        continue-on-error: true
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: SHA256SUMS
+      - name: attest build provenance (SHA256SUMS retry)
+        id: attest_sums_retry
+        if: steps.attest_sums.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: SHA256SUMS
+      - name: warn if SHA256SUMS attestation failed
+        if: steps.attest_sums.outcome == 'failure' && steps.attest_sums_retry.outcome == 'failure'
+        run: echo "::warning::SHA256SUMS provenance attestation failed twice; release is published and asset-verified, per-package attestations from the build jobs still apply"

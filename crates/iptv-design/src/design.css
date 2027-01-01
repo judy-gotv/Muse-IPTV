@@ -275,7 +275,11 @@ body.no-scroll { overflow: hidden; }
   display: inline-flex; gap: 2px; padding: 2px;
   background: color-mix(in srgb, var(--c-label) 8%, transparent);
   border-radius: var(--radius-m); overflow-x: auto; max-width: 100%;
+  /* F42-L12：横滚提示（右侧渐隐）+ 选中项吸附。 */
+  scroll-snap-type: x proximity;
+  -webkit-overflow-scrolling: touch;
 }
+.segmented button, .segmented a { scroll-snap-align: start; }
 .segmented button, .segmented a {
   min-height: 44px; padding: var(--space-1) var(--space-3);
   border-radius: var(--radius-s); border: none; background: transparent;
@@ -389,6 +393,9 @@ body.no-scroll { overflow: hidden; }
 .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; border: 1px solid var(--c-separator); border-radius: var(--radius-m); background: var(--c-surface); }
 /* N3-F7：行内编辑表单在 td 内不撑宽表格——表单列宽上限随容器收缩。 */
 .admin-table td details { max-width: min(560px, 80vw); }
+/* F42-L12：展开时放宽到视口内可用宽，sticky 操作列内
+   表单不被横向裁切（仍可横滚查看整表）。 */
+.admin-table td details[open] { max-width: min(560px, calc(100vw - 32px)); min-width: min(320px, calc(100vw - 32px)); }
 .admin-table td details form { margin-top: var(--space-2); }
 .stat-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(180px, 100%), 1fr)); gap: var(--space-3); margin-bottom: var(--space-4); }
 .stat-card { background: var(--c-surface); border: 1px solid var(--c-separator); border-radius: var(--radius-l); padding: var(--space-4); }

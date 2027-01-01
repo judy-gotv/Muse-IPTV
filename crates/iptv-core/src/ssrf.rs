@@ -365,10 +365,15 @@ fn self_cache_usable(c: &SelfAddrCache, now: std::time::Instant) -> Option<bool>
     if age < fresh_ttl {
         return Some(true);
     }
-    let within_stale = c
-        .stale_deadline
-        .map(|d| now < d)
-        .unwrap_or(age < StdDuration::from_secs(600));
+    // C42-M4：完整表（无残缺/无失败退避）idle 超 600 秒
+    // 仍 SWR 返回旧表并后台刷新——旧版 age>600 直接不可用，
+    // 首请求等 collect（含 5 秒 DNS）被 proxy 5 秒包取消
+    // 502。SWR 上限放宽到 24 小时：刷新在后台照常跑并写回，
+    // 旧表只桥接刷新窗口；残缺/退避表仍守 600 秒陈旧上限。
+    let complete = c.stale_deadline.is_none() && c.fail_streak == 0 && !c.partial_cold;
+    let within_stale = c.stale_deadline.map(|d| now < d).unwrap_or(
+        age < StdDuration::from_secs(600) || (complete && age < StdDuration::from_secs(24 * 3600)),
+    );
     within_stale.then_some(false)
 }
 
@@ -399,7 +404,13 @@ fn spawn_self_refresh() -> bool {
     };
     tokio::spawn(async move {
         let _guard = guard;
-        refresh_self_addresses().await;
+        // C42-L6：刷新 panic 也通知 waiter——旧版 panic 时
+        // notify 不执行，waiter 等满 8 秒才回循环重 spawn。
+        // 内层 spawn 的 JoinError 即 panic 信号（core 无
+        // futures-util，不为 catch_unwind 加依赖）。
+        if tokio::spawn(refresh_self_addresses()).await.is_err() {
+            tracing::warn!("self-address refresh panicked; waiters notified to retry");
+        }
         SELF_NOTIFY.notify_waiters();
     });
     true
@@ -444,6 +455,11 @@ async fn self_addresses() -> Vec<IpAddr> {
     // 三轮仍拿不到可用表（刷新任务反复 panic 等极端情况）：
     // 返回现缓存（可能为空/超限）并再触发后台刷新，不在
     // 调用方内同步 collect 重蹈 C37-H1 取消面。
+    // C42-L7：fail-open 必须可见——旧版静默返回空/超限表，
+    // 自有封堵失效无人知。
+    tracing::warn!(
+        "self-address table unavailable after 3 refresh waits; returning cached table as-is (hairpin protection may be incomplete)"
+    );
     spawn_self_refresh();
     SELF_CACHE
         .lock()
@@ -969,12 +985,53 @@ pub async fn resolve_checked_ips(url: &str) -> anyhow::Result<Vec<IpAddr>> {
     // C37-M6：回退候选截断 4 个——校验已覆盖全部解析结果
     // （任一禁段/自有整单拒绝，截断不放松封堵），但连接
     // 回退不再逐个重发带凭证请求打遍 DNS 返回的几十个 IP。
+    // C42-L8：截断前按地址族交错——DNS 原序前 4 全是不可达
+    // IPv6 时可用 IPv4 被截掉；交错后两族都进候选。
+    let mut uniq = order_ip_candidates(uniq);
     uniq.truncate(MAX_IP_FALLBACK_CANDIDATES);
     Ok(uniq)
 }
 
 /// C37-M6：单跳连接回退最多尝试的已校验 IP 数。
 pub const MAX_IP_FALLBACK_CANDIDATES: usize = 4;
+
+/// C42-L8：候选 IP 按族交错（首元素所在族打头，族内保序）
+/// ——Happy-Eyeballs 式排序，截断 4 个时两族都有机会，
+/// 不再被 DNS 原序的同族长串挤掉另一族。
+fn order_ip_candidates(ips: Vec<IpAddr>) -> Vec<IpAddr> {
+    let first_is_v4 = ips.first().is_some_and(|ip| ip.is_ipv4());
+    let (mut a, mut b): (Vec<IpAddr>, Vec<IpAddr>) = (Vec::new(), Vec::new());
+    for ip in ips {
+        if ip.is_ipv4() == first_is_v4 {
+            a.push(ip);
+        } else {
+            b.push(ip);
+        }
+    }
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let mut ai = a.into_iter();
+    let mut bi = b.into_iter();
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(x), Some(y)) => {
+                out.push(x);
+                out.push(y);
+            }
+            (Some(x), None) => {
+                out.push(x);
+                out.extend(ai);
+                break;
+            }
+            (None, Some(y)) => {
+                out.push(y);
+                out.extend(bi);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    out
+}
 
 /// 中29：跨源重定向可保留的自定义头安全名单——名单外一律
 /// 剥离（旧版只剥 7 个敏感头，X-Custom-Token 等自定义凭证
@@ -1378,6 +1435,38 @@ mod tests {
             stale_extensions: 0,
         };
         assert_eq!(self_cache_usable(&c2, now), Some(false));
+        // C42-M4：完整表 idle 1 小时仍 SWR（首请求不 502），
+        // 超 24 小时才不可用；残缺表守 600 秒上限。
+        let idle = SelfAddrCache {
+            at: now - StdDuration::from_secs(3600),
+            addrs: vec!["8.8.8.8".parse().unwrap()],
+            stale_deadline: None,
+            fail_streak: 0,
+            partial_cold: false,
+            stale_extensions: 0,
+        };
+        assert_eq!(self_cache_usable(&idle, now), Some(false));
+        let ancient = SelfAddrCache {
+            at: now - StdDuration::from_secs(25 * 3600),
+            ..SelfAddrCache {
+                at: now,
+                addrs: vec![],
+                stale_deadline: None,
+                fail_streak: 0,
+                partial_cold: false,
+                stale_extensions: 0,
+            }
+        };
+        assert_eq!(self_cache_usable(&ancient, now), None);
+        // C42-L8：候选交错，两族都进前 4。
+        let ordered = order_ip_candidates(vec![
+            "2001:db8::1".parse().unwrap(),
+            "2001:db8::2".parse().unwrap(),
+            "2001:db8::3".parse().unwrap(),
+            "2001:db8::4".parse().unwrap(),
+            "8.8.8.8".parse().unwrap(),
+        ]);
+        assert!(ordered[..4].iter().any(|ip| ip.is_ipv4()));
         // C35-L3：k8s 等敏感端口封堵，媒体端口不误封。
         for p in [
             6443u16, 10250, 8500, 5985, 88, 465, 636, 1521, 3128, 5601, 10000,

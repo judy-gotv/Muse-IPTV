@@ -591,6 +591,9 @@ async fn sqlite_legacy_v11_migrates_sessions_and_subscription_token() {
                 remark: None,
                 expires_at: None,
                 points_delta: None,
+                clear_email: false,
+                clear_plan: false,
+                clear_expires_at: false,
             },
         )
         .await

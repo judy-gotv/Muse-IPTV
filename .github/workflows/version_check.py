@@ -202,20 +202,40 @@ def main(argv):
     while i < len(argv):
         arg = argv[i]
         if arg == "--tag":
+            # B42-L7: a repeated --tag used to silently take the
+            # last value; ambiguous invocation is an error.
+            if tag is not None:
+                print("::error::version-check: --tag given more than once")
+                return 2
             if i + 1 >= len(argv) or not argv[i + 1]:
                 print("::error::version-check: --tag needs a non-empty value")
                 return 2
             tag = argv[i + 1]
             i += 2
         elif arg == "--print-version":
+            if print_version:
+                print("::error::version-check: --print-version given more than once")
+                return 2
             print_version = True
             i += 1
         else:
             print("::error::version-check: unknown argument %r" % arg)
             return 2
+    # B42-L7: --print-version used to return before the tag and
+    # seven-place checks, so `--tag bogus --print-version`
+    # exited 0. The two modes are mutually exclusive.
+    if print_version and tag is not None:
+        print("::error::version-check: --print-version and --tag are mutually exclusive")
+        return 2
     errors = []
     version = workspace_version(errors)
     if version is None:
+        return 1
+    # B42-L7: the workspace version itself must be semver-shaped;
+    # seven places agreeing on "vfoo" used to pass the gate and
+    # only fail in install's valid_version after publishing.
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        fail(errors, "Cargo.toml workspace version %r is not X.Y.Z" % version)
         return 1
     if print_version:
         # B37-L26: workflows ask this script for the version

@@ -51,6 +51,11 @@ jobs:
         env:
           REF_NAME: ${{ github.ref_name }}
         run: python3 .github/workflows/version_check.py --tag "$REF_NAME"
+      # B42-M12: same lightweight static gate as release
+      # preflight; a tag-only commit must not ship a broken
+      # install.ps1 / shellcheck-red script in the image tag.
+      - name: static gate (shellcheck + pwsh parse + workflow run blocks)
+        run: python3 .github/workflows/static_check.py
 
   build-amd64:
     needs: preflight
@@ -61,7 +66,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 360
     outputs:
-      digest: ${{ steps.build.outputs.digest }}
+      digest: ${{ steps.build.outputs.digest || steps.build_retry.outputs.digest }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -77,7 +82,16 @@ jobs:
         # B37-M3/L26: version_check accepts v<version>[-<pre>].
         run: python3 .github/workflows/version_check.py --tag "$REF_NAME"
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      # B42-L3: registry login transient failure retries once.
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        id: login
+        continue-on-error: true
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        if: steps.login.outcome == 'failure'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -90,7 +104,35 @@ jobs:
       # B-L12: build + load locally and smoke BEFORE pushing
       # anything; a broken image never reaches the registry.
       # The push build below then hits the same cache.
+      # B42-L3: build-push transient failure retries once (cache hit).
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        id: smoke_build
+        continue-on-error: true
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: muse-iptv-smoke:local
+          provenance: false
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.created=${{ steps.meta.outputs.created }}
+          # cache write-back main-only (see B-M5 note below)
+          # B-M5 honest note: tag builds DO restore the main-written
+          # cache (scope shared); only write-back is main-only, so a
+          # tag build cannot poison the cache, but main cache content
+          # can enter a tag image. True isolation would need a
+          # tag-only scope (cold rebuild); accepted for build time,
+          # cargo layer hashes still verify inputs.
+          cache-from: type=gha,scope=amd64
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=amd64' || '' }}
+      # L11/B-L12: smoke the locally built image on this
+      # native runner before pushing -- entrypoint supervision
+      # and the health probe previously had no CI coverage.
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        if: steps.smoke_build.outcome == 'failure'
         with:
           context: .
           platforms: linux/amd64
@@ -140,8 +182,26 @@ jobs:
 
       # B-L12: push by digest only after smoke passed, with
       # provenance + SBOM attestations attached to the image.
+      # B42-L3: build-push transient failure retries once (cache hit).
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         id: build
+        continue-on-error: true
+        with:
+          context: .
+          platforms: linux/amd64
+          outputs: type=image,name=ghcr.io/judy-gotv/muse-iptv,push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.created=${{ steps.meta.outputs.created }}
+          cache-from: type=gha,scope=amd64
+
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        id: build_retry
+        if: steps.build.outcome == 'failure'
         with:
           context: .
           platforms: linux/amd64
@@ -164,7 +224,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 360
     outputs:
-      digest: ${{ steps.build.outputs.digest }}
+      digest: ${{ steps.build.outputs.digest || steps.build_retry.outputs.digest }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -180,7 +240,16 @@ jobs:
         # B37-M3/L26: version_check accepts v<version>[-<pre>].
         run: python3 .github/workflows/version_check.py --tag "$REF_NAME"
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      # B42-L3: registry login transient failure retries once.
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        id: login
+        continue-on-error: true
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        if: steps.login.outcome == 'failure'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -193,7 +262,30 @@ jobs:
       # B-L12: build + load locally and smoke BEFORE pushing
       # anything; a broken image never reaches the registry.
       # The push build below then hits the same cache.
+      # B42-L3: build-push transient failure retries once (cache hit).
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        id: smoke_build
+        continue-on-error: true
+        with:
+          context: .
+          platforms: linux/arm64
+          load: true
+          tags: muse-iptv-smoke:local
+          provenance: false
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.created=${{ steps.meta.outputs.created }}
+          # cache write-back main-only (see B-M5 note below)
+          # B-M5: same as amd64 leg (restore shared, write main-only).
+          cache-from: type=gha,scope=arm64
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=arm64' || '' }}
+      # L11/B-L12: smoke the locally built image on this
+      # native runner before pushing -- entrypoint supervision
+      # and the health probe previously had no CI coverage.
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        if: steps.smoke_build.outcome == 'failure'
         with:
           context: .
           platforms: linux/arm64
@@ -238,8 +330,26 @@ jobs:
 
       # B-L12: push by digest only after smoke passed, with
       # provenance + SBOM attestations attached to the image.
+      # B42-L3: build-push transient failure retries once (cache hit).
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         id: build
+        continue-on-error: true
+        with:
+          context: .
+          platforms: linux/arm64
+          outputs: type=image,name=ghcr.io/judy-gotv/muse-iptv,push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.created=${{ steps.meta.outputs.created }}
+          cache-from: type=gha,scope=arm64
+
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        id: build_retry
+        if: steps.build.outcome == 'failure'
         with:
           context: .
           platforms: linux/arm64
@@ -255,13 +365,23 @@ jobs:
 
   manifest:
     permissions:
+      contents: read
       packages: write
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     needs: [build-amd64, build-arm64]
     steps:
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      # B42-L3: registry login transient failure retries once.
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        id: login
+        continue-on-error: true
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        if: steps.login.outcome == 'failure'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -270,10 +390,20 @@ jobs:
         id: meta
         with:
           images: ghcr.io/judy-gotv/muse-iptv
+          # B42-M6: latest follows the stable release TAG, not
+          # main. A main push (unreleased fix, or a version
+          # whose release later fails) used to move docker
+          # latest ahead of GitHub latest, so the two "latest"
+          # meanings diverged and docker users ran unreleased
+          # code. Main builds still publish :main and :sha-*;
+          # prerelease tags never move latest. The manifest
+          # step additionally refuses to move latest backwards
+          # past the current GitHub latest (cross-tag race,
+          # B42-M5), and promote-latest can retag :latest.
           tags: |
             type=ref,event=branch
             type=ref,event=tag
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
             type=sha,prefix=sha-
       - name: Create multi-arch manifest
         # N3-B11：digest 经 env 传入、标签逐个引号拼数组，不再
@@ -281,21 +411,94 @@ jobs:
         env:
           AMD64_DIGEST: ${{ needs.build-amd64.outputs.digest }}
           ARM64_DIGEST: ${{ needs.build-arm64.outputs.digest }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           mapfile -t tags < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          # B42-M5/M6: never move docker latest backwards. If
+          # GitHub latest is already a newer stable tag than
+          # this build (an older tag's manifest finishing late),
+          # drop :latest from this create; the version/sha tags
+          # still publish. If the latest lookup itself fails,
+          # drop :latest too (fail-safe: latest lags, recover
+          # via promote-latest) rather than risk a downgrade.
+          want_latest=0
+          for t in "${tags[@]}"; do
+            [ "$t" = "ghcr.io/judy-gotv/muse-iptv:latest" ] && want_latest=1
+          done
+          if [ "$want_latest" = "1" ] && [ "$REF_TYPE" = "tag" ]; then
+            current=""
+            attempt=1
+            while [ "$attempt" -le 3 ]; do
+              if current="$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>docker-latest-error.txt)"; then
+                break
+              fi
+              if grep -qiE 'HTTP 404' docker-latest-error.txt; then
+                current=""
+                break
+              fi
+              echo "gh api releases/latest attempt $attempt failed; retrying"
+              cat docker-latest-error.txt
+              [ "$attempt" -lt 3 ] && sleep $((attempt * 10))
+              attempt=$((attempt + 1))
+              current="__lookup_failed__"
+            done
+            drop_latest=0
+            if [ "$current" = "__lookup_failed__" ]; then
+              echo "::warning::could not read GitHub latest; publishing version/sha tags without moving docker latest"
+              drop_latest=1
+            elif [ -n "$current" ]; then
+              verdict="$(python3 - "$REF_NAME" "$current" <<'PY'
+          import re, sys
+          def parse(tag):
+              m = re.match(r"^v(\d+)\.(\d+)\.(\d+)$", tag or "")
+              return tuple(int(x) for x in m.groups()) if m else None
+          new, cur = parse(sys.argv[1]), parse(sys.argv[2])
+          print("downgrade" if (new and cur and new < cur) else "ok")
+          PY
+              )"
+              if [ "$verdict" = "downgrade" ]; then
+                echo "::warning::$REF_NAME is older than GitHub latest $current; not moving docker latest backwards"
+                drop_latest=1
+              fi
+            fi
+            if [ "$drop_latest" = "1" ]; then
+              kept=()
+              for t in "${tags[@]}"; do
+                [ "$t" = "ghcr.io/judy-gotv/muse-iptv:latest" ] || kept+=("$t")
+              done
+              tags=("${kept[@]}")
+            fi
+          fi
+          echo "manifest tags: ${tags[*]}"
           args=()
           for t in "${tags[@]}"; do
             args+=(-t "$t")
           done
-          docker buildx imagetools create "${args[@]}" \
-            "ghcr.io/judy-gotv/muse-iptv@$AMD64_DIGEST" \
-            "ghcr.io/judy-gotv/muse-iptv@$ARM64_DIGEST"
+          # B42-L3: imagetools create retries; a multi-tag
+          # create is not atomic, so on final failure name the
+          # tags that may already have moved.
+          attempt=1
+          while [ "$attempt" -le 3 ]; do
+            if docker buildx imagetools create "${args[@]}" \
+                "ghcr.io/judy-gotv/muse-iptv@$AMD64_DIGEST" \
+                "ghcr.io/judy-gotv/muse-iptv@$ARM64_DIGEST"; then
+              echo "manifest created for: ${tags[*]}"
+              exit 0
+            fi
+            echo "imagetools create attempt $attempt failed; retrying"
+            [ "$attempt" -lt 3 ] && sleep $((attempt * 10))
+            attempt=$((attempt + 1))
+          done
+          echo "::error::imagetools create failed after retries; some of these tags may already point at the new manifest while others do not: ${tags[*]}"
+          exit 1
       # B37-L6: verify the published manifest really carries
       # both architectures and the pushed image pulls + runs.
-      # latest semantics: latest only moves on default-branch
-      # (main) pushes; a tag build publishes the version tag
-      # and sha tag but does not move latest (release body
-      # points at the version tag, not latest).
+      # B42-M6 latest semantics: latest moves only on stable
+      # tag builds (never main, never prerelease, never
+      # backwards past GitHub latest); main publishes :main.
       - name: inspect manifest and pull-smoke pushed image
         env:
           REF_NAME: ${{ github.ref_name }}

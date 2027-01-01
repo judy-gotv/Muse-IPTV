@@ -57,6 +57,7 @@ admin-add-epg-source = EPG ソース追加
 admin-program-preview = 番組プレビュー
 admin-points-amount = 配布するポイント
 admin-points-balance = ポイント残高
+admin-points-delta = ポイント調整（残高 { $balance }；+ で加算、- で減算、空欄は変更なし）
 admin-points-distribute = 全ユーザーにポイントを配布
 admin-points-distribute-hint = 全ユーザーに指定ポイントを加算します（現在のページのみではありません）。
 admin-points-distribute-confirm = 全ユーザーに { $amount } ポイントを加算しますか？現在のページだけでなく、すべてのユーザーに影響します。

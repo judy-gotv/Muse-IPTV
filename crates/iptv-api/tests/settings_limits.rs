@@ -254,7 +254,7 @@ async fn portal_auth_sliding_renewal_with_huge_ttl_returns_500() {
             &hash_bytes,
             None,
             None,
-            Utc::now() + Duration::days(7),
+            Utc::now() + Duration::days(90),
         )
         .await
         .unwrap();

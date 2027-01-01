@@ -266,59 +266,119 @@ async fn negotiate_locale_with_settings(
     locale
 }
 
-/// 客户端 IP：X-Forwarded-For 首项 → X-Real-IP → 直连对端 IP。
-/// 单端口部署下请求必经网关，网关把 XFF 写成直连对端 IP（客户端自带
-/// 的 XFF 不可信，网关默认覆盖，见 iptv-gateway）；直连 API 时没有 XFF，
-/// 回落到 ConnectInfo 的对端地址，避免全站共用 "unknown" 桶。
-/// A37-L5：转发头（XFF/X-Real-IP/X-Forwarded-Host/Proto）
-/// 只在直连对端是本机/内网（网关、SSR、反代同机或内网
-/// 部署）时采信——API 被直连公网暴露时，公网对端自带
-/// 转发头可任意伪造限流 IP/CSRF Host，此前无条件信任。
-/// peer 为 None（内部调用无对端信息）保持旧口径采信；
-/// 公网反代直连 API 的部署须把反代放内网或经网关，
-/// 否则按反代 IP 统一限流（fail-closed）。
-pub fn peer_trusts_forwarded(peer: Option<std::net::SocketAddr>) -> bool {
-    let Some(peer) = peer else { return true };
-    match peer.ip() {
-        std::net::IpAddr::V4(ip) => {
-            ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                // CGNAT 共享地址段（容器/云内网常见）。
-                || (ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]))
-        }
-        std::net::IpAddr::V6(ip) => {
-            ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
-        }
+/// A42-M6：转发头信任面收窄——旧版 peer 为私网/CGNAT/
+/// ULA/链路本地即采信 XFF/X-Real-IP/XFH/XFP，API 绑
+/// LAN/容器网可达时同网段任意主机可伪造限流 IP、冒充
+/// known-good、伪造 XFH 过 CSRF 并污染订阅 URL。现默认
+/// 只信 loopback（单端口网关/SSR 同机形态）；反代/网关
+/// 在内网另一主机/容器时，用 `API_TRUSTED_PROXIES`
+/// （逗号分隔 IP 或 CIDR，如 `172.16.0.0/12`）显式声明。
+/// peer 为 None（内部调用无对端信息）保持旧口径采信。
+fn trusted_proxy_nets() -> &'static Vec<(std::net::IpAddr, u8)> {
+    static NETS: std::sync::OnceLock<Vec<(std::net::IpAddr, u8)>> = std::sync::OnceLock::new();
+    NETS.get_or_init(|| {
+        std::env::var("API_TRUSTED_PROXIES")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|part| {
+                let part = part.trim();
+                if part.is_empty() {
+                    return None;
+                }
+                match part.split_once('/') {
+                    Some((ip, prefix)) => {
+                        let ip: std::net::IpAddr = ip.trim().parse().ok()?;
+                        let prefix: u8 = prefix.trim().parse().ok()?;
+                        let max = if ip.is_ipv4() { 32 } else { 128 };
+                        (prefix <= max).then_some((normalize_ip(ip), prefix))
+                    }
+                    None => {
+                        let ip: std::net::IpAddr = part.parse().ok()?;
+                        let ip = normalize_ip(ip);
+                        Some((ip, if ip.is_ipv4() { 32 } else { 128 }))
+                    }
+                }
+            })
+            .collect()
+    })
+}
+
+/// IPv4-mapped IPv6 归一为 IPv4（A42-M6：双栈监听下
+/// `::ffff:127.0.0.1` 旧版不判 loopback/私网，转发头
+/// 永不采信、全站共用反代桶）。
+pub fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => ip,
+        },
+        v4 => v4,
     }
 }
 
-pub fn client_ip(headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> Option<String> {
-    // v0.1.26（中9 的 API 侧）：转发头里的 IP 必须能 parse 成
-    // 真实 IP 才采信——任意字符串此前直进限流 key、指纹与审计
-    // ip_address。格式非法逐级回落（XFF 首项 → X-Real-IP →
-    // 直连对端）。A37-L5：公网对端不采信转发头。
-    if !peer_trusts_forwarded(peer) {
-        return peer.map(|p| p.ip().to_string());
+fn ip_in_net(ip: std::net::IpAddr, net: std::net::IpAddr, prefix: u8) -> bool {
+    match (normalize_ip(ip), normalize_ip(net)) {
+        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) => {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u32::MAX << (32 - prefix.min(32));
+            (u32::from(a) & mask) == (u32::from(b) & mask)
+        }
+        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) => {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u128::MAX << (128 - prefix.min(128));
+            (u128::from(a) & mask) == (u128::from(b) & mask)
+        }
+        _ => false,
     }
-    let valid = |s: &str| {
-        s.trim()
-            .parse::<std::net::IpAddr>()
-            .ok()
-            .map(|ip| ip.to_string())
-    };
+}
+
+fn ip_is_trusted_proxy(ip: std::net::IpAddr) -> bool {
+    let ip = normalize_ip(ip);
+    ip.is_loopback()
+        || trusted_proxy_nets()
+            .iter()
+            .any(|(net, prefix)| ip_in_net(ip, *net, *prefix))
+}
+
+pub fn peer_trusts_forwarded(peer: Option<std::net::SocketAddr>) -> bool {
+    let Some(peer) = peer else { return true };
+    ip_is_trusted_proxy(peer.ip())
+}
+
+/// 客户端 IP：可信对端时按 XFF 可信链解析（从右往左跳过
+/// 可信跳，首个不可信即客户端——append 式反代下首项是
+/// 客户端自带伪造值，旧版取首项可任意轮换限流 IP）→
+/// X-Real-IP → 直连对端。不可信对端只认对端 IP。
+pub fn client_ip(headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> Option<String> {
+    let peer_ip = peer.map(|p| normalize_ip(p.ip()));
+    if !peer_trusts_forwarded(peer) {
+        return peer_ip.map(|ip| ip.to_string());
+    }
+    let parse = |s: &str| s.trim().parse::<std::net::IpAddr>().ok().map(normalize_ip);
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        let hops: Vec<std::net::IpAddr> = xff.split(',').filter_map(parse).collect();
+        if !hops.is_empty() {
+            // 从右往左：跳过可信代理跳；全可信时取最左。
+            let mut client = hops[0];
+            for hop in hops.iter().rev() {
+                client = *hop;
+                if !ip_is_trusted_proxy(*hop) {
+                    break;
+                }
+            }
+            return Some(client.to_string());
+        }
+    }
     headers
-        .get("x-forwarded-for")
+        .get("x-real-ip")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .and_then(valid)
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .and_then(valid)
-        })
-        .or_else(|| peer.map(|p| p.ip().to_string()))
+        .and_then(parse)
+        .map(|ip| ip.to_string())
+        .or_else(|| peer_ip.map(|ip| ip.to_string()))
 }
 
 /// 客户端指纹：IP + User-Agent 的 SHA-256。一次播放按
@@ -349,11 +409,9 @@ pub fn check_login_limit(
     // 复合桶已满仍消耗 IP 聚合桶（反之亦然），连带消耗
     // 同 NAT 其他账号的预算。peek/record 间竞态至多
     // 多放行并发在途数，不改变上限量级。
+    // A42-L2：双桶原子记账，一桶已满不连带消耗另一桶。
     let ip_key = format!("ip:{ip}");
-    if ip_limiter.is_limited(&ip_key) || state.login_limiter.is_limited(key) {
-        return false;
-    }
-    ip_limiter.check(&ip_key) && state.login_limiter.check(key)
+    ip_limiter.check_pair(&ip_key, &state.login_limiter, key)
 }
 
 /// m25：成功登录后重置该复合 key 的计数——成功登录不占限流桶。
@@ -382,6 +440,13 @@ pub fn reset_login_limit(state: &AppState, key: &str) {
 /// DB 查询与单 ident 桶语义不变；折叠后同桶的近似
 /// 标识共享延迟（上限 2 秒 + 已知好 IP 优先通道）。
 pub fn fold_login_identifier(identifier: &str) -> String {
+    // A42-H1：超长标识不跑 NFKD（高展开字符单请求可放大
+    // 十余 MB 且在 IP 限流前完成）——改哈希作桶键，不同
+    // 大标识仍分桶、内存有界；合法标识 ≤254 字节不受影响。
+    let trimmed = identifier.trim();
+    if trimmed.len() > 254 {
+        return format!("\0h:{}", sha256_hex(trimmed.as_bytes()));
+    }
     // A37-M1：完整 NFKD 分解 + 去组合标记 + 小写，覆盖
     // 拉丁扩展附加（越南语 admịn）、İ 展开组合点、
     // 全角/连字/圈号等兼容变体；NFKD 不分解的字母
@@ -390,12 +455,25 @@ pub fn fold_login_identifier(identifier: &str) -> String {
     // 标识共享延迟桶，不影响鉴权判定本身。
     use unicode_normalization::UnicodeNormalization;
     let mut out = String::with_capacity(identifier.len());
-    for ch in identifier.trim().nfkd() {
+    for ch in trimmed.nfkd() {
         for lower in ch.to_lowercase() {
-            if unicode_normalization::char::is_combining_mark(lower)
-                // 零宽/软连字符/变体选择符：unicode_ci 忽略
-                // 或近形，剥掉防变体各占一桶。
-                || matches!(lower, '\u{00ad}' | '\u{200b}'..='\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
+            // A42-L1：组合标记只剥拉丁/希腊/西里尔/希伯来/
+            // 阿拉伯等重音区（<0x0900）与符号组合区——旧版
+            // Mc 全剥，印度系等间距标记被过度折叠，可给
+            // 受害者制造共享延迟。Cf 格式字符（双向控制、
+            // 词连接符等 unicode_ci ignorable）一并剥。
+            let strip_mark = unicode_normalization::char::is_combining_mark(lower)
+                && (lower < '\u{0900}'
+                    || matches!(lower, '\u{20d0}'..='\u{20f0}' | '\u{fe20}'..='\u{fe2f}'));
+            if strip_mark
+                || matches!(
+                    lower,
+                    '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+                        | '\u{2066}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+                        // 中点：ŀ 分解为 l+中点，MySQL ignorable。
+                        | '\u{00b7}' | '\u{0387}' | '\u{30fb}'
+                )
             {
                 continue;
             }
@@ -416,7 +494,7 @@ pub fn fold_login_identifier(identifier: &str) -> String {
                 'ƀ' => out.push('b'),
                 'ƈ' => out.push('c'),
                 'ə' | 'ɛ' | 'ɇ' => out.push('e'),
-                'ƙ' => out.push('k'),
+                'ƙ' | 'ĸ' => out.push('k'),
                 'ƥ' => out.push('p'),
                 'ʉ' | 'ʊ' => out.push('u'),
                 'Ʋ' => out.push('v'),
@@ -442,10 +520,29 @@ pub fn fold_login_identifier(identifier: &str) -> String {
 }
 
 pub fn account_fail_key(kind: &str, identifier: &str) -> String {
-    format!(
-        "{kind}-acct-fail:ident:{}",
-        fold_login_identifier(identifier)
-    )
+    account_fail_key_folded(kind, &fold_login_identifier(identifier))
+}
+
+/// A42-H1：已折叠标识直接拼失败桶 key（登录入口只 fold
+/// 一次，复合限流 key 与失败桶共用同一折叠结果）。
+pub fn account_fail_key_folded(kind: &str, folded: &str) -> String {
+    format!("{kind}-acct-fail:ident:{folded}")
+}
+
+/// A42-M1：known-good 精确键——按提交标识逐字记（与失败
+/// 桶 fold 键分离）。旧版按 fold 桶登记/查询：攻击者注册
+/// ASCII 正形邮箱登录登记后，猜受害者非 ASCII 变体邮箱
+/// 同 fold 桶绕串行+渐进延迟（反向投毒）。精确键下变体
+/// 标识查不到正形登记的 known-good。
+pub fn known_good_exact_key(kind: &str, exact_identifier: &str) -> String {
+    // A42-H1：超长标识哈希化，精确键本身有界。
+    if exact_identifier.len() > 254 {
+        return format!(
+            "{kind}-known-exact:h:{}",
+            sha256_hex(exact_identifier.as_bytes())
+        );
+    }
+    format!("{kind}-known-exact:{exact_identifier}")
 }
 
 /// TOTP 失败桶 key（A-M2：与密码失败分开计，延迟更陡；
@@ -484,10 +581,11 @@ fn login_ip_known_good(state: &AppState, key: &str, ip: &str) -> bool {
         .is_some_and(|(exp, _)| *exp > std::time::Instant::now())
 }
 
-/// 登录成功后登记 (标识, IP) 为已知好 IP（7 天）：之后
-/// 该 IP 登录不排串行队列、不吃渐进延迟，分布式刷队列
-/// 锁不死常用 IP 的合法登录（A32-M1）。IP 限流桶
-/// （5/分钟复合 + 30/分钟聚合）仍在 handler 前置生效。
+/// 登录成功后登记 (精确标识, IP) 为已知好 IP（7 天）：
+/// 之后该 IP 以同一精确标识登录不排串行队列、不吃渐进
+/// 延迟（A32-M1/A42-M1，key 为 known_good_exact_key，
+/// 调用方须先验标识与账号存储值逐字一致才登记）。IP
+/// 限流桶（5/分钟复合 + 30/分钟聚合）仍前置生效。
 pub fn mark_login_known_good(state: &AppState, key: &str, ip: &str) {
     let mut cache = state
         .login_known_good_ips
@@ -514,9 +612,10 @@ pub fn mark_login_known_good(state: &AppState, key: &str, ip: &str) {
     );
 }
 
-/// A35-L1：改密/补设/管理员重置后失效该账号全部已知好
-/// IP——旧密码时代登记的 IP（可能是窃密者常用 IP）不再
-/// 绕串行队列+渐进延迟。key 为 account_fail_key 结果。
+/// A35-L1/A42-M1：改密/补设/管理员重置后失效该账号全部
+/// 已知好 IP——旧密码时代登记的 IP（可能是窃密者常用 IP）
+/// 不再绕串行队列+渐进延迟。key 为 known_good_exact_key
+/// 结果（用户名/邮箱各清一次）。
 pub fn forget_login_known_good(state: &AppState, key: &str) {
     let key_hash = sha256_hex(key.as_bytes());
     state
@@ -534,8 +633,14 @@ pub fn forget_login_known_good(state: &AppState, key: &str) {
 /// 约 6 IP、0.5 req/s 即可刷满单许可队列让合法登录
 /// 长期 429，与「正确密码永远能登录」冲突；现在常用 IP
 /// 不排队，新 IP 需约两倍攻击速率才 saturate 队列。
-pub async fn begin_account_attempt(state: &AppState, key: &str, ip: &str) -> Option<AttemptPermit> {
-    if login_ip_known_good(state, key, ip) {
+pub async fn begin_account_attempt(
+    state: &AppState,
+    key: &str,
+    exact_key: &str,
+    ip: &str,
+) -> Option<AttemptPermit> {
+    // A42-M1：known-good 只认精确标识键，fold 变体不绕行。
+    if login_ip_known_good(state, exact_key, ip) {
         return Some(AttemptPermit(None));
     }
     let sem = AppState::keyed_semaphore_with_permits(&state.account_verify_semaphores, key, 2);
@@ -581,6 +686,50 @@ pub fn reset_account_fail(state: &AppState, key: &str) {
     state.account_fail_limiter.reset(key);
 }
 
+/// A42-M4：分页钳制——page 上限 10000、page_size 1..=100，
+/// 深页 offset 不再无界全表扫。返回钳制后的 PageQuery。
+pub fn clamp_page_query(page: &iptv_dto::PageQuery) -> iptv_dto::PageQuery {
+    iptv_dto::PageQuery {
+        page: page.page.clamp(1, 10_000),
+        page_size: page.page_size.clamp(1, 100),
+        q: page.q.clone(),
+    }
+}
+
+/// A42-L14：display_name 校验——≤200 字符且无控制/双向
+/// 控制字符（bidi 伪装名防冒充）。
+pub fn display_name_ok(name: &str) -> bool {
+    name.chars().count() <= 200
+        && !name.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}' | '\u{feff}'
+                )
+        })
+}
+
+/// A42-L4：改/重置订阅 Token、停用/删用户后失效该用户
+/// 订阅 known-good 缓存——旧 Token 哈希不再绕失败桶。
+pub fn forget_sub_token_good(state: &AppState, user_id: i64) {
+    state
+        .sub_token_good_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, (_, owner)| *owner != user_id);
+}
+
+/// A42-L11：吊销某管理员此前签发的全部会话 Cookie
+/// （改角色/TOTP 重置/删管理员时调用；进程内记账）。
+pub fn revoke_admin_sessions(state: &AppState, admin_id: i64) {
+    state
+        .admin_revoked_before
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(admin_id, chrono::Utc::now().timestamp());
+}
+
 /// v0.1.26（中1）：审计写统一入口——失败打 error 日志 + 指标
 /// 计数，不再 `let _ =` 静默吞。返回是否写成功；积分类调用方
 /// 据此 fail-closed，其余调用方至少留痕可观测。
@@ -612,21 +761,19 @@ pub async fn audit_login_failure(state: &AppState, kind: &str, identifier: &str,
     // A37-L8：按 IP 子桶先钳（20/分钟），单 IP 洪泛打不
     // 满全局预算掩盖其他来源的真实失败；全局 300/分钟
     // 防分布式灌表。peek 双桶再双记，不连带消耗。
+    // A42-L2：双桶原子记账，不连带消耗。
     let ip_key = format!("login-fail-audit-ip:{ip}");
-    if state.login_fail_audit_ip_limiter.is_limited(&ip_key)
-        || state
-            .login_fail_audit_limiter
-            .is_limited("login-fail-audit")
-    {
+    if !state.login_fail_audit_ip_limiter.check_pair(
+        &ip_key,
+        &state.login_fail_audit_limiter,
+        "login-fail-audit",
+    ) {
         return;
     }
-    if !state.login_fail_audit_ip_limiter.check(&ip_key)
-        || !state.login_fail_audit_limiter.check("login-fail-audit")
-    {
-        return;
-    }
+    // A42-H1：先截断再清洗，超长标识不全串扫描。
     let ident: String = identifier
         .chars()
+        .take(512)
         .filter(|c| !c.is_control())
         .take(64)
         .collect();
@@ -720,28 +867,6 @@ pub fn check_playback_limit(limiter: &iptv_auth::RateLimiter, key: &str) -> Resu
 pub const CSRF_COOKIE: &str = "iptv_csrf";
 pub const CSRF_HEADER: &str = "x-csrf-token";
 
-/// 从 `Cookie` 头里取指定 Cookie 的值（F37-M1：与门户/后台
-/// 同口径——同名多值且不一致时返回 `None` fail-closed，子域
-/// cookie tossing 投毒的长 Path 同名值排在真值前也取不到；
-/// 同值重复照常放行）。
-fn cookie_value(header: &str, name: &str) -> Option<String> {
-    let mut found: Option<String> = None;
-    for part in header.split(';') {
-        let Some((k, v)) = part.trim().split_once('=') else {
-            continue;
-        };
-        if k.trim() == name {
-            let v = v.trim().to_string();
-            match &found {
-                None => found = Some(v),
-                Some(prev) if *prev == v => {}
-                Some(_) => return None,
-            }
-        }
-    }
-    found
-}
-
 /// F37-M1：浏览器明确标注 cross-site / same-site 的写请求一律
 /// 拒（token 分支与无头分支共用）。本站 SSR 转发不带
 /// Sec-Fetch-Site（reqwest 不发），不受影响；浏览器同源
@@ -760,20 +885,18 @@ fn sec_fetch_cross_or_same_site(headers: &HeaderMap) -> bool {
 /// `Origin: null` 且带会话）时拒绝；无 Origin 放行——SSR
 /// 转发与 API 客户端不发 Origin，不能照搬门户的「带会话
 /// 两头皆无拒绝」，否则打断服务端转发。返回 true = 拒绝。
-fn origin_mismatch_rejected(
-    headers: &HeaderMap,
-    cookies: &str,
-    peer: Option<std::net::SocketAddr>,
-) -> bool {
+fn origin_mismatch_rejected(headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> bool {
     let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return false;
     };
     if origin.trim().eq_ignore_ascii_case("null") {
         // 不透明源：带会话才拒（无会话登录/注册的 no-referrer
         // 表单 POST 发 Origin: null，无会话可劫持）。
+        // F42-L3：会话判定扫全部 Cookie 头（request_cookie），
+        // 会话在第二个 Cookie 头时 Origin:null 不再漏过。
         return ["iptv_portal_sid", "iptv_admin_sid"]
             .iter()
-            .any(|name| cookie_value(cookies, name).is_some_and(|v| !v.is_empty()));
+            .any(|name| request_cookie(headers, name).is_some_and(|v| !v.is_empty()));
     }
     let (origin_scheme, origin_host) = match origin.split_once("://") {
         Some((scheme, host)) => (Some(scheme), host.split('/').next().unwrap_or("")),
@@ -782,6 +905,22 @@ fn origin_mismatch_rejected(
     if origin_host.is_empty() {
         // 有 Origin 但形态非法（无 scheme/host）：浏览器不会
         // 发这种值，fail-closed。
+        return true;
+    }
+    // F42-L3：降级判定与门户/后台同口径——入口 https
+    // （可信对端 X-Forwarded-Proto 末项 https）而 Origin
+    // 为 http 同 host 时拒绝；公网对端不采信 XFP。
+    if origin_scheme.is_some_and(|sc| sc.eq_ignore_ascii_case("http"))
+        && peer_trusts_forwarded(peer)
+        && headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|p| {
+                p.rsplit(',')
+                    .next()
+                    .is_some_and(|last| last.trim().eq_ignore_ascii_case("https"))
+            })
+    {
         return true;
     }
     // 经网关来的请求：reqwest 按上游 URL 把 Host 重写成内网
@@ -809,17 +948,36 @@ fn tokens_equal(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).unwrap_u8() == 1
 }
 
-/// authority 归一：小写、去尾斜杠、剥 scheme 默认端口。
+/// authority 归一（F42-L3 与门户/后台同口径）：小写、
+/// 去尾斜杠、去尾点域名、剥 scheme 默认端口（含 IPv6
+/// `[::1]:443` 形态）——`https://Example.COM.:443` 对
+/// `example.com` 不再误拒。
 fn normalize_authority(authority: &str, scheme: Option<&str>) -> String {
     let a = authority.trim().trim_end_matches('/').to_ascii_lowercase();
-    let default_port = match scheme.map(|v| v.to_ascii_lowercase()).as_deref() {
-        Some("https") => Some(":443"),
-        Some("http") => Some(":80"),
-        _ => None,
+    let (name, port) = if let Some(rest) = a.strip_prefix('[') {
+        match rest.split_once("]:") {
+            Some((name, port)) => (format!("[{name}]"), Some(port.to_string())),
+            None => (a.clone(), None),
+        }
+    } else {
+        match a.rsplit_once(':') {
+            Some((name, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+                (name.to_string(), Some(port.to_string()))
+            }
+            _ => (a.clone(), None),
+        }
     };
-    match default_port {
-        Some(p) => a.strip_suffix(p).unwrap_or(&a).to_string(),
-        None => a,
+    let name = name.trim_end_matches('.').to_string();
+    let is_default_port = matches!(
+        (
+            scheme.map(|v| v.to_ascii_lowercase()).as_deref(),
+            port.as_deref()
+        ),
+        (Some("https"), Some("443")) | (Some("http"), Some("80"))
+    );
+    match port {
+        Some(p) if !is_default_port => format!("{name}:{p}"),
+        _ => name,
     }
 }
 
@@ -832,17 +990,12 @@ fn csrf_check(headers: &HeaderMap, method: &Method, peer: Option<std::net::Socke
     ) {
         return true;
     }
-    let cookies = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
     // 1. 双提交：有头就必须与 Cookie 一致（头在、Cookie 缺失
     // 也算不一致）。F37-M1：先拒 cross-site/same-site 与
     // Origin 明确不符——投毒已知 iptv_csrf 后攻击者自带
     // 同值 X-CSRF-Token 头即可骗过纯双提交比对。
     if let Some(token) = headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok()) {
-        if sec_fetch_cross_or_same_site(headers) || origin_mismatch_rejected(headers, cookies, peer)
-        {
+        if sec_fetch_cross_or_same_site(headers) || origin_mismatch_rejected(headers, peer) {
             return false;
         }
         return request_cookie(headers, CSRF_COOKIE)
@@ -857,7 +1010,7 @@ fn csrf_check(headers: &HeaderMap, method: &Method, peer: Option<std::net::Socke
     // 3. Origin 兜底：有 Origin 时必须同源（含 Origin: null
     // 带会话拒绝，见 origin_mismatch_rejected）；无 Origin
     // 的放行（服务端调用）。
-    !origin_mismatch_rejected(headers, cookies, peer)
+    !origin_mismatch_rejected(headers, peer)
 }
 
 /// 低1（v0.1.27）：HEAD 全局 405（healthz 除外）——axum
@@ -1103,8 +1256,23 @@ impl FromRequestParts<Arc<AppState>> for PortalAuth {
             .await;
         // N10：设置值须能换算成 Duration——库里若是旧的超大值（限幅前写入），
         // 返回 500 而不是 panic（chrono `Duration::days` 毫秒溢出即 panic）。
+        // A42-L11：非 remember 会话总有效期钳在 portal TTL
+        // 内，不再滑动续到 remember 上限（旧版两类会话上限
+        // 相同，「不记住」名不副实）。以初始有效期区分：
+        // expires-created 明显超过 portal TTL 的才是
+        // remember 会话（设置变更后近似判定，误差只影响
+        // 上限档位不影响鉴权）。
+        let initial_days = session
+            .expires_at
+            .signed_duration_since(session.created_at)
+            .num_days();
+        let effective_cap_days = if initial_days > slide_days.max(1) + 1 {
+            cap_days.max(1)
+        } else {
+            slide_days.max(1)
+        };
         let cap = session.created_at
-            + chrono::Duration::try_days(cap_days.max(1)).ok_or_else(|| {
+            + chrono::Duration::try_days(effective_cap_days).ok_or_else(|| {
                 ApiError::new(ErrorCode::Internal, "remember_device_ttl_days out of range")
             })?;
         let new_exp = (now
@@ -1167,8 +1335,22 @@ impl FromRequestParts<Arc<AppState>> for AdminAuth {
         // Path=/ 与 Path=/admin 双份同值照常放行）。
         let cookie = request_cookie(headers, "iptv_admin_sid")
             .ok_or_else(|| ApiError::new(ErrorCode::Unauthorized, "missing admin session"))?;
-        let admin_id = verify_admin_cookie(&state.config.admin_secret, &cookie)
+        let (admin_id, issued_at) = verify_admin_cookie(&state.config.admin_secret, &cookie)
             .ok_or_else(|| ApiError::new(ErrorCode::Unauthorized, "invalid admin session"))?;
+        // A42-L11：吊销表——改角色/TOTP 重置/删管理员前
+        // 签发的 Cookie 拒绝（无状态 Cookie 此前无吊销）。
+        if state
+            .admin_revoked_before
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&admin_id)
+            .is_some_and(|cutoff| issued_at <= *cutoff)
+        {
+            return Err(ApiError::new(
+                ErrorCode::Unauthorized,
+                "admin session revoked",
+            ));
+        }
         // 低7（v0.1.26）：按 id 单查，不再每请求 list_admins 全表扫。
         let admin = state
             .store
@@ -1188,11 +1370,14 @@ impl FromRequestParts<Arc<AppState>> for AdminAuth {
     }
 }
 
-/// 签发管理员会话 Cookie 值。
+/// 签发管理员会话 Cookie 值（A42-L11：带签发时刻 iat，
+/// 供吊销表按签发时刻判定；旧格式 admin|exp 验签时
+/// iat 按 exp-12h 近似，升级不踢全部管理员）。
 pub fn sign_admin_cookie(secret: &str, admin_id: i64, exp_epoch: i64) -> String {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
-    let msg = format!("{admin_id}|{exp_epoch}");
+    let iat = chrono::Utc::now().timestamp();
+    let msg = format!("{admin_id}|{iat}|{exp_epoch}");
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac key");
     mac.update(msg.as_bytes());
     let sig = hex::encode(mac.finalize().into_bytes());
@@ -1202,23 +1387,45 @@ pub fn sign_admin_cookie(secret: &str, admin_id: i64, exp_epoch: i64) -> String 
     )
 }
 
-/// 验签管理员会话 Cookie，返回 admin_id（角色以 DB 为准，调用方再查）。
-pub fn verify_admin_cookie(secret: &str, cookie: &str) -> Option<i64> {
+/// 验签管理员会话 Cookie，返回 (admin_id, iat)（角色以
+/// DB 为准，调用方再查）。A42-L11：签名后多余段拒绝
+/// （旧版忽略，拼接变体与原 Cookie 等效）。
+pub fn verify_admin_cookie(secret: &str, cookie: &str) -> Option<(i64, i64)> {
     use base64::Engine;
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
+    if cookie.len() > 512 {
+        return None;
+    }
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(cookie)
         .ok()?;
     let text = String::from_utf8(raw).ok()?;
-    let mut parts = text.split('|');
-    let admin_id: i64 = parts.next()?.parse().ok()?;
-    let exp: i64 = parts.next()?.parse().ok()?;
-    let sig = parts.next()?;
-    if chrono::Utc::now().timestamp() > exp {
+    let parts: Vec<&str> = text.split('|').collect();
+    let (admin_id, iat, exp, sig, msg) = match parts.as_slice() {
+        [id, iat, exp, sig] => {
+            let admin_id: i64 = id.parse().ok()?;
+            let iat: i64 = iat.parse().ok()?;
+            let exp: i64 = exp.parse().ok()?;
+            (admin_id, iat, exp, *sig, format!("{admin_id}|{iat}|{exp}"))
+        }
+        // 旧格式 admin|exp|sig：iat 近似 exp-12h。
+        [id, exp, sig] => {
+            let admin_id: i64 = id.parse().ok()?;
+            let exp: i64 = exp.parse().ok()?;
+            (
+                admin_id,
+                exp - 12 * 3600,
+                exp,
+                *sig,
+                format!("{admin_id}|{exp}"),
+            )
+        }
+        _ => return None,
+    };
+    if chrono::Utc::now().timestamp() > exp || iat > chrono::Utc::now().timestamp() + 300 {
         return None;
     }
-    let msg = format!("{admin_id}|{exp}");
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).ok()?;
     mac.update(msg.as_bytes());
     let expected = mac.finalize().into_bytes();
@@ -1230,7 +1437,7 @@ pub fn verify_admin_cookie(secret: &str, cookie: &str) -> Option<i64> {
     if expected.as_slice().ct_eq(given.as_slice()).unwrap_u8() != 1 {
         return None;
     }
-    Some(admin_id)
+    Some((admin_id, iat))
 }
 
 // ---------------------------------------------------------------------------
@@ -2118,6 +2325,43 @@ mod csrf_tests {
     }
 
     #[test]
+    fn csrf_edge_parity_with_ssr() {
+        // F42-L3：尾点域名+默认端口不误拒；IPv6 默认端口
+        // 归一；https 入口 http Origin 降级拒（可信对端）；
+        // 会话在第二个 Cookie 头时 Origin:null 拒。
+        let h = headers(&[
+            ("cookie", "iptv_portal_sid=abc"),
+            ("origin", "https://Example.COM.:443"),
+            ("host", "example.com"),
+        ]);
+        assert!(csrf_check(&h, &Method::POST, None));
+        let h = headers(&[
+            ("cookie", "iptv_portal_sid=abc"),
+            ("origin", "https://[::1]:443"),
+            ("host", "[::1]"),
+        ]);
+        assert!(csrf_check(&h, &Method::POST, None));
+        let internal: std::net::SocketAddr = "127.0.0.1:9000".parse().unwrap();
+        let h = headers(&[
+            ("cookie", "iptv_portal_sid=abc"),
+            ("origin", "http://example.com"),
+            ("host", "example.com"),
+            ("x-forwarded-proto", "https"),
+        ]);
+        assert!(!csrf_check(&h, &Method::POST, Some(internal)));
+        let mut h = headers(&[("origin", "null"), ("host", "example.com")]);
+        h.append(
+            header::COOKIE,
+            HeaderValue::from_str("iptv_locale=en").unwrap(),
+        );
+        h.append(
+            header::COOKIE,
+            HeaderValue::from_str("iptv_portal_sid=abc").unwrap(),
+        );
+        assert!(!csrf_check(&h, &Method::POST, None));
+    }
+
+    #[test]
     fn get_requests_unaffected() {
         let h = headers(&[
             ("cookie", "iptv_portal_sid=abc"),
@@ -2193,6 +2437,67 @@ mod csrf_tests {
         assert_eq!(fold_login_identifier("user\u{2460}"), "user1");
         assert_eq!(fold_login_identifier("a\u{200b}dmin"), "admin");
         assert_eq!(fold_login_identifier("\u{0111}min"), "dmin");
+    }
+
+    #[test]
+    fn fold_login_identifier_a42_variants_and_cap() {
+        // A42-L1：ĸ/ŀ 中点/Cf 双向控制变体同桶；Mc 间距
+        // 标记不再全剥（过度折叠收窄）。
+        assert_eq!(fold_login_identifier("\u{0138}admin"), "kadmin");
+        assert_eq!(fold_login_identifier("a\u{0140}min"), "almin");
+        assert_eq!(fold_login_identifier("ad\u{2060}min"), "admin");
+        assert_eq!(fold_login_identifier("ad\u{200e}min"), "admin");
+        assert_eq!(fold_login_identifier("ad\u{202e}min"), "admin");
+        // A42-H1：超长标识哈希桶键有界且不同标识分桶。
+        let big1 = "\u{fdfa}".repeat(1000);
+        let big2 = "\u{fdfa}".repeat(1001);
+        let f1 = fold_login_identifier(&big1);
+        assert!(f1.len() < 80, "folded key must be bounded: {}", f1.len());
+        assert_ne!(f1, fold_login_identifier(&big2));
+        // A42-M1：known-good 精确键区分变体。
+        assert_ne!(
+            known_good_exact_key("user", "admin@x"),
+            known_good_exact_key("user", "adm\u{00ed}n@x")
+        );
+    }
+
+    #[test]
+    fn forwarded_trust_loopback_and_mapped_only() {
+        // A42-M6：私网 peer 默认不采信转发头；IPv4-mapped
+        // loopback 采信；XFF append 形态取可信链首个不可信。
+        let h = headers(&[("x-forwarded-for", "9.9.9.9, 1.2.3.4")]);
+        let private: std::net::SocketAddr = "192.168.1.10:1234".parse().unwrap();
+        assert_eq!(
+            client_ip(&h, Some(private)).as_deref(),
+            Some("192.168.1.10")
+        );
+        let mapped: std::net::SocketAddr = "[::ffff:127.0.0.1]:1234".parse().unwrap();
+        assert_eq!(
+            client_ip(&h, Some(mapped)).as_deref(),
+            Some("1.2.3.4"),
+            "append 式 XFF 首项为客户端自带，取链上首个不可信跳"
+        );
+        let loopback: std::net::SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let h2 = headers(&[("x-forwarded-for", "1.2.3.4")]);
+        assert_eq!(client_ip(&h2, Some(loopback)).as_deref(), Some("1.2.3.4"));
+    }
+
+    #[test]
+    fn admin_cookie_rejects_extra_segments() {
+        // A42-L11：签名后多余段拒绝；新格式带 iat。
+        let exp = chrono::Utc::now().timestamp() + 3600;
+        let cookie = sign_admin_cookie("test-secret-test-secret-test-secret", 7, exp);
+        let (id, iat) =
+            verify_admin_cookie("test-secret-test-secret-test-secret", &cookie).unwrap();
+        assert_eq!(id, 7);
+        assert!(iat <= chrono::Utc::now().timestamp());
+        use base64::Engine;
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&cookie)
+            .unwrap();
+        let tampered = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(format!("{}|extra", String::from_utf8(raw).unwrap()));
+        assert!(verify_admin_cookie("test-secret-test-secret-test-secret", &tampered).is_none());
     }
 
     #[test]

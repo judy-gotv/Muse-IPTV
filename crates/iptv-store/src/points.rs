@@ -50,15 +50,27 @@ impl Store {
                 let Some(row) = row else {
                     return Ok(None);
                 };
-                let balance = r_opt_i64(&row, "points_balance")?.unwrap_or(0);
+                // B42-L1：NULL 余额自愈为 0——旧版 adjust/
+                // 扣费恒失败、delta=0 返回 Some(0) 假成功。
+                let balance_opt = r_opt_i64(&row, "points_balance")?;
+                let balance = balance_opt.unwrap_or(0);
                 if delta == 0 {
+                    if balance_opt.is_none() {
+                        sqlx::query(&ph(
+                            "UPDATE app_user SET points_balance = 0 WHERE id = ?",
+                            self.dialect,
+                        ))
+                        .bind(user_id)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
                     return Ok(Some(balance));
                 }
                 // 余额接近 i64::MAX 时正增量同样溢出转 REAL：
                 // 守卫在 WHERE 里，超限/余额不足不写、返回 None。
                 let balance_cap = i64::MAX - delta.max(0);
                 let n = sqlx::query(&ph(
-                    "UPDATE app_user SET points_balance = points_balance + ?, updated_at = ? WHERE id = ? AND points_balance >= ? AND points_balance <= ?",
+                    "UPDATE app_user SET points_balance = COALESCE(points_balance, 0) + ?, updated_at = ? WHERE id = ? AND COALESCE(points_balance, 0) >= ? AND COALESCE(points_balance, 0) <= ?",
                     self.dialect,
                 ))
                 .bind(delta)
@@ -72,13 +84,14 @@ impl Store {
                 if n == 0 {
                     return Ok(None);
                 }
-                let new_balance: i64 = sqlx::query_scalar(&ph(
+                let new_balance: i64 = sqlx::query_scalar::<_, Option<i64>>(&ph(
                     "SELECT points_balance FROM app_user WHERE id = ?",
                     self.dialect,
                 ))
                 .bind(user_id)
                 .fetch_one(&mut *tx)
-                .await?;
+                .await?
+                .unwrap_or(0);
                 Ok::<Option<i64>, anyhow::Error>(Some(new_balance))
             }
             .await;
@@ -151,7 +164,20 @@ impl Store {
         {
             // 中17：touch 返回 false（租约已被吊销/过期）不再
             // 放行本分片——落到下面事务判定（Stale/NotFound）。
-            if self.touch_playback_lease(instance_uid, now).await? {
+            if self.touch_playback_lease(instance_uid, now).await?
+                // B42-L3：touch 后再复核吊销状态——复核与
+                // touch 间封号/改 Token 不再放行本分片，
+                // 落到事务判定 Stale。
+                && self
+                    .already_charged_fast_path(
+                        instance_uid,
+                        user_id,
+                        channel_id,
+                        subscription_token_version,
+                        now,
+                    )
+                    .await?
+            {
                 return Ok(ChargeOutcome::AlreadyCharged);
             }
         }
@@ -245,7 +271,7 @@ impl Store {
                     return Ok(ChargeOutcome::StaleInstance);
                 }
                 let charged_amount = r_i64(&row, "amount")?.max(0);
-                Self::mark_charged_tx(&mut conn, self.dialect, instance_uid, charged_amount, now)
+                Self::mark_charged_tx(&mut conn, self.dialect, instance_uid, charged_amount, from_epoch(epoch(now).max(last_activity))) // B42-L15 不回退
                     .await?;
                 return Ok(ChargeOutcome::AlreadyCharged);
             }
@@ -261,7 +287,7 @@ impl Store {
             .await?;
             if amount > 0 {
                 let deducted = sqlx::query(&ph(
-                    "UPDATE app_user SET points_balance = points_balance - ?, updated_at = ? WHERE id = ? AND points_balance >= ?",
+                    "UPDATE app_user SET points_balance = COALESCE(points_balance, 0) - ?, updated_at = ? WHERE id = ? AND COALESCE(points_balance, 0) >= ?",
                     self.dialect,
                 ))
                 .bind(amount)
@@ -276,7 +302,7 @@ impl Store {
                     return Ok(ChargeOutcome::InsufficientPoints);
                 }
             }
-            Self::mark_charged_tx(&mut conn, self.dialect, instance_uid, amount.max(0), now)
+            Self::mark_charged_tx(&mut conn, self.dialect, instance_uid, amount.max(0), from_epoch(epoch(now).max(last_activity)))
                 .await?;
             Ok(ChargeOutcome::Charged)
         }
@@ -545,41 +571,70 @@ impl Store {
             anyhow::bail!("distribute amount out of range: {amount}");
         }
         let balance_cap = i64::MAX - amount;
-        // B35-L9：死锁/BUSY 有界重试——单语句 UPDATE 死锁
-        // 即整句回滚未落库，重试不重复分发；非死锁错误
-        // （含连接中断、提交不确定）不重试防双发。
+        // B42-L1/L2：检查+分发同事务全有全无——旧版
+        // 检查与 UPDATE 非同事务，竞态下个别用户被
+        // WHERE 跳过静默少发、返回值易误读全员；NULL
+        // 余额被静默跳过；不更新 updated_at。现在事务
+        // 内计数→超限检查→UPDATE（COALESCE 自愈
+        // NULL）→核对受影响数==总数，不一致整批回滚
+        // 重试（并发新建用户/余额跨 cap），重试耗尽
+        // 明确报错不部分分发。
         let mut attempt = 0;
         loop {
+            let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
             let result = async {
+                let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_user")
+                    .fetch_one(&mut *tx)
+                    .await?;
                 let over: i64 = sqlx::query_scalar(&ph(
-                    "SELECT COUNT(*) FROM app_user WHERE points_balance > ?",
+                    "SELECT COUNT(*) FROM app_user WHERE COALESCE(points_balance, 0) > ?",
                     self.dialect,
                 ))
                 .bind(balance_cap)
-                .fetch_one(&self.pool)
+                .fetch_one(&mut *tx)
                 .await?;
                 if over > 0 {
                     anyhow::bail!("distribute refused: {over} user(s) balance near i64 max");
                 }
                 let n = sqlx::query(&ph(
-                    "UPDATE app_user SET points_balance = points_balance + ? WHERE points_balance <= ?",
+                    "UPDATE app_user SET points_balance = COALESCE(points_balance, 0) + ?, updated_at = ? WHERE COALESCE(points_balance, 0) <= ?",
                     self.dialect,
                 ))
                 .bind(amount)
+                .bind(epoch(Utc::now()))
                 .bind(balance_cap)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?
                 .rows_affected();
+                if n != total as u64 {
+                    anyhow::bail!(
+                        "distribute raced: {n} of {total} users updated, rolled back"
+                    );
+                }
                 Ok::<u64, anyhow::Error>(n)
             }
             .await;
             match result {
-                Ok(n) => return Ok(n),
-                Err(e) if is_deadlock_error(&e) && attempt < 3 => {
-                    attempt += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(50 * attempt as u64)).await;
+                Ok(n) => match tx.commit().await {
+                    Ok(()) => return Ok(n),
+                    Err(e) if is_deadlock_error(&e) && attempt < 3 => {
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(50 * attempt as u64))
+                            .await;
+                    }
+                    Err(e) => return Err(e),
+                },
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    let raced = e.to_string().contains("distribute raced");
+                    if (raced || is_deadlock_error(&e)) && attempt < 3 {
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(50 * attempt as u64))
+                            .await;
+                        continue;
+                    }
+                    return Err(e);
                 }
-                Err(e) => return Err(e),
             }
         }
     }

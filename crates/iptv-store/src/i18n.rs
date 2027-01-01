@@ -29,16 +29,50 @@ fn row_to_override(r: &AnyRow) -> anyhow::Result<iptv_dto::I18nOverride> {
 impl Store {
     /// 全表读出（API 启动装入进程内覆盖表、后台列表页用）。
     pub async fn list_i18n_overrides(&self) -> anyhow::Result<Vec<iptv_dto::I18nOverride>> {
+        // B42-L20：(locale, key, id) 游标分页全量，
+        // 不再 10000 截断（覆盖表装载缺项静默失效）。
         let kc = key_col(self.dialect);
-        let rows = sqlx::query(&format!(
-            "SELECT id, locale, {kc}, value, updated_at FROM i18n_override ORDER BY locale ASC, {kc} ASC LIMIT 10001"
-        ))
-        .fetch_all(&self.pool)
-        .await?;
-        if rows.len() > 10000 {
-            tracing::warn!("list_i18n_overrides truncated at 10000 rows");
+        let mut out = Vec::new();
+        let mut after: Option<(String, String, i64)> = None;
+        loop {
+            let rows = match &after {
+                None => {
+                    sqlx::query(&format!(
+                        "SELECT id, locale, {kc}, value, updated_at FROM i18n_override ORDER BY locale ASC, {kc} ASC, id ASC LIMIT 1000"
+                    ))
+                    .fetch_all(&self.pool)
+                    .await?
+                }
+                Some((locale, key, id)) => {
+                    sqlx::query(&ph(
+                        &format!(
+                            "SELECT id, locale, {kc}, value, updated_at FROM i18n_override WHERE locale > ? OR (locale = ? AND {kc} > ?) OR (locale = ? AND {kc} = ? AND id > ?) ORDER BY locale ASC, {kc} ASC, id ASC LIMIT 1000"
+                        ),
+                        self.dialect,
+                    ))
+                    .bind(locale)
+                    .bind(locale)
+                    .bind(key)
+                    .bind(locale)
+                    .bind(key)
+                    .bind(id)
+                    .fetch_all(&self.pool)
+                    .await?
+                }
+            };
+            if rows.is_empty() {
+                break;
+            }
+            for r in &rows {
+                let item = row_to_override(r)?;
+                after = Some((item.locale.clone(), item.key.clone(), item.id));
+                out.push(item);
+            }
+            if rows.len() < 1000 {
+                break;
+            }
         }
-        rows.iter().take(10000).map(row_to_override).collect()
+        Ok(out)
     }
 
     /// 读库装入 `I18n` 进程内覆盖表用的 Map（key 为 `(locale, key)`）。

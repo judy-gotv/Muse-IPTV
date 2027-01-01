@@ -57,6 +57,7 @@ admin-add-epg-source = 添加节目表源
 admin-program-preview = 节目预览
 admin-points-amount = 分发点数
 admin-points-balance = 积分余额
+admin-points-delta = 调整积分（余额 { $balance }；正数加分、负数扣分、留空不改）
 admin-points-distribute = 批量分发积分
 admin-points-distribute-hint = 给全部用户各加指定点数（不是只当前页）。
 admin-points-distribute-confirm = 给全部用户各加 { $amount } 点积分吗？这会影响所有用户，不只是当前页。

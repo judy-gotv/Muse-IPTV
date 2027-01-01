@@ -23,6 +23,8 @@
 #   --uninstall         卸载二进制/site/unit（保留 .env 与数据）
 #   --purge             必须与 --uninstall 同用：连 .env 与数据一并删除
 #                       （单独使用直接报错，不会误当安装/升级跑）
+#   --yes               跳过 --uninstall --purge 的交互确认（自动化用；
+#                       只影响 purge 确认，不影响其他交互）
 #   -h / --help         显示本帮助
 #
 # 行为：
@@ -48,6 +50,7 @@ SKIP_ATTESTATION=0
 SKIP_DB_SNAPSHOT=0
 UNINSTALL=0
 PURGE=0
+ASSUME_YES=0
 # M3: whether the target version was explicitly requested
 # (--version / VERSION env) vs resolved from latest.
 VERSION_EXPLICIT=0
@@ -76,6 +79,7 @@ while [ $# -gt 0 ]; do
     --skip-db-snapshot) SKIP_DB_SNAPSHOT=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --purge) PURGE=1; shift ;;
+    --yes) ASSUME_YES=1; shift ;;
     -h|--help)
       # B-L9: embedded help text -- `curl | sh -s -- --help`
       # has no script file for sed to read ($0 is "sh").
@@ -102,6 +106,7 @@ Muse-IPTV 一键安装脚本（Linux / macOS）
   --uninstall         卸载二进制/site/unit（保留 .env 与数据）
   --purge             必须与 --uninstall 同用：连 .env 与数据一并删除
                       （单独使用直接报错，不会误当安装/升级跑）
+  --yes               跳过 --uninstall --purge 的交互确认（自动化用）
   -h / --help         显示本帮助
 行为：
   全新安装：交互式问端口 / 账号 / 密码（明文显示，核对后确认），再下载安装。
@@ -130,7 +135,14 @@ if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1
 fi
 
 # 端口早校验：别等查完最新版才发现端口非法。
-valid_port() { case "$1" in ''|*[!0-9]*) return 1 ;; *) [ "$1" -ge 1 ] && [ "$1" -le 65535 ] ;; esac; }
+valid_port() {
+  # B42-L13: length-cap before numeric compare; an over-long
+  # digit string made [ -ge ] error out instead of returning
+  # a clean invalid.
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  [ "${#1}" -le 5 ] || return 1
+  [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
 normalize_port() { # strip leading zeros (0008081 -> 8081) so
   # string comparison with CURRENT_PORT does not churn (B37-L20)
   _np="$1"
@@ -190,9 +202,22 @@ ver_lt() {
   _a1="${_a%%.*}"; _ar="${_a#*.}"; _a2="${_ar%%.*}"; _a3="${_ar#*.}"
   _b1="${_b%%.*}"; _br="${_b#*.}"; _b2="${_br%%.*}"; _b3="${_br#*.}"
   case "$_a1$_a2$_a3$_b1$_b2$_b3" in *[!0-9]*) return 1 ;; esac
-  if [ "$_a1" -ne "$_b1" ]; then [ "$_a1" -lt "$_b1" ]; return; fi
-  if [ "$_a2" -ne "$_b2" ]; then [ "$_a2" -lt "$_b2" ]; return; fi
-  if [ "$_a3" -ne "$_b3" ]; then [ "$_a3" -lt "$_b3" ]; return; fi
+  # B42-L13: compare segments as normalized digit strings
+  # (length, then lexical) so a huge segment cannot overflow
+  # [ -ne ] and silently read as "not less" (downgrade bypass).
+  _num_cmp() { # echoes -1/0/1 for $1 vs $2 (digit strings)
+    _x="$1"; _y="$2"
+    while [ "${#_x}" -gt 1 ]; do case "$_x" in 0*) _x="${_x#0}" ;; *) break ;; esac; done
+    while [ "${#_y}" -gt 1 ]; do case "$_y" in 0*) _y="${_y#0}" ;; *) break ;; esac; done
+    if [ "${#_x}" -ne "${#_y}" ]; then
+      if [ "${#_x}" -lt "${#_y}" ]; then echo -1; else echo 1; fi
+    elif [ "$_x" = "$_y" ]; then echo 0
+    elif [ "$(printf '%s\n%s\n' "$_x" "$_y" | sort | head -1)" = "$_x" ]; then echo -1
+    else echo 1; fi
+  }
+  _c="$(_num_cmp "$_a1" "$_b1")"; [ "$_c" != "0" ] && { [ "$_c" = "-1" ]; return; }
+  _c="$(_num_cmp "$_a2" "$_b2")"; [ "$_c" != "0" ] && { [ "$_c" = "-1" ]; return; }
+  _c="$(_num_cmp "$_a3" "$_b3")"; [ "$_c" != "0" ] && { [ "$_c" = "-1" ]; return; }
   if [ -n "$_a_pre" ] && [ -z "$_b_pre" ]; then return 0; fi
   if [ -z "$_a_pre" ] && [ -n "$_b_pre" ]; then return 1; fi
   if [ -n "$_a_pre" ] && [ "$_a_pre" != "$_b_pre" ]; then
@@ -277,9 +302,14 @@ env_parse() { # env_parse KEY (stdin=.env) -> last value or empty
       # (DATABASE_URL="sqlite:..." # note); previously it fell
       # into the unquoted branch, kept the quotes, and the DB
       # snapshot was silently skipped as "not SQLite".
-      if (v ~ /^".*"[ \t]*(#.*)?$/) {
+      # B42-L8: first closing quote wins. The greedy form
+      # parsed "a" # "b" as a" # "b; a value containing an
+      # embedded quote now falls through unquoted (residual
+      # quote is warned/hard-failed by callers) instead of
+      # silently merging comment text into the value.
+      if (v ~ /^"[^"]*"[ \t]*(#.*)?$/) {
         sub(/^"/, "", v); sub(/"[ \t]*(#.*)?$/, "", v)
-      } else if (v ~ /^'"'"'.*'"'"'[ \t]*(#.*)?$/) {
+      } else if (v ~ /^'"'"'[^'"'"']*'"'"'[ \t]*(#.*)?$/) {
         sub(/^'"'"'/, "", v); sub(/'"'"'[ \t]*(#.*)?$/, "", v)
       } else {
         sub(/[ \t]+#.*$/, "", v)
@@ -419,23 +449,56 @@ run_with_timeout() { # run_with_timeout 秒 命令...
     gtimeout "$_rwt_secs" "$@"
   elif command -v perl >/dev/null 2>&1; then
     # B37-L24: macOS ships neither timeout nor gtimeout but has
-    # perl; alarm+exec bounds the call (exit 142 on SIGALRM,
-    # treated as cannot-check by the attestation caller via
-    # output classification; rc 124 convention kept below).
-    perl -e 'alarm shift; exec @ARGV or exit 127' "$_rwt_secs" "$@"
-    _rwt_rc=$?
-    if [ "$_rwt_rc" = "142" ]; then return 124; fi
-    return "$_rwt_rc"
+    # perl. B42-L15: fork into its own process group so a
+    # timeout kills gh AND its children (alarm+exec only killed
+    # gh itself, orphaning helpers), and the parent knows the
+    # timeout fired -- a natural exit 142 is no longer
+    # misread as a timeout.
+    perl -e '
+      my $secs = shift @ARGV;
+      my $pid = fork();
+      if (!defined $pid) { exit 127; }
+      if ($pid == 0) { setpgrp(0, 0); exec @ARGV or exit 127; }
+      my $timed_out = 0;
+      local $SIG{ALRM} = sub { $timed_out = 1; kill "TERM", -$pid; };
+      alarm $secs;
+      waitpid($pid, 0);
+      my $status = $?;
+      alarm 0;
+      if ($timed_out) {
+        # Grace period, then force-kill the group.
+        my $deadline = time() + 2;
+        while (time() < $deadline && kill(0, -$pid)) { select(undef, undef, undef, 0.1); }
+        kill "KILL", -$pid;
+        exit 124;
+      }
+      exit($status >> 8) if ($status & 127) == 0;
+      exit(128 + ($status & 127));
+    ' "$_rwt_secs" "$@"
+    return $?
   else
-    # Watchdog fallback: background killer, same rc convention.
+    # Watchdog fallback: background killer. B42-L15: a marker
+    # file records that the watchdog fired, so the caller sees
+    # the conventional 124 (cannot-check) instead of 143.
+    _rwt_marker="$(mktemp)" || _rwt_marker=""
+    [ -n "$_rwt_marker" ] && rm -f "$_rwt_marker"
     "$@" &
     _rwt_pid=$!
-    ( sleep "$_rwt_secs"; kill -TERM "$_rwt_pid" 2>/dev/null ) &
+    ( sleep "$_rwt_secs"
+      if kill -0 "$_rwt_pid" 2>/dev/null; then
+        [ -n "$_rwt_marker" ] && touch "$_rwt_marker" 2>/dev/null
+        kill -TERM "$_rwt_pid" 2>/dev/null
+      fi ) &
     _rwt_watch=$!
     wait "$_rwt_pid" 2>/dev/null
     _rwt_rc=$?
     kill "$_rwt_watch" 2>/dev/null || true
     wait "$_rwt_watch" 2>/dev/null || true
+    if [ -n "$_rwt_marker" ] && [ -e "$_rwt_marker" ]; then
+      rm -f "$_rwt_marker"
+      return 124
+    fi
+    [ -n "$_rwt_marker" ] && rm -f "$_rwt_marker"
     return "$_rwt_rc"
   fi
 }
@@ -474,6 +537,25 @@ internal_health_port() { # internal_health_port KEY 默认端口 -> 端口（.en
   esac
   echo "$2"
 }
+bind_host_of() { # bind_host_of 地址 -> 主机部分（无/非法则 0.0.0.0）
+  # B42-M7: preserve the user's gateway bind host across
+  # upgrade/port-change. Rewriting 127.0.0.1:<port> (reverse
+  # proxy hardening) back to 0.0.0.0 silently re-exposed the
+  # gateway to the public network.
+  _bh="$1"
+  case "$_bh" in
+    \[\]*\]:*) _bh="${_bh%%\]:*}]" ;;
+    *:*) _bh="${_bh%:*}" ;;
+    *) echo "0.0.0.0"; return 0 ;;
+  esac
+  case "$_bh" in
+    ''|*[!A-Za-z0-9._:%\[\]-]*) echo "0.0.0.0" ;;
+    *) echo "$_bh" ;;
+  esac
+}
+gateway_bind_host() { # current GATEWAY_BIND_ADDR host from .env
+  bind_host_of "$(env_val "$CONF_DIR/.env" GATEWAY_BIND_ADDR 2>/dev/null)"
+}
 # --- M9: pre-upgrade DB snapshot ---
 # Rollback used to restore binaries/site/.env/units but never the
 # database: a new version that migrated (or corrupted) the schema
@@ -493,6 +575,38 @@ DB_SNAPSHOT_DB=""
 # (?mode=rwc etc.) are stripped. Prints the path, or empty when
 # DATABASE_URL is not a file-backed SQLite URL (non-SQLite, or
 # :memory:); snapshot_db distinguishes those for its message.
+db_url_is_memory() { # db_url_is_memory URL -> 0 if in-memory sqlite
+  # B42-L9: precise parse, not substring. A real file whose
+  # path contains mode=memory or :memory: (sqlite:///data/
+  # mode=memory.db) used to be judged a memory DB and the
+  # snapshot silently skipped. Memory iff the path segment
+  # (before ?) is exactly :memory:, or the query carries an
+  # exact mode=memory parameter.
+  _u="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  case "$_u" in
+    sqlite://*) _rest="${_u#sqlite://}" ;;
+    sqlite:*) _rest="${_u#sqlite:}" ;;
+    *) return 1 ;;
+  esac
+  case "$_rest" in file:*) _rest="${_rest#file:}" ;; esac
+  _path="${_rest%%\?*}"
+  case "$_path" in
+    ':memory:'|'') [ "$_path" = ":memory:" ] && return 0 ;;
+  esac
+  case "$_rest" in
+    *\?*)
+      _query="${_rest#*\?}"
+      _old_ifs="$IFS"; IFS='&'
+      for _param in $_query; do
+        IFS="$_old_ifs"
+        [ "$_param" = "mode=memory" ] && return 0
+        IFS='&'
+      done
+      IFS="$_old_ifs"
+      ;;
+  esac
+  return 1
+}
 db_url_kind() { # -> sqlite|memory|other
   _url="$(env_val "$CONF_DIR/.env" DATABASE_URL 2>/dev/null)"
   # B37-L14: scheme is case-insensitive (SQLITE:// used to be
@@ -500,11 +614,9 @@ db_url_kind() { # -> sqlite|memory|other
   # file: URI form and mode=memory are recognised too.
   _lower="$(printf '%s' "$_url" | tr '[:upper:]' '[:lower:]')"
   case "$_lower" in
-    ''|sqlite:*)
-      case "$_lower" in
-        *':memory:'*|*'mode=memory'*) echo memory ;;
-        *) echo sqlite ;;
-      esac
+    '') echo sqlite ;;
+    sqlite:*)
+      if db_url_is_memory "$_url"; then echo memory; else echo sqlite; fi
       ;;
     *) echo other ;;
   esac
@@ -562,9 +674,8 @@ db_path_from_env() { # -> sqlite file path, or empty if not file sqlite
   case "$(printf '%s' "$_db" | tr '[:upper:]' '[:lower:]')" in
     file:*) _db="$(printf '%s' "$_db" | cut -c6-)" ;;
   esac
-  case "$_lower" in
-    *'mode=memory'*) echo ""; return 0 ;;
-  esac
+  # B42-L9: exact mode=memory query / :memory: path only.
+  if db_url_is_memory "$_url"; then echo ""; return 0; fi
   _db="${_db%%\?*}"
   case "$_db" in
     ':memory:'|'') echo ""; return 0 ;;
@@ -641,11 +752,21 @@ snapshot_db() { # snapshot_db 目标目录 [DB路径]；失败返回 1（调用�
     echo "请核对 $CONF_DIR/.env 的 DATABASE_URL（相对路径按数据目录 $DATA_DIR 解析，服务 WorkingDirectory 与之一致）；数据库确实尚未创建时加 --skip-db-snapshot 重跑。" >&2
     return 1
   fi
+  # B42-L10: a pre-planted symlink at the (predictable)
+  # snapshot path would redirect the DB copy; refuse it, and
+  # create without -p so an existing foreign directory is
+  # never silently reused. Callers add a random suffix.
+  if [ -L "$_dest" ]; then
+    echo "错误：DB 快照目录 $_dest 是符号链，拒绝写入，已中止。" >&2
+    return 1
+  fi
   _dest_existed=0
   [ -d "$_dest" ] && _dest_existed=1
   # L4: backup/snapshot dirs hold the DB trio; 700 from creation,
   # not umask 755 with only the main file chmod 600.
-  (umask 077; mkdir -p "$_dest") 2>/dev/null || sudo mkdir -p "$_dest" || return 1
+  if [ "$_dest_existed" = "0" ]; then
+    (umask 077; mkdir "$_dest") 2>/dev/null || sudo mkdir "$_dest" || return 1
+  fi
   chmod 700 "$_dest" 2>/dev/null || sudo chmod 700 "$_dest" 2>/dev/null || true
   # L9/L16: clear any stale trio in the destination first, so a
   # leftover -wal from an earlier partial snapshot can never pair
@@ -683,6 +804,13 @@ snapshot_db() { # snapshot_db 目标目录 [DB路径]；失败返回 1（调用�
     elif [ "${NO_SERVICE:-0}" = "1" ]; then
       echo "警告：无 sqlite3 命令且为 --no-service，DB 快照为文件三件套拷贝；若旧进程仍在运行，快照可能不一致，请先手动停服。"
     fi
+    # B42-L10: first-install keep snapshots before any stop;
+    # a trio copy under a live writer can tear. sqlite3
+    # .backup above is consistent online; only warn here,
+    # where the fallback copy is what will happen.
+    if binaries_running; then
+      echo "警告：检测到 Muse-IPTV 进程仍在运行且快照走三件套拷贝（无 sqlite3 .backup），快照可能不一致；建议先停服或安装 sqlite3 后重跑。"
+    fi
     # B37-M5: cp -L dereferences -- cp -a on a symlinked DB
     # (common: DB on a big disk via symlink) snapshots the
     # link itself, pointing at the live migrated database.
@@ -719,12 +847,26 @@ snapshot_db() { # snapshot_db 目标目录 [DB路径]；失败返回 1（调用�
 }
 restore_db_snapshot() { # 把快照拷回原位（不消费快照，可反复恢复）
   [ -n "${DB_SNAPSHOT_DIR:-}" ] && [ -f "$DB_SNAPSHOT_DIR/iptv.db" ] && [ -n "${DB_SNAPSHOT_DB:-}" ] || return 1
+  # B42-M11: resolve a symlinked DB to its real target and
+  # write there, preserving the link. The old mv replaced
+  # the link itself with a regular file, orphaning the real
+  # database on the big disk it pointed at.
+  _db_target="$DB_SNAPSHOT_DB"
+  _link_hops=0
+  while [ -L "$_db_target" ] && [ "$_link_hops" -lt 10 ]; do
+    _link_dest="$(readlink "$_db_target")" || break
+    case "$_link_dest" in
+      /*) _db_target="$_link_dest" ;;
+      *) _db_target="$(dirname "$_db_target")/$_link_dest" ;;
+    esac
+    _link_hops=$((_link_hops + 1))
+  done
   # B37-L13/M5: copy to temp names first (cp -L, never restore
   # a symlink), then rename into place; a copy failure midway
   # (disk full) leaves the current DB untouched instead of
-  # deleted. wal/shm follow the same rule; a snapshot without
-  # wal/shm removes the target's stale pair after the swap.
-  _rt="$DB_SNAPSHOT_DB.restore-$$"
+  # deleted. Temps sit next to the real target so the rename
+  # stays on one filesystem.
+  _rt="$_db_target.restore-$$"
   rm -f "$_rt" "$_rt-wal" "$_rt-shm" 2>/dev/null || sudo rm -f "$_rt" "$_rt-wal" "$_rt-shm" 2>/dev/null || true
   cp -aL "$DB_SNAPSHOT_DIR/iptv.db" "$_rt" 2>/dev/null || sudo cp -aL "$DB_SNAPSHOT_DIR/iptv.db" "$_rt" || { rm -f "$_rt" 2>/dev/null || sudo rm -f "$_rt" 2>/dev/null || true; return 1; }
   for _sfx in -wal -shm; do
@@ -733,15 +875,24 @@ restore_db_snapshot() { # 把快照拷回原位（不消费快照，可反复恢
     fi
   done
   chmod 600 "$_rt" 2>/dev/null || sudo chmod 600 "$_rt" 2>/dev/null || true
-  mv -f "$_rt" "$DB_SNAPSHOT_DB" 2>/dev/null || sudo mv -f "$_rt" "$DB_SNAPSHOT_DB" || return 1
+  # B42-M11: move the target's wal/shm out of the way BEFORE
+  # swapping the main file, so no crash window pairs the
+  # restored main DB with the new version's WAL (SQLite
+  # would replay it into the restored database). Also clear
+  # link-path wal/shm when the DB is a symlink.
   for _sfx in -wal -shm; do
-    if [ -e "$_rt$_sfx" ]; then
-      mv -f "$_rt$_sfx" "$DB_SNAPSHOT_DB$_sfx" 2>/dev/null || sudo mv -f "$_rt$_sfx" "$DB_SNAPSHOT_DB$_sfx" || return 1
-    else
+    rm -f "$_db_target$_sfx" 2>/dev/null || sudo rm -f "$_db_target$_sfx" 2>/dev/null || true
+    if [ "$_db_target" != "$DB_SNAPSHOT_DB" ]; then
       rm -f "$DB_SNAPSHOT_DB$_sfx" 2>/dev/null || sudo rm -f "$DB_SNAPSHOT_DB$_sfx" 2>/dev/null || true
     fi
   done
-  chmod 600 "$DB_SNAPSHOT_DB" 2>/dev/null || sudo chmod 600 "$DB_SNAPSHOT_DB" 2>/dev/null || true
+  mv -f "$_rt" "$_db_target" 2>/dev/null || sudo mv -f "$_rt" "$_db_target" || return 1
+  for _sfx in -wal -shm; do
+    if [ -e "$_rt$_sfx" ]; then
+      mv -f "$_rt$_sfx" "$_db_target$_sfx" 2>/dev/null || sudo mv -f "$_rt$_sfx" "$_db_target$_sfx" || return 1
+    fi
+  done
+  chmod 600 "$_db_target" 2>/dev/null || sudo chmod 600 "$_db_target" 2>/dev/null || true
   return 0
 }
 check_health() { # check_health [期望版本 vX.Y.Z]：三路健康检查
@@ -810,16 +961,78 @@ restart_services() { # restart_services [期望版本]：重启五个服务并�
     return 0
   fi
 }
-wait_for_binaries_exit() { # wait_for_binaries_exit [秒]：轮询确认
-  # 5 个二进制进程都不在，返回 0/1（默认 10 秒）
-  _w=0
-  _w_max="${1:-10}"
-  while [ "$_w" -lt "$_w_max" ]; do
-    _running=0
-    for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
-      if pgrep -x "$_b" >/dev/null 2>&1 || pidof "$_b" >/dev/null 2>&1; then _running=1; break; fi
+binaries_running() { # -> 0 running, 1 not running, 2 cannot tell
+  # B42-M10: match THIS install's processes, not any same-name
+  # process on the host. Order: systemd MainPID per unit,
+  # then /proc exe paths against $BIN_DIR (Linux), then
+  # pgrep/pidof by name (macOS). With no tool at all the old
+  # code read constant failure as "exited" and restored the
+  # DB under a live process; now that is "cannot tell" and
+  # callers must not treat it as confirmed exit.
+  _br_tool=0
+  if [ "${OS_ID:-}" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
+    _br_tool=1
+    for _u in muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway; do
+      _pid="$(systemctl show -p MainPID --value "$_u" 2>/dev/null || true)"
+      case "$_pid" in
+        ''|*[!0-9]*|0) ;;
+        *)
+          if kill -0 "$_pid" 2>/dev/null; then return 0; fi
+          ;;
+      esac
     done
-    [ "$_running" = "0" ] && return 0
+  fi
+  if [ -d /proc ]; then
+    _br_tool=1
+    for _exe in /proc/[0-9]*/exe; do
+      [ -e "$_exe" ] || continue
+      _target="$(readlink "$_exe" 2>/dev/null || true)"
+      _target="${_target% (deleted)}"
+      if [ -n "${BIN_DIR:-}" ]; then
+        case "$_target" in
+          "$BIN_DIR"/iptv-api|"$BIN_DIR"/iptv-worker|"$BIN_DIR"/iptv-portal|"$BIN_DIR"/iptv-admin|"$BIN_DIR"/iptv-gateway)
+            return 0 ;;
+        esac
+      else
+        case "$_target" in
+          */iptv-api|*/iptv-worker|*/iptv-portal|*/iptv-admin|*/iptv-gateway)
+            return 0 ;;
+        esac
+      fi
+      # exe unreadable (other user's process): fall back to
+      # comm for that pid, conservatively.
+      if [ -z "$_target" ]; then
+        _comm="$(cat "${_exe%/exe}/comm" 2>/dev/null || true)"
+        case "$_comm" in
+          iptv-api|iptv-worker|iptv-portal|iptv-admin|iptv-gateway) return 0 ;;
+        esac
+      fi
+    done
+    return 1
+  fi
+  if command -v pgrep >/dev/null 2>&1 || command -v pidof >/dev/null 2>&1; then
+    for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
+      if command -v pgrep >/dev/null 2>&1 && pgrep -x "$_b" >/dev/null 2>&1; then return 0; fi
+      if command -v pidof >/dev/null 2>&1 && pidof "$_b" >/dev/null 2>&1; then return 0; fi
+    done
+    return 1
+  fi
+  [ "$_br_tool" = "1" ] && return 1
+  return 2
+}
+wait_for_binaries_exit() { # wait_for_binaries_exit [秒]：轮询确认
+  # 本安装的 5 个二进制进程都不在，返回 0/1（默认 35 秒，
+  # 与 unit TimeoutStopSec=30 对齐，B42-M9）
+  _w=0
+  _w_max="${1:-35}"
+  while [ "$_w" -lt "$_w_max" ]; do
+    binaries_running
+    _br_rc=$?
+    if [ "$_br_rc" = "1" ]; then return 0; fi
+    if [ "$_br_rc" = "2" ]; then
+      echo "警告：无 /proc 且缺 pgrep/pidof，无法确认 Muse-IPTV 进程是否退出（不假定已退出）。" >&2
+      return 1
+    fi
     _w=$((_w + 1)); sleep 1
   done
   return 1
@@ -830,7 +1043,7 @@ abort_upgrade_after_stop_failure() { # B2（v0.1.18）：停服务后进程
   # 先把 5 个服务 restart 回旧版本（已停的拉起、还挂着的由
   # systemd 按 unit 超时处理），再非零退出。重启也失败时明确
   # 提示手动恢复命令，绝不静默留停服。
-  echo "错误：停止服务后 10 秒内仍有二进制进程在运行，放弃升级（未覆盖任何文件）。"
+  echo "错误：停止服务后 35 秒内仍有二进制进程在运行，放弃升级（未覆盖任何文件）。"
   echo "正在把五个服务重新启动回旧版本，避免站点停服…"
   if systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || sudo systemctl restart muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null; then
     echo "五个服务已恢复运行（旧版本，未升级）。请检查进程未退出的原因：systemctl status muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway --no-pager"
@@ -911,23 +1124,28 @@ stop_services_for_rollback() {
   # Returns 0 only when exit is confirmed; the caller then
   # restores binaries/.env but must NOT restore the DB under a
   # live process (snapshot kept + manual commands printed).
-  # Wait up to 30s: unit TimeoutStopSec can exceed the old 10s.
+  # Wait up to 35s: unit TimeoutStopSec=30 (B42-M9) plus margin.
   if [ "${OS_ID:-}" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
     echo "回滚前先停止五个服务，避免新版进程继续写已恢复的文件/数据库…"
     systemctl stop muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || sudo systemctl stop muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway 2>/dev/null || echo "警告：回滚前停止服务失败，继续确认进程是否退出。"
-    if wait_for_binaries_exit 30; then
+    if wait_for_binaries_exit 35; then
       return 0
     fi
-    echo "警告：停止后 30 秒内仍有 Muse-IPTV 进程在运行。"
+    echo "警告：停止后 35 秒内仍有 Muse-IPTV 进程在运行。"
     return 1
   fi
   # B-L8: non-systemd hosts (macOS, no systemctl, --no-service).
-  for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
-    if pgrep -x "$_b" >/dev/null 2>&1 || pidof "$_b" >/dev/null 2>&1; then
-      echo "警告：$_b 进程仍在运行（无 systemd 停服），请先手动停掉 Muse-IPTV 进程。"
-      return 1
-    fi
-  done
+  # B42-M10: path/PID-matched check; "cannot tell" is not exit.
+  binaries_running
+  _br_rc=$?
+  if [ "$_br_rc" = "0" ]; then
+    echo "警告：Muse-IPTV 进程仍在运行（无 systemd 停服），请先手动停掉 Muse-IPTV 进程。"
+    return 1
+  fi
+  if [ "$_br_rc" = "2" ]; then
+    echo "警告：无法确认 Muse-IPTV 进程是否退出（无 /proc 且缺 pgrep/pidof），不假定已退出。"
+    return 1
+  fi
   return 0
 }
 rollback_upgrade() { # rollback_upgrade 原因：逐个文件还原备份、清理
@@ -1069,12 +1287,10 @@ rollback_upgrade() { # rollback_upgrade 原因：逐个文件还原备份、清�
       # M3/B37-M4: wait for exit before touching the DB below;
       # unconfirmed exit skips the DB restore (manual commands).
       _fi_stop_confirmed=1
-      wait_for_binaries_exit 30 || { _fi_stop_confirmed=0; echo "警告：停止后仍有 Muse-IPTV 进程在运行。"; }
+      wait_for_binaries_exit 35 || { _fi_stop_confirmed=0; echo "警告：停止后仍有 Muse-IPTV 进程在运行。"; }
     else
       _fi_stop_confirmed=1
-      for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
-        if pgrep -x "$_b" >/dev/null 2>&1 || pidof "$_b" >/dev/null 2>&1; then _fi_stop_confirmed=0; fi
-      done
+      binaries_running || _fi_stop_confirmed=0
     fi
     for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
       rm -f "$BIN_DIR/$_b" "$BIN_DIR/.new-$_b" 2>/dev/null || sudo rm -f "$BIN_DIR/$_b" "$BIN_DIR/.new-$_b" 2>/dev/null || true
@@ -1173,7 +1389,9 @@ show_summary() { # 打印端口/账号与访问地址；密码仅首次安装打
 # 只在已安装检测后调一次（幂等）；临时文件用 mktemp，mv 失败报错退出。
 migrate_internal_bindings() {
   [ -f "$CONF_DIR/.env" ] || return 0
-  for _k in IPTV_PORTAL_ADDR IPTV_ADMIN_ADDR LEPTOS_SITE_ADDR; do
+  # B42-M8: BIND_ADDR joins the loop; host changes to
+  # loopback, the user's custom internal port is preserved.
+  for _k in BIND_ADDR IPTV_PORTAL_ADDR IPTV_ADMIN_ADDR LEPTOS_SITE_ADDR; do
     _cur="$(env_val "$CONF_DIR/.env" "$_k")"
     case "$_cur" in
       0.0.0.0:*)
@@ -1212,8 +1430,9 @@ change_port() { # change_port 新端口：改端口 + 同步默认形态
   # therefore checked explicitly instead of relying on set -e.
   _new_port="$1"
   _old_port="$CURRENT_PORT"
+  _bind_host="$(gateway_bind_host)"
   _old_base="$(env_val "$CONF_DIR/.env" PORTAL_BASE_URL)"
-  set_env_key "$CONF_DIR/.env" "GATEWAY_BIND_ADDR" "0.0.0.0:$_new_port" || { echo "错误：写入新端口到 .env 失败，未改端口。"; return 1; }
+  set_env_key "$CONF_DIR/.env" "GATEWAY_BIND_ADDR" "$_bind_host:$_new_port" || { echo "错误：写入新端口到 .env 失败，未改端口。"; return 1; }
   case "$_old_base" in
     http://127.0.0.1:*|http://localhost:*|'')
       # B37-L21: a missing PORTAL_BASE_URL used to stay missing,
@@ -1239,14 +1458,14 @@ change_port() { # change_port 新端口：改端口 + 同步默认形态
   fi
   echo "警告：新端口健康检查未通过，正在写回旧端口 $_old_port 并重启…"
   _wb_failed=0
-  set_env_key "$CONF_DIR/.env" "GATEWAY_BIND_ADDR" "0.0.0.0:$_old_port" || _wb_failed=1
+  set_env_key "$CONF_DIR/.env" "GATEWAY_BIND_ADDR" "$_bind_host:$_old_port" || _wb_failed=1
   if [ -n "$_old_base" ]; then
     set_env_key "$CONF_DIR/.env" "PORTAL_BASE_URL" "$_old_base" || _wb_failed=1
   else
     set_env_key "$CONF_DIR/.env" "PORTAL_BASE_URL" "http://127.0.0.1:$_old_port" || _wb_failed=1
   fi
   if [ "$_wb_failed" = "1" ]; then
-    echo "错误：写回旧端口失败，.env 可能仍指向新端口 $_new_port。请手动把 $CONF_DIR/.env 的 GATEWAY_BIND_ADDR 改回 0.0.0.0:$_old_port 后重启五个服务。"
+    echo "错误：写回旧端口失败，.env 可能仍指向新端口 $_new_port。请手动把 $CONF_DIR/.env 的 GATEWAY_BIND_ADDR 改回 $_bind_host:$_old_port 后重启五个服务。"
     return 1
   fi
   PORT="$_old_port"
@@ -1271,6 +1490,46 @@ case "$ARCH" in
   armv7l|armv7) ARCH_ID="armv7" ;;
   *) echo "不支持的架构: $ARCH"; exit 1 ;;
 esac
+
+# B42-L22: environment prechecks with friendly errors instead
+# of set -u crashes / post-install health failures.
+if [ -z "${HOME:-}" ]; then
+  HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
+  if [ -z "$HOME" ]; then
+    echo "错误：HOME 未设置且无法从 passwd 推导（cron/env -i 场景？），请设置 HOME 后重跑。"
+    exit 1
+  fi
+  export HOME
+  echo "注意：HOME 未设置，已按当前用户推导为 $HOME。"
+fi
+if [ "$OS_ID" = "linux" ]; then
+  if [ -f /etc/alpine-release ] || { command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; }; then
+    echo "错误：检测到 musl libc（Alpine 等）；Release 包为 glibc 构建，无法在此运行。请改用 Docker 镜像部署，或在 glibc 发行版上安装。"
+    exit 1
+  fi
+  _glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{ print $2 }')"
+  case "$_glibc" in
+    [0-9]*.[0-9]*)
+      _glibc_major="${_glibc%%.*}"; _glibc_minor="${_glibc#*.}"; _glibc_minor="${_glibc_minor%%.*}"
+      case "$_glibc_major$_glibc_minor" in *[!0-9]*) ;;
+        *)
+          if [ "$_glibc_major" -lt 2 ] || { [ "$_glibc_major" = "2" ] && [ "$_glibc_minor" -lt 35 ]; }; then
+            echo "错误：glibc $_glibc 低于包要求的 2.35，二进制无法运行。请升级系统或改用 Docker 镜像部署。"
+            exit 1
+          fi
+          ;;
+      esac
+      ;;
+  esac
+fi
+if [ "$OS_ID" = "macos" ] && [ "$ARCH_ID" = "x86_64" ]; then
+  # B42-L22: under Rosetta uname reports x86_64 on Apple
+  # Silicon; install the native arm64 package instead.
+  if [ "$(sysctl -in sysctl.proc_translated 2>/dev/null || echo 0)" = "1" ]; then
+    echo "注意：检测到 Rosetta 转译（Apple Silicon），改装原生 arm64 包。"
+    ARCH_ID="aarch64"
+  fi
+fi
 
 # 配置目录（/etc/muse-iptv/.env，不可写时用 ~/.config/muse-iptv/.env）
 if [ -w /etc ] || [ -d /etc/muse-iptv ]; then
@@ -1441,6 +1700,11 @@ if [ -f "$CONF_DIR/.env" ]; then
     if [ "$_variants" -gt "$_exact" ]; then
       echo "警告：$CONF_DIR/.env 里有 $_k 的大小写变体行（共 $_variants 行），变体行不会被服务读取，请改成全大写 $_k 或删除。"
     fi
+    # B42-L8: a parsed value still carrying a quote means
+    # malformed/embedded quoting; readers disagree on it.
+    case "$(env_val "$CONF_DIR/.env" "$_k")" in
+      '"'*) echo "警告：$CONF_DIR/.env 里 $_k 的值带残留引号（引号不成对或值内嵌引号），不同读取方式解析不一致，请修正。" ;;
+    esac
   done
 elif [ -f "$CONF_DIR/version" ] && [ -e "$PREFIX/bin/iptv-gateway" ]; then
   # B-L2: binaries + version exist but .env is gone: that is a
@@ -1465,7 +1729,7 @@ if [ "$UNINSTALL" = "1" ]; then
   # B37-L18: confirm processes actually exited before deleting
   # binaries/data; a manually started process surviving purge
   # would recreate the DB or write into deleted directories.
-  if ! wait_for_binaries_exit 15; then
+  if ! wait_for_binaries_exit 35; then
     if [ "$PURGE" = "1" ]; then
       echo "错误：仍有 Muse-IPTV 进程在运行，已中止 purge（配置与数据未删除）。请先停掉全部 Muse-IPTV 进程再重跑 --uninstall --purge。"
       exit 1
@@ -1493,7 +1757,7 @@ if [ "$UNINSTALL" = "1" ]; then
   [ -e "$BIN_DIR/site" ] && _uninstall_failed=1
   [ -e "$CONF_DIR/version" ] && _uninstall_failed=1
   if [ "$PURGE" = "1" ]; then
-    if ask_no "确认连配置 $CONF_DIR 与数据 $DATA_DIR 一并删除（不可恢复）？"; then
+    if [ "$ASSUME_YES" = "1" ] || ask_no "确认连配置 $CONF_DIR 与数据 $DATA_DIR 一并删除（不可恢复）？"; then
       rm -rf "$CONF_DIR" "$DATA_DIR" 2>/dev/null || sudo rm -rf "$CONF_DIR" "$DATA_DIR" || { echo "错误：删除配置/数据失败，请手动删除 $CONF_DIR 与 $DATA_DIR"; exit 1; }
       for _d in "$BIN_DIR".bak-*; do
         [ -d "$_d" ] || continue
@@ -1600,6 +1864,12 @@ if [ "$INSTALLED" = "1" ] && [ "$VERSION" = "$INSTALLED_VERSION" ] && [ "$REINST
     fi
   fi
   echo "已是最新版本 $VERSION，无需升级。如需改端口：sh install.sh --port <新端口>"
+  # B42-M4: this verdict follows releases/latest; if a newer
+  # release published without the latest mark (degraded
+  # publish), it is invisible here -- say so.
+  if [ "$VERSION_EXPLICIT" != "1" ]; then
+    echo "注意：版本判断跟随 GitHub releases/latest；若刚发布的新版未挂 latest，此处仍会显示旧版为最新，可用 --version <新版> 指定安装。"
+  fi
   exit 0
 fi
 
@@ -1796,7 +2066,21 @@ if tar -tvzf "$TMP/$FILE" 2>/dev/null | grep -q '^[lh]'; then
   echo "错误：包内含符号链/硬链接成员，已中止，未做任何修改。"
   exit 1
 fi
-tar -xzf "$TMP/$FILE" -C "$TMP"
+# B42-L14: member-type whitelist -- only regular files and
+# directories; device/fifo/socket members and setuid/setgid
+# bits must not land in $TMP (root extraction would create
+# device nodes / setuid files).
+if tar -tvzf "$TMP/$FILE" 2>/dev/null | grep -qE '^[^d-]'; then
+  echo "错误：包内含非常规成员（设备/fifo/socket 等），已中止，未做任何修改。"
+  exit 1
+fi
+if tar -tvzf "$TMP/$FILE" 2>/dev/null | grep -qE '^-..[sS]|^-.....[sS]'; then
+  echo "错误：包内含 setuid/setgid 文件，已中止，未做任何修改。"
+  exit 1
+fi
+# Strip archived permissions/owner on extraction where tar
+# supports it (binaries get chmod +x at install time anyway).
+tar --no-same-permissions --no-same-owner -xzf "$TMP/$FILE" -C "$TMP" 2>/dev/null || tar -xzf "$TMP/$FILE" -C "$TMP"
 # 包内布局：顶层目录 muse-iptv-<版本>-<os>-<arch>/ 下是
 # iptv-api / iptv-worker / iptv-portal / iptv-admin / iptv-gateway + README。
 # （旧脚本直接按 $TMP/iptv-api 取，顶层目录在就一定取不到——从未跑通过。）
@@ -1860,7 +2144,11 @@ fi
 # binaries record as BACKUP_MISSING, .env/units/DB snapshot
 # still happen. Previously the whole block was skipped.
 if [ "$INSTALLED" = "1" ]; then
-  _stamp="${INSTALLED_VERSION:-$(date +%Y%m%d%H%M%S)}"
+  # B42-L11: stamp comes from the version file; only a valid
+  # version shape may enter a path, anything else (含 / 等)
+  # falls back to a timestamp.
+  _stamp="${INSTALLED_VERSION:-}"
+  if ! valid_version "$_stamp"; then _stamp="$(date +%Y%m%d%H%M%S)"; fi
   # B37-M8: random suffix + mkdir without -p, retry on
   # collision, never reuse a leftover/pre-planted directory
   # (stale files would mix into this backup; a pre-planted
@@ -1943,7 +2231,7 @@ elif [ "$INSTALLED" = "0" ] && [ "${EXISTING_DB_ACTION:-}" = "keep" ] && [ -f "$
   # M9: first install over a kept old DB -- the new version may
   # migrate it before health fails; snapshot so the first-install
   # cleanup can put it back. Removed after verified success.
-  snapshot_db "$DATA_DIR/.pre-install-db-snapshot-$(date +%Y%m%d%H%M%S)-$$" "$DATA_DIR/iptv.db" || rollback_upgrade "安装前 DB 快照失败，放弃安装（未覆盖任何文件）"
+  snapshot_db "$DATA_DIR/.pre-install-db-snapshot-$(date +%Y%m%d%H%M%S)-$$-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')" "$DATA_DIR/iptv.db" || rollback_upgrade "安装前 DB 快照失败，放弃安装（未覆盖任何文件）"
 fi
 # 从此处起开始覆盖文件：失败时有备份还原旧版、首装清理本次
 # 文件（武装已在停服务前完成，见 N2-B1）。
@@ -2066,10 +2354,16 @@ else
   # 升级：保留原 .env，只做单端口布局迁移 + 本次改的端口。
   # M5: appends go through set_env_key too (sudo fallback);
   # a bare >> died on a root-owned .env for non-root reruns.
-  set_env_key "$CONF_DIR/.env" "GATEWAY_BIND_ADDR" "0.0.0.0:$PORT" || rollback_upgrade "写入 GATEWAY_BIND_ADDR 到 .env 失败"
-  if grep -q '^BIND_ADDR=0.0.0.0:' "$CONF_DIR/.env" 2>/dev/null || [ "$(env_val "$CONF_DIR/.env" BIND_ADDR | cut -c1-8)" = "0.0.0.0:" ]; then
-    set_env_key "$CONF_DIR/.env" "BIND_ADDR" "127.0.0.1:8080" || rollback_upgrade "写入 BIND_ADDR 到 .env 失败"
-  fi
+  # B42-M7: keep the existing bind host (127.0.0.1 reverse-
+  # proxy setups must not be silently re-exposed on upgrade).
+  _gw_host="$(gateway_bind_host)"
+  set_env_key "$CONF_DIR/.env" "GATEWAY_BIND_ADDR" "$_gw_host:$PORT" || rollback_upgrade "写入 GATEWAY_BIND_ADDR 到 .env 失败"
+  _bind_cur="$(env_val "$CONF_DIR/.env" BIND_ADDR)"
+  case "$_bind_cur" in
+    0.0.0.0:*)
+      # B42-M8: loopback host, preserved custom port.
+      set_env_key "$CONF_DIR/.env" "BIND_ADDR" "127.0.0.1:${_bind_cur#0.0.0.0:}" || rollback_upgrade "写入 BIND_ADDR 到 .env 失败" ;;
+  esac
   # B-M10: default-form origin (127.0.0.1/localhost any port)
   # follows the gateway port; a custom domain is left alone.
   _pb="$(env_val "$CONF_DIR/.env" PORTAL_BASE_URL)"
@@ -2160,11 +2454,17 @@ if [ "$OS_ID" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
   # ProtectSystem=full keeps /var and $HOME writable; skip it
   # only if the data dir lives under /usr or /etc.
   case "$DATA_DIR" in
+    # B42-M9: TimeoutStopSec=30 makes the stop budget
+    # explicit; installer exit confirmation waits 35s.
     /usr/*|/etc/*) UNIT_HARDENING="NoNewPrivileges=true
-PrivateTmp=true" ;;
+PrivateTmp=true
+LimitNOFILE=65536
+TimeoutStopSec=30" ;;
     *) UNIT_HARDENING="NoNewPrivileges=true
 PrivateTmp=true
-ProtectSystem=full" ;;
+ProtectSystem=full
+LimitNOFILE=65536
+TimeoutStopSec=30" ;;
   esac
   # M6: WorkingDirectory=$DATA_DIR in every unit, so a relative
   # DATABASE_URL resolves where snapshot_db looks (DATA_DIR),

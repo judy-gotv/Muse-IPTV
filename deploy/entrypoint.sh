@@ -32,10 +32,18 @@ SECRETS_LOCK=/app/data/.secrets.lock.d
 # back and win a fresh mkdir before touching the secrets file.
 # The lock is only removed by its owner (token match).
 LOCK_TOKEN="$$-$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+LOCK_HELD=0
 release_secrets_lock() {
+  # B42-L16: also release when we hold the lock but died
+  # before writing the owner file (trap is armed right after
+  # mkdir now); a waiter cannot have broken it inside the
+  # 10s same-owner observation window.
   if [ -f "$SECRETS_LOCK/owner" ] && [ "$(cat "$SECRETS_LOCK/owner" 2>/dev/null)" = "$LOCK_TOKEN" ]; then
     rm -rf "$SECRETS_LOCK"
+  elif [ "$LOCK_HELD" = "1" ] && [ ! -f "$SECRETS_LOCK/owner" ]; then
+    rm -rf "$SECRETS_LOCK"
   fi
+  LOCK_HELD=0
 }
 # L1: breaking a stale lock must not race a fresh holder.
 # The waiter records the owner token it first saw and only
@@ -53,6 +61,19 @@ _uptime_secs() {
   _up="$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)"
   case "$_up" in ''|*[!0-9]*) echo 0 ;; *) echo "$_up" ;; esac
 }
+# B42-L16: pick the clock source ONCE. Mixing /proc/uptime
+# and wall clock between rounds (uptime unreadable one round,
+# readable the next) made the same-owner observation jump by
+# the epoch/uptime difference and could break a live lock or
+# never break a stale one.
+if [ "$(_uptime_secs)" != "0" ]; then
+  _clock_mode="uptime"
+else
+  _clock_mode="wall"
+fi
+_now_secs() {
+  if [ "$_clock_mode" = "uptime" ]; then _uptime_secs; else date +%s; fi
+}
 while ! mkdir "$SECRETS_LOCK" 2>/dev/null; do
   _lock_i=$((_lock_i + 1))
   if [ "$_lock_i" -ge 120 ]; then
@@ -60,10 +81,7 @@ while ! mkdir "$SECRETS_LOCK" 2>/dev/null; do
     exit 1
   fi
   _cur_token="$(cat "$SECRETS_LOCK/owner" 2>/dev/null || true)"
-  _now_up="$(_uptime_secs)"
-  # B37-L9: /proc/uptime unreadable returned 0 forever and the
-  # stale break never fired; fall back to wall clock.
-  if [ "$_now_up" = "0" ]; then _now_up="$(date +%s)"; fi
+  _now_up="$(_now_secs)"
   # B-L2: owner file missing (holder crashed between mkdir
   # and writing owner) used to reset the observation timer
   # every round and never break. Empty token gets a sentinel
@@ -99,13 +117,15 @@ while ! mkdir "$SECRETS_LOCK" 2>/dev/null; do
   fi
   sleep 1
 done
-printf '%s\n' "$LOCK_TOKEN" > "$SECRETS_LOCK/owner"
-# L1: release the lock on TERM/INT/failure during secret init,
-# not only on the happy path (a killed init otherwise leaves a
-# lock the next boot must wait out).
+LOCK_HELD=1
+# L1/B42-L16: arm the release trap immediately after winning
+# mkdir, before writing the owner file; a kill/write failure
+# in between used to leave an ownerless lock that the next
+# boot had to wait out as stale.
 trap 'release_secrets_lock' EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
+printf '%s\n' "$LOCK_TOKEN" > "$SECRETS_LOCK/owner"
 ensure_secret() {
   _key="$1"
   case "$_key" in
@@ -121,9 +141,12 @@ ensure_secret() {
     # stripped); a quote-wrapped or space-padded hand edit is
     # a hard error, not a silently different secret.
     _val="$(sed -n "s/^$_key=//p" "$SECRETS_FILE" | tail -1 | tr -d '\r')"
+    # B42-L16: trailing quote / tab padding too -- they used
+    # to silently become a different secret than written.
+    _tab="$(printf '\t')"
     case "$_val" in
-      '"'*|"'"*|' '*|*' ')
-        echo "error: $_key in $SECRETS_FILE is quote-wrapped or space-padded; write it as plain KEY=value with no quotes, or delete $SECRETS_FILE and restart to regenerate." >&2
+      '"'*|"'"*|' '*|*' '|*'"'|*"'"|"$_tab"*|*"$_tab")
+        echo "error: $_key in $SECRETS_FILE is quote-wrapped or space/tab-padded; write it as plain KEY=value with no quotes, or delete $SECRETS_FILE and restart to regenerate." >&2
         exit 1
         ;;
     esac
@@ -177,6 +200,28 @@ ensure_secret() {
     echo "error: $_key has too little entropy (only $_distinct distinct characters); set a random $_key of at least 32 bytes, or delete $SECRETS_FILE and restart to regenerate (all sessions are invalidated)." >&2
     exit 1
   fi
+  if [ "$_from_env" = "1" ]; then
+    # B42-L18: persist an explicitly-set env secret into
+    # .secrets. Previously the file kept its old value while
+    # env was set, and removing the env var later silently
+    # resurrected the stale secret (sessions invalidated
+    # with no explanation).
+    _file_val=""
+    if [ -f "$SECRETS_FILE" ]; then
+      _file_val="$(sed -n "s/^$_key=//p" "$SECRETS_FILE" | tail -1 | tr -d '\r')"
+    fi
+    if [ "$_file_val" != "$_val" ]; then
+      (umask 077; touch "$SECRETS_FILE")
+      chmod 600 "$SECRETS_FILE"
+      _tmp="$(mktemp /app/data/.secrets.tmp.XXXXXX)"
+      chmod 600 "$_tmp"
+      grep -v "^$_key=" "$SECRETS_FILE" > "$_tmp" 2>/dev/null || true
+      printf '%s=%s\n' "$_key" "$_val" >> "$_tmp"
+      mv "$_tmp" "$SECRETS_FILE"
+      chmod 600 "$SECRETS_FILE"
+      echo "synced env $_key into $SECRETS_FILE (value not logged; removing the env var later keeps this secret)"
+    fi
+  fi
   # 赋值经 export 一次完成（不用 eval，避免值里的特殊字符被二次解析）。
   export "$_key=$_val"
 }
@@ -225,7 +270,13 @@ case "${MODE:-all}" in
     BIND_ADDR=127.0.0.1:8080 /usr/local/bin/iptv-api & API_PID=$!
     IPTV_PORTAL_ADDR=127.0.0.1:18081 LEPTOS_SITE_ADDR=127.0.0.1:18081 /usr/local/bin/iptv-portal & PORTAL_PID=$!
     IPTV_ADMIN_ADDR=127.0.0.1:18082 LEPTOS_SITE_ADDR=127.0.0.1:18082 /usr/local/bin/iptv-admin & ADMIN_PID=$!
-    IPTV_API_BASE=http://127.0.0.1:8080 IPTV_PORTAL_BASE=http://127.0.0.1:18081 IPTV_ADMIN_BASE=http://127.0.0.1:18082 \
+    # B42-M14: pin the gateway bind too. A user --env-file
+    # carrying GATEWAY_BIND_ADDR=127.0.0.1:9999 (or colliding
+    # with the API on 8080) left the compose-mapped 8081 with
+    # no listener while the healthcheck probed 9999 and
+    # reported healthy. Single-service MODE=gateway still
+    # honors the user's value.
+    GATEWAY_BIND_ADDR=0.0.0.0:8081 IPTV_API_BASE=http://127.0.0.1:8080 IPTV_PORTAL_BASE=http://127.0.0.1:18081 IPTV_ADMIN_BASE=http://127.0.0.1:18082 \
       /usr/local/bin/iptv-gateway & GATEWAY_PID=$!
     CHILD_PIDS="$WORKER_PID $API_PID $PORTAL_PID $ADMIN_PID $GATEWAY_PID"
     stop_children() {

@@ -169,6 +169,9 @@ async fn user_account_and_subscription_token_roundtrip() {
                 remark: None,
                 expires_at: None,
                 points_delta: None,
+                clear_email: false,
+                clear_plan: false,
+                clear_expires_at: false,
             },
         )
         .await
@@ -967,6 +970,9 @@ async fn v6_user_theme_persists_and_setting_updated_at_rewritten() {
                 remark: None,
                 expires_at: None,
                 points_delta: None,
+                clear_email: false,
+                clear_plan: false,
+                clear_expires_at: false,
             },
         )
         .await
@@ -1108,6 +1114,9 @@ async fn update_user_does_not_rewrite_points_snapshot() {
         remark: None,
         expires_at: None,
         points_delta: Some(100),
+        clear_email: false,
+        clear_plan: false,
+        clear_expires_at: false,
     };
     let upd = s.update_user(user.id, &blank).await.unwrap().unwrap();
     assert_eq!(upd.points_balance, 499);

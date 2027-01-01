@@ -36,6 +36,14 @@ async fn main() {
     // 读 `i18n_override` 表，覆盖文案在门户永不生效。读库失败只记警告，
     // 不阻塞启动；无覆盖时 FTL 兜底）。
     load_i18n_overrides().await;
+    // F42-L11/L10：覆盖表与系统语言设置周期刷新——后台
+    // 改覆盖/默认语言后本进程 60 秒内生效，不再等重启。
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            load_i18n_overrides().await;
+        }
+    });
     let conf = leptos::config::get_configuration(None).expect("leptos config");
     let leptos_options = conf.leptos_options;
     // 单端口部署时用专属变量定内部监听地址（.env 里门户/后台各写一行）；
@@ -147,14 +155,23 @@ async fn load_i18n_overrides() {
 /// m22：`load_i18n_overrides` 的可测形态（单测传临时库 URL）。
 async fn load_i18n_overrides_from(database_url: &str) {
     match iptv_store::Store::connect(database_url).await {
-        Ok(store) => match store.i18n_overrides_map().await {
-            Ok(map) => {
-                let n = map.len();
-                iptv_i18n::I18n::set_overrides(map);
-                tracing::info!("loaded {n} i18n overrides");
+        Ok(store) => {
+            // F42-L10：系统默认/可用语言装入进程镜像，
+            // SSR 协商与 API 同口径。
+            let default_locale = store.get_setting_string("default_locale").await;
+            iptv_i18n::I18n::set_system_default_locale(Some(&default_locale));
+            iptv_i18n::I18n::set_available_locales(
+                store.get_setting_string_list("available_locales").await,
+            );
+            match store.i18n_overrides_map().await {
+                Ok(map) => {
+                    let n = map.len();
+                    iptv_i18n::I18n::set_overrides(map);
+                    tracing::info!("loaded {n} i18n overrides");
+                }
+                Err(e) => tracing::warn!("failed to load i18n overrides: {e}"),
             }
-            Err(e) => tracing::warn!("failed to load i18n overrides: {e}"),
-        },
+        }
         Err(e) => tracing::warn!("failed to connect database for i18n overrides: {e}"),
     }
 }
@@ -755,8 +772,8 @@ async fn login(headers: HeaderMap, Form(form): Form<LoginForm>) -> (HeaderMap, R
         "remember_device": form.remember_device.as_deref() == Some("true"),
     });
     let (_status, data, set_cookie) = backend_post("/api/v1/auth/login", body, &headers).await;
-    if let Some(sc) = set_cookie {
-        cookies.push(sc);
+    if let Some(sc) = &set_cookie {
+        cookies.push(sc.clone());
     }
     if let Some(err) = data
         .as_ref()
@@ -767,7 +784,38 @@ async fn login(headers: HeaderMap, Form(form): Form<LoginForm>) -> (HeaderMap, R
         let e = localize_login_error(&locale, err);
         return flash_redirect("/", Some(&e), &cookies);
     }
+    // F42-L10：新设备登录后界面语言跟账号设置——用新
+    // 会话查 /me 的 locale 落 iptv_locale Cookie（§12.2
+    // 用户设置优先于浏览器语言）；查不到不阻塞登录。
+    if let Some(sid) = set_cookie
+        .as_deref()
+        .and_then(|sc| cookie_value(sc, "iptv_portal_sid"))
+        .filter(|v| !v.is_empty())
+    {
+        if let Some(loc) = fetch_account_locale(&sid).await {
+            cookies.push(format!(
+                "iptv_locale={loc}; Path=/; SameSite=Lax; Max-Age=31536000"
+            ));
+        }
+    }
     redirect_with_cookies("/me", &cookies)
+}
+
+/// F42-L10：以新会话查账号 locale（规范化后返回）。
+async fn fetch_account_locale(sid: &str) -> Option<String> {
+    let url = format!("{}/api/v1/me", api_base());
+    let res = client()
+        .get(&url)
+        .header("Cookie", format!("iptv_portal_sid={sid}"))
+        .send()
+        .await
+        .ok()?;
+    let env: serde_json::Value = res.json().await.ok()?;
+    env.get("data")?
+        .get("user")?
+        .get("locale")?
+        .as_str()
+        .and_then(iptv_i18n::normalize_locale)
 }
 
 /// POST /register：用户名/密码注册，成功直接转发门户会话 Cookie 进 /me。
@@ -935,10 +983,12 @@ async fn reset_subscription_token(
     me_redirect(&data, &headers)
 }
 
-/// F37-L6：后端退出是否真正失败（不可达/5xx）——会话已
-/// 失效的 401 不算失败（本就已下线），不误报。
+/// F37-L6/F42-L1：后端退出/释放是否真正失败——非 2xx
+/// 且非 401 一律明示（403 CSRF 拒绝/404 时会话未吊销、
+/// 旧播放会话未释放，此前只认 5xx 假成功）；401 会话
+/// 已失效不算失败（本就已下线），不误报。
 fn backend_logout_failed(status: reqwest::StatusCode, data: &Option<serde_json::Value>) -> bool {
-    status.is_server_error()
+    (!status.is_success() && status != reqwest::StatusCode::UNAUTHORIZED)
         || data
             .as_ref()
             .and_then(|d| d.get("error"))
@@ -1209,6 +1259,20 @@ mod tests {
     use std::collections::HashMap;
 
     /// m22：登录错误本地化——SSR 自产哨兵翻成本地文案，未知串原样透传。
+    #[test]
+    fn backend_logout_failed_matrix() {
+        // F42-L1：4xx（非 401）也算失败明示。
+        use reqwest::StatusCode;
+        assert!(!backend_logout_failed(StatusCode::OK, &None));
+        assert!(!backend_logout_failed(StatusCode::UNAUTHORIZED, &None));
+        assert!(backend_logout_failed(StatusCode::FORBIDDEN, &None));
+        assert!(backend_logout_failed(StatusCode::NOT_FOUND, &None));
+        assert!(backend_logout_failed(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &None
+        ));
+    }
+
     #[test]
     fn localize_login_error_backend_unreachable() {
         assert_eq!(

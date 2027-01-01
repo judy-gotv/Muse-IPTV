@@ -95,6 +95,12 @@ impl Store {
         req: &CreateUserRequest,
         password_hash: Option<&str>,
     ) -> anyhow::Result<AppUser> {
+        // B42-L19：积分入参超限显式报错，不再静默 clamp。
+        if let Some(points) = req.points_balance {
+            if !(0..=MAX_POINTS_DELTA).contains(&points) {
+                anyhow::bail!("points_balance out of range: {points}");
+            }
+        }
         let now = Utc::now();
         let username = req
             .username
@@ -110,59 +116,121 @@ impl Store {
         let mut last_err = None;
         for _ in 0..16 {
             let subscription_token = iptv_core::generate_subscription_token();
-            let result = insert_id!(
-                self,
-                "INSERT INTO app_user (username, password_hash, subscription_token, subscription_token_version, display_name, email, email_normalized, phone, plan_id, status, locale, theme, remark, expires_at, points_balance, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                username.clone(),
-                password_hash,
-                subscription_token,
-                1_i64,
-                &req.display_name,
-                email.clone(),
-                email_normalized.clone(),
-                req.phone.clone(),
-                req.plan_id,
-                "active",
-                req.locale.clone().unwrap_or_else(|| "zh-Hans-CN".to_string()),
-                "system",
-                req.remark.clone(),
-                req.expires_at.map(epoch),
-                req.points_balance.unwrap_or(0).clamp(0, MAX_POINTS_DELTA),
-                epoch(now),
-                epoch(now)
-            );
-            match result {
-                Ok(id) => {
-                    return self
-                        .get_user(id)
-                        .await?
-                        .ok_or_else(|| anyhow::anyhow!("新建用户后回查失败 id={id}"));
-                }
-                Err(e) if is_unique_violation_error(&e) => {
-                    // B-L4（v0.1.31 审计）：撞键判定不再靠错误
-                    // 文案子串（方言/版本文案变化可误判，把
-                    // username 冲突当 Token 撞键重试 16 次或
-                    // 反之）——回查 username/email 是否已被占，
-                    // 都没占才认定随机 Token 撞键换新重试。
-                    let username_taken = match &username {
-                        Some(u) => self
-                            .find_user_by_username(u)
-                            .await
-                            .map(|v| v.is_some())
-                            .unwrap_or(false),
-                        None => false,
-                    };
-                    let email_taken = match &email_normalized {
-                        Some(em) => self.email_exists(em, None).await.unwrap_or(false),
-                        None => false,
-                    };
-                    if username_taken || email_taken {
-                        return Err(e);
+            // B42-L5/L11：插入+回读同事务（提交后回查
+            // 被删不再误报失败诱发重试建重复用户），
+            // 挂套餐时锁套餐行验存在不留悬空 plan_id。
+            let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+            let result = async {
+                if let Some(plan_id) = req.plan_id {
+                    let plan_exists: Option<i64> = sqlx::query_scalar(&ph(
+                        &format!(
+                            "SELECT id FROM plan WHERE id = ?{}",
+                            for_update(self.dialect)
+                        ),
+                        self.dialect,
+                    ))
+                    .bind(plan_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if plan_exists.is_none() {
+                        anyhow::bail!("plan not found: {plan_id}");
                     }
-                    last_err = Some(e);
-                    continue;
                 }
-                Err(e) => return Err(e),
+                let insert_sql = "INSERT INTO app_user (username, password_hash, subscription_token, subscription_token_version, display_name, email, email_normalized, phone, plan_id, status, locale, theme, remark, expires_at, points_balance, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                let id = match self.dialect {
+                    Dialect::Postgres => {
+                        sqlx::query_scalar::<_, i64>(&ph(
+                            &format!("{insert_sql} RETURNING id"),
+                            self.dialect,
+                        ))
+                        .bind(username.clone())
+                        .bind(password_hash)
+                        .bind(&subscription_token)
+                        .bind(1_i64)
+                        .bind(&req.display_name)
+                        .bind(email.clone())
+                        .bind(email_normalized.clone())
+                        .bind(req.phone.clone())
+                        .bind(req.plan_id)
+                        .bind("active")
+                        .bind(req.locale.clone().unwrap_or_else(|| "zh-Hans-CN".to_string()))
+                        .bind("system")
+                        .bind(req.remark.clone())
+                        .bind(req.expires_at.map(epoch))
+                        .bind(req.points_balance.unwrap_or(0))
+                        .bind(epoch(now))
+                        .bind(epoch(now))
+                        .fetch_one(&mut *tx)
+                        .await?
+                    }
+                    _ => {
+                        sqlx::query(insert_sql)
+                            .bind(username.clone())
+                            .bind(password_hash)
+                            .bind(&subscription_token)
+                            .bind(1_i64)
+                            .bind(&req.display_name)
+                            .bind(email.clone())
+                            .bind(email_normalized.clone())
+                            .bind(req.phone.clone())
+                            .bind(req.plan_id)
+                            .bind("active")
+                            .bind(
+                                req.locale
+                                    .clone()
+                                    .unwrap_or_else(|| "zh-Hans-CN".to_string()),
+                            )
+                            .bind("system")
+                            .bind(req.remark.clone())
+                            .bind(req.expires_at.map(epoch))
+                            .bind(req.points_balance.unwrap_or(0))
+                            .bind(epoch(now))
+                            .bind(epoch(now))
+                            .execute(&mut *tx)
+                            .await?;
+                        Self::last_insert_id_on(tx.conn_mut(), self.dialect).await?
+                    }
+                };
+                let row = sqlx::query(&ph(
+                    &format!("SELECT {USER_COLS} FROM app_user WHERE id = ?"),
+                    self.dialect,
+                ))
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+                row_to_user(&row)
+            }
+            .await;
+            match result {
+                Ok(user) => {
+                    tx.commit().await?;
+                    return Ok(user);
+                }
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    if is_unique_violation_error(&e) {
+                        // B-L4：回查 username/email 是否已
+                        // 被占，都没占才认定 Token 撞键重试。
+                        let username_taken = match &username {
+                            Some(u) => self
+                                .find_user_by_username(u)
+                                .await
+                                .map(|v| v.is_some())
+                                .unwrap_or(false),
+                            None => false,
+                        };
+                        let email_taken = match &email_normalized {
+                            Some(em) => self.email_exists(em, None).await.unwrap_or(false),
+                            None => false,
+                        };
+                        if username_taken || email_taken {
+                            return Err(e);
+                        }
+                        last_err = Some(e);
+                        continue;
+                    }
+                    return Err(e);
+                }
             }
         }
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("创建用户失败")))
@@ -397,8 +465,20 @@ impl Store {
         if !iptv_core::validate_subscription_token(token) {
             return Ok(None);
         }
+        // B42-M9：MySQL 列 ci 排序下 Token 查询大小写
+        // 不敏感（8 位 Token 熵少约 6 bit）——BINARY
+        // 强制字节精确；其余方言本就精确。唯一索引仍
+        // ci，仅大小写不同的 Token 在 MySQL 不能共存
+        // （改列 collation 需新迁移，留待版本决策；
+        // 查询精确后熵不再打折）。回查再做 Rust 侧
+        // 精确比对兜底任何方言排序规则。
+        let cond = if self.dialect == Dialect::MySql {
+            "BINARY subscription_token = BINARY ?"
+        } else {
+            "subscription_token = ?"
+        };
         let row = sqlx::query(&ph(
-            &format!("SELECT {USER_COLS} FROM app_user WHERE subscription_token = ?"),
+            &format!("SELECT {USER_COLS} FROM app_user WHERE {cond}"),
             self.dialect,
         ))
         .bind(token)
@@ -407,7 +487,11 @@ impl Store {
         let Some(row) = row else {
             return Ok(None);
         };
-        Ok(Some(row_to_account(&row)?))
+        let account = row_to_account(&row)?;
+        if account.subscription_token != token {
+            return Ok(None);
+        }
+        Ok(Some(account))
     }
 
     pub async fn list_users(
@@ -593,9 +677,6 @@ impl Store {
         if !(-MAX_POINTS_DELTA..=MAX_POINTS_DELTA).contains(&points_delta) {
             anyhow::bail!("points delta out of range: {points_delta}");
         }
-        let Some(cur) = self.get_user(id).await? else {
-            return Ok(UpdateUserOutcome::NotFound);
-        };
         let username = req
             .username
             .as_deref()
@@ -606,20 +687,9 @@ impl Store {
             .as_deref()
             .map(|e| e.trim().to_string())
             .filter(|e| !e.is_empty());
-        // 存量重复邮箱迁移时只有首行保留 email_normalized，其余为 NULL。
-        // 邮箱未变时保留现值，否则无关编辑也会撞唯一索引。
-        let email_normalized = match &email {
-            Some(e) if Some(e) == cur.email.as_ref() => sqlx::query_scalar(&ph(
-                "SELECT email_normalized FROM app_user WHERE id = ?",
-                self.dialect,
-            ))
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?
-            .flatten(),
-            Some(e) => normalize_email(Some(e)),
-            None => None,
-        };
+        // B42-L4：cur/email_normalized 改到事务内锁行后
+        // 读（见下）——事务外读与并发改邮箱交错会写出
+        // email 与 email_normalized 不匹配行。
         let mut sets: Vec<&str> = Vec::new();
         if username.is_some() {
             sets.push("username = ?");
@@ -627,14 +697,15 @@ impl Store {
         if req.display_name.is_some() {
             sets.push("display_name = ?");
         }
-        if email.is_some() {
+        // F42-M2：clear_* 标志位清空写 NULL（值优先于标志）。
+        if email.is_some() || req.clear_email {
             sets.push("email = ?");
             sets.push("email_normalized = ?");
         }
         if req.phone.is_some() {
             sets.push("phone = ?");
         }
-        if req.plan_id.is_some() {
+        if req.plan_id.is_some() || req.clear_plan {
             sets.push("plan_id = ?");
         }
         if req.status.is_some() {
@@ -649,7 +720,7 @@ impl Store {
         if req.remark.is_some() {
             sets.push("remark = ?");
         }
-        if req.expires_at.is_some() {
+        if req.expires_at.is_some() || req.clear_expires_at {
             sets.push("expires_at = ?");
         }
         sets.push("updated_at = ?");
@@ -662,6 +733,51 @@ impl Store {
             || req.expires_at.is_some_and(|exp| exp <= Utc::now());
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
+            // B42-L4：锁用户行后读现邮箱/normalized，
+            // 与并发 update_user 串行化（锁序用户行首步，
+            // 与扣费/删用户一致）。
+            let cur_row = sqlx::query(&ph(
+                &format!(
+                    "SELECT email, email_normalized FROM app_user WHERE id = ?{}",
+                    for_update(self.dialect)
+                ),
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(cur_row) = cur_row else {
+                return Ok(UpdateUserOutcome::NotFound);
+            };
+            let cur_email = r_opt_string(&cur_row, "email")?;
+            // 存量重复邮箱只有首行保留 email_normalized；
+            // 邮箱未变时保留现值，无关编辑不撞唯一索引。
+            let email_normalized = match &email {
+                Some(e) if Some(e) == cur_email.as_ref() => {
+                    r_opt_string(&cur_row, "email_normalized")?
+                }
+                Some(e) => normalize_email(Some(e)),
+                None => None,
+            };
+            // B42-L11：挂套餐时锁套餐行验存在，与
+            // delete_plan 的锁行计数串行化，不留悬空
+            // plan_id（锁序用户→套餐；delete_plan 只锁
+            // 套餐不锁用户，无反序）。
+            if let Some(plan_id) = req.plan_id {
+                let plan_exists: Option<i64> = sqlx::query_scalar(&ph(
+                    &format!(
+                        "SELECT id FROM plan WHERE id = ?{}",
+                        for_update(self.dialect)
+                    ),
+                    self.dialect,
+                ))
+                .bind(plan_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if plan_exists.is_none() {
+                    anyhow::bail!("plan not found: {plan_id}");
+                }
+            }
             if revoke_needed
                 && self
                     .has_play_credential_column(tx.conn_mut())
@@ -678,15 +794,15 @@ impl Store {
             if let Some(v) = &req.display_name {
                 q = q.bind(v.clone());
             }
-            if let Some(v) = email {
-                q = q.bind(v);
+            if email.is_some() || req.clear_email {
+                q = q.bind(email);
                 q = q.bind(email_normalized);
             }
             if let Some(v) = &req.phone {
                 q = q.bind(v.clone());
             }
-            if let Some(v) = req.plan_id {
-                q = q.bind(v);
+            if req.plan_id.is_some() || req.clear_plan {
+                q = q.bind(req.plan_id);
             }
             if let Some(v) = &req.status {
                 q = q.bind(status_str(v));
@@ -700,8 +816,8 @@ impl Store {
             if let Some(v) = &req.remark {
                 q = q.bind(v.clone());
             }
-            if let Some(v) = req.expires_at {
-                q = q.bind(epoch(v));
+            if req.expires_at.is_some() || req.clear_expires_at {
+                q = q.bind(req.expires_at.map(epoch));
             }
             let n = q
                 .bind(epoch(Utc::now()))
@@ -728,7 +844,7 @@ impl Store {
                 // 返回 InsufficientPoints 由外层回滚整批。
                 let balance_cap = i64::MAX - points_delta.max(0);
                 let changed = sqlx::query(&ph(
-                    "UPDATE app_user SET points_balance = points_balance + ? WHERE id = ? AND points_balance >= ? AND points_balance <= ?",
+                    "UPDATE app_user SET points_balance = COALESCE(points_balance, 0) + ? WHERE id = ? AND COALESCE(points_balance, 0) >= ? AND COALESCE(points_balance, 0) <= ?",
                     self.dialect,
                 ))
                 .bind(points_delta)
@@ -745,13 +861,14 @@ impl Store {
                     return Ok(UpdateUserOutcome::InsufficientPoints);
                 }
                 if let Some((actor, actor_role, ip)) = &points_audit {
-                    let balance: i64 = sqlx::query_scalar(&ph(
+                    let balance: i64 = sqlx::query_scalar::<_, Option<i64>>(&ph(
                         "SELECT points_balance FROM app_user WHERE id = ?",
                         self.dialect,
                     ))
                     .bind(id)
                     .fetch_one(&mut *tx)
-                    .await?;
+                    .await?
+                    .unwrap_or(0);
                     sqlx::query(&ph(
                         "INSERT INTO audit_log (actor, actor_role, action, object_type, object_id, before_json, after_json, ip_address, created_at) VALUES (?, ?, 'points.adjust', 'user', ?, NULL, ?, ?, ?)",
                         self.dialect,
@@ -774,24 +891,35 @@ impl Store {
                     .await?;
                 self.end_active_playback_leases_tx(&mut tx, id).await?;
             }
-            Ok::<UpdateUserOutcome, anyhow::Error>(UpdateUserOutcome::Updated(Box::new(cur.clone())))
+            // B42-L5：事务内回读更新后行并随提交返回——
+            // 旧版提交后另查，用户被并发删除时返回
+            // NotFound，调用方重试会二次调分。
+            let row = sqlx::query(&ph(
+                &format!("SELECT {USER_COLS} FROM app_user WHERE id = ?"),
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            Ok::<UpdateUserOutcome, anyhow::Error>(UpdateUserOutcome::Updated(Box::new(
+                row_to_user(&row)?,
+            )))
         }
         .await;
         match result {
-            Ok(UpdateUserOutcome::Updated(_)) => tx.commit().await?,
+            Ok(outcome @ UpdateUserOutcome::Updated(_)) => {
+                tx.commit().await?;
+                Ok(outcome)
+            }
             Ok(other) => {
                 // NotFound / InsufficientPoints：回滚字段更新。
                 tx.rollback().await?;
-                return Ok(other);
+                Ok(other)
             }
             Err(e) => {
                 let _ = tx.rollback().await;
-                return Err(e);
+                Err(e)
             }
-        }
-        match self.get_user(id).await? {
-            Some(user) => Ok(UpdateUserOutcome::Updated(Box::new(user))),
-            None => Ok(UpdateUserOutcome::NotFound),
         }
     }
 
@@ -858,9 +986,12 @@ impl Store {
             };
             // 守卫：仅 account_setup_required（username 或密码缺失）
             // 时可用，条件写在 UPDATE 里防并发重复补设覆盖已设密码。
+            // B42-L18：username='   '（纯空白）也算未
+            // 补设——旧守卫只认 NULL/''，空白用户名账号
+            // 补设恒 None 卡死。
             let n = sqlx::query(&ph(
                 &format!(
-                    "UPDATE app_user SET username = ?, password_hash = ?, updated_at = ?{bump_sql} WHERE id = ? AND (username IS NULL OR username = '' OR password_hash IS NULL OR password_hash = '')"
+                    "UPDATE app_user SET username = ?, password_hash = ?, updated_at = ?{bump_sql} WHERE id = ? AND (username IS NULL OR TRIM(username) = '' OR password_hash IS NULL OR password_hash = '')"
                 ),
                 self.dialect,
             ))
@@ -871,11 +1002,13 @@ impl Store {
             .execute(&mut *tx)
             .await?
             .rows_affected();
+            let mut already_done = false;
             if n == 0 {
                 // B-L8：MySQL 同哈希同秒更新 rows_affected=0
                 // 与守卫未命中混淆——回查：账号已补设完成且
-                // username/哈希与本次一致即视为成功（吊销
-                // 仍须执行），否则守卫未命中返回 false。
+                // username/哈希与本次一致即视为成功，否则
+                // 守卫未命中返回 false。B42-L18：同哈希
+                // 重跑不再重复写审计/吊销（冷却不被重置）。
                 let row = sqlx::query(&ph(
                     "SELECT username, password_hash FROM app_user WHERE id = ?",
                     self.dialect,
@@ -894,6 +1027,10 @@ impl Store {
                 if !done {
                     return Ok(false);
                 }
+                already_done = true;
+            }
+            if already_done {
+                return Ok(true);
             }
             if let Some(except) = revoke_except {
                 self.revoke_all_portal_sessions_tx(&mut tx, user_id, except)
@@ -1037,29 +1174,46 @@ impl Store {
         user_id: i64,
         token: &str,
     ) -> anyhow::Result<Option<UserAccount>> {
-        let n = sqlx::query(&ph(
-            "UPDATE app_user SET subscription_token = ?, subscription_token_version = COALESCE(subscription_token_version, 1) + 1, updated_at = ? WHERE id = ?",
-            self.dialect,
-        ))
-        .bind(token)
-        .bind(epoch(Utc::now()))
-        .bind(user_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        if n == 0 {
-            // B-L8 同款：MySQL 同 Token 同秒更新计 0 行，
-            // 以行存在性判定，不误报用户不存在。
-            let exists: Option<i64> =
-                sqlx::query_scalar(&ph("SELECT id FROM app_user WHERE id = ?", self.dialect))
-                    .bind(user_id)
-                    .fetch_optional(&self.pool)
-                    .await?;
-            if exists.is_none() {
-                return Ok(None);
+        // B42-L19：store 层校验 Token 格式，不只靠 handler。
+        if !iptv_core::validate_subscription_token(token) {
+            anyhow::bail!("invalid subscription token format");
+        }
+        // B42-L5：更新+回读同事务，提交后被删不再
+        // 返回 None 诱发重试二次递增 version。
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            sqlx::query(&ph(
+                "UPDATE app_user SET subscription_token = ?, subscription_token_version = COALESCE(subscription_token_version, 1) + 1, updated_at = ? WHERE id = ?",
+                self.dialect,
+            ))
+            .bind(token)
+            .bind(epoch(Utc::now()))
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+            let row = sqlx::query(&ph(
+                &format!("SELECT {USER_COLS} FROM app_user WHERE id = ?"),
+                self.dialect,
+            ))
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            match row {
+                Some(r) => Ok(Some(row_to_account(&r)?)),
+                None => Ok::<Option<UserAccount>, anyhow::Error>(None),
             }
         }
-        self.get_user_account(user_id).await
+        .await;
+        match result {
+            Ok(account) => {
+                tx.commit().await?;
+                Ok(account)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     /// 随机重置订阅 Token（同样递增 version）。

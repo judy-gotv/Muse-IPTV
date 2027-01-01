@@ -94,7 +94,7 @@ impl Store {
         // 中26：游标分页读（每页 1000）——单查询结果有界，
         // 源总数不受限（worker 每轮要全量判到期）。
         let mut out = Vec::new();
-        let mut after: i64 = 0;
+        let mut after: i64 = i64::MIN; // B42-L20
         loop {
             let rows = sqlx::query(&ph(
                 &format!(
@@ -219,7 +219,8 @@ impl Store {
             if let Some(row) = claim {
                 let syncing = r_opt_string(&row, "last_status")?.as_deref() == Some("syncing");
                 let claimed_at = r_opt_i64(&row, "sync_claimed_at")?;
-                let fresh = claimed_at.is_some_and(|at| at >= db_now - 15 * 60);
+                let fresh =
+                    claimed_at.is_some_and(|at| at >= db_now - 15 * 60 && at <= db_now + 60); // B42-M8：未来时间戳不算鲜活
                 if syncing && fresh {
                     anyhow::bail!("{SOURCE_SYNC_IN_PROGRESS_MARKER}, delete refused: source {id}");
                 }
@@ -231,6 +232,18 @@ impl Store {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+            // B42-L11：sync_diff/sync_job 同清，upload_task
+            // 历史保留但解绑源（频道保留是既定语义不动）。
+            for sql in [
+                "DELETE FROM sync_diff WHERE source_id = ?",
+                "DELETE FROM sync_job WHERE source_id = ?",
+                "UPDATE upload_task SET source_id = NULL WHERE source_id = ?",
+            ] {
+                sqlx::query(&ph(sql, self.dialect))
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
             let n = sqlx::query(&ph(
                 "DELETE FROM playlist_source WHERE id = ?",
                 self.dialect,
@@ -261,9 +274,16 @@ impl Store {
         last_status: &str,
         last_error: Option<&str>,
     ) -> anyhow::Result<()> {
-        let now = Utc::now();
+        // B42-L14：无 token 回写不得绕过鲜活认领——
+        // 认领在飞时改 last_status 会让第二方认领双跑。
+        // 仅无认领/认领过期/未来残留时生效，否则 no-op。
+        let now_e = self
+            .db_now_epoch()
+            .await
+            .unwrap_or_else(|_| epoch(Utc::now()));
+        let now = from_epoch(now_e);
         sqlx::query(
-            &ph("UPDATE playlist_source SET last_sync_at = ?, next_sync_at = ?, last_status = ?, last_error = ?, updated_at = ? WHERE id = ?", self.dialect),
+            &ph("UPDATE playlist_source SET last_sync_at = ?, next_sync_at = ?, last_status = ?, last_error = ?, updated_at = ? WHERE id = ? AND (sync_claim_token IS NULL OR sync_claimed_at IS NULL OR sync_claimed_at < ? OR sync_claimed_at > ?)", self.dialect),
         )
         .bind(epoch(now))
         .bind(epoch(next_sync_at))
@@ -271,6 +291,8 @@ impl Store {
         .bind(last_error)
         .bind(epoch(now))
         .bind(id)
+        .bind(now_e - 15 * 60)
+        .bind(now_e + 60)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -374,7 +396,9 @@ impl Store {
         // 持有者的认领被“续命”最多 15 分钟；从未认领过的行
         // `sync_claimed_at` 为 NULL，同样可认领。
         let n = sqlx::query(
-            &ph("UPDATE playlist_source SET last_sync_at = ?, next_sync_at = ?, last_status = 'syncing', last_error = NULL, sync_claim_token = ?, sync_claimed_at = ?, updated_at = ? WHERE id = ? AND (last_status IS NULL OR last_status <> 'syncing' OR sync_claimed_at IS NULL OR sync_claimed_at < ?)", self.dialect),
+            // B42-M8：sync_claimed_at 远在未来（时钟回拨
+            // 残留）视为过期可接管，不再永久卡死。
+            &ph("UPDATE playlist_source SET last_sync_at = ?, next_sync_at = ?, last_status = 'syncing', last_error = NULL, sync_claim_token = ?, sync_claimed_at = ?, updated_at = ? WHERE id = ? AND (last_status IS NULL OR last_status <> 'syncing' OR sync_claimed_at IS NULL OR sync_claimed_at < ? OR sync_claimed_at > ?)", self.dialect),
         )
         .bind(epoch(now))
         .bind(epoch(next_sync_at))
@@ -383,6 +407,7 @@ impl Store {
         .bind(epoch(now))
         .bind(id)
         .bind(stale_before)
+        .bind(epoch(now) + 60)
         .execute(&self.pool)
         .await?
         .rows_affected();
@@ -420,8 +445,9 @@ impl Store {
         let Some(claimed_at) = claimed_at else {
             return Ok(false);
         };
-        let stale_before = self.db_now_epoch().await? - 15 * 60;
-        Ok(claimed_at >= stale_before)
+        let db_now = self.db_now_epoch().await?;
+        // B42-M8：未来认领时间戳视为过期，不恒真。
+        Ok(claimed_at >= db_now - 15 * 60 && claimed_at <= db_now + 60)
     }
 
     pub async fn create_sync_log(&self, source_id: i64) -> anyhow::Result<i64> {

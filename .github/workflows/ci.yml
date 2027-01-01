@@ -79,8 +79,23 @@ jobs:
               code = [ln.lstrip() for ln in lines
                       if not ln.lstrip().startswith("#")]
               for needle in needles:
-                  if not any(ln.startswith(needle) or ("; " + needle) in ln
-                             or ("&& " + needle) in ln for ln in code):
+                  # B42-L20: the needle must sit in code position
+                  # (line start, or right after ; / && / do), not
+                  # inside a trailing comment or a quoted string
+                  # earlier on the line.
+                  def needle_in_code(ln, needle=needle):
+                      idx = ln.find(needle)
+                      while idx >= 0:
+                          before = ln[:idx]
+                          if "#" not in before and before.count('"') % 2 == 0 \
+                                  and before.count("'") % 2 == 0:
+                              head = before.rstrip()
+                              if head == "" or head.endswith(";") \
+                                      or head.endswith("&&") or head.endswith("do"):
+                                  return True
+                          idx = ln.find(needle, idx + 1)
+                      return False
+                  if not any(needle_in_code(ln) for ln in code):
                       bad.append(name + " missing site assertion: " + needle)
           cargo = (root / "Cargo.toml").read_text(encoding="utf-8")
           m = re.search(r"(?ms)^\[workspace\.package\].*?^version\s*=\s*\"([^\"]+)\"", cargo)
@@ -123,6 +138,17 @@ jobs:
           t = re.search(r'channel\s*=\s*"([0-9]+\.[0-9]+)"', toolchain)
           if not m or not t or m.group(1) != t.group(1):
               bad.append("Dockerfile rust base != rust-toolchain channel")
+          # B42-L6: workflow toolchain inputs are the fourth
+          # hardcoding; a toolchain bump that misses one makes
+          # CI/release build with the old compiler while Docker
+          # uses the new one.
+          if t:
+              for wf in sorted((root / ".github/workflows").glob("*.yml")):
+                  for ln in wf.read_text(encoding="utf-8").splitlines():
+                      tm = re.match(r'\s*toolchain:\s*"?([0-9]+\.[0-9]+)"?', ln)
+                      if tm and tm.group(1) != t.group(1):
+                          bad.append(str(wf) + " toolchain " + tm.group(1)
+                                     + " != rust-toolchain " + t.group(1))
           # M8/gateway-M5: compose must pass the gateway limit
           # variables through and docs must point at deploy/.env.
           compose = (root / "deploy/docker-compose.yml").read_text(encoding="utf-8")
@@ -134,8 +160,10 @@ jobs:
           env_example = (root / ".env.example").read_text(encoding="utf-8")
           documented = set(re.findall(
               r"(?m)^#?\s*([A-Z][A-Z0-9_]+)=", env_example))
+          # B42-L20: indent-agnostic (the old fixed 6-space
+          # pattern false-alarmed on any reformat).
           compose_keys = set(re.findall(
-              r"(?m)^\s{6}([A-Z][A-Z0-9_]+):", compose))
+              r"(?m)^\s+([A-Z][A-Z0-9_]+):\s", compose))
           # MODE=all entrypoint pins these internal addresses;
           # IPTV_PORT/IPTV_BIND/IPTV_IMAGE_TAG are compose
           # interpolation variables, not container env.
@@ -161,20 +189,13 @@ jobs:
               sys.exit(1)
           print("consistency ok: site/pkg names, version " + version + ", matrix/expected")
           PY
-          sh -n install.sh
-          sh -n deploy/entrypoint.sh
-          sh -n deploy/healthcheck.sh
-          # L13: shellcheck missing is a failure, not a skip
-          # (ubuntu runners preinstall it); install.ps1 gets a
-          # real pwsh parse so syntax errors surface in CI, not
-          # on a user machine.
-          if command -v shellcheck >/dev/null 2>&1; then
-            # B37-L5: warning level gate (stock cleared).
-            shellcheck --severity=warning install.sh deploy/entrypoint.sh deploy/healthcheck.sh
-          else
-            echo "::error::shellcheck not available on runner"
-            exit 1
-          fi
+          # B42-M12/L5: one shared static gate (also run by
+          # release/docker preflight): sh -n + shellcheck
+          # warning on install/deploy scripts, pwsh parse of
+          # install.ps1, and bash -n/shellcheck/pwsh parse of
+          # every workflow run block. Missing shellcheck/pwsh
+          # is a failure inside the script, not a skip.
+          python3 .github/workflows/static_check.py
           # M7: workflow/compose/dependabot YAML must parse, so a
           # dependabot action bump with broken syntax is red on
           # the PR, not at tag time. Ruby YAML is on the runner.
@@ -200,17 +221,36 @@ jobs:
                 check(Psych.parse_file(f), f)
                 YAML.load_file(f)
                 puts "yaml ok: #{f}"
-              end' .github/workflows/ci.yml .github/workflows/docker.yml .github/workflows/release.yml .github/dependabot.yml deploy/docker-compose.yml
+              end' .github/workflows/ci.yml .github/workflows/docker.yml .github/workflows/release.yml .github/workflows/promote-latest.yml .github/dependabot.yml deploy/docker-compose.yml
           elif python3 -c 'import yaml' 2>/dev/null; then
-            python3 -c 'import sys, yaml; [yaml.safe_load(open(f)) for f in sys.argv[1:]]; print("yaml ok")' .github/workflows/ci.yml .github/workflows/docker.yml .github/workflows/release.yml .github/dependabot.yml deploy/docker-compose.yml
+            # B42-L20: the fallback used to silently lose
+            # duplicate-key detection; walk the node tree and
+            # say plainly that ruby was missing.
+            echo "::warning::ruby not available; YAML duplicate-key check via python-yaml fallback"
+            python3 - <<'PY'
+          import sys, yaml
+          def check(node, file):
+              if isinstance(node, yaml.MappingNode):
+                  keys = [k.value for k, _ in node.value]
+                  dup = sorted({k for k in keys if keys.count(k) > 1})
+                  if dup:
+                      print("yaml duplicate keys in %s: %s" % (file, ",".join(dup)))
+                      sys.exit(1)
+                  for k, v in node.value:
+                      check(k, file); check(v, file)
+              elif isinstance(node, yaml.SequenceNode):
+                  for item in node.value:
+                      check(item, file)
+          for f in [".github/workflows/ci.yml", ".github/workflows/docker.yml",
+                    ".github/workflows/release.yml",
+                    ".github/workflows/promote-latest.yml",
+                    ".github/dependabot.yml", "deploy/docker-compose.yml"]:
+              with open(f, encoding="utf-8") as fh:
+                  check(yaml.compose(fh), f)
+              print("yaml ok: " + f)
+          PY
           else
             echo "::error::no YAML parser (ruby/python-yaml) on runner"
-            exit 1
-          fi
-          if command -v pwsh >/dev/null 2>&1; then
-            pwsh -NoProfile -Command '$t=$null; $e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path install.ps1).Path, [ref]$t, [ref]$e); if ($e -and $e.Count -gt 0) { $e | ForEach-Object { Write-Host $_.Message }; exit 1 }; Write-Host "install.ps1 parse ok"'
-          else
-            echo "::error::pwsh not available on runner"
             exit 1
           fi
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch pinned 2026-12-27
@@ -373,7 +413,11 @@ jobs:
         run: |
           files="$(gh api "repos/${{ github.repository }}/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename' 2>/dev/null || echo unknown)"
           echo "changed files:"; echo "$files"
-          if echo "$files" | grep -Eq '^(Dockerfile|deploy/|\.github/workflows/|unknown)'; then
+          # B42-L4: dependabot.yml itself, the toolchain pin
+          # and Cargo.lock/Cargo.toml security bumps also change
+          # what the image builds with; they used to skip the
+          # docker build entirely.
+          if echo "$files" | grep -Eq '^(Dockerfile|deploy/|\.github/workflows/|\.github/dependabot\.yml|rust-toolchain\.toml|Cargo\.(toml|lock)|unknown)'; then
             echo "build=true" >> "$GITHUB_OUTPUT"
           else
             echo "build=false" >> "$GITHUB_OUTPUT"
@@ -439,13 +483,15 @@ jobs:
       # B37-M7/L4: dummy steps mirror the real input sets
       # (overwrite/if-no-files-found/pattern/merge-multiple/
       # metadata tags), amd64 leg only.
+      # B42-L4: dummy artifact mirrors the real release shape
+      # (pkg-* name, pattern download, merge-multiple).
       - name: exercise artifact actions (dummy)
         if: steps.changed.outputs.workflows == 'true' && matrix.platform == 'linux/amd64'
         run: echo dummy > /tmp/dependabot-dummy.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: steps.changed.outputs.workflows == 'true' && matrix.platform == 'linux/amd64'
         with:
-          name: dependabot-dummy
+          name: pkg-dependabot-dummy
           path: /tmp/dependabot-dummy.txt
           retention-days: 1
           overwrite: true
@@ -453,7 +499,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: steps.changed.outputs.workflows == 'true' && matrix.platform == 'linux/amd64'
         with:
-          pattern: dependabot-dummy
+          pattern: pkg-*
           merge-multiple: true
           path: /tmp/dependabot-dummy-dl
       - uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
@@ -463,5 +509,5 @@ jobs:
           tags: |
             type=ref,event=branch
             type=ref,event=tag
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
             type=sha,prefix=sha-

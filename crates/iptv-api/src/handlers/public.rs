@@ -18,12 +18,29 @@ use std::sync::Arc;
 )]
 pub async fn list_channels(
     State(state): State<Arc<AppState>>,
-    _auth: PortalAuth,
+    auth: PortalAuth,
     Query(page): Query<PageQuery>,
 ) -> ApiResult<Paged<Channel>> {
+    // A42-M4：与 /me/channels 同口径——q 限长、列表限流、
+    // page 钳制（旧版此入口 LIKE 全表扫不限流）。
+    if page.q.as_deref().is_some_and(|q| q.chars().count() > 64) {
+        return Err(ApiError::new(
+            iptv_dto::ErrorCode::ValidationFailed,
+            "search query too long",
+        ));
+    }
+    if !state
+        .channel_search_limiter
+        .check(&format!("channel-search:{}", auth.user_id))
+    {
+        return Err(ApiError::new(
+            iptv_dto::ErrorCode::RateLimited,
+            "too many requests",
+        ));
+    }
     let channels = state
         .store
-        .list_public_channels(&page, None)
+        .list_public_channels(&crate::clamp_page_query(&page), None)
         .await
         .map_err(ApiError::from)?;
     ok(channels)

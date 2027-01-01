@@ -108,6 +108,11 @@ pub struct Store {
     /// 列只会随迁移出现不会消失，查到 true 后永久缓存，
     /// false 时每次重查（迁移落地后自动转 true）。
     has_play_credential_col: std::sync::atomic::AtomicBool,
+    /// B42-M3：过滤器 batch_move/delete 并发上限——每路
+    /// 持快照连接 + 块事务连接共 2 条，池只有 5 条；
+    /// 5 路并发各持快照等第二连接自死锁到 acquire 超时。
+    /// 限 2 路（最多占 4 条）留 1 条给其他请求。
+    batch_filter_semaphore: tokio::sync::Semaphore,
 }
 
 impl Store {
@@ -242,6 +247,7 @@ impl Store {
             settings_cache: std::sync::RwLock::new(None),
             group_rename_lock: tokio::sync::Mutex::new(()),
             has_play_credential_col: std::sync::atomic::AtomicBool::new(false),
+            batch_filter_semaphore: tokio::sync::Semaphore::new(2),
         })
     }
 
@@ -538,6 +544,13 @@ impl Store {
                     mysql_lock_name = Some(lock_name);
                 }
                 Dialect::Sqlite => {
+                    // B42-M7：迁移锁等待与 PG/MySQL 对齐 600 秒
+                    // （日常 busy_timeout 15 秒时，API+Worker 同启
+                    // 且首迁移超 15 秒的第二个进程直接启动失败）。
+                    // 收尾恢复 15 秒再回池。
+                    sqlx::query("PRAGMA busy_timeout = 600000")
+                        .execute(&mut **conn)
+                        .await?;
                     // PRAGMA foreign_keys 在事务内是 no-op，故先关再 BEGIN；
                     // finish_v12 的 SQLite 表重建需 FK 关闭，结束后恢复 ON。
                     sqlx::query("PRAGMA foreign_keys = OFF")
@@ -656,6 +669,14 @@ impl Store {
         }
         if self.dialect == Dialect::Sqlite {
             if let Err(e) = sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&mut **conn)
+                .await
+            {
+                finish_err.get_or_insert_with(|| e.into());
+            }
+            // B42-M7：恢复日常 busy_timeout 再回池；恢复
+            // 失败连接状态不可信，guard 保持 armed 关连接。
+            if let Err(e) = sqlx::query("PRAGMA busy_timeout = 15000")
                 .execute(&mut **conn)
                 .await
             {
@@ -1001,11 +1022,36 @@ impl Store {
             tracing::warn!(
                 "repairing unique index {name} on {table} (unique={unique}, cols={actual:?})"
             );
-            let drop_sql = match self.dialect {
-                Dialect::MySql => format!("DROP INDEX {name} ON {table}"),
-                _ => format!("DROP INDEX IF EXISTS {name}"),
-            };
-            sqlx::query(&drop_sql).execute(&mut **conn).await?;
+            if self.dialect == Dialect::MySql {
+                // B42-L7：MySQL DDL 隐式提交、无迁移事务
+                // 兜底——旧版先 drop 后建，窗口内滚动升级
+                // 的旧进程可插入重复值致重建失败、索引
+                // 永久丢失。改先建临时名唯一索引（建失败
+                // 原索引还在、错误浮现），再 drop 旧索引
+                // 并 RENAME 临时索引顶上：任一时刻至少
+                // 一份唯一约束在位。临时名残留（上次中途
+                // 被杀）先清掉再建。
+                let tmp = format!("{name}__repair_tmp");
+                let _ = sqlx::query(&format!("DROP INDEX {tmp} ON {table}"))
+                    .execute(&mut **conn)
+                    .await;
+                sqlx::query(&format!(
+                    "CREATE UNIQUE INDEX {tmp} ON {table}({})",
+                    cols.join(", ")
+                ))
+                .execute(&mut **conn)
+                .await?;
+                sqlx::query(&format!("DROP INDEX {name} ON {table}"))
+                    .execute(&mut **conn)
+                    .await?;
+                sqlx::query(&format!("ALTER TABLE {table} RENAME INDEX {tmp} TO {name}"))
+                    .execute(&mut **conn)
+                    .await?;
+                continue;
+            }
+            sqlx::query(&format!("DROP INDEX IF EXISTS {name}"))
+                .execute(&mut **conn)
+                .await?;
             if *name == "uq_channel_group_default" && self.dialect != Dialect::MySql {
                 sqlx::query(
                     "CREATE UNIQUE INDEX uq_channel_group_default ON channel_group(is_default) WHERE is_default <> 0",
@@ -1039,15 +1085,16 @@ impl Store {
                     .await?;
                 let mut out = Vec::new();
                 for row in &rows {
-                    if let Some(c) = r_opt_string(row, "name")? {
-                        out.push(c);
-                    }
+                    // B42-L6：表达式列 name 为 NULL——用哨兵
+                    // 占位，unique(username, lower(x)) 不再
+                    // 被误判为只有 username 一列而过校验。
+                    out.push(r_opt_string(row, "name")?.unwrap_or_else(|| "<expr>".to_string()));
                 }
                 Ok(out)
             }
             Dialect::Postgres => {
                 let rows = sqlx::query(&ph(
-                    "SELECT a.attname::text AS col_name FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON true JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum WHERE i.relname = ? AND t.relname = ? AND n.nspname = current_schema() ORDER BY k.ord",
+                    "SELECT COALESCE(a.attname::text, '<expr>') AS col_name FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON true LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum WHERE i.relname = ? AND t.relname = ? AND n.nspname = current_schema() ORDER BY k.ord",
                     self.dialect,
                 ))
                 .bind(name)
@@ -1073,9 +1120,11 @@ impl Store {
                 .await?;
                 let mut out = Vec::new();
                 for row in &rows {
-                    if let Some(c) = r_opt_string(row, "col_name")? {
-                        out.push(c);
-                    }
+                    // B42-L6：函数索引 column_name 为 NULL，
+                    // 哨兵占位（同 SQLite/PG 口径）。
+                    out.push(
+                        r_opt_string(row, "col_name")?.unwrap_or_else(|| "<expr>".to_string()),
+                    );
                 }
                 Ok(out)
             }
@@ -1274,7 +1323,7 @@ impl Store {
             }
             Dialect::Postgres => {
                 sqlx::query_scalar(&ph(
-                    "SELECT COUNT(*) FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace WHERE i.relname = ? AND t.relname = ? AND n.nspname = current_schema() AND ix.indisunique",
+                    "SELECT COUNT(*) FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace WHERE i.relname = ? AND t.relname = ? AND n.nspname = current_schema() AND ix.indisunique AND ix.indisvalid AND ix.indisready",
                     self.dialect,
                 ))
                 .bind(name)
@@ -1347,7 +1396,7 @@ impl Store {
             }
             Dialect::Postgres => {
                 let row = sqlx::query(&ph(
-                    "SELECT pg_get_indexdef(i.oid) AS def, (ix.indpred IS NOT NULL) AS has_pred, ix.indoption::text AS indoption FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace WHERE i.relname = ? AND t.relname = ? AND n.nspname = current_schema()",
+                    "SELECT pg_get_indexdef(i.oid) AS def, (ix.indpred IS NOT NULL) AS has_pred, ix.indoption::text AS indoption, ix.indisvalid AS indisvalid, ix.indisready AS indisready FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace WHERE i.relname = ? AND t.relname = ? AND n.nspname = current_schema()",
                     self.dialect,
                 ))
                 .bind(name)
@@ -1357,6 +1406,13 @@ impl Store {
                 let Some(row) = row else {
                     return Ok(false);
                 };
+                // B42-L6：INVALID 索引（并发建失败残留）
+                // 不提供唯一性/查询加速，形状判不通过走重建。
+                if !row.try_get::<bool, _>("indisvalid").unwrap_or(true)
+                    || !row.try_get::<bool, _>("indisready").unwrap_or(true)
+                {
+                    return Ok(false);
+                }
                 let def = r_string(&row, "def")?;
                 let has_pred = row
                     .try_get::<bool, _>("has_pred")
@@ -1397,7 +1453,19 @@ impl Store {
                         }
                     }
                 }
-                Ok(true)
+                // B42-L6：invisible 索引优化器不用（唯一性
+                // 仍在，但 V16 类查询索引形同虚设）。is_visible
+                // 是 MySQL 8 列，MariaDB 无此列时查询报错——
+                // 忽略错误按可见处理，不误判重建。
+                let invisible: Result<i64, _> = sqlx::query_scalar(&ph(
+                    "SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name = ? AND table_name = ? AND is_visible = 'NO'",
+                    self.dialect,
+                ))
+                .bind(name)
+                .bind(table)
+                .fetch_one(&mut **conn)
+                .await;
+                Ok(!matches!(invisible, Ok(n) if n > 0))
             }
         }
     }
@@ -2398,45 +2466,68 @@ impl Store {
         }
 
         // 低20：email 规范化查重 id 游标分页，不全表载入。
-        let mut seen = std::collections::HashSet::new();
-        let mut last_id: i64 = 0;
-        loop {
-            let rows = sqlx::query(&ph(
-                "SELECT id, email, email_normalized FROM app_user WHERE id > ? ORDER BY id LIMIT 5000",
-                self.dialect,
-            ))
-            .bind(last_id)
-            .fetch_all(&mut **conn)
-            .await?;
-            if rows.is_empty() {
-                break;
-            }
-            last_id = r_i64(rows.last().unwrap(), "id")?;
-            for row in &rows {
-                let id = r_i64(row, "id")?;
-                let email = r_opt_string(row, "email")?;
-                let normalized = email
-                    .as_deref()
-                    .map(|e| e.trim().to_ascii_lowercase())
-                    .filter(|e| !e.is_empty());
-                let current = r_opt_string(row, "email_normalized")?;
-                let desired = match normalized {
-                    Some(value) if seen.insert(value.clone()) => Some(value),
-                    _ => None,
-                };
-                if current != desired {
-                    sqlx::query(&ph(
-                        "UPDATE app_user SET email_normalized = ? WHERE id = ?",
-                        self.dialect,
-                    ))
-                    .bind(desired)
-                    .bind(id)
-                    .execute(&mut **conn)
-                    .await?;
+        // B42-M5：两趟写——唯一索引已存在时，单趟按 id
+        // 升序写 desired 会撞上「desired 值现被后行占着」
+        // （后行本应被清 NULL 但还没轮到），报错后每轮
+        // 启动重跑永久失败。第一趟只把「现值 != desired」
+        // 的行清 NULL（释放所有将被改写的占用），第二趟
+        // 重算 desired 再写入：此时任一 desired 值的现
+        // 持有者要么本就是其属主（现值==desired 未清），
+        // 要么已清 NULL，不再撞键。两趟判定口径一致
+        // （同序扫描、seen 同步重建），结果确定。
+        for pass in 0..2 {
+            let mut seen = std::collections::HashSet::new();
+            let mut last_id: i64 = i64::MIN;
+            loop {
+                let rows = sqlx::query(&ph(
+                    "SELECT id, email, email_normalized FROM app_user WHERE id > ? ORDER BY id LIMIT 5000",
+                    self.dialect,
+                ))
+                .bind(last_id)
+                .fetch_all(&mut **conn)
+                .await?;
+                if rows.is_empty() {
+                    break;
                 }
-            }
-            if rows.len() < 5000 {
-                break;
+                last_id = r_i64(rows.last().unwrap(), "id")?;
+                for row in &rows {
+                    let id = r_i64(row, "id")?;
+                    let email = r_opt_string(row, "email")?;
+                    let normalized = email
+                        .as_deref()
+                        .map(|e| e.trim().to_ascii_lowercase())
+                        .filter(|e| !e.is_empty());
+                    let current = r_opt_string(row, "email_normalized")?;
+                    let desired = match normalized {
+                        Some(value) if seen.insert(value.clone()) => Some(value),
+                        _ => None,
+                    };
+                    let write = if pass == 0 {
+                        // 第一趟只清不写。
+                        if current.is_some() && current != desired {
+                            Some(None)
+                        } else {
+                            None
+                        }
+                    } else if current != desired {
+                        Some(desired)
+                    } else {
+                        None
+                    };
+                    if let Some(value) = write {
+                        sqlx::query(&ph(
+                            "UPDATE app_user SET email_normalized = ? WHERE id = ?",
+                            self.dialect,
+                        ))
+                        .bind(value)
+                        .bind(id)
+                        .execute(&mut **conn)
+                        .await?;
+                    }
+                }
+                if rows.len() < 5000 {
+                    break;
+                }
             }
         }
         let index_sql = match self.dialect {

@@ -57,6 +57,7 @@ admin-add-epg-source = 新增節目表來源
 admin-program-preview = 節目預覽
 admin-points-amount = 發放點數
 admin-points-balance = 積分餘額
+admin-points-delta = 調整積分（餘額 { $balance }；正數加分、負數扣分、留空不改）
 admin-points-distribute = 批次發放積分
 admin-points-distribute-hint = 為全部使用者各加指定點數（不限於目前頁面）。
 admin-points-distribute-confirm = 為全部使用者各加 { $amount } 點積分嗎？這會影響所有使用者，不只是目前頁面。

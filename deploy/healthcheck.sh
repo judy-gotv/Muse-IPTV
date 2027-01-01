@@ -22,8 +22,36 @@ port_of() { # port_of 地址 默认端口
   esac
 }
 fetch() { wget -q --timeout=3 --tries=1 -O - "$1" 2>/dev/null; }
+host_of() { # host_of 地址 -> 绑定主机（通配则空）
+  # B42-L17: a gateway bound to a specific non-loopback IP
+  # (or IPv6) used to be probed on 127.0.0.1 forever and
+  # reported permanently unhealthy.
+  case "$1" in
+    \[\]*\]:*) _h="${1%%\]:*}]" ;;
+    *:*) _h="${1%:*}" ;;
+    *) _h="" ;;
+  esac
+  case "$_h" in
+    ''|0.0.0.0|'[::]'|::) echo "" ;;
+    *) echo "$_h" ;;
+  esac
+}
 check_gateway() {
-  _gw_port="$(port_of "${GATEWAY_BIND_ADDR:-0.0.0.0:8081}" 8081)"
+  # B42-M14/L17: MODE=all pins the gateway to 0.0.0.0:8081 in
+  # the entrypoint, so probe loopback 8081 regardless of any
+  # GATEWAY_BIND_ADDR in the env file. Single-service
+  # MODE=gateway follows the actual bind host/port.
+  if [ "${MODE:-all}" = "all" ]; then
+    _gw_port=8081
+    _gw_host=""
+  else
+    _gw_port="$(port_of "${GATEWAY_BIND_ADDR:-0.0.0.0:8081}" 8081)"
+    _gw_host="$(host_of "${GATEWAY_BIND_ADDR:-0.0.0.0:8081}")"
+  fi
+  if [ -n "$_gw_host" ]; then
+    fetch "http://$_gw_host:$_gw_port/healthz" | grep -q '"status":"ok"'
+    return
+  fi
   # G-M3: probe via 127.0.0.2 first (Linux loopback /8) so the
   # probe peer differs from a same-host reverse proxy on
   # 127.0.0.1 and can use the gateway reserve pools even when
@@ -31,6 +59,16 @@ check_gateway() {
   # the gateway binds that exact address only.
   fetch "http://127.0.0.2:$_gw_port/healthz" | grep -q '"status":"ok"' && return 0
   fetch "http://127.0.0.1:$_gw_port/healthz" | grep -q '"status":"ok"'
+}
+check_bind_ok() { # check_bind_ok 地址 默认端口 期望body(ok|status)
+  _port="$(port_of "$1" "$2")"
+  _host="$(host_of "$1")"
+  [ -n "$_host" ] || _host="127.0.0.1"
+  if [ "$3" = "ok" ]; then
+    [ "$(fetch "http://$_host:$_port/healthz")" = "ok" ]
+  else
+    fetch "http://$_host:$_port/healthz" | grep -q '"status":"ok"'
+  fi
 }
 check_exact_ok() { [ "$(fetch "$1")" = "ok" ]; }
 case "${MODE:-all}" in
@@ -43,27 +81,33 @@ case "${MODE:-all}" in
     check_gateway || exit 1
     ;;
   api)
-    _api_port="$(port_of "${BIND_ADDR:-0.0.0.0:8080}" 8080)"
-    fetch "http://127.0.0.1:$_api_port/healthz" | grep -q '"status":"ok"' || exit 1
+    check_bind_ok "${BIND_ADDR:-0.0.0.0:8080}" 8080 status || exit 1
     ;;
   portal)
     # B37-M6: same precedence as the binary/entrypoint:
     # IPTV_PORTAL_ADDR > LEPTOS_SITE_ADDR > 8081.
-    _portal_port="$(port_of "${IPTV_PORTAL_ADDR:-${LEPTOS_SITE_ADDR:-0.0.0.0:8081}}" 8081)"
-    check_exact_ok "http://127.0.0.1:$_portal_port/healthz" || exit 1
+    check_bind_ok "${IPTV_PORTAL_ADDR:-${LEPTOS_SITE_ADDR:-0.0.0.0:8081}}" 8081 ok || exit 1
     ;;
   admin)
-    _admin_port="$(port_of "${IPTV_ADMIN_ADDR:-${LEPTOS_SITE_ADDR:-0.0.0.0:8082}}" 8082)"
-    check_exact_ok "http://127.0.0.1:$_admin_port/healthz" || exit 1
+    check_bind_ok "${IPTV_ADMIN_ADDR:-${LEPTOS_SITE_ADDR:-0.0.0.0:8082}}" 8082 ok || exit 1
     ;;
   worker)
     # No HTTP port: healthy iff the worker process exists.
+    # B42-L17: match the exe path basename first; comm alone
+    # let any same-name process in the container fake health.
     _found=0
-    for _comm in /proc/[0-9]*/comm; do
-      [ -r "$_comm" ] || continue
-      if [ "$(cat "$_comm" 2>/dev/null)" = "iptv-worker" ]; then
-        _found=1
-        break
+    for _exe in /proc/[0-9]*/exe; do
+      _target="$(readlink "$_exe" 2>/dev/null || true)"
+      _target="${_target% (deleted)}"
+      case "$_target" in
+        */iptv-worker) _found=1; break ;;
+      esac
+      if [ -z "$_target" ]; then
+        _comm="${_exe%/exe}/comm"
+        if [ -r "$_comm" ] && [ "$(cat "$_comm" 2>/dev/null)" = "iptv-worker" ]; then
+          _found=1
+          break
+        fi
       fi
     done
     [ "$_found" = "1" ] || exit 1

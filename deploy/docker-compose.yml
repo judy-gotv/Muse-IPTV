@@ -8,9 +8,10 @@
 # fall back to defaults. The file must be deploy/.env.
 services:
   iptv:
-    # N3-B12：latest 是 main 分支最新构建，不是最新发版；生产
-    # 建议在 .env 里把 IPTV_IMAGE_TAG 钉到发版号，升级时改版本
-    # 号再 pull，避免 main 未发版改动直接上线。
+    # B42-M6：latest 跟随最新稳定发版 tag（不再跟随 main
+    # 未发版构建；main 构建发布为 :main / :sha-*）。生产仍
+    # 建议在 .env 里把 IPTV_IMAGE_TAG 钉到发版号，升级时改
+    # 版本号再 pull。
     # B-L11 compose 专属开关（写在与本文件同目录的 deploy/.env 里，见文件头 M8）：
     #   IPTV_IMAGE_TAG=镜像标签（默认 latest，建议钉发版号）
     #   IPTV_BIND=宿主绑定地址（默认 0.0.0.0，反代时设 127.0.0.1）
@@ -23,6 +24,9 @@ services:
     # 只绑本机，不把 8081 直接暴露到公网。
     ports:
       - "${IPTV_BIND:-0.0.0.0}:${IPTV_PORT:-8081}:8081"
+    # B42-L18: values in deploy/.env go through Compose
+    # interpolation: a literal $ in a password/DATABASE_URL
+    # must be written as $$ or Compose expands it away.
     # L10: every variable .env.example documents is passed through
     # explicitly; previously GATEWAY_TRUST_XFF / TRUSTED_PROXIES /
     # rate limits / CORS written in .env were silently swallowed by
@@ -44,7 +48,16 @@ services:
       GATEWAY_MAX_STATIC_REQUESTS: ${GATEWAY_MAX_STATIC_REQUESTS:-}
       GATEWAY_MAX_UPLOAD_REQUESTS: ${GATEWAY_MAX_UPLOAD_REQUESTS:-}
       GATEWAY_MAX_PRIORITY_REQUESTS: ${GATEWAY_MAX_PRIORITY_REQUESTS:-}
+      GATEWAY_MAX_METRICS_REQUESTS: ${GATEWAY_MAX_METRICS_REQUESTS:-}
+      GATEWAY_MAX_SERVERFN_REQUESTS: ${GATEWAY_MAX_SERVERFN_REQUESTS:-}
       GATEWAY_MAX_PER_IP: ${GATEWAY_MAX_PER_IP:-}
+      GATEWAY_MAX_PER_IP_STATIC: ${GATEWAY_MAX_PER_IP_STATIC:-}
+      GATEWAY_MAX_PER_IP_UPLOAD: ${GATEWAY_MAX_PER_IP_UPLOAD:-}
+      GATEWAY_MAX_PER_IP_PRIORITY: ${GATEWAY_MAX_PER_IP_PRIORITY:-}
+      GATEWAY_MAX_PER_IP_P: ${GATEWAY_MAX_PER_IP_P:-}
+      GATEWAY_MAX_PER_IP_HEALTHZ: ${GATEWAY_MAX_PER_IP_HEALTHZ:-}
+      GATEWAY_MAX_PER_IP_METRICS: ${GATEWAY_MAX_PER_IP_METRICS:-}
+      GATEWAY_MAX_PER_IP_SERVERFN: ${GATEWAY_MAX_PER_IP_SERVERFN:-}
       GATEWAY_MAX_CONN_PER_IP: ${GATEWAY_MAX_CONN_PER_IP:-}
       GATEWAY_MAX_CONNECTIONS: ${GATEWAY_MAX_CONNECTIONS:-}
       GATEWAY_HEADER_TIMEOUT_SECS: ${GATEWAY_HEADER_TIMEOUT_SECS:-}

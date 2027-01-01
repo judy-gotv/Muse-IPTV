@@ -42,6 +42,14 @@ async fn main() {
     // 访问覆盖页的 server fn 里惰性装入，重启后失效。读库失败只记警告，
     // 不阻塞启动；无覆盖时 FTL 兜底）。
     load_i18n_overrides().await;
+    // F42-L11/L10：覆盖表与系统语言设置周期刷新——后台
+    // 改覆盖/默认语言后本进程 60 秒内生效，不再等重启。
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            load_i18n_overrides().await;
+        }
+    });
     sweep_stale_temp_uploads();
     let conf = leptos::config::get_configuration(None).expect("leptos config");
     let leptos_options = conf.leptos_options;
@@ -202,14 +210,23 @@ async fn load_i18n_overrides() {
 /// m22：`load_i18n_overrides` 的可测形态（单测传临时库 URL）。
 async fn load_i18n_overrides_from(database_url: &str) {
     match iptv_store::Store::connect(database_url).await {
-        Ok(store) => match store.i18n_overrides_map().await {
-            Ok(map) => {
-                let n = map.len();
-                iptv_i18n::I18n::set_overrides(map);
-                tracing::info!("loaded {n} i18n overrides");
+        Ok(store) => {
+            // F42-L10：系统默认/可用语言装入进程镜像，
+            // SSR 协商与 API 同口径。
+            let default_locale = store.get_setting_string("default_locale").await;
+            iptv_i18n::I18n::set_system_default_locale(Some(&default_locale));
+            iptv_i18n::I18n::set_available_locales(
+                store.get_setting_string_list("available_locales").await,
+            );
+            match store.i18n_overrides_map().await {
+                Ok(map) => {
+                    let n = map.len();
+                    iptv_i18n::I18n::set_overrides(map);
+                    tracing::info!("loaded {n} i18n overrides");
+                }
+                Err(e) => tracing::warn!("failed to load i18n overrides: {e}"),
             }
-            Err(e) => tracing::warn!("failed to load i18n overrides: {e}"),
-        },
+        }
         Err(e) => tracing::warn!("failed to connect database for i18n overrides: {e}"),
     }
 }
@@ -1178,8 +1195,11 @@ async fn create_user(headers: HeaderMap, Form(f): Form<UserForm>) -> (HeaderMap,
 }
 
 /// M19a：行内编辑表单提交 → PATCH /api/v1/admin/users/{id}。
-/// F37-L5：display_name/email/phone/remark 可清空（空串
-/// 原样送达）；username/status 空串按不改；数值非法报错。
+/// F37-L5：display_name/phone/remark 可清空（空串原样
+/// 送达）；username/status 空串按不改；数值非法报错。
+/// F42-M1：积分改增量输入发 points_delta（绝对值字段
+/// 已删，旧表单发 points_balance 被 DTO 静默吞假成功）。
+/// F42-M2：email/plan/expires 清空发 clear_* 标志位。
 #[derive(Deserialize)]
 struct UserUpdateForm {
     username: Option<String>,
@@ -1190,8 +1210,8 @@ struct UserUpdateForm {
     plan_id: Option<String>,
     status: Option<String>,
     expires_at: Option<String>,
-    // v0.1.11：改余额（绝对值；空串即不改）。
-    points_balance: Option<String>,
+    // F42-M1：积分增量（可正可负；空串即不改）。
+    points_delta: Option<String>,
 }
 
 async fn update_user(
@@ -1199,24 +1219,30 @@ async fn update_user(
     Path(id): Path<i64>,
     Form(f): Form<UserUpdateForm>,
 ) -> (HeaderMap, Redirect) {
-    let (Ok(plan_id), Ok(points_balance)) =
-        (parse_opt_i64(&f.plan_id), parse_opt_i64(&f.points_balance))
+    let (Ok(plan_id), Ok(points_delta)) =
+        (parse_opt_i64(&f.plan_id), parse_opt_i64(&f.points_delta))
     else {
         return ok_redirect("/admin/users", &form_parse_error(), &headers);
     };
-    if points_balance.is_some_and(|v| v < 0) {
-        return ok_redirect("/admin/users", &form_parse_error(), &headers);
-    }
+    // F42-M2：表单恒带全部字段——email/plan/expires 为空
+    // 即用户明确清空/解绑，发 clear_* 标志（字段缺失才
+    // 是不改，行内编辑表单不会缺失）。
+    let email = clearable_str(&f.email);
+    let clear_email = email.as_deref().is_some_and(|v| v.is_empty());
+    let expires_at = parse_expires_at(&f.expires_at);
     let body = serde_json::json!({
         "username": opt_str(&f.username),
         "display_name": clearable_str(&f.display_name),
-        "email": clearable_str(&f.email),
+        "email": if clear_email { None } else { email },
+        "clear_email": clear_email,
         "phone": clearable_str(&f.phone),
         "remark": clearable_str(&f.remark),
         "plan_id": plan_id,
+        "clear_plan": plan_id.is_none() && f.plan_id.is_some(),
         "status": opt_str(&f.status),
-        "expires_at": parse_expires_at(&f.expires_at),
-        "points_balance": points_balance,
+        "expires_at": expires_at,
+        "clear_expires_at": expires_at.is_none() && f.expires_at.is_some(),
+        "points_delta": points_delta,
     });
     let r = backend_json(
         reqwest::Method::PATCH,
@@ -2139,7 +2165,17 @@ fn m3u_report_page(headers: &HeaderMap, env: &serde_json::Value) -> Html<String>
 /// M16：异步上传进度页（任务 id 已定；数字由 JS 轮询
 /// GET /admin/upload-tasks/{id} 后拼接片段 key 展示）。
 fn upload_progress_page(headers: &HeaderMap, task_id: &str) -> Html<String> {
-    upload_progress_page_n(headers, task_id, 0, false)
+    upload_progress_page_n(headers, task_id, 0, None)
+}
+
+/// F42-L2：上传任务终态（服务端渲染用，noscript 也能
+/// 看到 done/failed 结果，不再恒「排队中」）。
+enum UploadTerminal {
+    Done(serde_json::Value),
+    Failed(String),
+    /// 任务不存在/未登录/后端无 data——明确失败态停刷，
+    /// 不再判非终态刷满 120 次跳源列表。
+    Unknown,
 }
 
 /// F37-L7：无 JS 时 meta refresh 跳到本页 GET 版
@@ -2150,7 +2186,7 @@ fn upload_progress_page_n(
     headers: &HeaderMap,
     task_id: &str,
     refresh_count: u32,
-    terminal: bool,
+    terminal: Option<UploadTerminal>,
 ) -> Html<String> {
     // N1：上传进度页（标题/文案/返回链接走 FTL；数字由 JS 轮询
     // GET /admin/upload-tasks/{id} 后拼接片段 key 展示，见下）。
@@ -2218,11 +2254,45 @@ fn upload_progress_page_n(
         labels_json.push_str(&serde_json::to_string(v).unwrap_or_default());
     }
     labels_json.push('}');
+    // F42-L2：终态文案与进度服务端直出（noscript 可见）；
+    // 刷满上限仍无终态按 Unknown 失败态渲染。
+    let terminal = match terminal {
+        Some(t) => Some(t),
+        None if refresh_count >= 120 => Some(UploadTerminal::Unknown),
+        None => None,
+    };
+    let (status_text, pct) = match &terminal {
+        Some(UploadTerminal::Done(d)) => {
+            let num = |k: &str| d.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+            (
+                format!(
+                    "{} — {} {} · {} {} · {} {} · {} {}",
+                    labels[2].1,
+                    num("total_lines"),
+                    labels[4].1,
+                    num("channels_parsed"),
+                    labels[5].1,
+                    num("channels_imported"),
+                    labels[6].1,
+                    num("error_count"),
+                    labels[7].1,
+                ),
+                100,
+            )
+        }
+        Some(UploadTerminal::Failed(e)) => (
+            format!("{}: {}", labels[3].1, localize_backend_error(&locale, e)),
+            100,
+        ),
+        Some(UploadTerminal::Unknown) => (labels[3].1.clone(), 100),
+        None => (labels[0].1.clone(), 5),
+    };
+    let terminal = terminal.is_some();
     // M16：进度页模板（__TOKEN__ 由下替换；JS 每秒轮询一次进度代理）。
     // F-L10：轮询串行化——上一次完成才排下一次（setTimeout
     // 链），慢响应不再重叠乱序覆盖新进度；无 JS 时 noscript
     // meta refresh 每 5 秒整页刷新并明示结果去向。
-    const PROGRESS_PAGE: &str = r##"<!DOCTYPE html><html lang="__LOCALE__"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><noscript><meta http-equiv="refresh" content="__REFRESH_SECS__;url=__REFRESH_URL__"></noscript><link rel="stylesheet" href="/design.css"><title>__TITLE__</title></head><body><div class="page"><div class="card"><h1>__TITLE__</h1><div id="upload-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="border:1px solid #888;border-radius:6px;overflow:hidden"><div id="upload-bar" style="width:5%;height:12px;background:#2f7cf6"></div></div><p id="upload-status">__QUEUED__</p><noscript><p>__NOSCRIPT__</p></noscript><p><a class="btn btn-filled" href="/admin/sources">__BACK__</a></p></div></div><script>const TASK_ID = __TASK_ID_JSON__; const L = __LABELS_JSON__; const bar = document.getElementById('upload-bar'); const prog = document.getElementById('upload-progress'); const statusEl = document.getElementById('upload-status'); function setPct(pct) { bar.style.width = pct + '%'; prog.setAttribute('aria-valuenow', String(pct)); } let stopped = false; function fmt(p) { return p.total_lines + ' ' + L.lines + ' · ' + p.channels_parsed + ' ' + L.channels + ' · ' + p.channels_imported + ' ' + L.imported + ' · ' + p.error_count + ' ' + L.errors; } async function poll() { if (stopped) { return; } let res; try { res = await fetch('/admin/upload-tasks/' + encodeURIComponent(TASK_ID)); } catch (e) { setTimeout(poll, 1000); return; } let env; try { env = await res.json(); } catch (e) { setTimeout(poll, 1000); return; } const p = env && env.data; if (!p) { statusEl.textContent = L.failed + ': ' + (env && env.message ? env.message : ''); stopped = true; return; } if (p.status === 'done') { setPct(100); statusEl.textContent = L.done + ' — ' + fmt(p); stopped = true; return; } if (p.status === 'failed') { setPct(100); statusEl.textContent = L.failed + ': ' + (p.error || ''); stopped = true; return; } if (p.status === 'running') { setPct(Math.min(90, 10 + Math.floor(p.total_lines / 2000))); statusEl.textContent = L.running + ' ' + fmt(p); } else { setPct(5); statusEl.textContent = L.queued; } setTimeout(poll, 1000); } poll();</script></body></html>"##;
+    const PROGRESS_PAGE: &str = r##"<!DOCTYPE html><html lang="__LOCALE__"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><noscript><meta http-equiv="refresh" content="__REFRESH_SECS__;url=__REFRESH_URL__"></noscript><link rel="stylesheet" href="/design.css"><title>__TITLE__</title></head><body><div class="page"><div class="card"><h1>__TITLE__</h1><div id="upload-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="__PCT__" style="border:1px solid #888;border-radius:6px;overflow:hidden"><div id="upload-bar" style="width:__PCT__%;height:12px;background:#2f7cf6"></div></div><p id="upload-status">__STATUS_TEXT__</p><noscript><p>__NOSCRIPT__</p></noscript><p><a class="btn btn-filled" href="/admin/sources">__BACK__</a></p></div></div><script>const TASK_ID = __TASK_ID_JSON__; const L = __LABELS_JSON__; const bar = document.getElementById('upload-bar'); const prog = document.getElementById('upload-progress'); const statusEl = document.getElementById('upload-status'); function setPct(pct) { bar.style.width = pct + '%'; prog.setAttribute('aria-valuenow', String(pct)); } let stopped = false; function fmt(p) { return p.total_lines + ' ' + L.lines + ' · ' + p.channels_parsed + ' ' + L.channels + ' · ' + p.channels_imported + ' ' + L.imported + ' · ' + p.error_count + ' ' + L.errors; } async function poll() { if (stopped) { return; } let res; try { res = await fetch('/admin/upload-tasks/' + encodeURIComponent(TASK_ID)); } catch (e) { setTimeout(poll, 1000); return; } let env; try { env = await res.json(); } catch (e) { setTimeout(poll, 1000); return; } const p = env && env.data; if (!p) { statusEl.textContent = L.failed + ': ' + (env && env.message ? env.message : ''); stopped = true; return; } if (p.status === 'done') { setPct(100); statusEl.textContent = L.done + ' — ' + fmt(p); stopped = true; return; } if (p.status === 'failed') { setPct(100); statusEl.textContent = L.failed + ': ' + (p.error || ''); stopped = true; return; } if (p.status === 'running') { setPct(Math.min(90, 10 + Math.floor(p.total_lines / 2000))); statusEl.textContent = L.running + ' ' + fmt(p); } else { setPct(5); statusEl.textContent = L.queued; } setTimeout(poll, 1000); } poll();</script></body></html>"##;
     // F-L4：单次扫描替换——链式 replace 会把文案内容里字面
     // 出现的占位符二次替换成 JSON 文本。替换值不再被扫描。
     let refresh_url = if terminal || refresh_count >= 120 {
@@ -2237,10 +2307,11 @@ fn upload_progress_page_n(
             refresh_count + 1
         )
     };
-    let replacements: [(&str, String); 9] = [
+    let replacements: [(&str, String); 10] = [
         ("__LOCALE__", html_escape(&locale)),
         ("__TITLE__", html_escape(&title)),
-        ("__QUEUED__", html_escape(&labels[0].1)),
+        ("__STATUS_TEXT__", html_escape(&status_text)),
+        ("__PCT__", pct.to_string()),
         ("__BACK__", html_escape(&back)),
         (
             "__TASK_ID_JSON__",
@@ -2300,21 +2371,34 @@ async fn upload_progress_get(
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    let mut terminal = !valid;
+    let mut terminal = if valid {
+        None
+    } else {
+        Some(UploadTerminal::Unknown)
+    };
     if valid {
         let url = format!("{}/api/v1/admin/upload-tasks/{id}", api_base());
         let mut req = client().get(&url);
         if let Some(s) = admin_sid(&headers) {
             req = req.header("Cookie", format!("iptv_admin_sid={s}"));
         }
+        // 后端不可达（send Err）保留非终态继续 refresh，
+        // 刷满上限由页面渲染 Unknown；有响应但无 data/
+        // status（未登录/任务不存在）直接终态失败。
         if let Ok(res) = req.send().await {
             let v: serde_json::Value = res.json().await.unwrap_or(serde_json::Value::Null);
-            let status = v
-                .get("data")
-                .and_then(|d| d.get("status"))
-                .and_then(|s| s.as_str())
-                .unwrap_or("");
-            terminal = matches!(status, "done" | "failed");
+            let data = v.get("data").cloned().unwrap_or(serde_json::Value::Null);
+            terminal = match data.get("status").and_then(|s| s.as_str()) {
+                Some("done") => Some(UploadTerminal::Done(data)),
+                Some("failed") => Some(UploadTerminal::Failed(
+                    data.get("error")
+                        .and_then(|e| e.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                )),
+                Some(_) => None,
+                None => Some(UploadTerminal::Unknown),
+            };
         }
     }
     upload_progress_page_n(&headers, &id, n, terminal)

@@ -114,6 +114,9 @@ async fn m19a_delete_user_revokes_sessions() {
                 remark: Some("改过备注".to_string()),
                 expires_at: None,
                 points_delta: None,
+                clear_email: false,
+                clear_plan: false,
+                clear_expires_at: false,
             }),
         )
         .await

@@ -108,18 +108,31 @@ impl Store {
     }
 
     pub async fn list_admins(&self) -> anyhow::Result<Vec<AdminUser>> {
-        let rows = sqlx::query(&ph(
-            &format!("SELECT {ADMIN_COLS} FROM admin_user ORDER BY id ASC LIMIT 1001"),
-            self.dialect,
-        ))
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        if rows.len() > 1000 {
-            tracing::warn!("list_admins truncated at 1000 rows");
-        }
-        for r in rows.iter().take(1000) {
-            out.push(row_to_admin(r)?);
+        // B42-L20：游标分页全量，不再 1000 截断静默缺项；
+        // 游标从 i64::MIN 起，id<=0 的手工行也不漏。
+        let mut out = Vec::new();
+        let mut after: i64 = i64::MIN;
+        loop {
+            let rows = sqlx::query(&ph(
+                &format!(
+                    "SELECT {ADMIN_COLS} FROM admin_user WHERE id > ? ORDER BY id ASC LIMIT 1000"
+                ),
+                self.dialect,
+            ))
+            .bind(after)
+            .fetch_all(&self.pool)
+            .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for r in &rows {
+                let admin = row_to_admin(r)?;
+                after = admin.id;
+                out.push(admin);
+            }
+            if rows.len() < 1000 {
+                break;
+            }
         }
         Ok(out)
     }
@@ -167,77 +180,138 @@ impl Store {
     }
 
     /// 更新管理员角色 / 是否强制 TOTP（仅超管调）。只 SET 提供列。
+    /// B42-M1：末位超管护栏走事务内全表锁行判定——旧版
+    /// 单语句子查询 COUNT>1 不锁其他超管行，PG/MySQL 下
+    /// 两超管并发互降各读 count=2 都通过、零超管锁死
+    /// 后台（SQLite BEGIN IMMEDIATE 本就串行）。管理员表
+    /// 极小，事务首步按 id 序锁全部行（统一锁序，与
+    /// delete_admin 一致），判定与写入同事务。
     pub async fn update_admin(
         &self,
         id: i64,
         role: Option<AdminRole>,
         totp_required: Option<bool>,
     ) -> anyhow::Result<Option<AdminUser>> {
-        if self.get_admin_by_id(id).await?.is_none() {
-            return Ok(None);
-        }
-        let mut sets: Vec<&str> = Vec::new();
-        if role.is_some() {
-            sets.push("role = ?");
-        }
-        if totp_required.is_some() {
-            sets.push("totp_required = ?");
-        }
-        sets.push("updated_at = ?");
-        // B37-L18：末位超管护栏原子化——降级写带守卫
-        // 子句同语句判定（旧版 store 无护栏、靠调用方
-        // 先查计数，并发降级两个超管可同时通过）。
-        let guard = if role.as_ref().is_some_and(|r| *r != AdminRole::SuperAdmin) {
-            " AND (role <> 'super_admin' OR (SELECT COUNT(*) FROM (SELECT id FROM admin_user WHERE role = 'super_admin') AS t) > 1)"
-        } else {
-            ""
-        };
-        let sql = format!(
-            "UPDATE admin_user SET {} WHERE id = ?{guard}",
-            sets.join(", ")
-        );
-        let sql = ph(&sql, self.dialect);
-        let mut q = sqlx::query(&sql);
-        if let Some(v) = &role {
-            q = q.bind(admin_role_str(v));
-        }
-        if let Some(v) = totp_required {
-            q = q.bind(i64::from(v));
-        }
-        let n = q
-            .bind(epoch(Utc::now()))
-            .bind(id)
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
-        if n == 0 && !guard.is_empty() {
-            // MySQL 同值更新也计 0：回查角色，仍是超管
-            // 且目标非超管即被护栏挡下。
-            if let Some(cur) = self.get_admin_by_id(id).await? {
-                if cur.role == AdminRole::SuperAdmin {
-                    anyhow::bail!("cannot demote the last super admin");
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            let rows = sqlx::query(&ph(
+                &format!(
+                    "SELECT {ADMIN_COLS} FROM admin_user ORDER BY id ASC{}",
+                    for_update(self.dialect)
+                ),
+                self.dialect,
+            ))
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut target: Option<AdminUser> = None;
+            let mut super_count: i64 = 0;
+            for r in &rows {
+                let admin = row_to_admin(r)?;
+                if admin.role == AdminRole::SuperAdmin {
+                    super_count += 1;
+                }
+                if admin.id == id {
+                    target = Some(admin);
                 }
             }
+            let Some(target) = target else {
+                return Ok(false);
+            };
+            if role.as_ref().is_some_and(|r| *r != AdminRole::SuperAdmin)
+                && target.role == AdminRole::SuperAdmin
+                && super_count <= 1
+            {
+                anyhow::bail!("cannot demote the last super admin");
+            }
+            let mut sets: Vec<&str> = Vec::new();
+            if role.is_some() {
+                sets.push("role = ?");
+            }
+            if totp_required.is_some() {
+                sets.push("totp_required = ?");
+            }
+            sets.push("updated_at = ?");
+            let sql = format!("UPDATE admin_user SET {} WHERE id = ?", sets.join(", "));
+            let sql = ph(&sql, self.dialect);
+            let mut q = sqlx::query(&sql);
+            if let Some(v) = &role {
+                q = q.bind(admin_role_str(v));
+            }
+            if let Some(v) = totp_required {
+                q = q.bind(i64::from(v));
+            }
+            q.bind(epoch(Utc::now())).bind(id).execute(&mut *tx).await?;
+            Ok::<bool, anyhow::Error>(true)
         }
-        self.get_admin_by_id(id).await
+        .await;
+        match result {
+            Ok(true) => {
+                tx.commit().await?;
+                self.get_admin_by_id(id).await
+            }
+            Ok(false) => {
+                let _ = tx.rollback().await;
+                Ok(None)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
-    /// 删除管理员。调用方负责不删自己；末位超管护栏在
-    /// 本层原子判定（B37-L18：DELETE 带守卫子句同语句，
-    /// 并发删两个超管不再同时通过先查计数）。
+    /// 删除管理员。调用方负责不删自己；末位超管护栏
+    /// B42-M1 同 update_admin：事务内按 id 序锁全部
+    /// 管理员行后判定，并发双删/一降一删不再同时通过。
     pub async fn delete_admin(&self, id: i64) -> anyhow::Result<bool> {
-        let n = sqlx::query(&ph(
-            "DELETE FROM admin_user WHERE id = ? AND (role <> 'super_admin' OR (SELECT COUNT(*) FROM (SELECT id FROM admin_user WHERE role = 'super_admin') AS t) > 1)",
-            self.dialect,
-        ))
-        .bind(id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        if n == 0 && self.get_admin_by_id(id).await?.is_some() {
-            anyhow::bail!("cannot delete the last super admin");
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            let rows = sqlx::query(&ph(
+                &format!(
+                    "SELECT id, role FROM admin_user ORDER BY id ASC{}",
+                    for_update(self.dialect)
+                ),
+                self.dialect,
+            ))
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut target_is_super = false;
+            let mut exists = false;
+            let mut super_count: i64 = 0;
+            for r in &rows {
+                let is_super = r_string(r, "role")? == "super_admin";
+                if is_super {
+                    super_count += 1;
+                }
+                if r_i64(r, "id")? == id {
+                    exists = true;
+                    target_is_super = is_super;
+                }
+            }
+            if !exists {
+                return Ok(false);
+            }
+            if target_is_super && super_count <= 1 {
+                anyhow::bail!("cannot delete the last super admin");
+            }
+            let n = sqlx::query(&ph("DELETE FROM admin_user WHERE id = ?", self.dialect))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            Ok::<bool, anyhow::Error>(n > 0)
         }
-        Ok(n > 0)
+        .await;
+        match result {
+            Ok(v) => {
+                tx.commit().await?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     pub async fn count_super_admins(&self) -> anyhow::Result<i64> {
@@ -419,48 +493,56 @@ impl Store {
     pub async fn stats_overview(&self) -> anyhow::Result<StatsOverview> {
         let now = Utc::now();
         let now_e = epoch(now);
+        // B42-L22：全部计数走同一只读快照（旧版 9 查询
+        // 各自取连接，计数互不一致）；last_sync 的
+        // status 走 r_opt_string 双路解码，不再 query_as
+        // String 在 MySQL BLOB 上报时解码失败。
+        let mut snapshot = self.begin_read_snapshot().await?;
+        let result = async {
         let online_users: i64 = sqlx::query_scalar(
             &ph("SELECT COUNT(DISTINCT user_id) FROM portal_session WHERE revoked_at IS NULL AND expires_at > ?", self.dialect),
         )
         .bind(now_e)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **snapshot)
         .await?;
         let active_sessions: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM playback_session WHERE status = 'active'")
-                .fetch_one(&self.pool)
+                .fetch_one(&mut **snapshot)
                 .await?;
         let total_channels: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM channel")
-            .fetch_one(&self.pool)
+            .fetch_one(&mut **snapshot)
             .await?;
         let available_channels: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM channel WHERE status = 'active' AND (last_available IS NULL OR last_available = 1)",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **snapshot)
         .await?;
         let total_users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_user")
-            .fetch_one(&self.pool)
+            .fetch_one(&mut **snapshot)
             .await?;
         let active_users: i64 = sqlx::query_scalar(
             &ph("SELECT COUNT(*) FROM app_user WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?)", self.dialect),
         )
         .bind(now_e)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **snapshot)
         .await?;
-        let last_sync: Option<(Option<i64>, Option<String>)> =
-            sqlx::query_as::<_, (Option<i64>, Option<String>)>(
-                "SELECT finished_at, status FROM sync_log ORDER BY id DESC LIMIT 1",
-            )
-            .fetch_optional(&self.pool)
-            .await?;
+        let last_sync = sqlx::query(
+            "SELECT finished_at, status FROM sync_log ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_optional(&mut **snapshot)
+        .await?;
         let (last_sync_at, last_sync_status) = match last_sync {
-            Some((ts, st)) => (ts.map(from_epoch), st),
+            Some(row) => (
+                r_opt_i64(&row, "finished_at")?.map(from_epoch),
+                r_opt_string(&row, "status")?,
+            ),
             None => (None, None),
         };
         // 告警：同步失败的订阅源（真实数据）。
         let failed: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM playlist_source WHERE last_status = 'failed' LIMIT 100",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut **snapshot)
         .await?;
         let alerts: Vec<String> = failed
             .iter()
@@ -477,5 +559,9 @@ impl Store {
             last_sync_status,
             alerts,
         })
+        }
+        .await;
+        self.end_read_snapshot(snapshot).await;
+        result
     }
 }

@@ -22,6 +22,7 @@
 #   -Uninstall           卸载二进制/site/计划任务（保留 .env 与数据）
 #   -Purge               必须与 -Uninstall 同用：连 .env 与数据一并删除
 #                        （单独使用直接报错，不会误当安装/升级跑）
+#   -Yes                 跳过 -Uninstall -Purge 的交互确认（自动化用）
 #
 # 行为：
 #   全新安装：交互式问端口 / 账号 / 密码（明文显示，核对后确认），再下载安装。
@@ -43,7 +44,8 @@ param(
   [switch]$SkipAttestation,
   [switch]$SkipDbSnapshot,
   [switch]$Uninstall,
-  [switch]$Purge
+  [switch]$Purge,
+  [switch]$Yes
 )
 $ErrorActionPreference = "Stop"
 # B-L7: PS 5.1 defaults may negotiate TLS 1.0; GitHub requires 1.2+.
@@ -195,8 +197,10 @@ function ConvertFrom-EnvLine($Line, $Key) {
   # B37-M2: quoted value may carry a trailing comment; the old
   # regex kept the quotes and the DB snapshot was silently
   # skipped as "not SQLite".
-  if ($v -match '^"(.*)"\s*(#.*)?$') { return $Matches[1] }
-  if ($v -match "^'(.*)'\s*(#.*)?$") { return $Matches[1] }
+  # B42-L8: first closing quote wins (greedy form merged
+  # trailing comment text into the value).
+  if ($v -match '^"([^"]*)"\s*(#.*)?$') { return $Matches[1] }
+  if ($v -match "^'([^']*)'\s*(#.*)?$") { return $Matches[1] }
   $v = $v -replace '\s+#.*$', ''
   return $v.TrimEnd()
 }
@@ -208,6 +212,22 @@ function Get-EnvValue($File, $Key) {
     if ($null -ne $parsed) { $val = $parsed }
   }
   return $val
+}
+function Get-EnvKeyVariants($File, $Key) {
+  # B42-L8: case-insensitive count, aligned with install.sh
+  # env_key_variants; lowercase variants are ignored by the
+  # service but a human editing .env expects them to work.
+  if (-not (Test-Path $File)) { return 0 }
+  $n = 0
+  foreach ($line in @(Read-TextLines $File)) {
+    $s = $line -replace '^\s+', ''
+    $s = $s -creplace '^export\s+', ''
+    $eq = $s.IndexOf('=')
+    if ($eq -lt 0) { continue }
+    $k = $s.Substring(0, $eq).Trim()
+    if ($k -ieq $Key) { $n++ }
+  }
+  return $n
 }
 function Get-EnvKeyCount($File, $Key) {
   if (-not (Test-Path $File)) { return 0 }
@@ -251,14 +271,24 @@ function Split-Version($V) {
     $pre = ($nums[3..($nums.Count - 1)] -join '.')
     $nums = $nums[0..2]
   }
-  return @{ Nums = @($nums | ForEach-Object { [int]$_ }); Pre = $pre }
+  # B42-L13: keep segments as normalized digit strings; an
+  # over-long segment used to throw on [int] cast instead of
+  # comparing (downgrade check crashed).
+  $norm = @($nums | ForEach-Object {
+    $t = $_ -replace '^0+(?=\d)', ''
+    if (-not $t) { $t = "0" }
+    $t
+  })
+  return @{ Nums = $norm; Pre = $pre }
 }
 function Test-VersionLess($A, $B) {
   # L6: prerelease of the same triple sorts below the release.
   $a = Split-Version $A
   $b = Split-Version $B
   for ($i = 0; $i -lt 3; $i++) {
-    if ($a.Nums[$i] -ne $b.Nums[$i]) { return ($a.Nums[$i] -lt $b.Nums[$i]) }
+    $x = [string]$a.Nums[$i]; $y = [string]$b.Nums[$i]
+    if ($x.Length -ne $y.Length) { return ($x.Length -lt $y.Length) }
+    if ($x -ne $y) { return ($x -lt $y) }
   }
   if ($a.Pre -and -not $b.Pre) { return $true }
   if (-not $a.Pre -and $b.Pre) { return $false }
@@ -287,13 +317,29 @@ function Read-YesNoDefaultNo($Prompt) {
     return $false
   }
 }
+function Test-InstallProcessesRunning {
+  # B42-M10: match THIS install's executables by path, not
+  # any same-name process on the host (another install or a
+  # container's process used to block stop confirmation
+  # forever). A process whose path cannot be read counts as
+  # running, conservatively.
+  $names = @("iptv-api", "iptv-worker", "iptv-portal", "iptv-admin", "iptv-gateway")
+  foreach ($name in $names) {
+    foreach ($proc in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
+      $path = $null
+      try { $path = $proc.Path } catch { $path = $null }
+      if (-not $path) { return $true }
+      $expected = Join-Path $InstallDir "$name.exe"
+      if ($path -ieq $expected) { return $true }
+    }
+  }
+  return $false
+}
 function Wait-ProcessesExit($TimeoutSec = 30) {
   # B-M11: poll until the five binaries really exited (a fixed
   # sleep let the old process pass the health check / lock files).
-  $names = @("iptv-api", "iptv-worker", "iptv-portal", "iptv-admin", "iptv-gateway")
   for ($i = 0; $i -lt $TimeoutSec; $i++) {
-    $running = @($names | Where-Object { Get-Process -Name $_ -ErrorAction SilentlyContinue })
-    if ($running.Count -eq 0) { return $true }
+    if (-not (Test-InstallProcessesRunning)) { return $true }
     Start-Sleep -Seconds 1
   }
   return $false
@@ -373,9 +419,28 @@ function Write-VersionFile($V) {
   Move-Item $tmpFile $VersionFile -Force
 }
 function Test-ValidPort($P) {
+  # B42-L13: length-cap before numeric cast; over-long digit
+  # strings threw instead of returning false.
   if ($P -notmatch '^[0-9]+$') { return $false }
+  if ($P.Length -gt 5) { return $false }
   $n = [int]$P
   return ($n -ge 1 -and $n -le 65535)
+}
+function Get-BindHost($Addr) {
+  # B42-M7: preserve the user's gateway bind host across
+  # upgrade/port-change (127.0.0.1 reverse-proxy hardening
+  # must not silently revert to 0.0.0.0).
+  if (-not $Addr) { return "0.0.0.0" }
+  $hostPart = $null
+  if ($Addr -match '^(\[[^\]]+\]):[0-9]+$') { $hostPart = $Matches[1] }
+  elseif ($Addr -match '^(.+):[0-9]+$') { $hostPart = $Matches[1] }
+  if (-not $hostPart -or $hostPart -notmatch '^[A-Za-z0-9._:%\[\]-]+$') {
+    return "0.0.0.0"
+  }
+  return $hostPart
+}
+function Get-GatewayBindHost {
+  return Get-BindHost (Get-EnvValue $EnvFile "GATEWAY_BIND_ADDR")
 }
 function Read-WithDefault($Prompt, $Default) {
   # 非交互环境下 Read-Host 会抛错，直接取默认值。
@@ -493,8 +558,9 @@ function Set-PortWithRollback($NewPort) {
   # failure reports the exact manual recovery instead of
   # masking the state.
   $oldPort = $currentPort
+  $bindHost = Get-GatewayBindHost
   $oldBase = Get-EnvValue $EnvFile "PORTAL_BASE_URL"
-  Set-EnvValue $EnvFile "GATEWAY_BIND_ADDR" "0.0.0.0:$NewPort"
+  Set-EnvValue $EnvFile "GATEWAY_BIND_ADDR" "${bindHost}:$NewPort"
   # B37-L21: fill a missing PORTAL_BASE_URL with the default
   # form; subscription origin must track the gateway port.
   if (-not $oldBase -or $oldBase -match '^http://(127\.0\.0\.1|localhost):\d+$') {
@@ -518,11 +584,11 @@ function Set-PortWithRollback($NewPort) {
   }
   Write-Host "警告：改端口失败（$changeError），正在写回旧端口 $oldPort 并重启…"
   try {
-    Set-EnvValue $EnvFile "GATEWAY_BIND_ADDR" "0.0.0.0:$oldPort"
+    Set-EnvValue $EnvFile "GATEWAY_BIND_ADDR" "${bindHost}:$oldPort"
     if ($oldBase) { Set-EnvValue $EnvFile "PORTAL_BASE_URL" $oldBase }
     else { Set-EnvValue $EnvFile "PORTAL_BASE_URL" "http://127.0.0.1:$oldPort" }
   } catch {
-    throw "改端口失败且写回旧端口失败，.env 可能仍指向 $NewPort。请手动把 $EnvFile 的 GATEWAY_BIND_ADDR 改回 0.0.0.0:$oldPort 后重启五个 Muse-IPTV 计划任务。原始错误：$changeError"
+    throw "改端口失败且写回旧端口失败，.env 可能仍指向 $NewPort。请手动把 $EnvFile 的 GATEWAY_BIND_ADDR 改回 ${bindHost}:$oldPort 后重启五个 Muse-IPTV 计划任务。原始错误：$changeError"
   }
   try {
     Restart-Tasks
@@ -551,7 +617,28 @@ $script:BackupComplete = $false
 $script:DbSnapshotDir = ""
 $script:DbSnapshotDb = ""
 $script:OverwriteStarted = $false
+$script:TasksStopped = $false
 $script:BackupMissing = @()
+function Test-DbUrlMemory($Url) {
+  # B42-L9: precise parse, not substring; a real file whose
+  # path contains mode=memory or :memory: used to be judged
+  # a memory DB and the snapshot silently skipped.
+  if (-not $Url) { return $false }
+  $u = $Url.ToLowerInvariant()
+  if ($u.StartsWith("sqlite://")) { $rest = $u.Substring(9) }
+  elseif ($u.StartsWith("sqlite:")) { $rest = $u.Substring(7) }
+  else { return $false }
+  if ($rest.StartsWith("file:")) { $rest = $rest.Substring(5) }
+  $path = ($rest -split '\?')[0]
+  if ($path -eq ":memory:") { return $true }
+  $q = $rest.IndexOf('?')
+  if ($q -ge 0) {
+    foreach ($param in ($rest.Substring($q + 1) -split '&')) {
+      if ($param -eq "mode=memory") { return $true }
+    }
+  }
+  return $false
+}
 function Get-DbPath {
   # M6: resolve the file the tasks will actually open. Their
   # WorkingDirectory is $InstallDir, so relative paths resolve
@@ -569,7 +656,7 @@ function Get-DbPath {
   elseif ($url -like "sqlite:*") { $db = $url.Substring(7) }
   else { return "" }
   if ($db -like "file:*") { $db = $db.Substring(5) }
-  if ($url -like "*mode=memory*") { return "" }
+  if (Test-DbUrlMemory $url) { return "" }
   $db = ($db -split '\?')[0]
   if (-not $db -or $db -eq ":memory:") { return "" }
   $db = [System.Uri]::UnescapeDataString($db).Replace('/', '\')
@@ -583,19 +670,36 @@ function Get-DbUrlKind {
   $url = Get-EnvValue $EnvFile "DATABASE_URL"
   if (-not $url) { return "sqlite" }
   if ($url -like "sqlite:*") {
-    if ($url -like "*:memory:*" -or $url -like "*mode=memory*") { return "memory" }
+    if (Test-DbUrlMemory $url) { return "memory" }
     return "sqlite"
   }
   return "other"
 }
 function Backup-UpgradeInstall {
+  # B42-L11: stamp comes from version.txt; only a valid
+  # version shape may enter a path (a "..\" stamp used to
+  # place the backup outside InstallDir and ACL/copy there).
+  # The name always carries a random suffix and is created
+  # without -Force, so a pre-planted junction is never reused.
   $stamp = $installedVersion
-  if (-not $stamp) { $stamp = Get-Date -Format "yyyyMMddHHmmss" }
-  $dir = Join-Path $InstallDir ".bak-$stamp"
-  if (Test-Path $dir) {
-    $dir = "$dir-$(Get-Date -Format 'yyyyMMddHHmmss')-$([guid]::NewGuid().ToString('N').Substring(0,8))"
+  if (-not $stamp -or -not (Test-ValidVersion $stamp)) {
+    $stamp = Get-Date -Format "yyyyMMddHHmmss"
   }
-  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  $dir = $null
+  for ($try = 0; $try -lt 10; $try++) {
+    $candidate = Join-Path $InstallDir ".bak-$stamp-$(Get-Date -Format 'yyyyMMddHHmmss')-$([guid]::NewGuid().ToString('N').Substring(0,8))"
+    if (Test-Path $candidate) { continue }
+    try {
+      New-Item -ItemType Directory -Path $candidate -ErrorAction Stop | Out-Null
+      $dir = $candidate
+      break
+    } catch { continue }
+  }
+  if (-not $dir) { throw "创建备份目录失败（$InstallDir\.bak-* 无法新建），已中止，未覆盖任何文件。" }
+  $dirItem = Get-Item $dir -Force
+  if ($dirItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+    throw "备份目录 $dir 是 junction/符号链，拒绝写入，已中止。"
+  }
   # B37-L16: restrict the backup dir BEFORE copying env.bak
   # into it; a mid-copy failure previously left plaintext
   # secrets under the inherited Users-RX ACL.
@@ -668,9 +772,19 @@ function Snapshot-Db($DestDir, $DbPathOverride = "") {
     # -SkipDbSnapshot is the explicit opt-out.
     throw "DATABASE_URL 解析出的数据库文件 $db 不存在，无法做升级前 DB 快照，已中止（未覆盖任何文件）。请核对 $EnvFile 的 DATABASE_URL（相对路径按安装目录 $InstallDir 解析，计划任务 WorkingDirectory 与之一致）；数据库确实尚未创建时加 -SkipDbSnapshot 重跑。"
   }
+  # B42-L10: refuse a pre-planted junction/symlink at the
+  # snapshot path; create without -Force reuse.
+  if (Test-Path $DestDir) {
+    $destItem = Get-Item $DestDir -Force
+    if ($destItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+      throw "DB 快照目录 $DestDir 是 junction/符号链，拒绝写入，已中止。"
+    }
+  }
   $destExisted = Test-Path $DestDir
   try {
-    New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
+    if (-not $destExisted) {
+      New-Item -ItemType Directory -Path $DestDir | Out-Null
+    }
     # L9: clear any stale trio first, so a leftover -wal from an
     # earlier partial snapshot cannot pair with this main file.
     foreach ($sfx in @("", "-wal", "-shm")) {
@@ -690,6 +804,17 @@ function Snapshot-Db($DestDir, $DbPathOverride = "") {
     }
     throw
   }
+  # B42-L10: verify the snapshot opens and passes
+  # integrity_check when sqlite3 is available (install.sh
+  # already did; ps1 never checked).
+  $sqlite3 = Get-Command sqlite3 -ErrorAction SilentlyContinue
+  if ($sqlite3) {
+    $snapFile = Join-Path $DestDir "iptv.db"
+    $ic = & $sqlite3.Source $snapFile "PRAGMA integrity_check;" 2>$null | Select-Object -First 1
+    if ($ic -ne "ok") {
+      throw "DB 快照完整性校验未通过（integrity_check: $ic），已中止升级，未覆盖任何文件。"
+    }
+  }
   $script:DbSnapshotDir = $DestDir
   $script:DbSnapshotDb = $db
   Write-Host "升级前 DB 快照：$db -> $(Join-Path $DestDir 'iptv.db')"
@@ -703,18 +828,41 @@ function Restore-DbSnapshot {
   $snap = Join-Path $script:DbSnapshotDir "iptv.db"
   if (-not (Test-Path $snap)) { return $false }
   $db = $script:DbSnapshotDb
+  # B42-M11: resolve a symlinked DB to its real target and
+  # write there, preserving the link (Move-Item over the
+  # link path replaced the link itself, orphaning the real
+  # database it pointed at).
+  $target = $db
+  for ($hop = 0; $hop -lt 10; $hop++) {
+    $item = Get-Item $target -Force -ErrorAction SilentlyContinue
+    if (-not $item -or -not ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { break }
+    $linkTarget = $item.Target
+    if ($linkTarget -is [array]) { $linkTarget = $linkTarget[0] }
+    if (-not $linkTarget) { break }
+    if ([System.IO.Path]::IsPathRooted($linkTarget)) { $target = $linkTarget }
+    else { $target = Join-Path (Split-Path -Parent $target) $linkTarget }
+    $target = [System.IO.Path]::GetFullPath($target)
+  }
   # B37-L13: copy to temp names first, then move into place; a
   # copy failure midway leaves the current DB untouched.
-  $tmpDb = "$db.restore-$PID"
+  $tmpDb = "$target.restore-$PID"
   Remove-Item $tmpDb, "$tmpDb-wal", "$tmpDb-shm" -Force -ErrorAction SilentlyContinue
   Copy-Item $snap $tmpDb -Force
   foreach ($sfx in @("-wal", "-shm")) {
     if (Test-Path "$snap$sfx") { Copy-Item "$snap$sfx" "$tmpDb$sfx" -Force }
   }
-  Move-Item $tmpDb $db -Force
+  # B42-M11: remove target wal/shm BEFORE swapping the main
+  # file, so no crash window pairs the restored main DB with
+  # the new version's WAL. Link-path wal/shm cleared too.
   foreach ($sfx in @("-wal", "-shm")) {
-    if (Test-Path "$tmpDb$sfx") { Move-Item "$tmpDb$sfx" "$db$sfx" -Force }
-    else { Remove-Item "$db$sfx" -Force -ErrorAction SilentlyContinue }
+    Remove-Item "$target$sfx" -Force -ErrorAction SilentlyContinue
+    if ($target -ne $db) {
+      Remove-Item "$db$sfx" -Force -ErrorAction SilentlyContinue
+    }
+  }
+  Move-Item $tmpDb $target -Force
+  foreach ($sfx in @("-wal", "-shm")) {
+    if (Test-Path "$tmpDb$sfx") { Move-Item "$tmpDb$sfx" "$target$sfx" -Force }
   }
   return $true
 }
@@ -724,8 +872,19 @@ function Restore-UpgradeBackup {
   Write-Host "正在还原升级前备份 $($script:BackupDir) 并重启旧版本…"
   # B37-M4: only restore the DB when exit is confirmed; a live
   # process would keep writing the restored snapshot.
+  # B42-M13: -NoService never stops existing tasks, not even
+  # on rollback (it used to stop them and then not restart,
+  # leaving the site down). DB restore then requires the
+  # processes to already be stopped by the operator.
   $stopConfirmed = $true
-  try { Stop-TasksAndWait } catch { $stopConfirmed = $false; Write-Host "警告：回滚前停任务失败：$($_.Exception.Message)" }
+  if ($NoService) {
+    $stopConfirmed = -not (Test-InstallProcessesRunning)
+    if (-not $stopConfirmed) {
+      Write-Host "警告：-NoService 回滚不停止已有任务/进程；进程仍在运行时 DB 快照不会自动恢复。"
+    }
+  } else {
+    try { Stop-TasksAndWait } catch { $stopConfirmed = $false; Write-Host "警告：回滚前停任务失败：$($_.Exception.Message)" }
+  }
   foreach ($b in @("iptv-api.exe", "iptv-worker.exe", "iptv-portal.exe", "iptv-admin.exe", "iptv-gateway.exe")) {
     $src = Join-Path $script:BackupDir $b
     if (Test-Path $src) {
@@ -737,7 +896,7 @@ function Restore-UpgradeBackup {
   if (Test-Path $siteBak) {
     try {
       $siteDst = Join-Path $InstallDir "site"
-      if (Test-Path $siteDst) { Remove-Item $siteDst -Recurse -Force }
+      if (Test-Path $siteDst) { Remove-TreeNoReparse $siteDst }
       Copy-Item $siteBak $InstallDir -Recurse -Force
     } catch { Write-Host "警告：还原 site 失败，请手动从 $($script:BackupDir) 恢复。" }
   }
@@ -907,20 +1066,46 @@ function Protect-InstallDirAcl {
     }
   }
 }
+function Remove-TreeNoReparse($Path) {
+  # B42-L21: recursive delete that never follows junctions/
+  # symlinks into their targets (Remove-Item -Recurse in
+  # PS 5.1 deletes junction target contents). Links are
+  # removed as links; real directories recurse.
+  if (-not (Test-Path $Path)) { return }
+  $item = Get-Item $Path -Force
+  if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+    Remove-Item $Path -Force -ErrorAction SilentlyContinue
+    return
+  }
+  if ($item.PSIsContainer) {
+    foreach ($child in @(Get-ChildItem -Path $Path -Force -ErrorAction SilentlyContinue)) {
+      Remove-TreeNoReparse $child.FullName
+    }
+    Remove-Item $Path -Force -ErrorAction SilentlyContinue
+  } else {
+    Remove-Item $Path -Force -ErrorAction SilentlyContinue
+  }
+}
 function Invoke-FirstInstallCleanup {
   # B-M2: a failed first install must not solidify as "installed"
   # on rerun; remove tasks/binaries/site/.env/version and restore
   # a backed-up old DB trio as a set.
   Write-Host "首次安装失败，正在清理本次安装文件（可直接重跑重新安装）…"
-  foreach ($t in $TaskNames) {
-    Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue | Out-Null
-    Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+  # B42-M13: a failed -NoService install must not stop or
+  # unregister pre-existing tasks it never managed.
+  if ($NoService) {
+    Write-Host "注意：-NoService 清理不停止/注销已有计划任务。"
+  } else {
+    foreach ($t in $TaskNames) {
+      Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue | Out-Null
+      Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+    }
   }
   $fiStopConfirmed = Wait-ProcessesExit 30
   foreach ($b in @("iptv-api.exe", "iptv-worker.exe", "iptv-portal.exe", "iptv-admin.exe", "iptv-gateway.exe")) {
     Remove-Item (Join-Path $InstallDir $b) -Force -ErrorAction SilentlyContinue
   }
-  Remove-Item (Join-Path $InstallDir "site") -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-TreeNoReparse (Join-Path $InstallDir "site")
   Remove-Item $EnvFile -Force -ErrorAction SilentlyContinue
   Remove-Item $VersionFile -Force -ErrorAction SilentlyContinue
   if (-not $fiStopConfirmed -and ($script:DbBackupPath -or $script:DbSnapshotDir)) {
@@ -968,6 +1153,23 @@ if ($installed) {
   if (Test-Path $VersionFile) { $installedVersion = (Get-Content $VersionFile -TotalCount 1 -Encoding UTF8).Trim() }
   $gw = Get-EnvValue $EnvFile "GATEWAY_BIND_ADDR"
   if ($gw -match ':([0-9]+)$' -and (Test-ValidPort $Matches[1])) { $currentPort = [string][int]$Matches[1] }
+  # B42-L8: duplicate / case-variant keys make readers
+  # disagree (dotenvy first-line vs last-line readers;
+  # lowercase keys ignored by the service). Warn up front,
+  # aligned with install.sh.
+  foreach ($k in @("DATABASE_URL", "GATEWAY_BIND_ADDR", "PORTAL_BASE_URL", "BIND_ADDR", "IPTV_PORTAL_ADDR", "IPTV_ADMIN_ADDR", "LEPTOS_SITE_ROOT")) {
+    $exact = Get-EnvKeyCount $EnvFile $k
+    $variants = Get-EnvKeyVariants $EnvFile $k
+    if ($exact -gt 1) {
+      Write-Host "警告：$EnvFile 里 $k 出现 $exact 次，不同读取方式取行不一致，请删到只剩一行。"
+    }
+    if ($variants -gt $exact) {
+      Write-Host "警告：$EnvFile 里有 $k 的大小写变体行（共 $variants 行），变体行不会被服务读取，请改成全大写 $k 或删除。"
+    }
+    if ((Get-EnvValue $EnvFile $k).StartsWith('"')) {
+      Write-Host "警告：$EnvFile 里 $k 的值带残留引号（引号不成对或值内嵌引号），不同读取方式解析不一致，请修正。"
+    }
+  }
 }
 
 # B-L2: binaries + version without .env is a damaged install, not
@@ -982,6 +1184,14 @@ if ($Version -and -not (Test-ValidVersion $Version)) { throw "版本无效：$Ve
 if ($AdminUser -and -not (Test-ValidCredential $AdminUser)) { Release-InstallMutex; throw "管理员账号只能含字母数字与 -_.@%+=:,/（空格与 shell 元字符会破坏 .env）" }
 if ($AdminPassword -and -not (Test-ValidCredential $AdminPassword)) { throw "管理员密码只能含字母数字与 -_.@%+=:,/（空格与 shell 元字符会破坏 .env），请换一个密码" }
 if ($InstallDir -match "[\r\n]") { throw "安装目录不能含换行" }
+# B42-L12: InstallDir is spliced into .env (DATABASE_URL
+# unquoted, LEPTOS_SITE_ROOT quoted) and the user PATH;
+# $/#/"//backtick/semicolon parse differently across
+# dotenvy/PATH and break the install (install.sh PREFIX
+# already rejects these).
+if ($InstallDir -match '["$`#;]') {
+  throw "安装目录不能含引号、美元符、反引号、井号或分号（会破坏 .env/PATH 解析）：$InstallDir"
+}
 
 # B-L16: uninstall (keep .env/data unless -Purge).
 if ($Uninstall) {
@@ -1016,7 +1226,7 @@ if ($Uninstall) {
   foreach ($b in @("iptv-api.exe", "iptv-worker.exe", "iptv-portal.exe", "iptv-admin.exe", "iptv-gateway.exe", "README.md", ".env.example")) {
     Remove-Item (Join-Path $InstallDir $b) -Force -ErrorAction SilentlyContinue
   }
-  Remove-Item (Join-Path $InstallDir "site") -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-TreeNoReparse (Join-Path $InstallDir "site")
   Remove-Item $VersionFile -Force -ErrorAction SilentlyContinue
   Get-NetFirewallRule -DisplayName "Muse-IPTV Gateway*" -ErrorAction SilentlyContinue |
     Remove-NetFirewallRule -ErrorAction SilentlyContinue
@@ -1027,6 +1237,12 @@ if ($Uninstall) {
     $kept = @($userPath -split ';' | Where-Object {
       $_ -and $_.TrimEnd('\') -ine $InstallDir.TrimEnd('\')
     })
+    if ($kept.Count -ne @($userPath -split ';' | Where-Object { $_ }).Count) {
+      # B42-L21: say exactly whose PATH is being edited (the
+      # current user's; an admin installing for another user
+      # should check that user's PATH manually).
+      Write-Host "注意：从当前用户（$env:USERNAME）的用户 PATH 中移除 $InstallDir 条目。"
+    }
     [Environment]::SetEnvironmentVariable("Path", ($kept -join ';'), "User")
   }
   # L2: .bak-* upgrade backups hold env.bak secrets + DB
@@ -1041,8 +1257,14 @@ if ($Uninstall) {
   if (Test-Path (Join-Path $InstallDir "site")) { $residual += "site" }
   if (Test-Path $VersionFile) { $residual += "version.txt" }
   if ($Purge) {
-    if (Read-YesNoDefaultNo "确认连配置与数据 $InstallDir 一并删除（不可恢复）？") {
-      Remove-Item $InstallDir -Recurse -Force
+    if ($Yes -or (Read-YesNoDefaultNo "确认连配置与数据 $InstallDir 一并删除（不可恢复）？")) {
+      # B42-L21: refuse to purge through a reparse point and
+      # delete without following child junctions.
+      $dirItem = Get-Item $InstallDir -Force -ErrorAction SilentlyContinue
+      if ($dirItem -and ($dirItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        Release-InstallMutex; throw "拒绝 purge：$InstallDir 是 junction/符号链，请先手动确认其指向再删除，未删除任何东西。"
+      }
+      Remove-TreeNoReparse $InstallDir
       if (Test-Path $InstallDir) { $residual += $InstallDir }
       Write-Host "已卸载 Muse-IPTV（配置、数据与旧备份已删除）。"
     } else {
@@ -1140,6 +1362,9 @@ if ($installed -and $Version -eq $installedVersion -and -not $Reinstall) {
   exit 0
   }
   Write-Host "已是最新版本 $Version，无需升级。如需改端口：install.ps1 -Port <新端口>"
+  if (-not $script:VersionExplicit) {
+    Write-Host "注意：版本判断跟随 GitHub releases/latest；若刚发布的新版未挂 latest，此处仍会显示旧版为最新，可用 -Version <新版> 指定安装。"
+  }
   Release-InstallMutex
   exit 0
 }
@@ -1299,6 +1524,17 @@ try {
     if ($unixMode -eq 0xA000) {
       Release-InstallMutex; throw "包内含符号链成员：$($entry.FullName)，已中止，未做任何修改。"
     }
+    # B42-L14: member-type whitelist -- regular file (0x8000),
+    # directory (0x4000) or no unix mode (Windows-made zip);
+    # device/fifo/socket members and setuid/setgid bits are
+    # refused.
+    if ($unixMode -ne 0 -and $unixMode -ne 0x8000 -and $unixMode -ne 0x4000) {
+      Release-InstallMutex; throw "包内含非常规成员（设备/fifo/socket 等）：$($entry.FullName)，已中止，未做任何修改。"
+    }
+    $unixPerms = ($entry.ExternalAttributes -shr 16) -band 0xFFF
+    if ($unixPerms -band 0xC00) {
+      Release-InstallMutex; throw "包内含 setuid/setgid 文件：$($entry.FullName)，已中止，未做任何修改。"
+    }
   }
 } finally {
   $zip.Dispose()
@@ -1324,7 +1560,6 @@ foreach ($f in @("iptv-portal.js", "iptv-portal.wasm", "iptv-admin.js", "iptv-ad
 # just health) runs the cleanup so a half-install cannot
 # solidify as "installed" on rerun.
 try {
-if ($installed) { Backup-UpgradeInstall }
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "data") | Out-Null
 # M8/M2: tighten ACL before any SYSTEM task can run from here
@@ -1335,14 +1570,26 @@ Protect-InstallDirAcl
 if ($NoService) {
   $existingTasks = @($TaskNames | Where-Object { Get-ScheduledTask -TaskName $_ -ErrorAction SilentlyContinue })
   if ($existingTasks.Count -gt 0) {
-    Write-Host "警告：检测到已有 Muse-IPTV 计划任务（$($existingTasks -join ', ')）；-NoService 不会删除或重启它们，开机时它们仍会以 SYSTEM 运行本目录的程序（ACL 已收紧）。如需移除请先 -Uninstall。"
+    Write-Host "警告：检测到已有 Muse-IPTV 计划任务（$($existingTasks -join ', ')）；-NoService 不会停止、删除或重启它们（与 install.sh --no-service 一致），它们仍会以 SYSTEM 运行本目录的程序（ACL 已收紧）。升级覆盖运行中的 exe 可能因文件占用失败；如需停服升级请不要加 -NoService，如需移除任务请先 -Uninstall。"
   }
 }
-# 升级时先停任务并等进程退出，否则运行中的 exe 占着文件。
+# B42-M13: stop tasks BEFORE backup/snapshot (backup failure
+# then means "nothing overwritten, restart old tasks", not a
+# full restore), and -NoService never stops them at all.
 if ($installed) {
-  Stop-TasksAndWait
+  if (-not $NoService) {
+    Stop-TasksAndWait
+    $script:TasksStopped = $true
+  }
+  Backup-UpgradeInstall
+  if ($NoService -and (Test-InstallProcessesRunning)) {
+    Write-Host "警告：-NoService 且 Muse-IPTV 进程仍在运行，DB 快照为三件套拷贝、可能不一致；建议先手动停服，或加 -SkipDbSnapshot 自行备份。"
+  }
   Snapshot-Db (Join-Path $script:BackupDir "db-snapshot")
 } elseif ($script:ExistingDbAction -eq "keep" -and (Test-Path (Join-Path $InstallDir "data\iptv.db"))) {
+  if (Test-InstallProcessesRunning) {
+    Write-Host "警告：检测到 Muse-IPTV 进程仍在运行，保留旧库的安装前快照为三件套拷贝、可能不一致；建议先手动停服后重跑。"
+  }
   Snapshot-Db (Join-Path $InstallDir "data\.pre-install-db-snapshot-$(Get-Date -Format 'yyyyMMddHHmmss')-$([guid]::NewGuid().ToString('N').Substring(0,8))") (Join-Path $InstallDir "data\iptv.db")
 }
 $script:OverwriteStarted = $true
@@ -1421,19 +1668,43 @@ IPTV_ADMIN_PASSWORD=$adminPassFinal
   Protect-InstallDirAcl
 } else {
   # 升级：保留原 .env，只做单端口布局迁移 + 本次改的端口。
-  Set-EnvValue $EnvFile "GATEWAY_BIND_ADDR" "0.0.0.0:$Port"
-  $bind = Get-EnvValue $EnvFile "BIND_ADDR"
-  if ($bind -like "0.0.0.0:*") { Set-EnvValue $EnvFile "BIND_ADDR" "127.0.0.1:8080" }
+  # B42-M7: keep the existing gateway bind host.
+  $gwHost = Get-GatewayBindHost
+  Set-EnvValue $EnvFile "GATEWAY_BIND_ADDR" "${gwHost}:$Port"
+  # B42-M8: internal bindings move to loopback preserving the
+  # user's custom port; missing keys are filled from the
+  # actual sibling ports, not hardcoded defaults that would
+  # desync the gateway bases from the services.
+  foreach ($pair in @(@("BIND_ADDR", "8080"), @("IPTV_PORTAL_ADDR", "18081"), @("IPTV_ADMIN_ADDR", "18082"))) {
+    $cur = Get-EnvValue $EnvFile $pair[0]
+    if ($cur -like "0.0.0.0:*") {
+      $curPort = $cur.Substring(8)
+      if (-not (Test-ValidPort $curPort)) { $curPort = $pair[1] }
+      Set-EnvValue $EnvFile $pair[0] "127.0.0.1:$curPort"
+    }
+  }
+  $portalPortNow = Get-InternalPort "IPTV_PORTAL_ADDR" "18081"
+  $leptosCur = Get-EnvValue $EnvFile "LEPTOS_SITE_ADDR"
+  if ($leptosCur -like "0.0.0.0:*") {
+    $leptosPort = $leptosCur.Substring(8)
+    if (-not (Test-ValidPort $leptosPort)) { $leptosPort = $portalPortNow }
+    Set-EnvValue $EnvFile "LEPTOS_SITE_ADDR" "127.0.0.1:$leptosPort"
+  }
   $pb = Get-EnvValue $EnvFile "PORTAL_BASE_URL"
   # B-M10: default-form origin follows the port; custom domain kept.
   if (-not $pb -or $pb -match '^http://(127\.0\.0\.1|localhost):\d+$') { Set-EnvValue $EnvFile "PORTAL_BASE_URL" "http://127.0.0.1:$Port" }
-  if ((Get-EnvValue $EnvFile "IPTV_PORTAL_ADDR") -like "0.0.0.0:*") { Set-EnvValue $EnvFile "IPTV_PORTAL_ADDR" "127.0.0.1:18081" }
-  if ((Get-EnvValue $EnvFile "IPTV_ADMIN_ADDR") -like "0.0.0.0:*") { Set-EnvValue $EnvFile "IPTV_ADMIN_ADDR" "127.0.0.1:18082" }
-  if ((Get-EnvValue $EnvFile "LEPTOS_SITE_ADDR") -like "0.0.0.0:*") { Set-EnvValue $EnvFile "LEPTOS_SITE_ADDR" "127.0.0.1:18081" }
-  if (-not (Get-EnvValue $EnvFile "IPTV_PORTAL_ADDR")) { Set-EnvValue $EnvFile "IPTV_PORTAL_ADDR" "127.0.0.1:18081" }
+  if (-not (Get-EnvValue $EnvFile "IPTV_PORTAL_ADDR")) {
+    $fillPort = "18081"
+    if ($leptosCur -match ':([0-9]+)$' -and (Test-ValidPort $Matches[1])) { $fillPort = $Matches[1] }
+    Set-EnvValue $EnvFile "IPTV_PORTAL_ADDR" "127.0.0.1:$fillPort"
+  }
   if (-not (Get-EnvValue $EnvFile "IPTV_ADMIN_ADDR")) { Set-EnvValue $EnvFile "IPTV_ADMIN_ADDR" "127.0.0.1:18082" }
-  if (-not (Get-EnvValue $EnvFile "IPTV_PORTAL_BASE")) { Set-EnvValue $EnvFile "IPTV_PORTAL_BASE" "http://127.0.0.1:18081" }
-  if (-not (Get-EnvValue $EnvFile "IPTV_ADMIN_BASE")) { Set-EnvValue $EnvFile "IPTV_ADMIN_BASE" "http://127.0.0.1:18082" }
+  $apiPortNow = Get-InternalPort "BIND_ADDR" "8080"
+  $portalPortNow = Get-InternalPort "IPTV_PORTAL_ADDR" "18081"
+  $adminPortNow = Get-InternalPort "IPTV_ADMIN_ADDR" "18082"
+  if (-not (Get-EnvValue $EnvFile "IPTV_API_BASE")) { Set-EnvValue $EnvFile "IPTV_API_BASE" "http://127.0.0.1:$apiPortNow" }
+  if (-not (Get-EnvValue $EnvFile "IPTV_PORTAL_BASE")) { Set-EnvValue $EnvFile "IPTV_PORTAL_BASE" "http://127.0.0.1:$portalPortNow" }
+  if (-not (Get-EnvValue $EnvFile "IPTV_ADMIN_BASE")) { Set-EnvValue $EnvFile "IPTV_ADMIN_BASE" "http://127.0.0.1:$adminPortNow" }
   # B4：升级补前端产物位置（旧 .env 没有这一行时才写）。
   if (-not (Get-EnvValue $EnvFile "LEPTOS_SITE_ROOT")) { Set-EnvValue $EnvFile "LEPTOS_SITE_ROOT" "`"$InstallDir\site`"" }
   Write-Host "配置文件已存在：$EnvFile（保留原密钥与管理员密码，已按单端口布局迁移）"
@@ -1444,11 +1715,19 @@ IPTV_ADMIN_PASSWORD=$adminPassFinal
 if (-not $installed -and $script:ExistingDbAction -eq "backup") {
   $dbPath = Join-Path $InstallDir "data\iptv.db"
   if (Test-Path $dbPath) {
-    foreach ($t in $TaskNames) {
-      Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue | Out-Null
-    }
-    if (-not (Wait-ProcessesExit 30)) {
-      throw "停止任务后进程未退出，放弃改名旧数据库（旧库未动）。"
+    # B42-M13: -NoService does not stop existing tasks; the
+    # operator must stop processes before the DB rename.
+    if ($NoService) {
+      if (Test-InstallProcessesRunning) {
+        throw "-NoService 且 Muse-IPTV 进程仍在运行，放弃改名旧数据库（旧库未动）。请先手动停掉进程后重跑。"
+      }
+    } else {
+      foreach ($t in $TaskNames) {
+        Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue | Out-Null
+      }
+      if (-not (Wait-ProcessesExit 30)) {
+        throw "停止任务后进程未退出，放弃改名旧数据库（旧库未动）。"
+      }
     }
     $stamp = Get-Date -Format "yyyyMMddHHmmss"
     $script:DbBackupPath = "$dbPath.bak-$stamp-$([guid]::NewGuid().ToString('N').Substring(0,8))"
@@ -1539,10 +1818,23 @@ if ($installed) {
   if (-not $installed) {
     try { Invoke-FirstInstallCleanup }
     catch { Write-Host "警告：首次安装清理未完成：$($_.Exception.Message)，请手动检查 $InstallDir。" }
-  } elseif ($script:BackupComplete) {
+  } elseif ($script:OverwriteStarted -and $script:BackupComplete) {
     Restore-UpgradeBackup
   } elseif ($script:OverwriteStarted) {
     Write-Host "警告：没有完整的升级前备份，无法自动回滚；已装文件保留在 $InstallDir，请手动处理后重跑脚本。"
+  } elseif ($installed -and -not $NoService) {
+    # B42-M13: failure before any overwrite (stop/backup/
+    # snapshot stage): nothing to restore, just restart the
+    # old tasks that were stopped.
+    Write-Host "尚未覆盖任何文件，无须回滚；正在把五个计划任务重新启动回旧版本…"
+    try {
+      Restart-Tasks
+      Write-Host "五个计划任务已恢复运行（旧版本，未升级）。"
+    } catch {
+      Write-Host "警告：重启计划任务失败，站点可能仍处于停服状态，请手动启动五个 Muse-IPTV 计划任务。"
+    }
+  } elseif ($installed) {
+    Write-Host "尚未覆盖任何文件，无须回滚（-NoService 未停止已有任务）。"
   }
   Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
   Release-InstallMutex

@@ -1,0 +1,162 @@
+# Muse-IPTV 补挂 latest（轻量恢复，不重建六腿）
+# 作者: Passwd Word
+# B42-M4: when a release published with make_latest=false
+# (decide-step API degradation) or latest otherwise lagged,
+# the only recoveries used to be waiting for the next stable
+# release, manual UI edits, or a full six-leg rerun. This
+# workflow_dispatch job re-attaches GitHub latest to an
+# existing, complete, stable release and retags the Docker
+# image :<tag> as :latest, with anti-downgrade checks.
+name: Promote latest
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to promote to latest (e.g. v0.1.43)"
+        required: true
+        type: string
+      force:
+        description: "Promote even if a newer latest exists (downgrade)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: promote-latest
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: promote release + docker latest
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: validate tag and release completeness
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::tag must look like vX.Y.Z: $TAG"; exit 1 ;;
+          esac
+          case "$TAG" in
+            *-*) echo "::error::prerelease tags never become latest: $TAG"; exit 1 ;;
+          esac
+          # Release must exist, be published (a complete draft
+          # left by a failed publish flip is published here),
+          # and carry SHA256SUMS + the linux-x86_64 package.
+          view_ok=0
+          attempt=1
+          while [ "$attempt" -le 5 ]; do
+            if gh release view "$TAG" --json isDraft,isPrerelease,assets > release.json 2> view-error.txt; then
+              view_ok=1
+              break
+            fi
+            if grep -qiE 'HTTP 401|HTTP 403|release not found' view-error.txt; then
+              break
+            fi
+            echo "gh release view attempt $attempt failed; retrying"
+            cat view-error.txt
+            [ "$attempt" -lt 5 ] && sleep $((attempt * 10))
+            attempt=$((attempt + 1))
+          done
+          [ "$view_ok" = "1" ] || { echo "::error::release $TAG not found or unreadable"; cat view-error.txt; exit 1; }
+          python3 - "$TAG" <<'PY'
+          import json, sys
+          tag = sys.argv[1]
+          data = json.load(open("release.json"))
+          if data.get("isPrerelease"):
+              print("::error::release " + tag + " is a prerelease; refusing to promote")
+              sys.exit(1)
+          names = [a["name"] for a in data.get("assets", [])]
+          need = ["SHA256SUMS", "muse-iptv-" + tag + "-linux-x86_64.tar.gz"]
+          missing = [n for n in need if n not in names]
+          if missing:
+              print("::error::release " + tag + " is incomplete, missing " + ", ".join(missing) + "; refusing to promote a partial release to latest")
+              sys.exit(1)
+          print("release assets ok: " + ", ".join(sorted(names)))
+          PY
+          # Anti-downgrade: refuse to move latest backwards
+          # unless force was explicitly chosen.
+          current=""
+          if current="$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>latest-error.txt)"; then
+            echo "current latest: $current; promoting: $TAG"
+            verdict="$(python3 - "$TAG" "$current" <<'PY'
+          import re, sys
+          def parse(tag):
+              m = re.match(r"^v(\d+)\.(\d+)\.(\d+)$", tag or "")
+              return tuple(int(x) for x in m.groups()) if m else None
+          new, cur = parse(sys.argv[1]), parse(sys.argv[2])
+          print("downgrade" if (new and cur and new < cur) else "ok")
+          PY
+            )"
+            if [ "$verdict" = "downgrade" ] && [ "$FORCE" != "true" ]; then
+              echo "::error::$TAG is older than current latest $current; refusing to downgrade latest (rerun with force=true if intended)"
+              exit 1
+            fi
+          else
+            echo "no current latest readable (treating as none):"
+            cat latest-error.txt
+          fi
+      - name: publish (if draft) and attach latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          attempt=1
+          while [ "$attempt" -le 5 ]; do
+            if gh release edit "$TAG" --draft=false --latest=true; then
+              echo "release $TAG published and marked latest"
+              break
+            fi
+            echo "gh release edit attempt $attempt failed; retrying"
+            [ "$attempt" -lt 5 ] && sleep $((attempt * 10))
+            attempt=$((attempt + 1))
+            if [ "$attempt" -gt 5 ]; then
+              echo "::error::attaching latest to $TAG failed after retries"
+              exit 1
+            fi
+          done
+          # Verify by effect, not by the edit's exit code.
+          current="$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name')"
+          echo "releases/latest now: $current"
+          [ "$current" = "$TAG" ] || { echo "::error::latest verification failed: expected $TAG, got $current"; exit 1; }
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: retag docker image as latest
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          # Docker latest follows the stable release tag
+          # (B42-M6); keep it in step with GitHub latest. A
+          # missing image (docker build still running/failed)
+          # warns instead of failing the GitHub promotion,
+          # which is the install-critical half.
+          attempt=1
+          while [ "$attempt" -le 3 ]; do
+            if docker buildx imagetools create \
+                -t "ghcr.io/judy-gotv/muse-iptv:latest" \
+                "ghcr.io/judy-gotv/muse-iptv:$TAG"; then
+              echo "docker latest retagged to $TAG"
+              exit 0
+            fi
+            echo "imagetools create attempt $attempt failed; retrying"
+            [ "$attempt" -lt 3 ] && sleep $((attempt * 10))
+            attempt=$((attempt + 1))
+          done
+          echo "::warning::could not retag ghcr.io/judy-gotv/muse-iptv:$TAG as latest (image may not exist yet); GitHub latest was promoted, docker latest unchanged"

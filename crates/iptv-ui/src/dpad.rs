@@ -215,7 +215,7 @@ pub fn is_text_editable(tag_name: &str, input_type: &str, content_editable: bool
 #[cfg(target_arch = "wasm32")]
 // F37-L13：video[controls] 入选——电视端可聚焦播放器控件。
 const FOCUSABLE_SELECTOR: &str =
-    "a[href], button, input, select, textarea, video[controls], [tabindex]";
+    "a[href], button, input, select, textarea, summary, video[controls], [tabindex]";
 
 /// 当前页是否为电视端（`<html data-device="tv">`，由服务端按 Cookie/UA 写）。
 #[cfg(target_arch = "wasm32")]
@@ -244,6 +244,23 @@ fn focusable_elements(document: &web_sys::Document) -> Vec<(web_sys::HtmlElement
             continue;
         };
         if el.has_attribute("disabled") {
+            continue;
+        }
+        // F42-L6：候选排除 inert 子树、aria-hidden 子树与
+        // 不可见的抽屉开关 checkbox——抽屉打开时 move_focus
+        // 选中 inert 元素 focus 失败会卡住；summary 入选
+        // 后后台行内编辑 details 遥控可打开。
+        if el.get_attribute("id").as_deref() == Some("admin-nav-toggle")
+            || el
+                .get_attribute("class")
+                .is_some_and(|c| c.contains("mobile-nav-checkbox"))
+            || el.closest("[inert]").ok().flatten().is_some()
+            || el
+                .closest("[aria-hidden=\"true\"]")
+                .ok()
+                .flatten()
+                .is_some()
+        {
             continue;
         }
         // N3-F19：全屏遮罩（侧栏 overlay / sheet overlay）不是
@@ -364,11 +381,13 @@ pub fn handle_keydown(ev: &web_sys::KeyboardEvent, home_href: &str) {
             if active_is_text_editable(&document) {
                 return;
             }
-            // F37-L13：焦点在 video 上时方向键放行给原生
-            // seek/音量，不劫持移焦（移出播放器用 Back/Tab）。
+            // F37-L13/F42-L6：焦点在 video 上时左右键放行
+            // 给原生 seek；上下键移焦（此前四向全放行，
+            // 质量/Retry 按钮遥控不可达，只能 Back 退页）。
             if document
                 .active_element()
                 .is_some_and(|el| el.tag_name() == "VIDEO")
+                && matches!(dir, Direction::Left | Direction::Right)
             {
                 return;
             }
@@ -386,7 +405,7 @@ pub fn handle_keydown(ev: &web_sys::KeyboardEvent, home_href: &str) {
             }
             if matches!(
                 active.tag_name().as_str(),
-                "A" | "BUTTON" | "INPUT" | "SELECT" | "TEXTAREA" | "VIDEO"
+                "A" | "BUTTON" | "INPUT" | "SELECT" | "TEXTAREA" | "VIDEO" | "SUMMARY"
             ) {
                 return;
             }

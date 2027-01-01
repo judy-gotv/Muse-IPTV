@@ -87,6 +87,9 @@ fn blank_update() -> UpdateUserRequest {
         remark: None,
         expires_at: None,
         points_delta: None,
+        clear_email: false,
+        clear_plan: false,
+        clear_expires_at: false,
     }
 }
 

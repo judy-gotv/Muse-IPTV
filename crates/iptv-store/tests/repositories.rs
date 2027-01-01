@@ -185,6 +185,9 @@ async fn dyn_user_plan_group_crud() {
                 remark: None,
                 expires_at: None,
                 points_delta: None,
+                clear_email: false,
+                clear_plan: false,
+                clear_expires_at: false,
             },
         )
         .await

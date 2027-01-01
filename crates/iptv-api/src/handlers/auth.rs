@@ -58,9 +58,33 @@ pub async fn create_portal_session(
     let ttl = Duration::try_days(days.max(1))
         .ok_or_else(|| ApiError::new(ErrorCode::Internal, "session ttl days out of range"))?;
     let expires_at = Utc::now() + ttl;
+    // A42-L11：device_id/UA 入库前清洗（控制/bidi 字符
+    // 剔除、长度钳制），防会话列表展示伪装/灌大字段。
+    let clean = |v: &str, max: usize| -> String {
+        v.chars()
+            .filter(|c| {
+                !c.is_control()
+                    && !matches!(
+                        c,
+                        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}' | '\u{feff}'
+                    )
+            })
+            .take(max)
+            .collect()
+    };
+    let device_id = clean(device_id, 128);
+    let ua = ua.map(|v| clean(v, 512));
     state
         .store
-        .create_portal_session(user_id, device_id, &hash_bytes, ip, ua, expires_at)
+        .create_portal_session(
+            user_id,
+            &device_id,
+            &hash_bytes,
+            ip,
+            ua.as_deref(),
+            expires_at,
+        )
         .await
         .map_err(|e| {
             // 中18（v0.1.26）：事务内复核发现账号已封/过期/删除时
@@ -113,14 +137,22 @@ pub async fn login(
             "client ip unavailable",
         ));
     };
-    let identifier = req.identifier.trim().to_ascii_lowercase();
-    let limit_key = format!(
-        "user-login:{}:{ip}",
-        crate::fold_login_identifier(&identifier)
-    );
+    // A42-H1：先限长再 fold——超长标识不做小写拷贝/NFKD
+    // 展开，fold 对超长走哈希桶键；fold 只算一次，复合
+    // 限流 key 与失败桶共用。
+    let identifier_trimmed = req.identifier.trim();
+    let identifier = if identifier_trimmed.len() > 254 {
+        identifier_trimmed.to_string()
+    } else {
+        identifier_trimmed.to_ascii_lowercase()
+    };
+    let folded = crate::fold_login_identifier(&identifier);
+    let limit_key = format!("user-login:{folded}:{ip}");
     // 中1（v0.1.27）：账号失败桶不再验密前硬拦截（存在性
     // 预言机+锁死账号），只作失败渐进延迟依据，见 lib.rs。
-    let acct_key = crate::account_fail_key("user", &identifier);
+    let acct_key = crate::account_fail_key_folded("user", &folded);
+    // A42-M1：known-good 精确键（变体标识不绕行）。
+    let exact_key = crate::known_good_exact_key("user", &identifier);
     if !crate::check_login_limit(&state, &state.user_login_ip_limiter, &ip, &limit_key) {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     }
@@ -128,7 +160,8 @@ pub async fn login(
     // 401（不区分格式问题与密码错误）。
     if identifier.len() > 254 || req.password.len() > 1024 {
         // A-M2：串行+前置延迟（排队超时 429 同口径）。
-        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key, &ip).await else {
+        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key, &exact_key, &ip).await
+        else {
             return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
         };
         verify_dummy_password_async(&req.password).await;
@@ -156,12 +189,15 @@ pub async fn login(
     };
     let Some(account) = account else {
         // A-M2：未知标识同样串行+前置延迟。
-        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key, &ip).await else {
+        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key, &exact_key, &ip).await
+        else {
             return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
         };
         // 中5（v0.1.26）：Argon2 过载时未知账号与真实账号同回
         // 503，不留存在性预言机。
         if iptv_auth::argon2_is_overloaded() {
+            // A42-M5：过载 503 与已知账号等满 1 秒同口径。
+            iptv_auth::argon2_overload_wait().await;
             return Err(crate::argon2_overloaded());
         }
         // 时序拉平：账号不存在也烧固定成本（M-K：不占 Argon2
@@ -179,11 +215,14 @@ pub async fn login(
     };
     // A32-M2：已知账号与未知标识同 ident 桶同许可，
     // 不切 id 桶（双桶时序预言机，见 lib.rs）。
-    let Some(_attempt_permit) = crate::begin_account_attempt(&state, &acct_key, &ip).await else {
+    let Some(_attempt_permit) =
+        crate::begin_account_attempt(&state, &acct_key, &exact_key, &ip).await
+    else {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     };
     let Some(password_hash) = account.password_hash.as_deref() else {
         if iptv_auth::argon2_is_overloaded() {
+            iptv_auth::argon2_overload_wait().await;
             return Err(crate::argon2_overloaded());
         }
         verify_dummy_password_async(&req.password).await;
@@ -235,8 +274,7 @@ pub async fn login(
         req.remember_device,
     )
     .await?;
-    crate::reset_login_limit(&state, &limit_key);
-    // A37-M2：known-good 登记与失败桶清零只在标识与账号
+    // A37-M2/A42-M1：known-good 登记与失败桶/复合桶清零只在标识与账号
     // 存储的用户名/邮箱逐字一致时做——PG/SQLite 下注册
     // 折叠碰撞的变体邮箱（admín@x 与 admin@x 不同行）
     // 登录成功后，旧版会把攻击者 IP 登记为受害者折叠桶
@@ -245,8 +283,9 @@ pub async fn login(
     let identifier_is_exact = account.user.username.as_deref() == Some(identifier.as_str())
         || account.user.email.as_deref() == Some(identifier.as_str());
     if identifier_is_exact {
+        crate::reset_login_limit(&state, &limit_key);
         crate::reset_account_fail(&state, &acct_key);
-        crate::mark_login_known_good(&state, &acct_key, &ip);
+        crate::mark_login_known_good(&state, &exact_key, &ip);
     }
     let mut h = HeaderMap::new();
     h.insert(
@@ -331,12 +370,29 @@ pub async fn register(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| username.clone());
-    if display_name.len() > 200 {
+    if !crate::display_name_ok(&display_name) {
         return Err(ApiError::new(
             ErrorCode::ValidationFailed,
             "display_name too long",
         ));
     }
+    // A42-L7：同用户名注册串行化（查重→hash→建号全程持
+    // 许可）——旧版并发同名都过查重、各烧一次 argon2 才
+    // 冲突；现第二个等第一个完成后在查重处直接 409。
+    let register_sem = crate::AppState::keyed_semaphore_with_permits(
+        &state.account_verify_semaphores,
+        &format!("register:{username}"),
+        1,
+    );
+    let _register_permit = match tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        register_sem.acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        _ => return Err(ApiError::new(ErrorCode::RateLimited, "too many requests")),
+    };
     // 低9（v0.1.26）：邮箱规范化（trim+小写）后查重/入库，
     // 大小写/空白变体不再绕唯一性；长度上限 254。
     let email = req

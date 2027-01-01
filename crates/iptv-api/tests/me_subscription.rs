@@ -408,6 +408,9 @@ async fn subscription_m3u_manifest_segment_charge_and_token_change() {
                 remark: None,
                 expires_at: None,
                 points_delta: None,
+                clear_email: false,
+                clear_plan: false,
+                clear_expires_at: false,
             },
         )
         .await

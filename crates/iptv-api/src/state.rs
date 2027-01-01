@@ -206,12 +206,13 @@ pub struct AppState {
     pub charge_audit_semaphores: std::sync::Mutex<
         std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>,
     >,
-    /// A-L1：订阅 Token 近期验证成功缓存（sha256(token) →
-    /// 过期时刻）。失败桶满时只有缓存命中的合法 Token 才
+    /// A-L1/A42-L4：订阅 Token 近期验证成功缓存（sha256(token)
+    /// → (过期时刻, user_id)；带 user_id 供改/重置 Token、
+    /// 停用时按用户整表失效）。失败桶满时只有缓存命中的合法 Token 才
     /// 继续查 DB，其余直接 429 不打 DB；缓存只绕过失败桶
     /// 门、仍查 DB 鉴权，Token 撤销即时生效。
     pub sub_token_good_cache:
-        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, i64)>>,
     /// A32-M1：近期成功登录过的 (账号失败桶 key, IP) 哈希集
     /// （sha256 → (过期时刻, sha256(桶 key))，7 天）。分布式
     /// 刷满串行许可队列时，常用 IP 的合法登录走优先通道
@@ -243,12 +244,34 @@ pub struct AppState {
     /// 旧版只有全局桶，单 IP 洪泛可打满全局预算掩盖真实
     /// 失败审计；子桶先钳单 IP，全局预算留给其他来源。
     pub login_fail_audit_ip_limiter: Arc<iptv_auth::RateLimiter>,
-    /// A37-M3：订阅生成全局并发信号量（4）——此前只有
-    /// 每用户并发，多账号慢读可堆积全量 M3U 内存 OOM；
-    /// 许可持有到流式响应下载结束（见 me::subscription_m3u）。
+    /// A37-M3/A42-M3：订阅生成全局并发信号量（32）——频道
+    /// 清单走共享缓存（见 sub_channels_cache），单流内存
+    /// 只有分块，慢读占许可不再让全站订阅 429（旧版 4 路
+    /// 慢读即可占满）；许可在清单加载后取得、持有到下载结束。
     pub sub_global_semaphore: Arc<tokio::sync::Semaphore>,
-    /// A37-M4：门户频道关键词搜索每用户限流（60 次/分钟）
-    /// ——LIKE 全表扫此前不限流，可饱和连接池。
+    /// A42-M3：订阅频道清单共享缓存（15 秒 TTL，单飞加载）
+    /// ——旧版每次订阅全量物化 49.5 万台占 DB 池+内存，
+    /// 4 路并发即占池大半；现全站共用一份 Arc 清单，
+    /// 频道变更最迟 15 秒反映到订阅。
+    pub sub_channels_cache: tokio::sync::Mutex<
+        Option<(
+            std::time::Instant,
+            Arc<Vec<iptv_store::SubscriptionChannel>>,
+        )>,
+    >,
+    /// A42-L8/L9：管理员 hash 路径（建用户/重置密码/建
+    /// 管理员）与 Token 明文查看限流（按管理员 id 分 key
+    /// 前缀，30 次/分钟）——旧版无限流，低权限管理员可
+    /// 循环占 argon2 门 / 灌审计表。
+    pub admin_action_limiter: Arc<iptv_auth::RateLimiter>,
+    /// A42-L11：管理员会话吊销表（admin_id → 吊销时刻
+    /// epoch；该时刻前签发的无状态 Cookie 一律拒绝）。
+    /// 改角色/TOTP 重置/删管理员时写入；进程内表，重启
+    /// 后旧 Cookie 恢复（12 小时过期兜底，多实例各自记账）。
+    pub admin_revoked_before: std::sync::Mutex<std::collections::HashMap<i64, i64>>,
+    /// A37-M4/A42-M4：频道/用户列表与搜索限流（120 次/分钟，
+    /// 门户按用户、后台按管理员分 key）——空 q/group-only/
+    /// 后台列表同样计数，LIKE 全表扫不再可饱和连接池。
     pub channel_search_limiter: Arc<iptv_auth::RateLimiter>,
     /// A37-L12：审计导出全局并发信号量（2）——导出逐批
     /// 流式生成，许可持有到下载结束/断开；旧版整份 CSV
@@ -300,6 +323,10 @@ impl AppState {
         key: &str,
         permits: usize,
     ) -> Arc<tokio::sync::Semaphore> {
+        // A42-H1：表 key 一律哈希——调用方 key 含登录标识，
+        // 整串存表时换不同大标识可滞留 GB 级 key 不释放。
+        let hashed_key = iptv_auth::sha256_hex(key.as_bytes());
+        let key = hashed_key.as_str();
         let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sem) = map.get(key).and_then(|w| w.upgrade()) {
             return sem;
@@ -385,8 +412,11 @@ impl AppState {
             sub_user_semaphores: std::sync::Mutex::new(std::collections::HashMap::new()),
             login_fail_audit_limiter: Arc::new(iptv_auth::RateLimiter::new(300, 60)),
             login_fail_audit_ip_limiter: Arc::new(iptv_auth::RateLimiter::new(20, 60)),
-            sub_global_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
-            channel_search_limiter: Arc::new(iptv_auth::RateLimiter::new(60, 60)),
+            sub_global_semaphore: Arc::new(tokio::sync::Semaphore::new(32)),
+            sub_channels_cache: tokio::sync::Mutex::new(None),
+            admin_action_limiter: Arc::new(iptv_auth::RateLimiter::new(30, 60)),
+            admin_revoked_before: std::sync::Mutex::new(std::collections::HashMap::new()),
+            channel_search_limiter: Arc::new(iptv_auth::RateLimiter::new(120, 60)),
             audit_export_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
         })
     }

@@ -365,7 +365,9 @@ fn validate_user_field_lengths(
     remark: Option<&str>,
 ) -> Result<(), ApiError> {
     let too_long = |v: Option<&str>, max: usize| v.is_some_and(|s| s.chars().count() > max);
-    if too_long(display_name, 200)
+    // A42-L14：display_name 另拒控制/bidi 字符。
+    if display_name.is_some_and(|n| !crate::display_name_ok(n))
+        || too_long(display_name, 200)
         || too_long(email, 254)
         || too_long(phone, 32)
         || too_long(remark, 500)
@@ -376,6 +378,23 @@ fn validate_user_field_lengths(
         ));
     }
     Ok(())
+}
+
+/// A42-L8/L9：管理员敏感动作限流（hash 路径/Token 查看，
+/// 30 次/分钟/管理员/动作类）。
+fn check_admin_action_limit(
+    state: &Arc<AppState>,
+    admin: &AdminAuth,
+    action: &str,
+) -> Result<(), ApiError> {
+    if state
+        .admin_action_limiter
+        .check(&format!("admin-action:{action}:{}", admin.admin_id))
+    {
+        Ok(())
+    } else {
+        Err(ApiError::new(ErrorCode::RateLimited, "too many requests"))
+    }
 }
 
 /// 低9：邮箱规范化（trim+小写），空串视为无邮箱。
@@ -438,21 +457,24 @@ pub async fn login(
     // 锁死超管登录+存在性预言机），只作渐进延迟依据。
     // A-L5：管理员用户名规范化（trim+小写）后查库；存量
     // 非规范名回退原样查一次，不锁死老管理员。
-    let normalized_username = req.username.trim().to_ascii_lowercase();
-    let acct_key = crate::account_fail_key("admin", &normalized_username);
-    if !crate::check_login_limit(
-        &state,
-        &state.admin_login_ip_limiter,
-        &ip,
-        &format!(
-            "admin-login:{}:{ip}",
-            crate::fold_login_identifier(&normalized_username)
-        ),
-    ) {
+    // A42-H1：超长用户名不做小写拷贝/NFKD，fold 走哈希
+    // 桶键且只算一次。
+    let username_trimmed = req.username.trim();
+    let normalized_username = if username_trimmed.len() > 254 {
+        username_trimmed.to_string()
+    } else {
+        username_trimmed.to_ascii_lowercase()
+    };
+    let folded = crate::fold_login_identifier(&normalized_username);
+    let acct_key = crate::account_fail_key_folded("admin", &folded);
+    let exact_key = crate::known_good_exact_key("admin", &normalized_username);
+    let limit_key = format!("admin-login:{folded}:{ip}");
+    if !crate::check_login_limit(&state, &state.admin_login_ip_limiter, &ip, &limit_key) {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     }
     if req.username.len() > 254 || req.password.len() > 1024 {
-        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key, &ip).await else {
+        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key, &exact_key, &ip).await
+        else {
             return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
         };
         iptv_auth::verify_dummy_password_async(&req.password).await;
@@ -476,11 +498,14 @@ pub async fn login(
             .map_err(ApiError::from)?;
     }
     let Some((admin, password_hash, totp_secret)) = found else {
-        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key, &ip).await else {
+        let Some(_permit) = crate::begin_account_attempt(&state, &acct_key, &exact_key, &ip).await
+        else {
             return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
         };
-        // 中5（v0.1.26）：过载时未知管理员与真实管理员同回 503。
+        // 中5（v0.1.26）/A42-M5：过载时未知管理员与真实
+        // 管理员同回 503 且同时长（等满 1 秒）。
         if iptv_auth::argon2_is_overloaded() {
+            iptv_auth::argon2_overload_wait().await;
             return Err(crate::argon2_overloaded());
         }
         // N12：用户不存在也烧固定成本再返回，拉平与“用户存在”
@@ -497,7 +522,9 @@ pub async fn login(
     };
     // A32-M2：同 ident 桶（见 lib.rs），许可持有跨密码
     // 与 TOTP 校验。
-    let Some(_attempt_permit) = crate::begin_account_attempt(&state, &acct_key, &ip).await else {
+    let Some(_attempt_permit) =
+        crate::begin_account_attempt(&state, &acct_key, &exact_key, &ip).await
+    else {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     };
     let totp_key = crate::totp_fail_id_key(admin.id);
@@ -517,6 +544,24 @@ pub async fn login(
     // TOTP 门：以 totp_enabled（是否已启用）为准，不以 secret 是否存在为准。
     // create_admin 在 totp_required 时当场 stage 密钥，secret 从一开始就非 NULL；
     // 若仍按 secret 判 pending，刚建好的管理员在首次配给前会被码挡住而锁死。
+    // A42-L12：TOTP 校验串行化（known-good 优先通道不持
+    // 账号串行许可时，TOTP 猜测此前可并行）；许可持有到
+    // 验码结束。待验证态带码同理，无码放行不取。
+    let _totp_permit = if admin.totp_enabled
+        || (admin.totp_required && req.totp_code.as_deref().is_some_and(|c| !c.is_empty()))
+    {
+        let sem = crate::AppState::keyed_semaphore_with_permits(
+            &state.account_verify_semaphores,
+            &format!("admin-totp-serial:{}", admin.id),
+            1,
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(15), sem.acquire_owned()).await {
+            Ok(Ok(permit)) => Some(permit),
+            _ => return Err(ApiError::new(ErrorCode::RateLimited, "too many requests")),
+        }
+    } else {
+        None
+    };
     if admin.totp_enabled {
         // 已启用：必须校验码。
         let Some(secret) = totp_secret else {
@@ -582,6 +627,16 @@ pub async fn login(
                     .map_err(ApiError::from)?;
             }
             _ => {
+                // A42-L12：待验证态无码登录按管理员限速
+                // （30 次/分钟，跨 IP 聚合）——pending 无
+                // 期限本身需 staged_at 落库才能根治（store
+                // 范围外），先钳频率+审计留痕。
+                if !state
+                    .admin_action_limiter
+                    .check(&format!("admin-action:totp-pending:{}", admin.id))
+                {
+                    return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+                }
                 crate::write_audit_logged(
                     &state,
                     &NewAuditLog {
@@ -603,16 +658,14 @@ pub async fn login(
     }
     let exp = Utc::now() + Duration::hours(12);
     let cookie = crate::sign_admin_cookie(&state.config.admin_secret, admin.id, exp.timestamp());
-    // m25：登录成功，重置该复合 key 的计数——成功登录不占限流桶。
-    crate::reset_login_limit(
-        &state,
-        &format!(
-            "admin-login:{}:{ip}",
-            crate::fold_login_identifier(&normalized_username)
-        ),
-    );
-    crate::reset_account_fail(&state, &acct_key);
-    crate::mark_login_known_good(&state, &acct_key, &ip);
+    // A42-M1：known-good 登记与失败桶/复合桶清零只在提交
+    // 用户名与存储用户名逐字一致时做（旧版无条件登记，
+    // 变体账号登录可投毒受害者 fold 桶）。
+    if normalized_username == admin.username {
+        crate::reset_login_limit(&state, &limit_key);
+        crate::reset_account_fail(&state, &acct_key);
+        crate::mark_login_known_good(&state, &exact_key, &ip);
+    }
     crate::reset_account_fail(&state, &totp_key);
     // 低6（v0.1.26）：管理员登录成功写审计。
     audit(
@@ -669,9 +722,23 @@ pub async fn list_users(
     admin: AdminAuth,
     Query(page): Query<PageQuery>,
 ) -> ApiResult<Paged<AppUser>> {
+    // A42-M4：后台列表同限长限流（低权限角色无限 LIKE
+    // 扫此前不限流）+ page 钳制。
+    if page.q.as_deref().is_some_and(|q| q.chars().count() > 64) {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "search query too long",
+        ));
+    }
+    if !state
+        .channel_search_limiter
+        .check(&format!("admin-user-list:{}", admin.admin_id))
+    {
+        return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+    }
     let mut users = state
         .store
-        .list_users(&page, None)
+        .list_users(&crate::clamp_page_query(&page), None)
         .await
         .map_err(ApiError::from)?;
     for user in &mut users.items {
@@ -755,6 +822,7 @@ pub async fn create_user(
     }
     let password_hash = match req.password.as_deref().filter(|p| !p.is_empty()) {
         Some(password) => {
+            check_admin_action_limit(&state, &admin, "hash")?;
             if !crate::password_length_ok(password) {
                 return Err(ApiError::with_key(
                     ErrorCode::UnprocessableEntity,
@@ -933,6 +1001,10 @@ pub async fn update_user(
             ));
         }
     };
+    // A42-L4：停用/过期后订阅 known-good 缓存失效。
+    if user.status != iptv_dto::UserStatus::Active {
+        crate::forget_sub_token_good(&state, id);
+    }
     audit(
         &state,
         &admin,
@@ -966,6 +1038,7 @@ pub async fn delete_user(
     if !deleted {
         return Err(ApiError::new(ErrorCode::NotFound, "user not found"));
     }
+    crate::forget_sub_token_good(&state, id);
     audit(
         &state,
         &admin,
@@ -1039,6 +1112,7 @@ pub async fn reset_user_password(
     let Some(target_user) = state.store.get_user(id).await.map_err(ApiError::from)? else {
         return Err(ApiError::new(ErrorCode::NotFound, "user not found"));
     };
+    check_admin_action_limit(&state, &admin, "hash")?;
     let password_hash = hash_password_async(&req.password)
         .await
         .map_err(crate::argon2_error)?;
@@ -1053,12 +1127,16 @@ pub async fn reset_user_password(
     if !updated {
         return Err(ApiError::new(ErrorCode::NotFound, "user not found"));
     }
-    // A35-L1：重置后失效该用户已知好 IP。
-    if let Some(username) = &target_user.username {
-        crate::forget_login_known_good(&state, &crate::account_fail_key("user", username));
-    }
-    if let Some(email) = &target_user.email {
-        crate::forget_login_known_good(&state, &crate::account_fail_key("user", email));
+    // A35-L1/A42-M1：重置后失效该用户已知好 IP（精确键）。
+    for ident in [&target_user.username, &target_user.email]
+        .into_iter()
+        .flatten()
+    {
+        crate::forget_login_known_good(&state, &crate::known_good_exact_key("user", ident));
+        crate::forget_login_known_good(
+            &state,
+            &crate::known_good_exact_key("user", &ident.to_ascii_lowercase()),
+        );
     }
     audit(
         &state,
@@ -1088,6 +1166,8 @@ pub async fn get_user_subscription_token(
         &[AdminRole::SuperAdmin, AdminRole::Operator],
         "view subscription tokens",
     )?;
+    // A42-L9：Token 查看写审计限流，防灌审计表。
+    check_admin_action_limit(&state, &admin, "token-view")?;
     let account = state
         .store
         .get_user_account(id)
@@ -1130,6 +1210,8 @@ pub async fn reset_user_subscription_token(
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "user not found"))?;
+    // A42-L4：旧 Token known-good 缓存失效。
+    crate::forget_sub_token_good(&state, id);
     audit(
         &state,
         &admin,
@@ -1169,6 +1251,35 @@ fn make_qr_png(url: &str) -> String {
     )
 }
 
+/// A42-L8：频道字段长度校验（旧版 create_channel 无校验，
+/// 2MB 字段可入库进审计）。URL 类放宽到 2048。
+fn validate_channel_field_lengths(
+    name: Option<&str>,
+    display_name: Option<&str>,
+    tvg_id: Option<&str>,
+    group_title: Option<&str>,
+    logo_url: Option<&str>,
+    play_url: Option<&str>,
+    backup_url: Option<&str>,
+) -> Result<(), ApiError> {
+    let too_long = |v: Option<&str>, max: usize| v.is_some_and(|x| x.chars().count() > max);
+    if too_long(name, 200)
+        || too_long(display_name, 200)
+        || too_long(tvg_id, 128)
+        || too_long(group_title, 128)
+        || too_long(logo_url, 2048)
+        || too_long(play_url, 2048)
+        || too_long(backup_url, 2048)
+        || display_name.is_some_and(|n| !crate::display_name_ok(n))
+    {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "channel field too long",
+        ));
+    }
+    Ok(())
+}
+
 /// 后台频道列表查询：分页/关键词 + 按实际分组筛选。
 #[derive(Debug, serde::Deserialize, utoipa::IntoParams)]
 pub struct AdminChannelListQuery {
@@ -1196,6 +1307,30 @@ pub async fn list_channels(
     admin: AdminAuth,
     Query(list): Query<AdminChannelListQuery>,
 ) -> ApiResult<Paged<Channel>> {
+    // A42-M4：后台频道列表限长限流 + page 钳制（与门户同口径）。
+    if list.q.as_deref().is_some_and(|q| q.chars().count() > 64)
+        || list
+            .group
+            .as_deref()
+            .is_some_and(|g| g.chars().count() > 128)
+    {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "search query too long",
+        ));
+    }
+    if !state
+        .channel_search_limiter
+        .check(&format!("admin-channel-list:{}", admin.admin_id))
+    {
+        return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+    }
+    let list = AdminChannelListQuery {
+        page: list.page.clamp(1, 10_000),
+        page_size: list.page_size.clamp(1, 100),
+        q: list.q,
+        group: list.group,
+    };
     let group = list.group.as_deref().filter(|g| !g.trim().is_empty());
     // 中11（v0.1.26）：Support/Readonly 只看 active+public 频道，
     // 不再列全部频道含隐藏频道元数据；Operator 起看全量。
@@ -1246,6 +1381,37 @@ pub async fn create_channel(
         return Err(ApiError::new(
             ErrorCode::ValidationFailed,
             "name and play_url required",
+        ));
+    }
+    validate_channel_field_lengths(
+        Some(&req.name),
+        req.display_name.as_deref(),
+        req.tvg_id.as_deref(),
+        req.group_title.as_deref(),
+        req.logo_url.as_deref(),
+        Some(&req.play_url),
+        req.backup_url.as_deref(),
+    )?;
+    if req
+        .language
+        .as_deref()
+        .is_some_and(|v| v.chars().count() > 32)
+        || req
+            .country
+            .as_deref()
+            .is_some_and(|v| v.chars().count() > 32)
+        || req
+            .protocol
+            .as_deref()
+            .is_some_and(|v| v.chars().count() > 32)
+        || req
+            .visibility
+            .as_deref()
+            .is_some_and(|v| v.chars().count() > 32)
+    {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "channel field too long",
         ));
     }
     // M10：建前预查 tvg_id（store 层唯一约束兜底见 From<anyhow::Error>）。
@@ -1317,6 +1483,16 @@ pub async fn update_channel(
             "play_url too long",
         ));
     }
+    // A42-L8：其余字段长度校验（URL 沿用 4096 上限）。
+    validate_channel_field_lengths(
+        req.name.as_deref(),
+        req.display_name.as_deref(),
+        req.tvg_id.as_deref(),
+        req.group_title.as_deref(),
+        req.logo_url.as_deref(),
+        None,
+        None,
+    )?;
     let before = state.store.get_channel(id).await.map_err(ApiError::from)?;
     // A32-L8：端点合并下沉 store 事务内（旧版事务外读旧
     // 端点再整组替换，并发编辑 lost-update；备地址与主
@@ -3278,6 +3454,7 @@ pub async fn create_admin(
             "username already exists",
         ));
     }
+    check_admin_action_limit(&state, &admin, "hash")?;
     let hash = hash_password_async(&req.password)
         .await
         .map_err(crate::argon2_error)?;
@@ -3419,6 +3596,8 @@ pub async fn update_admin(
             .map_err(ApiError::from)?
             .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "admin not found"))?
     };
+    // A42-L11：角色/TOTP 变更吊销该管理员旧会话。
+    crate::revoke_admin_sessions(&state, id);
     audit(
         &state,
         &admin,
@@ -3470,6 +3649,7 @@ pub async fn delete_admin(
             return Err(ApiError::new(ErrorCode::NotFound, "admin not found"));
         }
     }
+    crate::revoke_admin_sessions(&state, id);
     audit(
         &state,
         &admin,
@@ -3510,6 +3690,8 @@ pub async fn reset_admin_totp(
         .map(|t| t.provisioning_uri(&target.username, "Muse-IPTV"))
         .unwrap_or_default();
     let qr_png = make_qr_png(&uri);
+    // A42-L11：TOTP 重置吊销该管理员旧会话。
+    crate::revoke_admin_sessions(&state, id);
     audit(
         &state,
         &admin,
@@ -3551,11 +3733,11 @@ pub async fn list_audit(
     if !admin.role.can_read_audit() {
         return Err(ApiError::new(ErrorCode::Forbidden, "cannot read audit"));
     }
-    let page = PageQuery {
+    let page = crate::clamp_page_query(&PageQuery {
         page: q.page,
         page_size: q.page_size,
         q: None,
-    };
+    });
     let logs = state
         .store
         .list_audit(q.actor.as_deref(), q.action.as_deref(), q.from, q.to, &page)
@@ -3573,6 +3755,41 @@ const AUDIT_EXPORT_BATCH: i64 = 100;
 const AUDIT_EXPORT_HEADER: &str =
     "id,created_at,actor,actor_role,action,object_type,object_id,ip_address,before_json,after_json\n";
 
+/// A42-L9：before/after JSON 序列化封顶 64KiB（旧版整行
+/// 拼好后才判 32MiB，单行可先物化数 MB）。
+fn audit_json_capped(v: &Option<serde_json::Value>) -> String {
+    const CAP: usize = 64 * 1024;
+    let Some(v) = v else { return String::new() };
+    struct LimitedWriter {
+        buf: Vec<u8>,
+        cap: usize,
+    }
+    impl std::io::Write for LimitedWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let room = self.cap.saturating_sub(self.buf.len());
+            let take = room.min(data.len());
+            self.buf.extend_from_slice(&data[..take]);
+            if take < data.len() {
+                return Err(std::io::Error::other("capped"));
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut w = LimitedWriter {
+        buf: Vec::new(),
+        cap: CAP,
+    };
+    let truncated = serde_json::to_writer(&mut w, v).is_err();
+    let mut out = String::from_utf8_lossy(&w.buf).into_owned();
+    if truncated {
+        out.push_str("...[truncated]");
+    }
+    out
+}
+
 fn audit_csv_row(l: &AuditLog) -> String {
     format!(
         "{},{},{},{},{},{},{},{},{},{}\n",
@@ -3584,18 +3801,8 @@ fn audit_csv_row(l: &AuditLog) -> String {
         csv_field(&l.object_type),
         csv_field(&l.object_id),
         csv_field(l.ip_address.as_deref().unwrap_or("")),
-        csv_field(
-            &l.before_json
-                .as_ref()
-                .map(|v| v.to_string())
-                .unwrap_or_default()
-        ),
-        csv_field(
-            &l.after_json
-                .as_ref()
-                .map(|v| v.to_string())
-                .unwrap_or_default()
-        ),
+        csv_field(&audit_json_capped(&l.before_json)),
+        csv_field(&audit_json_capped(&l.after_json)),
     )
 }
 
@@ -3639,7 +3846,8 @@ pub async fn export_audit(
     let task_state = state.clone();
     tokio::spawn(async move {
         let _permit = permit;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+        // A42-L9：导出总时长/慢读超时收紧（旧版慢读占许可至 600 秒）。
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
         let mut rows_sent: u64 = 0;
         let mut bytes_sent: usize = 0;
         let mut truncated = false;
@@ -3675,7 +3883,7 @@ pub async fn export_audit(
             if !chunk.is_empty() {
                 bytes_sent += chunk.len();
                 let send = tokio::time::timeout(
-                    std::time::Duration::from_secs(120),
+                    std::time::Duration::from_secs(30),
                     tx.send(Ok(chunk.into_bytes())),
                 );
                 match tokio::select! {
@@ -3739,7 +3947,7 @@ pub async fn export_audit(
         if header_pending {
             // 无任何行：只下发表头（与旧版空导出一致）。
             let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(120),
+                std::time::Duration::from_secs(30),
                 tx.send(Ok(AUDIT_EXPORT_HEADER.as_bytes().to_vec())),
             )
             .await;
@@ -3928,12 +4136,17 @@ fn validate_setting_value(key: &str, v: &serde_json::Value) -> Result<(), ApiErr
             if arr.is_empty() || arr.len() > 16 {
                 return Err(invalid("must contain 1 to 16 locales"));
             }
+            // A42-L14：规范化后去重校验（重复项拒绝）。
+            let mut seen = std::collections::HashSet::new();
             for item in arr {
                 let Some(s) = item.as_str() else {
                     return Err(invalid("locales must be strings"));
                 };
-                if iptv_i18n::normalize_locale(s).is_none() {
+                let Some(normalized) = iptv_i18n::normalize_locale(s) else {
                     return Err(invalid("unsupported locale"));
+                };
+                if !seen.insert(normalized) {
+                    return Err(invalid("duplicate locales"));
                 }
             }
         }
@@ -3941,10 +4154,34 @@ fn validate_setting_value(key: &str, v: &serde_json::Value) -> Result<(), ApiErr
             let Some(s) = v.as_str() else {
                 return Err(invalid("must be a string"));
             };
-            if s.len() > 255
-                || s.chars()
-                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '#' | '?'))
-            {
+            // A42-L14：cdn_domain 只许 host[:port]（旧版允许
+            // 斜杠，可拼出路径注入订阅地址）。空串=未配置。
+            let host_ok = s.is_empty()
+                || (s.len() <= 255
+                    && !s.chars().any(|c| {
+                        c.is_whitespace()
+                            || c.is_control()
+                            || matches!(c, '@' | '#' | '?' | '/' | '\\')
+                    })
+                    && {
+                        let (name, port) = match s.rsplit_once(':') {
+                            Some((n, p))
+                                if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) =>
+                            {
+                                (n, Some(p))
+                            }
+                            _ => (s, None),
+                        };
+                        port.is_none_or(|p| p.parse::<u16>().is_ok())
+                            && !name.is_empty()
+                            && name
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+                            && !name.starts_with(['-', '.'])
+                            && !name.ends_with(['-', '.'])
+                            && !name.contains("..")
+                    });
+            if !host_ok {
                 return Err(invalid("invalid domain"));
             }
         }
@@ -3976,6 +4213,7 @@ fn validate_override(locale: &str, key: &str, value: &str) -> Result<String, Api
         ));
     }
     if key.is_empty()
+        || key.len() > 128
         || !key.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
         || !key
             .chars()
@@ -3995,15 +4233,10 @@ fn validate_override(locale: &str, key: &str, value: &str) -> Result<String, Api
     Ok(locale)
 }
 
-/// 读库刷新本进程覆盖表（写覆盖后调用；失败只记日志，不让写操作失败，
-/// 下次启动仍会从库重装）。
-async fn refresh_overrides(state: &Arc<AppState>) {
-    match state.store.i18n_overrides_map().await {
-        Ok(map) => iptv_i18n::I18n::set_overrides(map),
-        Err(e) => tracing::warn!("刷新 i18n 覆盖失败：{e}"),
-    }
-}
-
+/// A42-L14：覆盖写后增量更新本进程覆盖表（旧版每次全量
+/// 读库刷新，override key 又无限长）。多实例其他进程
+/// 仍靠启动装入/各自写时更新，与旧口径一致。
+///
 /// m22：文案覆盖列表（与 `list_settings` 同权限：仅超管。
 /// 中11，v0.1.26：此前注释称同权限但实现任意管理员可读）。
 #[utoipa::path(get, path = "/api/v1/admin/i18n-overrides", tag = "admin", responses((status = 200, description = "文案覆盖列表，I18nOverride[]")))]
@@ -4040,7 +4273,7 @@ pub async fn upsert_i18n_override(
         .upsert_i18n_override(&locale, &req.key, &req.value)
         .await
         .map_err(ApiError::from)?;
-    refresh_overrides(&state).await;
+    iptv_i18n::I18n::set_override(&locale, &req.key, &req.value);
     audit(
         &state,
         &admin,
@@ -4076,13 +4309,19 @@ pub async fn delete_i18n_override(
     Query(q): Query<I18nOverrideQuery>,
 ) -> ApiResult<Vec<iptv_dto::I18nOverride>> {
     require(&admin, &[AdminRole::SuperAdmin], "delete i18n overrides")?;
+    if q.key.len() > 128 || q.locale.len() > 32 {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "invalid i18n key",
+        ));
+    }
     let locale = iptv_i18n::normalize_locale(&q.locale).unwrap_or(q.locale.clone());
     state
         .store
         .delete_i18n_override(&locale, &q.key)
         .await
         .map_err(ApiError::from)?;
-    refresh_overrides(&state).await;
+    iptv_i18n::I18n::remove_override(&locale, &q.key);
     audit(
         &state,
         &admin,

@@ -1031,7 +1031,15 @@ fn AdminLayout(
         ),
     ];
     let toggle = Callback::new(move |_| collapsed.update(|v| *v = !*v));
-    let close_mobile = Callback::new(move |_| mobile_open.set(false));
+    // F42-L7：点导航关抽屉后焦点回汉堡开关，不随侧栏
+    // 隐藏丢到 body。
+    let close_mobile = Callback::new(move |_| {
+        mobile_open.set(false);
+        #[cfg(target_arch = "wasm32")]
+        if let Some(btn) = nav_toggle.get() {
+            let _ = btn.focus();
+        }
+    });
     // 角色徽标响应式读信号，周期刷新后即时更新（N3-F9）。
     let role_ctx = use_context::<AdminRoleCtx>();
     // 旧 F4：抽屉打开时 Tab 焦点陷阱在侧栏内循环，主内容
@@ -1091,7 +1099,7 @@ fn AdminLayout(
             // F-M7：纯 CSS 导航开关——wasm 失败/JS 禁用时
             // 汉堡 label 勾选本框即展开抽屉（design.css
             // :has 规则）；hydrate 后 change 同步信号。
-            <input class="mobile-nav-checkbox" type="checkbox" id="admin-nav-toggle" node_ref=nav_toggle aria-label=move || if mobile_open.get() { t_or("common.close-navigation", "Close navigation menu") } else { t_or("common.open-navigation", "Open navigation menu") } aria-expanded=move || mobile_open.get().to_string() aria-controls="admin-sidebar" on:change=move |ev| {
+            <input class="mobile-nav-checkbox" type="checkbox" id="admin-nav-toggle" node_ref=nav_toggle aria-label=move || if mobile_open.get() { t_or("common.close-navigation", "Close navigation menu") } else { t_or("common.open-navigation", "Open navigation menu") } aria-controls="admin-sidebar" on:change=move |ev| {
                 #[cfg(target_arch = "wasm32")]
                 {
                     use wasm_bindgen::JsCast;
@@ -1102,7 +1110,10 @@ fn AdminLayout(
                 #[cfg(not(target_arch = "wasm32"))]
                 let _ = ev;
             }/>
-            <label class="sidebar-overlay-label" for="admin-nav-toggle" aria-label=t_or("common.close-navigation", "Close navigation menu")></label>
+            // F42-L7：overlay label 是无 JS 的 CSS 兜底，
+            // aria-hidden 避免与 hydrate 后的 overlay button
+            // 双份同存被读屏重复播报。
+            <label class="sidebar-overlay-label" for="admin-nav-toggle" aria-hidden="true"></label>
             // 无 JS 兜底：侧栏默认展开为静态块，导航可达。
             <noscript><style>"@media (max-width: 768px) { .app-shell { flex-direction: column; } .sidebar { display: flex; position: static; width: auto; height: auto; } .mobile-nav-toggle { display: none; } }"</style></noscript>
             {move || mobile_open.get().then(|| view! {
@@ -1408,7 +1419,12 @@ fn ExpiresAtField(
                 // ——当前值与 SSR 初始值不一致即视为已改，
                 // 只摘 data-utc 不重排。
                 let ssr_value = input.get_attribute("data-ssr-value").unwrap_or_default();
-                if input.value() == ssr_value {
+                // F42-M3：两边先规范化再比——浏览器 value IDL
+                // 会省略 :00 秒/.000 毫秒，与 SSR 带秒串永不
+                // 相等曾误判「用户已改」跳过时区重排。
+                if normalize_datetime_local_value(&input.value())
+                    == normalize_datetime_local_value(&ssr_value)
+                {
                     if let Some(local) = utc_to_local_datetime(&utc) {
                         input.set_value(&local);
                     }
@@ -1437,6 +1453,27 @@ fn ExpiresAtField(
             />
         </div>
     }
+}
+
+/// F42-M3：datetime-local 值规范化（纯函数）：剥尾部零
+/// 小数与 :00 秒，使 `…T12:00`、`…T12:00:00`、
+/// `…T12:00:00.000` 判等；非零秒/毫秒原样保留。
+#[allow(dead_code)] // 仅 wasm hydrate Effect 调用
+fn normalize_datetime_local_value(v: &str) -> String {
+    let mut out = v.trim().to_string();
+    if let Some((head, frac)) = out.rsplit_once('.') {
+        if !frac.is_empty() && frac.chars().all(|c| c == '0') {
+            out = head.to_string();
+        } else if frac.ends_with('0') {
+            let trimmed = frac.trim_end_matches('0');
+            out = format!("{head}.{trimmed}");
+        }
+    }
+    // HH:MM:SS 形态（长度 19）且秒为 00 时剥到 HH:MM。
+    if out.len() == 19 && out.ends_with(":00") {
+        out.truncate(16);
+    }
+    out
 }
 
 /// UTC 的 RFC3339 → 展示时区（`DEFAULT_TIMEZONE`）的 `YYYY-MM-DDTHH:MM`
@@ -1918,7 +1955,8 @@ fn UsersPage() -> impl IntoView {
                                                 let plan_id = u.plan_id;
                                                 let expires_at = u.expires_at.map(|d| d.to_rfc3339());
                                                 let status = u.status.clone();
-                                                // v0.1.11：积分余额（编辑表单里改绝对值，保存即落库）。
+                                                // F42-M1：积分余额只展示；编辑表单改增量
+                                                // 输入（points_delta），不再发已删的绝对值字段。
                                                 let points_balance = u.points_balance;
                                                 // N-F2：删用户/重置密码确认，文案带用户名。
                                                 let user_label = if username.is_empty() { display_name.clone() } else { username.clone() };
@@ -1948,7 +1986,7 @@ fn UsersPage() -> impl IntoView {
                                                                                 <div class="field"><label for=format!("user-email-{uid}")>{t_or("common.email", "Email")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-email-{uid}") type="email" name="email" value=email.clone()/></div>
                                                                                 <div class="field"><label for=format!("user-phone-{uid}")>{t_or("common.phone", "Phone")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-phone-{uid}") name="phone" value=phone.clone()/></div>
                                                                                 <div class="field"><label for=format!("user-remark-{uid}")>{t_or("common.remark", "Remark")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-remark-{uid}") name="remark" value=remark.clone()/></div>
-                                                                                <div class="field"><label for=format!("user-points-{uid}")>{t_or("admin.points-balance", "Points balance")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-points-{uid}") type="number" min="0" step="1" name="points_balance" value=points_balance.to_string()/></div>
+                                                                                <div class="field"><label for=format!("user-points-{uid}")>{t_args_or("admin.points-delta", &[("balance", points_balance.to_string())], format!("Adjust points (balance {points_balance}; + adds, - deducts, blank = no change)"))}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("user-points-{uid}") type="number" step="1" name="points_delta" placeholder="0"/></div>
                                                                                 {move || { let current = dom_select_value(&format!("plan-select-{uid}")).map(|v| v.parse::<i64>().ok()).unwrap_or(plan_id); view! { <PlanSelect plans=plans.get().and_then(|r| r.ok()).flatten().unwrap_or_default() current=current id=format!("plan-select-{uid}")/> } }}
                                                                                 <div class="field"><label for=format!("user-status-{uid}")>{t_or("common.status", "Status")}</label><select id=format!("user-status-{uid}") name="status" class="textfield"><option value="active" selected=status == UserStatus::Active>{status_label("Active")}</option><option value="suspended" selected=status == UserStatus::Suspended>{status_label("Suspended")}</option><option value="expired" selected=status == UserStatus::Expired>{status_label("Expired")}</option></select></div>
                                                                                 <ExpiresAtField initial_rfc3339=expires_at.clone().unwrap_or_default() id=format!("expires-at-{uid}")/>
@@ -3615,4 +3653,31 @@ pub fn hydrate() {
     // N-F3：防重复提交（积分分发/新建用户/上传/同步等 POST 表单）。
     iptv_ui::install_submit_guard();
     leptos::mount::hydrate_body(App);
+}
+
+#[cfg(test)]
+mod f42_tests {
+    use super::normalize_datetime_local_value;
+
+    #[test]
+    fn datetime_local_value_normalization() {
+        // F42-M3：浏览器省略 :00/.000 与 SSR 带秒形态判等。
+        assert_eq!(
+            normalize_datetime_local_value("2027-06-01T12:00:00"),
+            "2027-06-01T12:00"
+        );
+        assert_eq!(
+            normalize_datetime_local_value("2027-06-01T12:00:00.000"),
+            "2027-06-01T12:00"
+        );
+        assert_eq!(
+            normalize_datetime_local_value("2027-06-01T12:00"),
+            "2027-06-01T12:00"
+        );
+        assert_eq!(
+            normalize_datetime_local_value("2027-06-01T12:00:30.500"),
+            "2027-06-01T12:00:30.5"
+        );
+        assert_eq!(normalize_datetime_local_value(""), "");
+    }
 }

@@ -187,27 +187,13 @@ impl Store {
         let key = lease_key(user_id, channel_id, client_fingerprint);
         let mut conn = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
-            // A-M3：无论是否带期望版本都先锁 app_user 行——
-            // 活跃上限计数与新建实例在同一把用户行锁下串行化，
-            // 并发轮换指纹建租约不再竞态超额（SQLite 靠
-            // BEGIN IMMEDIATE 本就串行）。用户行不存在且无
-            // 期望版本时保持旧语义继续（测试/历史数据）。
-            if expected_play_credential_version.is_none() {
-                let _ = sqlx::query(&ph(
-                    &format!(
-                        "SELECT id FROM app_user WHERE id = ?{}",
-                        for_update(self.dialect)
-                    ),
-                    self.dialect,
-                ))
-                .bind(user_id)
-                .fetch_optional(&mut *conn)
-                .await?;
-            }
-            // M-A：先锁 app_user 行复核（锁序：用户行 → 租约行，
-            // 与 bump+结束租约的事务一致）。期望版本不符、非
-            // Active、已过期、用户不存在都返回 None 不建租约。
-            if let Some(expected) = expected_play_credential_version {
+            // M-A/A-M3：先锁 app_user 行复核（锁序：
+            // 用户行 → 租约行）。B42-L17：无期望版本
+            // 时也校验——旧版 expected=None 时用户不
+            // 存在/封号照常建孤儿租约。用户不存在、非
+            // Active、已过期、订阅版本不符、期望凭据
+            // 版本不符都返回 None 不建租约。
+            {
                 let has_version_col = self
                     .has_play_credential_column(conn.conn_mut())
                     .await?;
@@ -229,14 +215,21 @@ impl Store {
                 let Some(row) = row else {
                     return Ok(None);
                 };
-                // A35-L8：订阅版本同事务复核——验签与建租约
-                // 之间改 Token 已落入时旧版本在此被拒，不再
-                // 建/续出签旧版本分片的租约（分片逐个 401）。
                 if r_string(&row, "status")? != "active"
                     || r_opt_i64(&row, "expires_at")?
                         .is_some_and(|exp| exp <= epoch(now))
-                    || r_i64(&row, "play_credential_version")? != expected
-                    || r_i64(&row, "subscription_token_version")? != subscription_token_version
+                    || expected_play_credential_version
+                        .is_some_and(|expected| {
+                            r_i64(&row, "play_credential_version")
+                                .map(|v| v != expected)
+                                .unwrap_or(true)
+                        })
+                    // 订阅版本只在 checked 路径复核（无期望
+                    // 版本的旧签名语义保留，B42-L17 只补
+                    // 不存在/封号/过期）。
+                    || (expected_play_credential_version.is_some()
+                        && r_i64(&row, "subscription_token_version")?
+                            != subscription_token_version)
                 {
                     return Ok(None);
                 }
@@ -272,17 +265,20 @@ impl Store {
                     {
                         return Ok(Some(lease));
                     }
+                    // B42-L15：活动时刻不回退（注入过去
+                    // now 不把 last_activity 写回去）。
+                    let activity_e = epoch(now).max(epoch(lease.last_activity_at));
                     sqlx::query(&ph(
                         "UPDATE playback_lease SET last_activity_at = ?, subscription_token_version = ?, quality = ?, device_id = ?, ip_address = ?, user_agent = ?, updated_at = ? WHERE lease_key = ?",
                         self.dialect,
                     ))
-                    .bind(epoch(now))
+                    .bind(activity_e)
                     .bind(subscription_token_version)
                     .bind(quality)
                     .bind(device_id)
                     .bind(ip)
                     .bind(user_agent)
-                    .bind(epoch(now))
+                    .bind(activity_e)
                     .bind(&key)
                     .execute(&mut *conn)
                     .await?;
@@ -290,7 +286,7 @@ impl Store {
                         "UPDATE playback_session SET last_heartbeat_at = ?, quality = ?, device_id = ?, ip_address = ?, user_agent = ? WHERE session_uid = ? AND status = 'active'",
                         self.dialect,
                     ))
-                    .bind(epoch(now))
+                    .bind(activity_e)
                     .bind(quality)
                     .bind(device_id)
                     .bind(ip)
@@ -629,11 +625,19 @@ impl Store {
         if epoch(now) - epoch(lease.last_activity_at) > PLAYBACK_IDLE_WINDOW_SECS {
             return Ok(false);
         }
+        // B42-L15：心跳写入时刻钳在租约活动窗内且不
+        // 回退到活动时刻之前——注入未来 now 不再把
+        // last_heartbeat 写到未来延迟过期判定，过去
+        // now 不把心跳写回退。
+        let heartbeat_e = epoch(now).clamp(
+            epoch(lease.last_activity_at),
+            epoch(lease.last_activity_at) + PLAYBACK_IDLE_WINDOW_SECS,
+        );
         let n = sqlx::query(&ph(
             "UPDATE playback_session SET last_heartbeat_at = ? WHERE session_uid = ? AND user_id = ? AND status = 'active'",
             self.dialect,
         ))
-        .bind(epoch(now))
+        .bind(heartbeat_e)
         .bind(session_uid)
         .bind(user_id)
         .execute(&self.pool)
@@ -736,16 +740,42 @@ impl Store {
                 .end_session(session.user_id, session_uid, now, "ended")
                 .await;
         }
-        let n = sqlx::query(&ph(
-            "UPDATE playback_session SET status = 'ended', ended_at = ? WHERE session_uid = ? AND status = 'active'",
-            self.dialect,
-        ))
-        .bind(epoch(now))
-        .bind(session_uid)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(n > 0)
+        // B42-L16：legacy 会话 user_id NULL/0 时同事务
+        // 结束对应租约——旧版只结束会话，租约仍 active
+        // 继续出分片。
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            sqlx::query(&ph(
+                "UPDATE playback_lease SET status = 'ended', ended_at = ?, updated_at = ? WHERE instance_uid = ? AND status = 'active'",
+                self.dialect,
+            ))
+            .bind(epoch(now))
+            .bind(epoch(now))
+            .bind(session_uid)
+            .execute(&mut *tx)
+            .await?;
+            let n = sqlx::query(&ph(
+                "UPDATE playback_session SET status = 'ended', ended_at = ? WHERE session_uid = ? AND status = 'active'",
+                self.dialect,
+            ))
+            .bind(epoch(now))
+            .bind(session_uid)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            Ok::<bool, anyhow::Error>(n > 0)
+        }
+        .await;
+        match result {
+            Ok(v) => {
+                tx.commit().await?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     /// A37-L7：余额不足时同频道已扣费实例能否续播——
@@ -778,15 +808,48 @@ impl Store {
         &self,
         user_id: i64,
     ) -> anyhow::Result<Vec<PlaybackSession>> {
-        let rows = sqlx::query(&ph(&format!(
-            "SELECT {PLAYBACK_COLS} FROM playback_session WHERE user_id = ? AND status = 'active' ORDER BY started_at ASC LIMIT 1000"
-        ), self.dialect))
-        .bind(user_id)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for r in &rows {
-            out.push(row_to_playback(r)?);
+        // B42-L20：(started_at, id) 游标分页全量。
+        let mut out = Vec::new();
+        let mut after: Option<(i64, i64)> = None;
+        loop {
+            let rows = match after {
+                None => {
+                    sqlx::query(&ph(
+                        &format!(
+                            "SELECT {PLAYBACK_COLS} FROM playback_session WHERE user_id = ? AND status = 'active' ORDER BY started_at ASC, id ASC LIMIT 1000"
+                        ),
+                        self.dialect,
+                    ))
+                    .bind(user_id)
+                    .fetch_all(&self.pool)
+                    .await?
+                }
+                Some((started, id)) => {
+                    sqlx::query(&ph(
+                        &format!(
+                            "SELECT {PLAYBACK_COLS} FROM playback_session WHERE user_id = ? AND status = 'active' AND (started_at > ? OR (started_at = ? AND id > ?)) ORDER BY started_at ASC, id ASC LIMIT 1000"
+                        ),
+                        self.dialect,
+                    ))
+                    .bind(user_id)
+                    .bind(started)
+                    .bind(started)
+                    .bind(id)
+                    .fetch_all(&self.pool)
+                    .await?
+                }
+            };
+            if rows.is_empty() {
+                break;
+            }
+            for r in &rows {
+                let session = row_to_playback(r)?;
+                after = Some((epoch(session.started_at), session.id));
+                out.push(session);
+            }
+            if rows.len() < 1000 {
+                break;
+            }
         }
         Ok(out)
     }
@@ -1089,17 +1152,22 @@ impl Store {
         log_cutoff: DateTime<Utc>,
     ) -> anyhow::Result<CleanupOutcome> {
         let cutoff = epoch(retention_cutoff);
+        // B42-L13：单轮清理时长预算 120 秒——积压百万
+        // 行时不再单轮长占，预算耗尽返回已清计数，
+        // 下一轮续清（各表按序，前表积压先排空）。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         // 中16：前四表同样分批删（id IN (SELECT id ... LIMIT
         // 1000) 循环）——旧版无界单条 DELETE 长持写锁；keep
         // 保留集不再拼 NOT IN 全量绑定（见 delete_old_sync_logs）。
         let point_charges = self
-            .delete_batched_where("point_charge", "created_at < ?", &[cutoff])
+            .delete_batched_where("point_charge", "created_at < ?", &[cutoff], deadline)
             .await?;
         let playback_leases = self
             .delete_batched_where(
                 "playback_lease",
                 "status <> 'active' AND last_activity_at < ?",
                 &[cutoff],
+                deadline,
             )
             .await?;
         let playback_sessions = self
@@ -1109,6 +1177,7 @@ impl Store {
                 // 双分支走 (status, ended_at)/(status, started_at)。
                 "status <> 'active' AND (ended_at < ? OR (ended_at IS NULL AND started_at < ?))",
                 &[cutoff, cutoff],
+                deadline,
             )
             .await?;
         let portal_sessions = self
@@ -1116,15 +1185,18 @@ impl Store {
                 "portal_session",
                 "expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)",
                 &[cutoff, cutoff],
+                deadline,
             )
             .await?;
         // 低21：EPG 节目过期清理（此前只增不删）——stop_at 过
         // 保留期（30 天，远超节目单窗口）分批删。
         let epg_programs = self
-            .delete_batched_where("epg_program", "stop_at < ?", &[cutoff])
+            .delete_batched_where("epg_program", "stop_at < ?", &[cutoff], deadline)
             .await?;
-        let playback_events = self.delete_old_playback_events(log_cutoff).await?;
-        let sync_logs = self.delete_old_sync_logs(log_cutoff).await?;
+        let playback_events = self
+            .delete_old_playback_events(log_cutoff, deadline)
+            .await?;
+        let sync_logs = self.delete_old_sync_logs(log_cutoff, deadline).await?;
         Ok(CleanupOutcome {
             point_charges,
             playback_leases,
@@ -1146,18 +1218,20 @@ impl Store {
         table: &str,
         cond: &str,
         binds: &[i64],
+        deadline: std::time::Instant,
     ) -> anyhow::Result<u64> {
         let mut total: u64 = 0;
         loop {
+            if std::time::Instant::now() >= deadline {
+                tracing::warn!("cleanup budget exceeded deleting {table}, {total} rows so far");
+                return Ok(total);
+            }
             let sql = format!(
                 "DELETE FROM {table} WHERE id IN (SELECT id FROM (SELECT id FROM {table} WHERE {cond} LIMIT 1000) AS batch_ids)"
             );
-            let sql = ph(&sql, self.dialect);
-            let mut q = sqlx::query(&sql);
-            for b in binds {
-                q = q.bind(*b);
-            }
-            let n = q.execute(&self.pool).await?.rows_affected();
+            // B42-L13：单批死锁有界重试（整句回滚未落，
+            // 重试不重复删）。
+            let n = self.execute_delete_batched(&sql, binds).await?;
             total += n;
             if n < 1000 {
                 return Ok(total);
@@ -1165,11 +1239,45 @@ impl Store {
         }
     }
 
+    async fn execute_delete_batched(&self, sql: &str, binds: &[i64]) -> anyhow::Result<u64> {
+        let sql = ph(sql, self.dialect);
+        let mut attempt = 0;
+        loop {
+            let mut q = sqlx::query(&sql);
+            for b in binds {
+                q = q.bind(*b);
+            }
+            match q.execute(&self.pool).await {
+                Ok(r) => return Ok(r.rows_affected()),
+                Err(e) => {
+                    let e = anyhow::Error::from(e);
+                    if is_deadlock_error(&e) && attempt < 3 {
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(50 * attempt as u64))
+                            .await;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
     /// M1：`playback_event` 按 `created_at < cutoff` 分批删（按 id
     /// 每 1000 一窗，每窗一 DELETE，避免长写锁）。
-    async fn delete_old_playback_events(&self, cutoff: DateTime<Utc>) -> anyhow::Result<u64> {
-        self.delete_old_rows_batched("playback_event", "created_at", epoch(cutoff), None)
-            .await
+    async fn delete_old_playback_events(
+        &self,
+        cutoff: DateTime<Utc>,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<u64> {
+        self.delete_old_rows_batched(
+            "playback_event",
+            "created_at",
+            epoch(cutoff),
+            None,
+            deadline,
+        )
+        .await
     }
 
     /// M1：`sync_log` 按 `started_at < cutoff` 分批删，但每个源保留
@@ -1177,7 +1285,11 @@ impl Store {
     /// 中16：逐源删（每源 keep 只有 5 个绑定）——旧版把全部
     /// 源的保留集拼进一条 NOT IN，源多时超绑定上限整轮失败；
     /// 源已删的孤儿日志按无保留集分批删。
-    async fn delete_old_sync_logs(&self, cutoff: DateTime<Utc>) -> anyhow::Result<u64> {
+    async fn delete_old_sync_logs(
+        &self,
+        cutoff: DateTime<Utc>,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<u64> {
         let cutoff_e = epoch(cutoff);
         let source_ids: Vec<i64> =
             sqlx::query_scalar("SELECT DISTINCT source_id FROM sync_log ORDER BY source_id ASC")
@@ -1185,6 +1297,10 @@ impl Store {
                 .await?;
         let mut total: u64 = 0;
         for source_id in source_ids {
+            if std::time::Instant::now() >= deadline {
+                tracing::warn!("cleanup budget exceeded deleting sync_log, {total} rows so far");
+                return Ok(total);
+            }
             let keep: Vec<i64> = sqlx::query_scalar(&ph(
                 "SELECT id FROM sync_log WHERE source_id = ? ORDER BY started_at DESC, id DESC LIMIT ?",
                 self.dialect,
@@ -1208,15 +1324,16 @@ impl Store {
                     }
                     cond.push(')');
                 }
+                if std::time::Instant::now() >= deadline {
+                    tracing::warn!(
+                        "cleanup budget exceeded deleting sync_log, {total} rows so far"
+                    );
+                    return Ok(total);
+                }
                 let sql = format!(
                     "DELETE FROM sync_log WHERE id IN (SELECT id FROM (SELECT id FROM sync_log WHERE {cond} LIMIT 1000) AS batch_ids)"
                 );
-                let sql = ph(&sql, self.dialect);
-                let mut q = sqlx::query(&sql);
-                for b in &binds {
-                    q = q.bind(*b);
-                }
-                let n = q.execute(&self.pool).await?.rows_affected();
+                let n = self.execute_delete_batched(&sql, &binds).await?;
                 total += n;
                 if n < 1000 {
                     break;
@@ -1241,6 +1358,7 @@ impl Store {
         time_col: &str,
         cutoff: i64,
         keep: Option<&[i64]>,
+        deadline: std::time::Instant,
     ) -> anyhow::Result<u64> {
         let keep = keep.filter(|k| !k.is_empty());
         if let Some(keep) = keep {
@@ -1257,6 +1375,10 @@ impl Store {
         }
         let mut total: u64 = 0;
         loop {
+            if std::time::Instant::now() >= deadline {
+                tracing::warn!("cleanup budget exceeded deleting {table}, {total} rows so far");
+                return Ok(total);
+            }
             let mut cond = format!("{time_col} < ?");
             let mut binds: Vec<i64> = vec![cutoff];
             if let Some(keep) = keep {
@@ -1275,12 +1397,7 @@ impl Store {
             let sql = format!(
                 "DELETE FROM {table} WHERE id IN (SELECT id FROM (SELECT id FROM {table} WHERE {cond} LIMIT 1000) AS batch_ids)"
             );
-            let sql = ph(&sql, self.dialect);
-            let mut q = sqlx::query(&sql);
-            for b in &binds {
-                q = q.bind(*b);
-            }
-            let n = q.execute(&self.pool).await?.rows_affected();
+            let n = self.execute_delete_batched(&sql, &binds).await?;
             total += n;
             if n < 1000 {
                 return Ok(total);

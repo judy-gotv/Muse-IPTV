@@ -262,18 +262,16 @@ fn check_password_change_limit(
     // IP 桶只在能确定客户端 IP 时计（无网关头/peer 时不
     // 落全站共享 unknown 桶连带锁死）。
     let ip_key = crate::client_ip(headers, peer).map(|ip| format!("pw-change-ip:{ip}"));
-    if state.password_change_user_limiter.is_limited(&user_key)
-        || ip_key
-            .as_deref()
-            .is_some_and(|k| state.password_change_ip_limiter.is_limited(k))
-    {
-        return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
-    }
-    if !state.password_change_user_limiter.check(&user_key)
-        || ip_key
-            .as_deref()
-            .is_some_and(|k| !state.password_change_ip_limiter.check(k))
-    {
+    // A42-L2：双桶原子记账，不连带消耗。
+    let allowed = match ip_key.as_deref() {
+        Some(k) => state.password_change_user_limiter.check_pair(
+            &user_key,
+            &state.password_change_ip_limiter,
+            k,
+        ),
+        None => state.password_change_user_limiter.check(&user_key),
+    };
+    if !allowed {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     }
     Ok(())
@@ -282,11 +280,17 @@ fn check_password_change_limit(
 /// A35-L1：密码变更后失效该账号已知好 IP（用户名/邮箱
 /// 两种标识桶都清）。
 fn forget_known_good_for_account(state: &Arc<AppState>, account: &UserAccount) {
-    if let Some(username) = &account.user.username {
-        crate::forget_login_known_good(state, &crate::account_fail_key("user", username));
-    }
-    if let Some(email) = &account.user.email {
-        crate::forget_login_known_good(state, &crate::account_fail_key("user", email));
+    // A42-M1：known-good 按精确键清（登录标识为小写形，
+    // 存量混合大小写一并清小写形）。
+    for ident in [&account.user.username, &account.user.email]
+        .into_iter()
+        .flatten()
+    {
+        crate::forget_login_known_good(state, &crate::known_good_exact_key("user", ident));
+        crate::forget_login_known_good(
+            state,
+            &crate::known_good_exact_key("user", &ident.to_ascii_lowercase()),
+        );
     }
 }
 
@@ -393,7 +397,9 @@ pub async fn change_password(
         // 受 user 桶约束，不能不限速猜当前密码。
         // A-L6：无网关时用真实 peer，不再全站共享 unknown 桶。
         let ip = crate::client_ip(&headers, Some(peer)).unwrap_or_else(|| "unknown".to_string());
-        let user_key = format!("change-pw-user:{}", auth.user_id);
+        // A42-L5：当前密码验密 user 桶改密/Token 共用
+        // （旧版分桶合计约 15 次/分钟 oracle）；IP 桶分开。
+        let user_key = format!("current-pw-user:{}", auth.user_id);
         let ip_key = format!("change-pw-ip:{ip}");
         if state.password_verify_limiter.is_limited(&user_key)
             || state.password_verify_limiter.is_limited(&ip_key)
@@ -401,6 +407,18 @@ pub async fn change_password(
             return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
         }
         let current = req.current_password.as_deref().unwrap_or("");
+        // A42-L5：超长当前密码不进 argon2，dummy 同口径 401。
+        if current.len() > 1024 {
+            iptv_auth::verify_dummy_password_async(current).await;
+            state.password_verify_limiter.record_failure(&user_key);
+            state.password_verify_limiter.record_failure(&ip_key);
+            return Err(ApiError::with_key(
+                ErrorCode::Unauthorized,
+                "errors.current-password-invalid",
+                "current password invalid",
+                vec![],
+            ));
+        }
         match verify_password_async(current_hash, current).await {
             Argon2Outcome::Ok(true) => {
                 state.password_verify_limiter.reset(&user_key);
@@ -479,11 +497,10 @@ async fn guard_token_change(
     let ip = crate::client_ip(headers, Some(peer)).unwrap_or_else(|| "unknown".to_string());
     let user_key = format!("token-change-user:{}", auth.user_id);
     let ip_key = format!("token-change-ip:{ip}");
-    // A37-L2：先 peek 双 key 再双记，不连带消耗。
-    if state.token_change_limiter.is_limited(&user_key)
-        || state.token_change_limiter.is_limited(&ip_key)
-        || !state.token_change_limiter.check(&user_key)
-        || !state.token_change_limiter.check(&ip_key)
+    // A42-L2：双 key 原子记账，不连带消耗。
+    if !state
+        .token_change_limiter
+        .check_pair(&user_key, &state.token_change_limiter, &ip_key)
     {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     }
@@ -518,11 +535,11 @@ async fn guard_token_change(
             vec![],
         ));
     };
-    // 低6：Token 验密独立失败桶，不再与改密共用（刷满一处
-    // 连带另一处 429）。
-    let verify_user_key = format!("token-verify-user:{}", auth.user_id);
+    // A42-L5：user 桶与改密共用 current-pw-user（oracle
+    // 总量钳制）；IP 桶仍独立（token_verify_limiter）。
+    let verify_user_key = format!("current-pw-user:{}", auth.user_id);
     let verify_ip_key = format!("token-verify-ip:{ip}");
-    if state.token_verify_limiter.is_limited(&verify_user_key)
+    if state.password_verify_limiter.is_limited(&verify_user_key)
         || state.token_verify_limiter.is_limited(&verify_ip_key)
     {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
@@ -530,10 +547,28 @@ async fn guard_token_change(
     // 低6：当前密码只走请求体，不再接受 x-current-password
     // 头（头易被中间层日志记录；仓内前端均走 body）。
     let current = current_password.unwrap_or_default();
+    if current.len() > 1024 {
+        iptv_auth::verify_dummy_password_async(current).await;
+        state
+            .password_verify_limiter
+            .record_failure(&verify_user_key);
+        state.token_verify_limiter.record_failure(&verify_ip_key);
+        return Err(ApiError::with_key(
+            ErrorCode::Unauthorized,
+            "errors.current-password-invalid",
+            "current password invalid",
+            vec![],
+        ));
+    }
     match verify_password_async(password_hash, current).await {
-        Argon2Outcome::Ok(true) => Ok(()),
+        Argon2Outcome::Ok(true) => {
+            state.password_verify_limiter.reset(&verify_user_key);
+            Ok(())
+        }
         Argon2Outcome::Ok(false) => {
-            state.token_verify_limiter.record_failure(&verify_user_key);
+            state
+                .password_verify_limiter
+                .record_failure(&verify_user_key);
             state.token_verify_limiter.record_failure(&verify_ip_key);
             Err(ApiError::with_key(
                 ErrorCode::Unauthorized,
@@ -599,6 +634,8 @@ pub async fn update_subscription_token(
         peer,
     )
     .await;
+    // A42-L4：旧 Token known-good 缓存失效。
+    crate::forget_sub_token_good(&state, auth.user_id);
     ok(subscription_response_with_peer(
         &state,
         &headers,
@@ -632,6 +669,7 @@ pub async fn reset_subscription_token(
         peer,
     )
     .await;
+    crate::forget_sub_token_good(&state, auth.user_id);
     ok(subscription_response_with_peer(
         &state,
         &headers,
@@ -682,14 +720,18 @@ pub async fn subscription_m3u(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&token_hash)
-        .is_some_and(|exp| *exp > std::time::Instant::now());
-    let reserved = if known_good {
-        false
-    } else if state.preauth_fail_limiter.check(&fail_key) {
-        true
+        .is_some_and(|(exp, _)| *exp > std::time::Instant::now());
+    // A42-L3/M2：预记令牌记实际落桶（自身/溢出）与窗口，
+    // 退还精确不跨窗口误退。
+    let reservation = if known_good {
+        None
     } else {
-        return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+        match state.preauth_fail_limiter.check_reserved(&fail_key) {
+            Some(r) => Some(r),
+            None => return Err(ApiError::new(ErrorCode::RateLimited, "too many requests")),
+        }
     };
+    let reserved = reservation.is_some();
     // 预记已记账的失败响应：桶满改 429，未满 404；
     // known-good 路径未预记，失败时补记一笔。
     let failure = |state: &Arc<AppState>| {
@@ -709,8 +751,8 @@ pub async fn subscription_m3u(
     if let Err(e) =
         crate::check_playback_limit(&state.sub_limiter, &format!("sub:{ip}:{token_hash}"))
     {
-        if reserved {
-            state.preauth_fail_limiter.refund(&fail_key);
+        if let Some(r) = &reservation {
+            state.preauth_fail_limiter.refund_reserved(r);
         }
         return Err(e);
     }
@@ -718,8 +760,8 @@ pub async fn subscription_m3u(
         Ok(Some(account)) => account,
         Ok(None) => return Err(failure(&state)),
         Err(e) => {
-            if reserved {
-                state.preauth_fail_limiter.refund(&fail_key);
+            if let Some(r) = &reservation {
+                state.preauth_fail_limiter.refund_reserved(r);
             }
             return Err(ApiError::from(e));
         }
@@ -729,10 +771,11 @@ pub async fn subscription_m3u(
         // 不同错误码成有效 Token 预言机。
         return Err(failure(&state));
     }
-    if reserved {
-        state.preauth_fail_limiter.refund(&fail_key);
+    if let Some(r) = &reservation {
+        state.preauth_fail_limiter.refund_reserved(r);
     }
-    // A35-M3/A37-M3：每用户并发 2 + 全局并发 4——此前
+    let _ = reserved;
+    // A35-M3/A37-M3/A42-M3：每用户并发 2 + 全局并发 32——此前
     // 无全局钳制，多账号慢读可堆积全量 M3U（49.5 万台
     // 单次约 95MB）OOM。许可移入流式响应体，持有到
     // 下载结束/断开，不再生成完即释放。
@@ -744,11 +787,6 @@ pub async fn subscription_m3u(
         2,
     );
     let user_permit = sub_sem
-        .try_acquire_owned()
-        .map_err(|_| ApiError::new(ErrorCode::RateLimited, "too many requests"))?;
-    let global_permit = state
-        .sub_global_semaphore
-        .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError::new(ErrorCode::RateLimited, "too many requests"))?;
     crate::check_playback_limit(
@@ -763,32 +801,73 @@ pub async fn subscription_m3u(
         // A35-L3：已登记 Token 满表时也刷新过期。
         if cache.len() >= 10_000 && !cache.contains_key(&token_hash) {
             let now = std::time::Instant::now();
-            cache.retain(|_, exp| *exp > now);
+            cache.retain(|_, (exp, _)| *exp > now);
         }
         // A32-L2：满表不 clear 连带全部合法 token 被 429，
-        // 本次不登记即可。
+        // 本次不登记即可。A42-L4：带 user_id 供失效。
         if cache.len() < 10_000 || cache.contains_key(&token_hash) {
             cache.insert(
                 token_hash,
-                std::time::Instant::now() + std::time::Duration::from_secs(3600),
+                (
+                    std::time::Instant::now() + std::time::Duration::from_secs(3600),
+                    account.user.id,
+                ),
             );
         }
     }
-    // A35-M3：轻量投影（只取生成 M3U 需要的列），不再
-    // 全字段 Channel 物化。
-    let channels = state
-        .store
-        .list_subscription_channels()
+    // A42-M3：频道清单共享缓存（15 秒 TTL）+ 单飞加载——
+    // 旧版每次订阅全量物化占 DB 池，许可罩全量加载+慢
+    // 下载，2 账号慢读即全站订阅 429。现清单全站共用
+    // 一份 Arc，加载不占全局许可；全局许可在加载后取得
+    // 只罩流式下载（单流内存只有分块，上限放宽到 32）。
+    let channels = {
+        // 单飞加载等待有界：加载卡死时不无限排队占连接。
+        let mut cache = match tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            state.sub_channels_cache.lock(),
+        )
         .await
-        .map_err(ApiError::from)?;
+        {
+            Ok(cache) => cache,
+            Err(_) => {
+                return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
+            }
+        };
+        match &*cache {
+            Some((loaded_at, channels))
+                if loaded_at.elapsed() < std::time::Duration::from_secs(15) =>
+            {
+                channels.clone()
+            }
+            _ => {
+                let loaded = Arc::new(
+                    state
+                        .store
+                        .list_subscription_channels()
+                        .await
+                        .map_err(ApiError::from)?,
+                );
+                *cache = Some((std::time::Instant::now(), loaded.clone()));
+                loaded
+            }
+        }
+    };
+    let global_permit = state
+        .sub_global_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::new(ErrorCode::RateLimited, "too many requests"))?;
     let origin = public_origin_with_peer(&state, &headers, Some(peer));
     let exp = Utc::now().timestamp() + 7 * 86400;
     // A37-M3：流式生成（每块 512 台）——不再整份 M3U
     // 字符串进内存；许可随流状态持有到下载结束，
     // 慢读客户端占的只是 4 个全局许可之一。
     struct SubStream {
-        channels: std::vec::IntoIter<iptv_store::SubscriptionChannel>,
+        channels: Arc<Vec<iptv_store::SubscriptionChannel>>,
+        index: usize,
         header_sent: bool,
+        store: Arc<iptv_store::Store>,
+        last_version_check: std::time::Instant,
         origin: String,
         play_secret: String,
         user_id: i64,
@@ -799,8 +878,11 @@ pub async fn subscription_m3u(
         _global_permit: tokio::sync::OwnedSemaphorePermit,
     }
     let stream_state = SubStream {
-        channels: channels.into_iter(),
+        channels,
+        index: 0,
         header_sent: false,
+        store: state.store.clone(),
+        last_version_check: std::time::Instant::now(),
         origin,
         play_secret: state.config.play_secret.clone(),
         user_id: account.user.id,
@@ -818,8 +900,22 @@ pub async fn subscription_m3u(
                 st,
             ));
         }
+        // A42-L4：下载中途 Token 重置/停用时终止流——每
+        // 10 秒复核版本与账号状态，不再把整份旧签名地址
+        // 发完。复核失败（DB 故障）不中断已开始的下载。
+        if st.last_version_check.elapsed() >= std::time::Duration::from_secs(10) {
+            st.last_version_check = std::time::Instant::now();
+            if let Ok(Some(user)) = st.store.get_user(st.user_id).await {
+                if user.subscription_token_version != st.subscription_token_version
+                    || iptv_core::ensure_user_can_play(&user, Utc::now()).is_err()
+                {
+                    return None;
+                }
+            }
+        }
         let mut out = String::with_capacity(512 * 192);
-        for ch in st.channels.by_ref().take(512) {
+        let end = (st.index + 512).min(st.channels.len());
+        for ch in &st.channels[st.index..end] {
             let name = ch.display_name.as_deref().unwrap_or(&ch.name);
             let url = format!(
                 "{}{}",
@@ -843,6 +939,7 @@ pub async fn subscription_m3u(
                 url,
             ));
         }
+        st.index = end;
         if out.is_empty() {
             None
         } else {
@@ -886,7 +983,7 @@ pub async fn list_devices(
     Query(query): Query<DeviceListQuery>,
 ) -> ApiResult<Vec<DeviceView>> {
     let page_size = query.page_size.clamp(1, 1000);
-    let offset = (query.page.max(1) - 1) as i64 * page_size as i64;
+    let offset = (query.page.clamp(1, 10_000) - 1) as i64 * page_size as i64;
     let sessions = state
         .store
         .list_portal_sessions_page(auth.user_id, page_size as i64, offset)
@@ -945,18 +1042,19 @@ pub async fn list_my_channels(
             "search query too long",
         ));
     }
-    if query.q.as_deref().is_some_and(|q| !q.trim().is_empty())
-        && !state
-            .channel_search_limiter
-            .check(&format!("channel-search:{}", auth.user_id))
+    // A42-M4：空 q/纯空白/group-only 同样计数（旧版
+    // LIKE %% 全表扫不限流可绕）；page 钳制防深页扫。
+    if !state
+        .channel_search_limiter
+        .check(&format!("channel-search:{}", auth.user_id))
     {
         return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
     }
-    let page = PageQuery {
+    let page = crate::clamp_page_query(&PageQuery {
         page: query.page,
         page_size: query.page_size,
         q: query.q,
-    };
+    });
     let channels = state
         .store
         .list_public_channels(&page, query.group.as_deref())
@@ -994,7 +1092,7 @@ pub async fn history(
 ) -> ApiResult<Paged<PlaybackEvent>> {
     let events = state
         .store
-        .playback_history(auth.user_id, &page)
+        .playback_history(auth.user_id, &crate::clamp_page_query(&page))
         .await
         .map_err(ApiError::from)?;
     ok(events)
@@ -1032,7 +1130,7 @@ pub async fn patch_settings(
     if req
         .display_name
         .as_ref()
-        .is_some_and(|n| n.chars().count() > 200)
+        .is_some_and(|n| !crate::display_name_ok(n))
     {
         return Err(ApiError::new(
             ErrorCode::ValidationFailed,
@@ -1073,6 +1171,9 @@ pub async fn patch_settings(
                     remark: None,
                     expires_at: None,
                     points_delta: None,
+                    clear_email: false,
+                    clear_plan: false,
+                    clear_expires_at: false,
                 },
             )
             .await

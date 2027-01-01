@@ -227,7 +227,13 @@ pub struct CreateUserRequest {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+/// F42-M1/M2：`deny_unknown_fields`——未知键（如已删除的
+/// `points_balance` 绝对值）不再被 serde 静默吞掉假成功，
+/// 直接 422 让调用方看见。清空语义用 `clear_*` 标志位
+/// 表达（单层 Option 分不清「不改」与「清空」）：字段给
+/// 非空值时值优先，标志位只在对应字段为 None 时生效。
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateUserRequest {
     #[serde(default)]
     pub username: Option<String>,
@@ -247,6 +253,15 @@ pub struct UpdateUserRequest {
     /// 与 store 双层限幅，防 i64 溢出把 SQLite 余额静默转 REAL。
     #[serde(default)]
     pub points_delta: Option<i64>,
+    /// F42-M2：清空邮箱（写 NULL，含 email_normalized）。
+    #[serde(default)]
+    pub clear_email: bool,
+    /// F42-M2：解绑套餐（plan_id 写 NULL）。
+    #[serde(default)]
+    pub clear_plan: bool,
+    /// F42-M2：清空到期时间（expires_at 写 NULL = 永不过期）。
+    #[serde(default)]
+    pub clear_expires_at: bool,
 }
 
 /// v0.1.19（M-G）：单次积分增量/分发上限。无上界时

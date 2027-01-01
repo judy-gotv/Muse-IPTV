@@ -121,6 +121,11 @@ impl Store {
     /// `ON DUPLICATE KEY UPDATE`；不再用 UPDATE 行数判 INSERT，
     /// 并发写同一键不再因竞态报唯一冲突 500。
     pub async fn set_setting(&self, key: &str, value: &serde_json::Value) -> anyhow::Result<()> {
+        // B42-L19：内部键（__ 前缀，如改名 pending/
+        // 锚行）不许经设置接口写入。
+        if key.is_empty() || key.starts_with("__") {
+            anyhow::bail!("setting key is reserved: {key}");
+        }
         let now = Utc::now();
         let value_text = json_text(value);
         match self.dialect {
@@ -165,6 +170,13 @@ impl Store {
         &self,
         items: &[(String, serde_json::Value)],
     ) -> anyhow::Result<()> {
+        // B42-L19：同 set_setting，内部键拒绝整批。
+        if items
+            .iter()
+            .any(|(key, _)| key.is_empty() || key.starts_with("__"))
+        {
+            anyhow::bail!("setting key is reserved");
+        }
         let sql = match self.dialect {
             Dialect::MySql => "INSERT INTO system_setting (setting_key, setting_value, updated_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), updated_at = VALUES(updated_at)",
             _ => "INSERT INTO system_setting (setting_key, setting_value, updated_at) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = excluded.updated_at",
@@ -245,42 +257,8 @@ impl Store {
     }
 
     pub async fn list_settings(&self) -> anyhow::Result<Vec<SystemSetting>> {
-        // B32-L7：内部 pending/退役键在 SQL 层过滤，
-        // 不再挤占 LIMIT 1001 把真设置截断掉。
-        let rows = sqlx::query(
-            "SELECT setting_key, setting_value, updated_at FROM system_setting WHERE substr(setting_key, 1, 25) <> '__group_rename_pending__:' AND setting_key <> '__group_rename_mutex__' AND setting_key NOT IN ('default_max_concurrent_sessions', 'default_max_bound_devices', 'single_ip_token_limit', 'ticket_ttl_sec') ORDER BY setting_key ASC LIMIT 1001",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        // 低11（v0.1.27）：LIMIT 截断不再静默——多读一行
-        // 判定超限并 warn。
-        if rows.len() > 1000 {
-            tracing::warn!("list_settings truncated at 1000 rows");
-        }
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows.iter().take(1000) {
-            let key: String = r.try_get("setting_key")?;
-            // v0.1.14 已退役的旧机制键即使残留在库里也不再展示/生效。
-            if matches!(
-                key.as_str(),
-                "default_max_concurrent_sessions"
-                    | "default_max_bound_devices"
-                    | "single_ip_token_limit"
-                    | "ticket_ttl_sec"
-            ) || key.starts_with("__group_rename_pending__:")
-                || key == "__group_rename_mutex__"
-            {
-                // __group_rename_pending__:* 是分组改名级联的
-                // 内部续跑记录（B-M4），不展示给管理员。
-                continue;
-            }
-            let value = r_string(r, "setting_value")?;
-            out.push(SystemSetting {
-                key,
-                value: serde_json::from_str(&value).unwrap_or(serde_json::Value::Null),
-                updated_at: r_ts(r, "updated_at")?,
-            });
-        }
-        Ok(out)
+        // B42-L20：游标分页全量（load_all_settings 已
+        // SQL 层过滤内部/退役键），不再 1000 截断。
+        self.load_all_settings().await
     }
 }

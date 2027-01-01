@@ -313,7 +313,18 @@ pub fn fmt_dt_in_tz(dt: DateTime<Utc>, tz_name: &str) -> String {
 /// 不按字节切片（多字节字符中间切片曾 panic 整页）。
 fn normalize_logo_url(u: &str) -> Option<String> {
     let u = u.trim();
+    // F42-L9：同源相对路径放行（管理员手填 /logo.png）；
+    // 协议相对 // 与反斜杠形态仍拒。
+    if u.starts_with('/') && !u.starts_with("//") && !u.contains('\\') {
+        return Some(u.to_string());
+    }
     let (scheme, rest) = u.split_once("://")?;
+    // F42-L9：rest 为空（http://）或 authority 含内嵌
+    // 凭证（user:pass@host）一律拒，不进 img src。
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
     if scheme.eq_ignore_ascii_case("http") {
         Some(format!("https://{rest}"))
     } else if scheme.eq_ignore_ascii_case("https") {
@@ -604,6 +615,38 @@ pub fn confirm_submit(message: String) -> impl Fn(web_sys::SubmitEvent) {
     }
 }
 
+/// F42-L8：高风险 POST 判定（纯函数）——服务端无幂等、
+/// 慢 POST 超 60 秒恢复按钮等于放行重复执行的表单：
+/// 删除/批量删改/积分分发/重置 token·密码·TOTP/下线
+/// 会话/同步源，以及建用户（带初始积分）/建管理员。
+/// `action` 为 form.action() 的绝对 URL 或相对路径。
+#[allow(dead_code)] // 仅 wasm submit guard 调用
+fn is_high_risk_action(action: &str) -> bool {
+    let path = match action.split_once("://") {
+        Some((_, rest)) => match rest.find('/') {
+            Some(i) => &rest[i..],
+            None => "/",
+        },
+        None => action,
+    };
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    matches!(path, "/admin/users" | "/admin/admins")
+        || [
+            "/delete",
+            "/batch-delete",
+            "/batch-move",
+            "/points/distribute",
+            "/subscription-token/reset",
+            "/password/reset",
+            "/reset-totp",
+            "/kick",
+            "/sync",
+            "/import-groups",
+        ]
+        .iter()
+        .any(|suffix| path.ends_with(suffix))
+}
+
 /// 防重复提交（N-F3 共用，hydrate 时装一次）：document 级 submit
 /// 监听（冒泡阶段，在表单自身的 on:submit 确认之后跑——confirm
 /// 取消时 defaultPrevented 已置位，这里直接放行不禁用）。
@@ -665,10 +708,10 @@ pub fn install_submit_guard() {
             let _ = form.set_attribute("data-submitting", "1");
             // F37-L3：记提交时刻，online 恢复文件表单时据此
             // 设最短间隔（刚提交就抖动恢复会重复导入）。
-            let _ = form.set_attribute(
-                "data-submitting-at",
-                &format!("{}", js_sys::Date::now() as i64),
-            );
+            // F42-L8：超时回调比对本时刻，旧定时器不提前
+            // 恢复第二次提交。
+            let submitted_at = format!("{}", js_sys::Date::now() as i64);
+            let _ = form.set_attribute("data-submitting-at", &submitted_at);
             if let Ok(buttons) = form.query_selector_all(
                 "button[type=\"submit\"], input[type=\"submit\"], button:not([type])",
             ) {
@@ -693,9 +736,9 @@ pub fn install_submit_guard() {
             // 无幂等）同样延长——慢 POST 超 60 秒未导航时
             // 恢复按钮等于放行重复分发/删除。
             let action = form.action();
-            let high_risk = action.contains("/points/distribute")
-                || action.contains("/batch-delete")
-                || action.contains("/batch-move");
+            // F42-L8：高风险清单扩表 + 表单可自声明
+            // data-guard-long 延长恢复。
+            let high_risk = is_high_risk_action(&action) || form.has_attribute("data-guard-long");
             let has_file = high_risk
                 || form
                     .query_selector("input[type=\"file\"]")
@@ -705,7 +748,12 @@ pub fn install_submit_guard() {
             let form_clone = form.clone();
             set_timeout(
                 move || {
-                    if form_clone.get_attribute("data-submitting").is_some() {
+                    // F42-L8：只恢复自己那次提交——online/
+                    // pageshow 恢复后重交时，首交定时器到点
+                    // 不得恢复在飞的第二交。
+                    if form_clone.get_attribute("data-submitting-at").as_deref()
+                        == Some(submitted_at.as_str())
+                    {
                         restore_form(&form_clone);
                     }
                 },
@@ -759,12 +807,29 @@ pub fn install_submit_guard() {
                                 .ok()
                                 .flatten()
                                 .is_some();
-                            let submitted_at = form
-                                .get_attribute("data-submitting-at")
-                                .and_then(|v| v.parse::<f64>().ok())
-                                .unwrap_or(0.0);
-                            if has_file && js_sys::Date::now() - submitted_at >= 30_000.0 {
+                            let submitted_at_raw =
+                                form.get_attribute("data-submitting-at").unwrap_or_default();
+                            let submitted_at = submitted_at_raw.parse::<f64>().unwrap_or(0.0);
+                            let elapsed = js_sys::Date::now() - submitted_at;
+                            if has_file && elapsed >= 30_000.0 {
                                 restore_form(&form);
+                            } else if has_file {
+                                // F42-M4：online 早于 30 秒门槛
+                                // 到达时排到点复查，不再锁死
+                                // 到 30 分钟超时；复查时仍是
+                                // 同一次提交才恢复。
+                                let form_clone = form.clone();
+                                let wait_ms = (30_000.0 - elapsed).max(0.0) as u64;
+                                set_timeout(
+                                    move || {
+                                        if form_clone.get_attribute("data-submitting-at").as_deref()
+                                            == Some(submitted_at_raw.as_str())
+                                        {
+                                            restore_form(&form_clone);
+                                        }
+                                    },
+                                    Duration::from_millis(wait_ms),
+                                );
                             }
                         }
                     }
@@ -1215,6 +1280,68 @@ fn hls_attach_now(
     hls_call("attachMedia", &[wasm_bindgen::JsValue::from(video)]);
 }
 
+/// F42-L5：稳定结算信号束（Copy，可进递归定时器）。
+#[derive(Clone, Copy)]
+struct StableSignals {
+    attempts: RwSignal<u32>,
+    stable_progress: RwSignal<f64>,
+    segment_progress: RwSignal<f64>,
+    anchor_ct: RwSignal<f64>,
+    anchor_ms: RwSignal<f64>,
+    token: RwSignal<u64>,
+    paused: RwSignal<bool>,
+    failed: RwSignal<bool>,
+    video_ref: NodeRef<leptos::html::Video>,
+}
+
+/// 结算自锚点以来的播放进度（F37-L2 口径）。
+fn settle_stable(sig: StableSignals) {
+    let anchor = sig.anchor_ct.get_untracked();
+    if anchor < 0.0 {
+        return;
+    }
+    sig.anchor_ct.set(-1.0);
+    let Some(ct) = sig.video_ref.get_untracked().map(|v| v.current_time()) else {
+        return;
+    };
+    let elapsed = ((now_ms() - sig.anchor_ms.get_untracked()) / 1000.0).max(0.0);
+    let delta = (ct - anchor).clamp(0.0, elapsed + 2.0);
+    if delta <= 0.0 {
+        return;
+    }
+    sig.segment_progress.update(|v| *v += delta);
+    let total = sig.stable_progress.get_untracked() + delta;
+    if total >= 30.0 {
+        sig.attempts.set(0);
+        sig.stable_progress.set(0.0);
+    } else {
+        sig.stable_progress.set(total);
+    }
+}
+
+/// F42-L5：稳定窗口定时器续武装——本枪结算未满 30 秒
+/// 时重锚并再武装下一枪（此前只发一枪，冻结恢复后无
+/// 新 playing/waiting 事件时 attempts 永不清零）；已清
+/// 零且无累计时停（下次 playing 重新武装）。
+fn arm_stable_timer(gen: u64, sig: StableSignals, tok: u64) {
+    player_timer(gen, Duration::from_secs(30), move || {
+        if sig.token.get_untracked() != tok
+            || sig.paused.get_untracked()
+            || sig.failed.get_untracked()
+        {
+            return;
+        }
+        settle_stable(sig);
+        if let Some(video) = sig.video_ref.get_untracked() {
+            sig.anchor_ct.set(video.current_time());
+            sig.anchor_ms.set(now_ms());
+        }
+        if sig.attempts.get_untracked() > 0 || sig.stable_progress.get_untracked() > 0.0 {
+            arm_stable_timer(gen, sig, tok);
+        }
+    });
+}
+
 /// 播放器。
 ///
 /// - `<video>` 播放 HLS：Safari（`canPlayType("application/vnd.apple.mpegurl")`
@@ -1357,29 +1484,18 @@ pub fn Player(
     // F37-L2：结算自锚点以来的播放进度（currentTime 前进量
     // 以墙钟 elapsed+2s 封顶，seek 跳跃不虚增），累计满
     // 30 秒清 attempts。暂停/缓冲/ended 时调用。
-    let accumulate_stable = move || {
-        let anchor = stable_anchor_ct.get_untracked();
-        if anchor < 0.0 {
-            return;
-        }
-        stable_anchor_ct.set(-1.0);
-        let Some(ct) = video_ref.get_untracked().map(|v| v.current_time()) else {
-            return;
-        };
-        let elapsed = ((now_ms() - stable_anchor_ms.get_untracked()) / 1000.0).max(0.0);
-        let delta = (ct - anchor).clamp(0.0, elapsed + 2.0);
-        if delta <= 0.0 {
-            return;
-        }
-        segment_progress.update(|v| *v += delta);
-        let total = stable_progress.get_untracked() + delta;
-        if total >= 30.0 {
-            attempts.set(0);
-            stable_progress.set(0.0);
-        } else {
-            stable_progress.set(total);
-        }
+    let stable_sig = StableSignals {
+        attempts,
+        stable_progress,
+        segment_progress,
+        anchor_ct: stable_anchor_ct,
+        anchor_ms: stable_anchor_ms,
+        token: stable_token,
+        paused,
+        failed,
+        video_ref,
     };
+    let accumulate_stable = move || settle_stable(stable_sig);
     let channel_id = channel.id;
     let channel_name = channel
         .display_name
@@ -1534,6 +1650,9 @@ pub fn Player(
         stable_token.update(|v| *v += 1);
         stable_anchor_ct.set(-1.0);
         segment_progress.set(0.0);
+        // F42-L5：故障前累计进度不跨故障保留——重试播
+        // 2 秒不得靠旧累计清 attempts。
+        stable_progress.set(0.0);
         // F-L6：一次故障只计一次 attempts——旧 pending 分支
         // 先 +1、超限落入下方再 +1，同一故障双计。
         let n = attempts.get_untracked() + 1;
@@ -1795,7 +1914,11 @@ pub fn Player(
                         accumulate_stable();
                         on_stall(ev);
                     }
-                    on:stalled=on_stall
+                    on:stalled=move |ev| {
+                        // F42-L5：stalled 同 waiting 先结算。
+                        accumulate_stable();
+                        on_stall(ev);
+                    }
                     on:canplay=move |_| {
                         stall_active.set(false);
                         stall_token.update(|v| *v += 1);
@@ -1821,15 +1944,25 @@ pub fn Player(
                                 .and_then(|t| t.dyn_into::<web_sys::HtmlVideoElement>().ok())
                                 .map(|v| v.ended())
                                 .unwrap_or(false);
-                            if !ended && !reload_pause && !failed.get_untracked() {
-                                want_play.set(false);
+                            if !ended && !reload_pause {
+                                // F42-L5：手动暂停断段——「单段
+                                // 连续 180 秒」不得暂停前后拼凑
+                                // （ended/reload 的 pause 不断，
+                                // ended 结算靠 segment 现值）。
+                                segment_progress.set(0.0);
+                                if !failed.get_untracked() {
+                                    want_play.set(false);
+                                }
                             }
                         }
                         #[cfg(not(target_arch = "wasm32"))]
                         {
                             let _ = ev;
-                            if !reload_pause && !failed.get_untracked() {
-                                want_play.set(false);
+                            if !reload_pause {
+                                segment_progress.set(0.0);
+                                if !failed.get_untracked() {
+                                    want_play.set(false);
+                                }
                             }
                         }
                     }
@@ -1906,27 +2039,15 @@ pub fn Player(
                         // F37-L2：窗口按 currentTime 前进量
                         // 判定（冻结画面墙钟到时不清零）；缓冲
                         // 恢复再 playing 只重锚，累计进度保留。
+                        // F42-L5：重锚前先结算旧锚，进度不丢。
+                        accumulate_stable();
                         if let Some(video) = video_ref.get_untracked() {
                             stable_anchor_ct.set(video.current_time());
                             stable_anchor_ms.set(now_ms());
                         }
                         let tok = stable_token.get_untracked() + 1;
                         stable_token.set(tok);
-                        player_timer(gen, Duration::from_secs(30), move || {
-                            if stable_token.get_untracked() == tok
-                                && !paused.get_untracked()
-                                && !failed.get_untracked()
-                            {
-                                // 结算本段进度：累计满 30 秒
-                                // 才清 attempts（accumulate 内
-                                // 判定）；未满则重锚继续累计。
-                                accumulate_stable();
-                                if let Some(video) = video_ref.get_untracked() {
-                                    stable_anchor_ct.set(video.current_time());
-                                    stable_anchor_ms.set(now_ms());
-                                }
-                            }
-                        });
+                        arm_stable_timer(gen, stable_sig, tok);
                         retry_pending.set(false);
                         retry_timer_token.update(|v| *v += 1);
                         paused.set(false);
@@ -2028,6 +2149,39 @@ mod tests {
             normalize_logo_url("https://cdn.example.com/a.png").as_deref(),
             Some("https://cdn.example.com/a.png")
         );
+        // F42-L9：站内相对路径放行；空 rest / 内嵌凭证拒。
+        assert_eq!(
+            normalize_logo_url("/logo.png").as_deref(),
+            Some("/logo.png")
+        );
+        assert_eq!(normalize_logo_url("http://"), None);
+        assert_eq!(normalize_logo_url("https://"), None);
+        assert_eq!(
+            normalize_logo_url("https://user:pass@cdn.example.com/a.png"),
+            None
+        );
+    }
+
+    #[test]
+    fn high_risk_action_table() {
+        // F42-L8：删/重置/建用户等慢 POST 同列高风险。
+        for a in [
+            "/admin/users/3/delete",
+            "/admin/sources/3/delete",
+            "/admin/groups/x/delete",
+            "/admin/plans/3/delete",
+            "/admin/users",
+            "/admin/users/points/distribute",
+            "/admin/users/3/subscription-token/reset",
+            "/admin/users/3/password/reset",
+            "/admin/sources/batch-delete",
+            "/admin/sources/batch-move",
+        ] {
+            assert!(is_high_risk_action(a), "{a}");
+        }
+        for a in ["/admin/users/3/update", "/me/settings", "/login"] {
+            assert!(!is_high_risk_action(a), "{a}");
+        }
     }
 
     #[test]

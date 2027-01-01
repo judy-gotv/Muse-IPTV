@@ -103,6 +103,20 @@ fn overrides() -> &'static RwLock<HashMap<(String, String), String>> {
     OVERRIDES.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+/// F42-L10：系统设置 default_locale / available_locales
+/// 的进程内镜像——门户/后台进程周期从 DB 装入，SSR 协商
+/// 与 API 同口径（此前管理员改系统默认语言对 SSR 无效）。
+static SYSTEM_DEFAULT_LOCALE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+static AVAILABLE_LOCALES: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+
+fn system_default_slot() -> &'static RwLock<Option<String>> {
+    SYSTEM_DEFAULT_LOCALE.get_or_init(|| RwLock::new(None))
+}
+
+fn available_slot() -> &'static RwLock<Vec<String>> {
+    AVAILABLE_LOCALES.get_or_init(|| RwLock::new(Vec::new()))
+}
+
 fn bundles() -> &'static HashMap<String, FluentBundle<FluentResource>> {
     BUNDLES.get_or_init(|| {
         let mut map = HashMap::new();
@@ -131,6 +145,30 @@ impl I18n {
     pub fn set_overrides(map: HashMap<(String, String), String>) {
         if let Ok(mut guard) = overrides().write() {
             *guard = map;
+        }
+    }
+
+    /// F42-L10：装入系统默认语言（非法值清空回落
+    /// DEFAULT_LOCALE，不原样返回）。
+    pub fn set_system_default_locale(locale: Option<&str>) {
+        if let Ok(mut guard) = system_default_slot().write() {
+            *guard = locale.and_then(normalize_locale);
+        }
+    }
+
+    pub fn system_default_locale() -> String {
+        system_default_slot()
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| DEFAULT_LOCALE.to_string())
+    }
+
+    /// F42-L10：装入系统可用语言表（只留支持的 locale；
+    /// 空表 = 不限制）。
+    pub fn set_available_locales(locales: Vec<String>) {
+        if let Ok(mut guard) = available_slot().write() {
+            *guard = locales.iter().filter_map(|l| normalize_locale(l)).collect();
         }
     }
 
@@ -194,7 +232,8 @@ impl I18n {
     /// §12.2 判定顺序：用户设置 → Cookie → Accept-Language → 默认。
     /// `zh` 不带脚本时按地区猜测（TW/HK/MO → Hant，其余 → Hans）。
     pub fn negotiate(user: Option<&str>, cookie: Option<&str>, accept: Option<&str>) -> String {
-        Self::negotiate_with_default(user, cookie, accept, DEFAULT_LOCALE)
+        // F42-L10：默认走系统设置镜像（门户/后台周期装入）。
+        Self::negotiate_with_default(user, cookie, accept, &Self::system_default_locale())
     }
 
     /// 同 `negotiate`，但最后的“默认”由调用方传入（M1：API 中间件传系统
@@ -207,7 +246,7 @@ impl I18n {
     ) -> String {
         for cand in [user, cookie] {
             if let Some(c) = cand.and_then(normalize_locale) {
-                return c;
+                return Self::apply_available(c, default);
             }
         }
         if let Some(header) = accept {
@@ -247,17 +286,35 @@ impl I18n {
             });
             for (_, _, tag) in entries {
                 if let Some(c) = normalize_locale(tag) {
-                    return c;
-                }
-                if tag.eq_ignore_ascii_case("zh") {
-                    // F37-L10：裸 zh 固定简体（注释口径
-                    // 「其余→Hans」），不再回调用方 default
-                    // ——系统默认设 en 时 zh 用户拿到英文。
-                    return "zh-Hans-CN".to_string();
+                    return Self::apply_available(c, default);
                 }
             }
         }
-        default.to_string()
+        // F42-L10：default 先校验——非法 default 不原样
+        // 返回，回落系统默认/DEFAULT_LOCALE。
+        let fallback = normalize_locale(default).unwrap_or_else(Self::system_default_locale);
+        Self::apply_available(fallback, default)
+    }
+
+    /// F42-L10：结果不在系统 available_locales 里时回落
+    /// 默认（默认也不在表里则取表首项）；空表不限制。
+    fn apply_available(locale: String, default: &str) -> String {
+        let available = available_slot()
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if available.is_empty() || available.contains(&locale) {
+            return locale;
+        }
+        if let Some(d) = normalize_locale(default) {
+            if available.contains(&d) {
+                return d;
+            }
+        }
+        available
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| DEFAULT_LOCALE.to_string())
     }
 
     /// 查文案：先查 `i18n_override` 覆盖（m22），再按回退链逐个 locale
@@ -625,6 +682,12 @@ pub fn normalize_locale(tag: &str) -> Option<String> {
                 Some("zh-Hant-TW".to_string())
             } else if parts.contains(&"hans") || parts.iter().any(|p| matches!(*p, "cn" | "sg")) {
                 Some("zh-Hans-CN".to_string())
+            } else if parts.len() == 1 {
+                // F42-L10：裸 zh 在 normalize 层固定简体
+                // （cookie/账号 locale 为裸 zh 时不再落到
+                // Accept-Language/默认）；zh-xx 未知地区
+                // 仍返回 None 交协商下一候选。
+                Some("zh-Hans-CN".to_string())
             } else {
                 None
             }
@@ -696,6 +759,22 @@ mod tests {
         assert_eq!(locale_display_name("en"), "English");
         assert_eq!(locale_display_name("ja"), "日本語");
         assert_eq!(locale_display_name("ko"), "한국어");
+    }
+
+    #[test]
+    fn bare_zh_and_invalid_default() {
+        // F42-L10：裸 zh（cookie/账号）固定简体；非法
+        // default 不原样返回。
+        assert_eq!(normalize_locale("zh").as_deref(), Some("zh-Hans-CN"));
+        assert_eq!(I18n::negotiate(None, Some("zh"), Some("en")), "zh-Hans-CN");
+        assert_eq!(
+            I18n::negotiate_with_default(None, None, None, "not-a-locale"),
+            DEFAULT_LOCALE
+        );
+        assert_eq!(
+            I18n::negotiate_with_default(None, None, Some("fr"), "ja"),
+            "ja"
+        );
     }
 
     #[test]
