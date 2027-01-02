@@ -41,7 +41,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: version consistency (seven places)
@@ -74,7 +74,7 @@ jobs:
     outputs:
       digest: ${{ steps.build.outputs.digest || steps.build_retry.outputs.digest }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # N-B5：tag 事件时断言 tag 与 Cargo workspace 版本一致
@@ -87,16 +87,16 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         # B37-M3/L26: version_check accepts v<version>[-<pre>].
         run: python3 .github/workflows/version_check.py --tag "$REF_NAME"
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       # B42-L3: registry login transient failure retries once.
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         id: login
         continue-on-error: true
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: steps.login.outcome == 'failure'
         with:
           registry: ghcr.io
@@ -111,7 +111,7 @@ jobs:
       # anything; a broken image never reaches the registry.
       # The push build below then hits the same cache.
       # B42-L3: build-push transient failure retries once (cache hit).
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: smoke_build
         continue-on-error: true
         with:
@@ -137,7 +137,7 @@ jobs:
       # L11/B-L12: smoke the locally built image on this
       # native runner before pushing -- entrypoint supervision
       # and the health probe previously had no CI coverage.
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         if: steps.smoke_build.outcome == 'failure'
         with:
           context: .
@@ -189,7 +189,7 @@ jobs:
       # B-L12: push by digest only after smoke passed, with
       # provenance + SBOM attestations attached to the image.
       # B42-L3: build-push transient failure retries once (cache hit).
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: build
         continue-on-error: true
         with:
@@ -205,7 +205,7 @@ jobs:
             org.opencontainers.image.created=${{ steps.meta.outputs.created }}
           cache-from: type=gha,scope=amd64
 
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: build_retry
         if: steps.build.outcome == 'failure'
         with:
@@ -232,7 +232,7 @@ jobs:
     outputs:
       digest: ${{ steps.build.outputs.digest || steps.build_retry.outputs.digest }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # N-B5：tag 事件时断言 tag 与 Cargo workspace 版本一致
@@ -245,16 +245,16 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         # B37-M3/L26: version_check accepts v<version>[-<pre>].
         run: python3 .github/workflows/version_check.py --tag "$REF_NAME"
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       # B42-L3: registry login transient failure retries once.
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         id: login
         continue-on-error: true
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: steps.login.outcome == 'failure'
         with:
           registry: ghcr.io
@@ -269,7 +269,7 @@ jobs:
       # anything; a broken image never reaches the registry.
       # The push build below then hits the same cache.
       # B42-L3: build-push transient failure retries once (cache hit).
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: smoke_build
         continue-on-error: true
         with:
@@ -290,7 +290,7 @@ jobs:
       # L11/B-L12: smoke the locally built image on this
       # native runner before pushing -- entrypoint supervision
       # and the health probe previously had no CI coverage.
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         if: steps.smoke_build.outcome == 'failure'
         with:
           context: .
@@ -337,7 +337,7 @@ jobs:
       # B-L12: push by digest only after smoke passed, with
       # provenance + SBOM attestations attached to the image.
       # B42-L3: build-push transient failure retries once (cache hit).
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: build
         continue-on-error: true
         with:
@@ -353,7 +353,7 @@ jobs:
             org.opencontainers.image.created=${{ steps.meta.outputs.created }}
           cache-from: type=gha,scope=arm64
 
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: build_retry
         if: steps.build.outcome == 'failure'
         with:
@@ -383,22 +383,22 @@ jobs:
     timeout-minutes: 30
     needs: [build-amd64, build-arm64]
     steps:
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       # B42-L3: registry login transient failure retries once.
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         id: login
         continue-on-error: true
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: steps.login.outcome == 'failure'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         id: meta
         with:
           images: ghcr.io/judy-gotv/muse-iptv
