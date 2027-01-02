@@ -409,7 +409,11 @@ jobs:
             if ($machine -ne 0x8664) { throw "binary $b is not x86_64 PE (machine=$machine)" }
           }
           Compress-Archive -Path $Pkg -DestinationPath "$Pkg.zip"
-          (Get-FileHash -Algorithm SHA256 "$Pkg.zip").Hash.ToLower() + "  $Pkg.zip" | Out-File -Append -Encoding ascii "SHA256SUMS-windows-x86_64"
+          # LF only: pwsh Out-File writes CRLF, and the publish
+          # leg's awk compares $2 against the filename -- a
+          # trailing \r never matches (v0.1.46 Release #57).
+          $sumLine = (Get-FileHash -Algorithm SHA256 "$Pkg.zip").Hash.ToLower() + "  $Pkg.zip`n"
+          [System.IO.File]::AppendAllText("SHA256SUMS-windows-x86_64", $sumLine, [System.Text.Encoding]::ASCII)
           echo "PKG=$Pkg.zip" >> $env:GITHUB_ENV
       # B-M4: attest this package in the job that built it, so
       # install.sh/install.ps1 `gh attestation verify` proves the
@@ -599,7 +603,7 @@ jobs:
               echo "::error::per-arch checksum file $sums missing for $f; refusing to publish an unverified package"
               exit 1
             fi
-            want="$(awk -v f="$f" '$2 == f || $2 == "*" f { print $1; exit }' "$sums")"
+            want="$(awk -v f="$f" '{ sub(/\r$/, "", $2) } $2 == f || $2 == "*" f { print $1; exit }' "$sums")"
             got="$(sha256sum "$f" | awk '{ print $1 }')"
             if [ -z "$want" ] || [ "$want" != "$got" ]; then
               echo "::error::package $f hash $got does not match build-leg $sums entry ${want:-none}"
