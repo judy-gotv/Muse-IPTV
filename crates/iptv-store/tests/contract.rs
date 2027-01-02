@@ -339,17 +339,23 @@ async fn contract_core() {
         .unwrap()
         .is_empty());
     // Token 大小写变体不命中（BINARY 精确）。
+    // B45-L9：遍历找第一个字母位翻转——旧版只翻
+    // 首字符，首字符为数字时整段跳过断言（约 1/6
+    // 概率不测）。
     let mut flipped = account.subscription_token.clone();
-    if let Some(first) = flipped.get_mut(0..1) {
-        let upper = first.to_ascii_uppercase();
-        if upper != *first {
-            first.make_ascii_uppercase();
-            assert!(store
-                .find_user_by_subscription_token(&flipped)
-                .await
-                .unwrap()
-                .is_none());
-        }
+    if let Some(pos) = flipped.bytes().position(|b| b.is_ascii_alphabetic()) {
+        let byte = flipped.as_bytes()[pos];
+        let toggled = if byte.is_ascii_uppercase() {
+            byte.to_ascii_lowercase()
+        } else {
+            byte.to_ascii_uppercase()
+        };
+        flipped.replace_range(pos..pos + 1, &(toggled as char).to_string());
+        assert!(store
+            .find_user_by_subscription_token(&flipped)
+            .await
+            .unwrap()
+            .is_none());
     }
     // clear_email/clear_plan/clear_expires_at 真清空
     // + phone 空串真清 NULL。

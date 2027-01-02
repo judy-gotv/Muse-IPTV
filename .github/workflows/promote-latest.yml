@@ -12,6 +12,13 @@
 # half-uploaded drafts are not), the anti-downgrade lookup
 # fails closed, and latest is re-checked before the Docker
 # retag so a newer release winning mid-run is not pulled back.
+# B45-M1/M2: completeness also compares content -- each
+# listed asset's API digest must match its SHA256SUMS line
+# (assets without a digest are downloaded and hashed) -- and
+# every latest re-check fails closed, including after the
+# Docker retag. B45-M14: a partial release's body note names
+# the missing platforms instead of claiming one-click install
+# works everywhere.
 name: Promote latest
 
 on:
@@ -31,7 +38,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: promote-latest
+  # B45-L3: shared with docker.yml's manifest job so a promote
+  # retag and a manifest create cannot move docker :latest /
+  # :sha-* concurrently.
+  group: docker-latest-manifest
   cancel-in-progress: false
 
 jobs:
@@ -44,6 +54,7 @@ jobs:
       packages: write
     steps:
       - name: validate tag and release completeness
+        id: validate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -51,7 +62,7 @@ jobs:
           FORCE: ${{ inputs.force }}
         run: |
           if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "::error::tag must be a stable vX.Y.Z (prereleases never become latest): $TAG"
+            echo "::error::tag must be a stable vX.Y.Z (prereleases never become latest)"
             exit 1
           fi
           # Release must exist (a complete draft left by a
@@ -82,7 +93,7 @@ jobs:
           rm -rf promote-check && mkdir promote-check
           timeout 120 gh release download "$TAG" --pattern SHA256SUMS --dir promote-check --clobber
           python3 - "$TAG" <<'PY'
-          import json, re, sys
+          import hashlib, json, os, re, subprocess, sys
           tag = sys.argv[1]
           data = json.load(open("release.json"))
           if data.get("isPrerelease"):
@@ -104,7 +115,7 @@ jobs:
           if "SHA256SUMS" not in names:
               print("::error::release " + tag + " has no SHA256SUMS; refusing")
               sys.exit(1)
-          listed = []
+          listed = {}
           for line in open("promote-check/SHA256SUMS", encoding="utf-8"):
               line = line.strip()
               if not line:
@@ -113,7 +124,7 @@ jobs:
               if not m:
                   print("::error::unparseable SHA256SUMS line: " + line)
                   sys.exit(1)
-              listed.append(m.group(2))
+              listed[m.group(2)] = m.group(1)
           if not listed or len(listed) != len(set(listed)):
               print("::error::SHA256SUMS is empty or lists duplicates; refusing")
               sys.exit(1)
@@ -134,6 +145,68 @@ jobs:
               print("::error::package assets not listed in SHA256SUMS: "
                     + ", ".join(extra) + "; refusing to promote")
               sys.exit(1)
+          # B45-M1: name-set consistency is not content
+          # integrity. Each listed asset's API digest must
+          # equal its SHA256SUMS line; an asset whose digest
+          # the API does not report is downloaded and hashed
+          # for real. A replaced/corrupted same-name asset
+          # (non-zero size, listed) no longer promotes.
+          by_name = {a["name"]: a for a in assets}
+          def sha256_of(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+          sums_digest = by_name["SHA256SUMS"].get("digest") or ""
+          if sums_digest.startswith("sha256:") and \
+                  sha256_of("promote-check/SHA256SUMS") != sums_digest[7:]:
+              print("::error::SHA256SUMS asset digest does not match "
+                    "the downloaded file; refusing")
+              sys.exit(1)
+          for name, want in sorted(listed.items()):
+              digest = by_name[name].get("digest") or ""
+              if digest.startswith("sha256:"):
+                  if digest[7:] != want:
+                      print("::error::asset %s digest %s != SHA256SUMS %s; "
+                            "refusing to promote a replaced/corrupted asset"
+                            % (name, digest[7:], want))
+                      sys.exit(1)
+                  print("digest verified via API: " + name)
+              else:
+                  print("::warning::asset %s has no API digest; "
+                        "downloading to hash it" % name)
+                  subprocess.run(
+                      ["gh", "release", "download", tag,
+                       "--pattern", name, "--dir", "promote-check",
+                       "--clobber"], check=True, timeout=900)
+                  got = sha256_of("promote-check/" + name)
+                  if got != want:
+                      print("::error::asset %s downloaded sha256 %s != "
+                            "SHA256SUMS %s; refusing" % (name, got, want))
+                      sys.exit(1)
+                  print("digest verified via download: " + name)
+          # B45-M14: name the missing platforms for the body
+          # note; a partial latest must not claim one-click
+          # install works on platforms with no package.
+          expected = {
+              "linux-x86_64": "muse-iptv-" + tag + "-linux-x86_64.tar.gz",
+              "linux-aarch64": "muse-iptv-" + tag + "-linux-aarch64.tar.gz",
+              "linux-armv7": "muse-iptv-" + tag + "-linux-armv7.tar.gz",
+              "macos-x86_64": "muse-iptv-" + tag + "-macos-x86_64.tar.gz",
+              "macos-aarch64": "muse-iptv-" + tag + "-macos-aarch64.tar.gz",
+              "windows-x86_64": "muse-iptv-" + tag + "-windows-x86_64.zip",
+          }
+          missing_platforms = [plat for plat, fname in expected.items()
+                               if fname not in listed]
+          if missing_platforms:
+              print("::warning::partial release; missing platforms: "
+                    + ", ".join(missing_platforms))
+          out = os.environ.get("GITHUB_OUTPUT")
+          if out:
+              with open(out, "a", encoding="utf-8") as fh:
+                  fh.write("missing_platforms="
+                           + ",".join(missing_platforms) + "\n")
           print("release assets self-consistent with SHA256SUMS: "
                 + ", ".join(sorted(names)))
           PY
@@ -197,11 +270,49 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
           FORCE: ${{ inputs.force }}
+          MISSING_PLATFORMS: ${{ steps.validate.outputs.missing_platforms }}
         run: |
-          # B44-M17: re-check anti-downgrade right before the
-          # flip; a newer release may have won since validate.
+          # B45-M2: latest lookup that fails closed (same
+          # rules as validate): retries, a 404 only means "no
+          # latest yet" when the repo itself resolves, anything
+          # else returns failure instead of an empty current
+          # that silently skips the anti-downgrade check.
+          read_latest() {
+            CURRENT=""
+            attempt=1
+            while [ "$attempt" -le 5 ]; do
+              if CURRENT="$(timeout 120 gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>latest-recheck-error.txt)"; then
+                return 0
+              fi
+              if grep -qiE 'HTTP 404' latest-recheck-error.txt; then
+                if timeout 120 gh api "repos/$GH_REPO" --jq '.full_name' > /dev/null 2>repo-recheck-error.txt; then
+                  CURRENT=""
+                  return 0
+                fi
+                cat repo-recheck-error.txt
+                return 1
+              fi
+              if grep -qiE 'HTTP 401|HTTP 403' latest-recheck-error.txt; then
+                return 1
+              fi
+              echo "gh api releases/latest attempt $attempt failed; retrying"
+              cat latest-recheck-error.txt
+              [ "$attempt" -lt 5 ] && sleep $((attempt * 10))
+              attempt=$((attempt + 1))
+            done
+            return 1
+          }
+          # B44-M17/B45-M2: re-check anti-downgrade right
+          # before the flip, fail-closed; a newer release may
+          # have won since validate, and a failed re-check must
+          # not wave the flip through.
           if [ "$FORCE" != "true" ]; then
-            current="$(timeout 120 gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>latest-recheck-error.txt || true)"
+            if ! read_latest; then
+              echo "::error::could not re-check current latest before flip; refusing to promote blind"
+              cat latest-recheck-error.txt
+              exit 1
+            fi
+            current="$CURRENT"
             if [ -n "$current" ] && [ "$current" != "$TAG" ]; then
               verdict="$(python3 - "$TAG" "$current" <<'PY'
           import re, sys
@@ -240,31 +351,54 @@ jobs:
           # disclosure ("not latest, use promote-latest");
           # replace it with the补挂 fact instead of leaving
           # stale instructions on the now-latest release.
-          timeout 120 gh release view "$TAG" --json body --jq '.body' > release-body.txt
-          python3 - "$TAG" <<'PY'
+          # B45-M11: latest is already attached and verified;
+          # a body-note failure is a disclosure lag, not a
+          # failed promote -- warn loudly, do not fail the run
+          # (the docker retag below still has to happen).
+          if ! timeout 120 gh release view "$TAG" --json body --jq '.body' > release-body.txt; then
+            echo "::warning::latest attached to $TAG but reading the release body failed; body may still say not-latest, update it manually"
+            echo "latest attached to $TAG; body note NOT updated (view failed)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            python3 - "$TAG" "$MISSING_PLATFORMS" <<'PY'
           import sys
-          tag = sys.argv[1]
+          tag, missing = sys.argv[1], sys.argv[2]
           lines = open("release-body.txt", encoding="utf-8").read().splitlines()
+          # B45-L2: drop any previous promote note so reruns do
+          # not stack them.
           kept = [ln for ln in lines
-                  if "未挂 GitHub latest" not in ln and "promote-latest workflow 补挂" not in ln]
-          note = "✅ GitHub latest 已补挂本版 " + tag + "（promote-latest workflow）；不带 --version / -Version 的一键安装装到的即本版。"
+                  if "未挂 GitHub latest" not in ln
+                  and "promote-latest workflow 补挂" not in ln
+                  and "GitHub latest 已补挂本版" not in ln]
+          if missing:
+              # B45-M14: partial latest -- name the platforms
+              # whose one-click install cannot work on this版.
+              note = ("✅ GitHub latest 已补挂本版 " + tag
+                      + "（promote-latest workflow）；但本版为部分发布，缺 "
+                      + missing + " 包：这些平台不带 --version / -Version "
+                      "的一键安装会明确报错缺包，请用 --version / -Version "
+                      "指定上一完整版本；其余平台一键安装装到的即本版。")
+          else:
+              note = "✅ GitHub latest 已补挂本版 " + tag + "（promote-latest workflow）；不带 --version / -Version 的一键安装装到的即本版。"
           body = "\n".join(kept).rstrip() + "\n\n" + note + "\n"
           open("release-body.txt", "w", encoding="utf-8").write(body)
           PY
-          attempt=1
-          while [ "$attempt" -le 5 ]; do
-            if timeout 120 gh release edit "$TAG" --notes-file release-body.txt; then
-              echo "release body updated with promote note"
-              break
+            attempt=1
+            body_ok=0
+            while [ "$attempt" -le 5 ]; do
+              if timeout 120 gh release edit "$TAG" --notes-file release-body.txt; then
+                echo "release body updated with promote note"
+                body_ok=1
+                break
+              fi
+              echo "gh release edit (body) attempt $attempt failed; retrying"
+              [ "$attempt" -lt 5 ] && sleep $((attempt * 10))
+              attempt=$((attempt + 1))
+            done
+            if [ "$body_ok" != "1" ]; then
+              echo "::warning::latest attached to $TAG but updating the release body failed; body may still say not-latest, update it manually"
+              echo "latest attached to $TAG; body note NOT updated (edit failed)" >> "$GITHUB_STEP_SUMMARY"
             fi
-            echo "gh release edit (body) attempt $attempt failed; retrying"
-            [ "$attempt" -lt 5 ] && sleep $((attempt * 10))
-            attempt=$((attempt + 1))
-            if [ "$attempt" -gt 5 ]; then
-              echo "::error::latest attached but updating the release body failed; body may still say not-latest"
-              exit 1
-            fi
-          done
+          fi
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
@@ -277,9 +411,45 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
         run: |
-          # B44-M17: if a newer release took GitHub latest
-          # while this job ran, do not pull docker latest back.
-          current="$(timeout 120 gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name')"
+          # B45-M2: latest lookup that fails closed (same
+          # rules as validate): retries, a 404 only means "no
+          # latest yet" when the repo itself resolves, anything
+          # else returns failure instead of an empty current
+          # that silently skips the anti-downgrade check.
+          read_latest() {
+            CURRENT=""
+            attempt=1
+            while [ "$attempt" -le 5 ]; do
+              if CURRENT="$(timeout 120 gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>latest-recheck-error.txt)"; then
+                return 0
+              fi
+              if grep -qiE 'HTTP 404' latest-recheck-error.txt; then
+                if timeout 120 gh api "repos/$GH_REPO" --jq '.full_name' > /dev/null 2>repo-recheck-error.txt; then
+                  CURRENT=""
+                  return 0
+                fi
+                cat repo-recheck-error.txt
+                return 1
+              fi
+              if grep -qiE 'HTTP 401|HTTP 403' latest-recheck-error.txt; then
+                return 1
+              fi
+              echo "gh api releases/latest attempt $attempt failed; retrying"
+              cat latest-recheck-error.txt
+              [ "$attempt" -lt 5 ] && sleep $((attempt * 10))
+              attempt=$((attempt + 1))
+            done
+            return 1
+          }
+          # B44-M17/B45-M2: if a newer release took GitHub
+          # latest while this job ran, do not pull docker
+          # latest back; a failed lookup aborts the retag.
+          if ! read_latest; then
+            echo "::error::could not read GitHub latest before docker retag; refusing to retag blind (GitHub latest was promoted, docker latest unchanged)"
+            cat latest-recheck-error.txt
+            exit 1
+          fi
+          current="$CURRENT"
           if [ "$current" != "$TAG" ]; then
             echo "::error::GitHub latest is now $current, not $TAG; refusing to retag docker latest backwards"
             exit 1
@@ -302,6 +472,12 @@ jobs:
           echo "source labels: version=$version_label revision=$revision_label digest=$src_digest"
           [ "$version_label" = "${TAG#v}" ] || { echo "::error::source image version label $version_label != ${TAG#v}; refusing to retag"; exit 1; }
           [ -n "$revision_label" ] || { echo "::error::source image has no revision label; refusing to retag"; exit 1; }
+          # B45-L19: the arm64 variant's label was never
+          # checked; pull it by platform and verify too.
+          timeout 600 docker pull --platform linux/arm64 "$src"
+          arm64_version_label="$(docker image inspect "$src" --format '{{ index .Config.Labels "org.opencontainers.image.version" }}')"
+          echo "source arm64 version label: $arm64_version_label"
+          [ "$arm64_version_label" = "${TAG#v}" ] || { echo "::error::source arm64 image version label $arm64_version_label != ${TAG#v}; refusing to retag"; exit 1; }
           attempt=1
           while [ "$attempt" -le 3 ]; do
             if timeout 300 docker buildx imagetools create \
@@ -323,3 +499,47 @@ jobs:
           echo "docker latest digest: $latest_digest (source: $src_digest)"
           [ "$latest_digest" = "$src_digest" ] || { echo "::error::docker latest digest != source digest after retag"; exit 1; }
           echo "docker latest verified at $TAG ($src_digest)"
+          # B45-M2: re-check GitHub latest AFTER the retag. A
+          # newer release flipping latest during the retag
+          # window used to leave docker latest pulled back with
+          # nobody correcting it. If that happened, restore
+          # docker latest to the newer tag's verified image,
+          # then still fail the run so the race is visible.
+          if ! read_latest; then
+            echo "::error::docker latest retagged to $TAG but GitHub latest could not be re-checked afterwards; verify latest manually"
+            cat latest-recheck-error.txt
+            exit 1
+          fi
+          if [ "$CURRENT" != "$TAG" ]; then
+            echo "::error::GitHub latest moved to ${CURRENT:-none} during the docker retag; docker latest currently points at older $TAG"
+            verdict="$(python3 - "$TAG" "$CURRENT" <<'PY'
+          import re, sys
+          def parse(tag):
+              m = re.match(r"^v(\d+)\.(\d+)\.(\d+)$", tag or "")
+              return tuple(int(x) for x in m.groups()) if m else None
+          new, cur = parse(sys.argv[1]), parse(sys.argv[2])
+          print("newer" if (new is not None and cur is not None and cur > new) else "other")
+          PY
+            )"
+            if [ "$verdict" = "newer" ]; then
+              restore_src="ghcr.io/judy-gotv/muse-iptv:$CURRENT"
+              timeout 300 docker buildx imagetools inspect "$restore_src" > restore-manifest.txt
+              grep -q "linux/amd64" restore-manifest.txt && grep -q "linux/arm64" restore-manifest.txt || { echo "::error::restore source $restore_src missing an architecture; run promote-latest for $CURRENT"; exit 1; }
+              restore_digest="$(awk '/^Digest:/ { print $2; exit }' restore-manifest.txt)"
+              timeout 600 docker pull "$restore_src"
+              restore_label="$(docker image inspect "$restore_src" --format '{{ index .Config.Labels "org.opencontainers.image.version" }}')"
+              if [ "$restore_label" != "${CURRENT#v}" ]; then
+                echo "::error::restore source version label $restore_label != ${CURRENT#v}; run promote-latest for $CURRENT"
+                exit 1
+              fi
+              timeout 300 docker buildx imagetools create -t "ghcr.io/judy-gotv/muse-iptv:latest" "$restore_src"
+              timeout 300 docker buildx imagetools inspect "ghcr.io/judy-gotv/muse-iptv:latest" > restored-manifest.txt
+              restored_digest="$(awk '/^Digest:/ { print $2; exit }' restored-manifest.txt)"
+              [ "$restored_digest" = "$restore_digest" ] || { echo "::error::docker latest restore digest mismatch; run promote-latest for $CURRENT"; exit 1; }
+              echo "::error::docker latest restored to $CURRENT after the race; this promote of $TAG was superseded"
+            else
+              echo "::error::run promote-latest for the current latest to fix docker latest"
+            fi
+            exit 1
+          fi
+          echo "GitHub latest still $TAG after docker retag"

@@ -126,6 +126,7 @@ admin-upload-task-lines = lines read
 admin-upload-task-channels = channels parsed
 admin-upload-task-imported = imported
 admin-upload-task-errors = line errors
+admin-upload-task-still-processing = Still processing — this is taking longer than usual. Keep this page open or check the Sources page later.
 admin-upload-task-noscript = JavaScript is disabled: this page refreshes every 5 seconds; the final result is on the Sources page.
 admin-onetime-error-backend-unreachable = Backend unreachable
 admin-onetime-error-login-failed = Sign-in failed

@@ -141,6 +141,10 @@ jobs:
       # exit 101（v0.1.2 首建全红）；--locked 锁定其发布时 Cargo.lock，
       # 避免日后依赖再抬 MSRV 又红。工具链版本见 rust-toolchain.toml。
       - name: install cargo-leptos + wasm target
+        # B45-M5: explicit bash -- the matrix includes a windows
+        # leg whose default shell is pwsh, which cannot parse
+        # the bash retry loop below.
+        shell: bash
         run: |
           # B42-L3: transient registry/network failure retries
           # instead of killing the leg (cargo install is
@@ -154,6 +158,7 @@ jobs:
           done
       - name: install cross toolchain (linux)
         if: matrix.apt != ''
+        shell: bash
         run: |
           # 交叉编译要目标平台的 OpenSSL（openssl-sys 构建脚本在宿主上找不到
           # arm64/armhf 的 libssl 就会 exit 101；2026-11-25 Release 实测）。
@@ -429,6 +434,7 @@ jobs:
           subject-path: ${{ env.PKG }}
       - name: warn if package attestation failed
         if: steps.attest_pkg.outcome == 'failure' && steps.attest_pkg_retry.outcome == 'failure'
+        shell: bash
         run: echo "::warning::package provenance attestation failed twice; publishing this package without attestation (install falls back to SHA-256 with a warning)"
       # B44-L4: record the outcome as an artifact so the
       # release job can name unattested packages in the
@@ -439,11 +445,15 @@ jobs:
         env:
           ATTEST_OUTCOME: ${{ steps.attest_pkg.outcome }}
           ATTEST_RETRY_OUTCOME: ${{ steps.attest_pkg_retry.outcome }}
+          # B45-L15: record the build commit so the release job
+          # can refuse a mixed-attempt package set (rerun-failed
+          # -jobs after the tag moved reuses old-commit legs).
+          BUILD_SHA: ${{ github.sha }}
         run: |
           if [ "$ATTEST_OUTCOME" = "success" ] || [ "$ATTEST_RETRY_OUTCOME" = "success" ]; then
-            echo "$PKG attested" > "attest-status-${{ matrix.pkg_os }}-${{ matrix.pkg_arch }}.txt"
+            echo "$PKG attested $BUILD_SHA" > "attest-status-${{ matrix.pkg_os }}-${{ matrix.pkg_arch }}.txt"
           else
-            echo "$PKG missing" > "attest-status-${{ matrix.pkg_os }}-${{ matrix.pkg_arch }}.txt"
+            echo "$PKG missing $BUILD_SHA" > "attest-status-${{ matrix.pkg_os }}-${{ matrix.pkg_arch }}.txt"
           fi
           cat "attest-status-${{ matrix.pkg_os }}-${{ matrix.pkg_arch }}.txt"
       # B42-L3: upload-artifact transient failure retries once
@@ -522,6 +532,7 @@ jobs:
         # N2-B4：ref_name 经 env 传入，不插进 bash。
         env:
           REF_NAME: ${{ github.ref_name }}
+          BUILD_SHA: ${{ github.sha }}
           DOWNLOAD_OUTCOME: ${{ steps.download_first.outcome == 'success' && 'success' || steps.download.outcome }}
         run: |
           # 各 build job 的 SHA256SUMS 同名，下载时会互相覆盖，故在此按包文件重新计算汇总。
@@ -543,11 +554,23 @@ jobs:
           expected="muse-iptv-$REF_NAME-linux-x86_64.tar.gz muse-iptv-$REF_NAME-linux-aarch64.tar.gz muse-iptv-$REF_NAME-linux-armv7.tar.gz muse-iptv-$REF_NAME-macos-x86_64.tar.gz muse-iptv-$REF_NAME-macos-aarch64.tar.gz muse-iptv-$REF_NAME-windows-x86_64.zip"
           present=""
           missing=""
+          missing_platforms=""
           for f in $expected; do
             if [ -f "$f" ]; then
               present="$present $f"
             else
               missing="$missing $f"
+              # B45-M14: name platforms, not only filenames, so
+              # the body can say whose one-click install breaks
+              # if this partial release becomes latest.
+              case "$f" in
+                *-linux-x86_64.tar.gz) missing_platforms="$missing_platforms linux-x86_64" ;;
+                *-linux-aarch64.tar.gz) missing_platforms="$missing_platforms linux-aarch64" ;;
+                *-linux-armv7.tar.gz) missing_platforms="$missing_platforms linux-armv7" ;;
+                *-macos-x86_64.tar.gz) missing_platforms="$missing_platforms macos-x86_64" ;;
+                *-macos-aarch64.tar.gz) missing_platforms="$missing_platforms macos-aarch64" ;;
+                *-windows-x86_64.zip) missing_platforms="$missing_platforms windows-x86_64" ;;
+              esac
               echo "::warning::missing release package $f (partial release)"
             fi
           done
@@ -602,10 +625,10 @@ jobs:
             echo "EOF_FILES"
           } >> "$GITHUB_OUTPUT"
           # B44-L4: name packages whose provenance attestation
-          # failed (or whose status artifact is missing, e.g. a
-          # leg artifact from before this record existed) in
-          # the release body; the body must not claim every
-          # package is attest-verifiable when some are not.
+          # failed in the release body; the body must not claim
+          # every package is attest-verifiable when some are
+          # not. B45-L15: a missing/foreign-commit status
+          # artifact is a hard error (mixed-attempt set).
           unattested=""
           for f in $present; do
             case "$f" in
@@ -617,7 +640,17 @@ jobs:
               *-windows-x86_64.zip) status="attest-status-windows-x86_64.txt" ;;
               *) status="" ;;
             esac
-            if [ -z "$status" ] || ! grep -Fxq "$f attested" "$status" 2>/dev/null; then
+            # B45-L15: the status artifact must name this run's
+            # commit. A leg artifact left from an earlier
+            # attempt (tag moved, then rerun-failed-jobs only)
+            # means the package was built from another commit
+            # under the same version name -- refuse the mix.
+            if [ -z "$status" ] || [ ! -f "$status" ] || ! awk -v f="$f" -v s="$BUILD_SHA" '$1 == f && $3 == s { found = 1 } END { exit !found }' "$status"; then
+              echo "::error::attest-status for $f missing or from a different commit than $BUILD_SHA (mixed-attempt package set?); rerun all jobs, not only the failed ones"
+              cat "$status" 2>/dev/null || true
+              exit 1
+            fi
+            if ! awk -v f="$f" -v s="$BUILD_SHA" '$1 == f && $2 == "attested" && $3 == s { found = 1 } END { exit !found }' "$status"; then
               unattested="$unattested $f"
             fi
           done
@@ -632,7 +665,7 @@ jobs:
           {
             echo "missing_note<<EOF_MISSING"
             if [ -n "$missing" ]; then
-              echo "⚠️ 部分发布：以下架构包本次缺失（构建失败或未抢到 runner），请勿尝试下载对应架构，install 脚本会明确报错；需要完整版请用 --version / -Version 指定上一完整版本：$missing"
+              echo "⚠️ 部分发布：以下平台包本次缺失（构建失败或未抢到 runner）：$missing_platforms（文件：$missing）。这些平台请勿尝试下载对应架构；若本版挂为 GitHub latest，这些平台不带 --version / -Version 的一键安装会明确报错缺包，需要完整版请用 --version / -Version 指定上一完整版本；其余平台一键安装不受影响。"
             fi
             echo "EOF_MISSING"
           } >> "$GITHUB_OUTPUT"
@@ -687,8 +720,23 @@ jobs:
             if [ "$is_draft" = "true" ]; then
               # B44-H1: a leftover draft was never public; this
               # run re-uploads into the draft, prunes/asserts,
-              # and only then flips it live. Anti-shrink does
-              # not apply to a draft nobody could download.
+              # and only then flips it live.
+              # B45-M12: anti-shrink DOES apply to a draft's
+              # completeness: a complete 6-package draft whose
+              # flip failed, rerun-all with a leg now missing,
+              # used to prune the good packages and publish a
+              # partial release. Same-tag expected packages
+              # already in the draft but absent from this run
+              # refuse the publish (stale other-version assets
+              # are still prune's job).
+              shrink=0
+              for asset in "muse-iptv-$REF_NAME-linux-x86_64.tar.gz" "muse-iptv-$REF_NAME-linux-aarch64.tar.gz" "muse-iptv-$REF_NAME-linux-armv7.tar.gz" "muse-iptv-$REF_NAME-macos-x86_64.tar.gz" "muse-iptv-$REF_NAME-macos-aarch64.tar.gz" "muse-iptv-$REF_NAME-windows-x86_64.zip"; do
+                if grep -Fxq "$asset" existing-assets.txt && ! printf '%s\n' "$ASSET_FILES" | grep -Fxq "$asset"; then
+                  echo "::error::draft already holds $asset but this run does not; publishing would prune it and shrink a complete draft to a partial release. Use Re-run failed jobs (not re-run all) so the existing packages are kept."
+                  shrink=1
+                fi
+              done
+              [ "$shrink" = "0" ] || exit 1
               echo "existing release is a draft; resuming draft-first publish"
               exit 0
             fi
@@ -1048,11 +1096,24 @@ jobs:
             echo "release assets match manifest (manual assets allowed)"
           else
             echo "::error::release asset assert failed"
-            # B44-M3: an already-published rerun is public and
-            # may already carry latest; detach latest so
-            # installers stop following a bad asset set, and
-            # disclose it. Draft path never attached latest.
-            if [ "$EXISTING_PUBLISHED" = "true" ] && [ "$MAKE_LATEST" = "true" ]; then
+            # B44-M3/B45-L1: if this release currently carries
+            # latest, detach it so installers stop following a
+            # bad asset set. The old condition also required
+            # this run's decide to have said make_latest=true,
+            # so a rerun whose decide degraded (API failure)
+            # left a bad latest attached. Ask GitHub who is
+            # latest now; on lookup failure detach anyway
+            # (editing a non-latest release with --latest=false
+            # does not disturb the real latest).
+            detach=1
+            if current_latest="$(timeout 120 gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>detach-lookup-error.txt)"; then
+              echo "current latest: $current_latest (this release: $REF_NAME, existing_published=$EXISTING_PUBLISHED, make_latest=$MAKE_LATEST)"
+              [ "$current_latest" = "$REF_NAME" ] || detach=0
+            else
+              echo "::warning::could not read current latest after assert failure; detaching $REF_NAME precautionarily"
+              cat detach-lookup-error.txt
+            fi
+            if [ "$detach" = "1" ]; then
               if timeout 120 gh release edit "$REF_NAME" --latest=false; then
                 echo "::error::detached latest from $REF_NAME after assert failure; fix the asset set and use promote-latest to re-attach"
               else
@@ -1091,7 +1152,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REF_NAME: ${{ github.ref_name }}
         run: |
-          timeout 120 gh release view "$REF_NAME" --json body --jq '.body' > release-body.txt
+          # B45-M11: attestation failure is a disclosed
+          # degradation, not a blocker -- and neither is
+          # failing to write the disclosure. The asset set is
+          # already asserted; a body-edit failure warns loudly
+          # and lets the publish flip proceed instead of
+          # stranding a complete draft forever.
+          if ! timeout 120 gh release view "$REF_NAME" --json body --jq '.body' > release-body.txt; then
+            echo "::warning::SHA256SUMS attestation failed AND reading the release body to note it failed; publishing anyway, note it manually"
+            echo "SHA256SUMS attestation failed; body note NOT written (view failed)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           python3 - <<'PY'
           body = open("release-body.txt", encoding="utf-8").read()
           note = "⚠️ SHA256SUMS 本次无构建溯源证明（attestation 失败）；各架构包的证明状态见上方说明，完整性以 SHA256SUMS 内容为准。"
@@ -1109,8 +1180,9 @@ jobs:
             [ "$attempt" -lt 5 ] && sleep $((attempt * 10))
             attempt=$((attempt + 1))
           done
-          echo "::error::could not note SHA256SUMS attestation failure in the release body"
-          exit 1
+          echo "::warning::could not note SHA256SUMS attestation failure in the release body; publishing the verified asset set anyway, note it manually"
+          echo "SHA256SUMS attestation failed; body note NOT written (edit failed)" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
       # B42-M1/B44-H1/M3: flip the draft live only now that
       # assets are uploaded, pruned and asserted; retry the
       # flip, and set latest in the same edit so there is no
@@ -1125,6 +1197,66 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           MAKE_LATEST: ${{ steps.latest.outputs.make_latest }}
         run: |
+          # B45-M3: decide read latest long before this flip.
+          # Cross-tag race: a newer tag may have flipped latest
+          # since; flipping with the stale make_latest=true
+          # would steal it back, and the verify step then sees
+          # latest == itself and calls it ok. Re-check right
+          # before the flip: a newer (or unparseable) current
+          # latest, or a lookup that keeps failing, degrades
+          # this publish to make_latest=false (assets still
+          # ship; latest is never stolen on a guess).
+          if [ "$MAKE_LATEST" = "true" ]; then
+            current=""
+            latest_ok=0
+            attempt=1
+            while [ "$attempt" -le 5 ]; do
+              if current="$(timeout 120 gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>flip-latest-error.txt)"; then
+                latest_ok=1
+                break
+              fi
+              if grep -qiE 'HTTP 404' flip-latest-error.txt; then
+                if timeout 120 gh api "repos/$GH_REPO" --jq '.full_name' > /dev/null 2>flip-repo-error.txt; then
+                  current=""
+                  latest_ok=1
+                else
+                  cat flip-repo-error.txt
+                fi
+                break
+              fi
+              if grep -qiE 'HTTP 401|HTTP 403' flip-latest-error.txt; then
+                break
+              fi
+              echo "gh api releases/latest (pre-flip) attempt $attempt failed; retrying"
+              cat flip-latest-error.txt
+              [ "$attempt" -lt 5 ] && sleep $((attempt * 10))
+              attempt=$((attempt + 1))
+            done
+            if [ "$latest_ok" != "1" ]; then
+              echo "::warning::could not re-check latest before flip; publishing with make_latest=false (promote-latest can attach it)"
+              cat flip-latest-error.txt
+              echo "published without latest: pre-flip latest lookup failed" >> "$GITHUB_STEP_SUMMARY"
+              MAKE_LATEST=false
+            elif [ -n "$current" ] && [ "$current" != "$REF_NAME" ]; then
+              verdict="$(python3 - "$REF_NAME" "$current" <<'PY'
+          import re, sys
+          def parse(tag):
+              m = re.match(r"^v(\d+)\.(\d+)\.(\d+)(-(.*))?$", tag or "")
+              if not m:
+                  return None
+              return (int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                      0 if m.group(5) else 1)
+          new, cur = parse(sys.argv[1]), parse(sys.argv[2])
+          print("steal" if (cur is None or new is None or cur > new) else "ok")
+          PY
+              )"
+              if [ "$verdict" = "steal" ]; then
+                echo "::warning::latest is now $current, newer than $REF_NAME (cross-tag race); publishing without taking latest"
+                echo "published without latest: latest already at $current" >> "$GITHUB_STEP_SUMMARY"
+                MAKE_LATEST=false
+              fi
+            fi
+          fi
           attempt=1
           while [ "$attempt" -le 5 ]; do
             if timeout 120 gh release edit "$REF_NAME" --draft=false --latest="$MAKE_LATEST"; then
@@ -1170,6 +1302,68 @@ jobs:
             exit 1
           fi
           echo "latest after publish: $current (this release: $REF_NAME)"
+          # B45-M3: "latest == me" is not automatically ok. If
+          # a NEWER stable release is already published, this
+          # run stole latest from it (slow flip / in-place
+          # create race the pre-flip re-check cannot see) --
+          # hand latest back to the newest published stable.
+          releases_ok=0
+          attempt=1
+          while [ "$attempt" -le 5 ]; do
+            if timeout 120 gh api "repos/$GH_REPO/releases?per_page=100" > releases-list.json 2>releases-list-error.txt; then
+              releases_ok=1
+              break
+            fi
+            if grep -qiE 'HTTP 401|HTTP 403' releases-list-error.txt; then
+              break
+            fi
+            echo "gh api releases list attempt $attempt failed; retrying"
+            cat releases-list-error.txt
+            [ "$attempt" -lt 5 ] && sleep $((attempt * 10))
+            attempt=$((attempt + 1))
+          done
+          if [ "$releases_ok" != "1" ]; then
+            echo "::error::could not list releases to verify latest was not stolen from a newer release; verify latest manually"
+            cat releases-list-error.txt
+            exit 1
+          fi
+          newest_newer="$(python3 - "$REF_NAME" <<'PY'
+          import json, re, sys
+          def parse(tag):
+              m = re.match(r"^v(\d+)\.(\d+)\.(\d+)$", tag or "")
+              return tuple(int(x) for x in m.groups()) if m else None
+          me = parse(sys.argv[1])
+          best = None
+          for rel in json.load(open("releases-list.json")):
+              if rel.get("draft") or rel.get("prerelease"):
+                  continue
+              ver = parse(rel.get("tag_name"))
+              if ver is not None and me is not None and ver > me:
+                  if best is None or ver > best[0]:
+                      best = (ver, rel["tag_name"])
+          print(best[1] if best else "")
+          PY
+          )"
+          if [ -n "$newest_newer" ] && [ "$current" = "$REF_NAME" ]; then
+            echo "::warning::newer stable $newest_newer is published but latest points at $REF_NAME (stolen in a cross-tag race); handing latest back to $newest_newer"
+            attempt=1
+            while [ "$attempt" -le 5 ]; do
+              if timeout 120 gh release edit "$newest_newer" --latest=true; then
+                current="$(timeout 120 gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name')"
+                if [ "$current" = "$newest_newer" ]; then
+                  echo "latest handed back to $newest_newer and verified"
+                  exit 0
+                fi
+                echo "::error::hand-back reported success but latest is $current, not $newest_newer"
+                exit 1
+              fi
+              echo "gh release edit --latest (hand-back) attempt $attempt failed; retrying"
+              [ "$attempt" -lt 5 ] && sleep $((attempt * 10))
+              attempt=$((attempt + 1))
+            done
+            echo "::error::handing latest back to $newest_newer failed; use the promote-latest workflow for $newest_newer"
+            exit 1
+          fi
           verdict="$(python3 - "$REF_NAME" "$current" <<'PY'
           import re, sys
           def parse(tag):

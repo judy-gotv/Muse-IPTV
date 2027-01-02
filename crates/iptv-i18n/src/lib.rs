@@ -210,7 +210,9 @@ impl I18n {
         None
     }
 
-    /// §12.2 回退链。
+    /// §12.2 回退链。C45-L14：去重保序——旧版
+    /// zh-Hant-TW 含两个 zh、en-XA 含两个 en，覆盖/
+    /// 语言包重复查。
     pub fn fallback_chain(locale: &str) -> Vec<String> {
         let mut chain = vec![locale.to_string()];
         if let Some((lang, _)) = locale.split_once('-') {
@@ -226,6 +228,8 @@ impl I18n {
         if locale != "en" {
             chain.push("en".into());
         }
+        let mut seen = std::collections::HashSet::new();
+        chain.retain(|loc| seen.insert(loc.clone()));
         chain
     }
 
@@ -253,8 +257,11 @@ impl I18n {
             // F-L8：按 q 值降序协商（同 q 保持原序），q=0
             // 表示明确不要该语言，跳过；此前只按出现顺序，
             // `en;q=0.1,ja;q=0.9` 会误选 en。
+            // C45-L14：entries 截断 32——旧版无条数上限
+            // 全量 collect+sort（靠网关头长兜底）。
             let mut entries: Vec<(usize, f32, &str)> = header
                 .split(',')
+                .take(32)
                 .enumerate()
                 .map(|(idx, part)| {
                     let mut segs = part.split(';');
@@ -678,9 +685,16 @@ pub fn normalize_locale(tag: &str) -> Option<String> {
         "ja" => Some("ja".to_string()),
         "ko" => Some("ko".to_string()),
         "zh" => {
-            if parts.contains(&"hant") || parts.iter().any(|p| matches!(*p, "tw" | "hk" | "mo")) {
+            // C45-L14：脚本优先于地区——zh-Hans-TW 是
+            // 简体（旧版地区 tw 先判繁体），zh-Hant-CN
+            // 是繁体；无脚本才按地区猜。
+            if parts.contains(&"hans") {
+                Some("zh-Hans-CN".to_string())
+            } else if parts.contains(&"hant")
+                || parts.iter().any(|p| matches!(*p, "tw" | "hk" | "mo"))
+            {
                 Some("zh-Hant-TW".to_string())
-            } else if parts.contains(&"hans") || parts.iter().any(|p| matches!(*p, "cn" | "sg")) {
+            } else if parts.iter().any(|p| matches!(*p, "cn" | "sg")) {
                 Some("zh-Hans-CN".to_string())
             } else if parts.len() == 1 {
                 // F42-L10：裸 zh 在 normalize 层固定简体

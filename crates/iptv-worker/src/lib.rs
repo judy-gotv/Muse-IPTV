@@ -14,8 +14,8 @@
 
 use chrono::{Duration, Utc};
 use iptv_core::{
-    is_cross_origin_safe_header, is_sensitive_header, pin_target, redact_url_for_log,
-    redirect_allowed, same_origin,
+    allow_timeout_fallback, is_cross_origin_safe_header, is_sensitive_header, pin_targets,
+    redact_url_for_log, redact_urls_in_text, redirect_allowed, same_origin,
 };
 use iptv_epg::parse_xmltv_with_deadline;
 use iptv_m3u::parse_m3u_with_deadline;
@@ -75,6 +75,10 @@ struct PendingLogo {
     /// 放弃（drain/requeue/清队时豁免负缓存过滤）；真正
     /// 进入批次尝试后清位。
     writeback_retry: bool,
+    /// C45-L4：已下载+上传成功、只差写回的转存 URL——
+    /// 写回未执行/失败回队时携带，下批只写回不再重新
+    /// 下载+上传（旧版每轮重做且可能长期排写回队尾）。
+    mirrored_url: Option<String>,
 }
 
 /// C37-L6：待转存队列上限（组数/频道 id 总数）——分组
@@ -166,11 +170,13 @@ pub struct Worker {
     /// C44-L4：上次台标批次结束时刻（Unix 秒，0=未跑过），
     /// 批次冷却判定用。
     logo_last_batch_end: Arc<AtomicI64>,
+    /// C45-L3：上批组数（冷却自适应：小批短冷却）。
+    logo_last_batch_groups: Arc<AtomicU64>,
     /// C44-L4：各步失败/panic 累计（健康可见性——独立步
     /// panic 旧版只剩 runtime 默认输出，不进任何计数）。
     step_failures: Arc<AtomicU64>,
     /// C42-M1：放弃台标负缓存（URL → 到期时刻）。
-    logo_abandoned: Arc<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>>,
+    logo_abandoned: Arc<std::sync::Mutex<std::collections::HashMap<Arc<str>, std::time::Instant>>>,
     /// C42-L1：台标批次单飞标志——并发 process 只跑一批，
     /// 其余直接返回（队列留给在跑批次/下一轮），同 URL
     /// 不再被多批重复下载上传。
@@ -231,13 +237,24 @@ impl Drop for StepGuard {
 /// 判定不漏。
 struct LogoBatchEndGuard {
     last_end: Arc<AtomicI64>,
+    last_groups: Arc<AtomicU64>,
+    groups: u64,
 }
 
 impl Drop for LogoBatchEndGuard {
     fn drop(&mut self) {
+        self.last_groups.store(self.groups, Ordering::SeqCst);
         self.last_end
             .store(Utc::now().timestamp(), Ordering::SeqCst);
     }
+}
+
+/// C45-L3：批次冷却按上批组数自适应——小批短冷却
+/// （20 组 5 秒），满批（200 组）仍 50 秒级；旧版恒
+/// 60 秒，批快时吞吐上限约 200 组/分钟、管理员新建
+/// 直链台标恢复顺延。
+fn logo_batch_cooldown_secs(last_groups: u64) -> i64 {
+    ((last_groups / 4) as i64).clamp(5, LOGO_BATCH_COOLDOWN_SECS)
 }
 
 /// C42-L10：认领 token 已丢（被他人接管）——不是源失败，
@@ -655,7 +672,17 @@ impl EpgSyncClaim {
                 self.token_lost.store(true, Ordering::SeqCst);
                 anyhow::bail!("epg sync claim token lost for source {}", self.id);
             }
-            Err(e) => Err(e),
+            // C45-L9：DB 瞬时错误按心跳口径 warn 继续——
+            // 旧版直接 Err 整源 failed 退避 1 小时且已拉
+            // 字节不进缓存要重下；token_lost 标志仍查，
+            // 入库逐 chunk 心跳止损。
+            Err(e) => {
+                tracing::warn!(
+                    "epg sync claim verify for source {} failed (continuing): {e:#}",
+                    self.id
+                );
+                Ok(())
+            }
         }
     }
 
@@ -723,6 +750,7 @@ impl Worker {
             logo_last_scan: Arc::new(AtomicI64::new(0)),
             logo_last_full_scan: Arc::new(AtomicI64::new(0)),
             logo_last_batch_end: Arc::new(AtomicI64::new(0)),
+            logo_last_batch_groups: Arc::new(AtomicU64::new(0)),
             step_failures: Arc::new(AtomicU64::new(0)),
             logo_abandoned: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             logo_processing: Arc::new(AtomicBool::new(false)),
@@ -905,16 +933,11 @@ impl Worker {
                     );
                 }
             }
-            // C42-L8：头 stall 超时后请求可能已达上游——带
-            // 凭证（非安全头/userinfo/query token）时不换 IP
-            // 重发，免消费一次性 token；连接类错误（请求未
-            // 发出）仍可回退。
-            let allow_timeout_fallback = parsed.query().is_none()
-                && parsed.username().is_empty()
-                && parsed.password().is_none()
-                && hop_headers
-                    .iter()
-                    .all(|(k, _)| is_cross_origin_safe_header(k));
+            // C42-L8/C45-L7：头 stall 超时换 IP 重发走
+            // core 共享判定（path token 段一并禁重发，
+            // 旧版只看 query/userinfo/安全头）。
+            let allow_timeout_fallback =
+                allow_timeout_fallback(&parsed, hop_headers.iter().map(|(k, _)| k.as_str()));
             let mut resp = None;
             let mut last_err: Option<anyhow::Error> = None;
             for (i, ip) in ips.iter().enumerate() {
@@ -965,18 +988,15 @@ impl Worker {
                 };
                 let base = reqwest::Url::parse(&current)?;
                 let next = base.join(&loc)?;
-                // 低10：Referer 也算降级敏感头。
-                // C32-L7：降级判定不因已跨源剥头而放行
-                // （原始请求带凭证即拒 https→http）。
-                let has_sensitive = headers
-                    .map(|h| {
-                        h.keys().any(|k| {
-                            is_sensitive_header(k)
-                                || !is_cross_origin_safe_header(k)
-                                || k.eq_ignore_ascii_case("referer")
-                        })
-                    })
-                    .unwrap_or(false);
+                // 低10/C45-L7：降级判定按本跳实际发送头
+                // （已剥离/无效头不误禁；Referer 也算
+                // 降级敏感头）。本跳未发的凭证不会在
+                // 下一跳明文发出。
+                let has_sensitive = hop_headers.iter().any(|(k, _)| {
+                    is_sensitive_header(k)
+                        || !is_cross_origin_safe_header(k)
+                        || k.eq_ignore_ascii_case("referer")
+                });
                 if !redirect_allowed(&base, &next, has_sensitive) {
                     anyhow::bail!("redirect downgrade with credentials refused");
                 }
@@ -1085,7 +1105,7 @@ fn pinned_client_with_timeouts(
         // 应用自身的订阅代理（`Subscription.proxyId`），不依赖环境代理。
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none());
-    if let Some((host, addr)) = pin_target(url, ip) {
+    for (host, addr) in pin_targets(url, ip) {
         builder = builder.resolve(&host, addr);
     }
     builder.build().expect("http client")
@@ -1451,12 +1471,18 @@ impl Worker {
             set.spawn(async move {
                 let _permit = sem.acquire_owned().await.ok();
                 if let Err(e) = worker.sync_source(&source).await {
-                    tracing::error!("sync source {} failed: {e:#}", source.id);
+                    tracing::error!(
+                        "sync source {} failed: {}",
+                        source.id,
+                        redact_urls_in_text(&format!("{e:#}"))
+                    );
                 }
             });
         }
         while let Some(joined) = set.join_next().await {
             if let Err(e) = joined {
+                // C45-L11：子任务 panic 计入 step_failures。
+                self.step_failures.fetch_add(1, Ordering::Relaxed);
                 tracing::error!("sync source task failed: {e}");
             }
         }
@@ -1596,7 +1622,9 @@ impl Worker {
                 // 低30：错误串进 last_error/sync_log/审计前剥掉
                 // 上游 URL 的 userinfo/query（reqwest 错误常带
                 // 完整 URL，token 藏 query 里）。
-                let msg = e.to_string().replace(&url, &redact_url_for_log(&url));
+                // C45-L12：重定向后 URL（含 query token）
+                // 一并脱敏，不只 replace 源 URL 原文。
+                let msg = redact_urls_in_text(&e.to_string());
                 let failures = self.record_failure(source.id).await;
                 // M-D：同上，finish log 失败只记 warn、仍走下面的
                 // claim.finish 释放认领，原同步错误优先返回。
@@ -1863,7 +1891,9 @@ impl Worker {
     /// C44-L10：负缓存未到期 URL 快照（顺手清过期）——
     /// 扫库/入队一次取快照查表，旧版扫库对每频道逐个取
     /// 负缓存锁（49.5 万次/扫）。
-    fn logo_abandoned_snapshot(&self) -> std::collections::HashSet<String> {
+    /// C45-L2：快照键为 Arc<str> 克隆（指针计数），
+    /// 容量 20000 时不再整表克隆长 URL 字符串。
+    fn logo_abandoned_snapshot(&self) -> std::collections::HashSet<Arc<str>> {
         let now = std::time::Instant::now();
         let mut map = self
             .logo_abandoned
@@ -1902,12 +1932,40 @@ impl Worker {
                 }
             }
             map.insert(
-                url.to_string(),
+                Arc::from(url),
                 now + StdDuration::from_secs(LOGO_ABANDONED_TTL_SECS),
             );
         }
         let mut queue = self.pending_logos.lock().unwrap_or_else(|e| e.into_inner());
-        queue.retain(|g| g.url != url || g.writeback_retry);
+        queue.retain(|g| g.url != url || g.writeback_retry || g.mirrored_url.is_some());
+    }
+
+    /// C45-M2：同 URL 已成功转存时清负缓存登记——成功
+    /// 后其余频道 id 不再被 6 小时负缓存挡在直链。
+    fn logo_clear_abandoned(&self, url: &str) {
+        self.logo_abandoned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(url);
+    }
+
+    /// C45-L2：队列锁内复查负缓存（快照与取队列锁之间
+    /// 登记放弃时清队扑空的竞态窗）——锁序 queue →
+    /// abandoned；mark_abandoned 两锁先后取不嵌套，
+    /// 无死锁。返回仍被负缓存挡住的 URL 集。
+    fn logo_abandoned_recheck<'a>(
+        &self,
+        urls: impl IntoIterator<Item = &'a str>,
+    ) -> std::collections::HashSet<String> {
+        let now = std::time::Instant::now();
+        let map = self
+            .logo_abandoned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        urls.into_iter()
+            .filter(|url| map.get(*url).is_some_and(|exp| *exp > now))
+            .map(|url| url.to_string())
+            .collect()
     }
 
     fn enqueue_logos(&self, groups: Vec<(String, Vec<i64>)>) {
@@ -1919,28 +1977,35 @@ impl Worker {
         let abandoned = self.logo_abandoned_snapshot();
         let groups: Vec<(String, Vec<i64>)> = groups
             .into_iter()
-            .filter(|(url, _)| !abandoned.contains(url))
+            .filter(|(url, _)| !abandoned.contains(url.as_str()))
             .collect();
         if groups.is_empty() {
             return;
         }
         let mut queue = self.pending_logos.lock().unwrap_or_else(|e| e.into_inner());
+        // C45-L2：队列锁内复查负缓存，快照后登记的放弃
+        // URL 不再照常入队占位。
+        let blocked = self.logo_abandoned_recheck(groups.iter().map(|(url, _)| url.as_str()));
+        let groups: Vec<(String, Vec<i64>)> = groups
+            .into_iter()
+            .filter(|(url, _)| !blocked.contains(url))
+            .collect();
+        if groups.is_empty() {
+            return;
+        }
         let mut total_ids: usize = queue.iter().map(|g| g.ids.len()).sum();
         // C42-L5：先建 URL→下标索引再合并——旧版每组线性
         // find + ids contains，5000 组约 25M 次字符串比较
         // 全程持队列锁。
-        // C44-L2：合并优先非 writeback_retry 组——新 id 不
-        // 搭未尝试写回组的负缓存豁免。
+        // C45-L1：合并只认 attempts=0 且非 writeback_retry
+        // 且未转存组——旧版新 id 并入 attempts=2 组一次
+        // 失败即随组封顶放弃（实际只试 1 次），或搭
+        // writeback 豁免组绕负缓存过滤；不合资格时新建
+        // attempts=0 组独立计次。
         let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for (i, g) in queue.iter().enumerate() {
-            match index.get(&g.url) {
-                None => {
-                    index.insert(g.url.clone(), i);
-                }
-                Some(&prev) if queue[prev].writeback_retry && !g.writeback_retry => {
-                    index.insert(g.url.clone(), i);
-                }
-                _ => {}
+            if g.attempts == 0 && !g.writeback_retry && g.mirrored_url.is_none() {
+                index.entry(g.url.clone()).or_insert(i);
             }
         }
         let mut dropped = 0usize;
@@ -1977,6 +2042,7 @@ impl Worker {
                 ids,
                 attempts: 0,
                 writeback_retry: false,
+                mirrored_url: None,
             });
         }
         if dropped > 0 {
@@ -2112,12 +2178,13 @@ impl Worker {
                 self.scan_direct_logos(&cfg).await;
             }
         }
-        // C44-L4：批次冷却——距上批结束不足
-        // LOGO_BATCH_COOLDOWN_SECS 不起新批（队列留待下档；
+        // C44-L4/C45-L3：批次冷却——距上批结束不足冷却
+        // （按上批组数自适应）不起新批（队列留待下档；
         // 源同步 mirror_logos 同受冷却，入队不受影响）。
         let last_end = self.logo_last_batch_end.load(Ordering::SeqCst);
         let now = Utc::now().timestamp();
-        if last_end != 0 && last_end <= now && now - last_end < LOGO_BATCH_COOLDOWN_SECS {
+        let cooldown = logo_batch_cooldown_secs(self.logo_last_batch_groups.load(Ordering::SeqCst));
+        if last_end != 0 && last_end <= now && now - last_end < cooldown {
             tracing::debug!("logo batch cooldown, skipping");
             return Ok(());
         }
@@ -2133,7 +2200,11 @@ impl Worker {
             let abandoned = self.logo_abandoned_snapshot();
             let drained: Vec<PendingLogo> = drained
                 .into_iter()
-                .filter(|g| g.writeback_retry || !abandoned.contains(&g.url))
+                .filter(|g| {
+                    g.writeback_retry
+                        || g.mirrored_url.is_some()
+                        || !abandoned.contains(g.url.as_str())
+                })
                 .collect();
             // C42-L1/C44-M1/L2：批内同 URL 同 attempts 同
             // 豁免位才合并（一次下载写回全部 id）；attempts
@@ -2148,7 +2219,7 @@ impl Worker {
             let mut merged: Vec<PendingLogo> = Vec::new();
             let mut idx_of: std::collections::HashMap<(String, u32, bool), usize> =
                 std::collections::HashMap::new();
-            let mut overflow: Vec<(String, u32, bool, Vec<i64>)> = Vec::new();
+            let mut overflow: Vec<PendingLogo> = Vec::new();
             let mut overflow_idx: std::collections::HashMap<(String, u32, bool), usize> =
                 std::collections::HashMap::new();
             for g in drained {
@@ -2156,24 +2227,30 @@ impl Worker {
                 match idx_of.get(&key) {
                     Some(&i) => {
                         let target = &mut merged[i];
+                        // C45-L4：同 URL 任一组已转存，合并组
+                        // 采纳 mirrored_url 只写回不重下。
+                        if target.mirrored_url.is_none() {
+                            target.mirrored_url = g.mirrored_url.clone();
+                        }
                         for id in g.ids {
                             if target.ids.len() < LOGO_GROUP_MAX_IDS && !target.ids.contains(&id) {
                                 target.ids.push(id);
                             } else if !target.ids.contains(&id) {
                                 match overflow_idx.get(&key) {
                                     Some(&oi) => {
-                                        if !overflow[oi].3.contains(&id) {
-                                            overflow[oi].3.push(id);
+                                        if !overflow[oi].ids.contains(&id) {
+                                            overflow[oi].ids.push(id);
                                         }
                                     }
                                     None => {
                                         overflow_idx.insert(key.clone(), overflow.len());
-                                        overflow.push((
-                                            g.url.clone(),
-                                            g.attempts,
-                                            g.writeback_retry,
-                                            vec![id],
-                                        ));
+                                        overflow.push(PendingLogo {
+                                            url: g.url.clone(),
+                                            ids: vec![id],
+                                            attempts: g.attempts,
+                                            writeback_retry: g.writeback_retry,
+                                            mirrored_url: target.mirrored_url.clone(),
+                                        });
                                     }
                                 }
                             }
@@ -2188,13 +2265,15 @@ impl Worker {
             if !overflow.is_empty() {
                 let overflow_groups: Vec<PendingLogo> = overflow
                     .into_iter()
-                    .flat_map(|(url, attempts, writeback_retry, ids)| {
-                        ids.chunks(LOGO_GROUP_MAX_IDS)
+                    .flat_map(|g| {
+                        g.ids
+                            .chunks(LOGO_GROUP_MAX_IDS)
                             .map(|chunk| PendingLogo {
-                                url: url.clone(),
+                                url: g.url.clone(),
                                 ids: chunk.to_vec(),
-                                attempts,
-                                writeback_retry,
+                                attempts: g.attempts,
+                                writeback_retry: g.writeback_retry,
+                                mirrored_url: g.mirrored_url.clone(),
                             })
                             .collect::<Vec<_>>()
                     })
@@ -2213,6 +2292,8 @@ impl Worker {
         }
         let _batch_end = LogoBatchEndGuard {
             last_end: self.logo_last_batch_end.clone(),
+            last_groups: self.logo_last_batch_groups.clone(),
+            groups: batch.len() as u64,
         };
         // 全局并发 4（跨源/跨步共享，源并发后不放大）。
         static LOGO_SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
@@ -2226,7 +2307,15 @@ impl Worker {
         let writeback_deadline = start + StdDuration::from_secs(210);
         // (组下标, 结果)：None=尝试失败，Some(None)=预算顺延未启动。
         let mut set = tokio::task::JoinSet::new();
+        let mut finished: std::collections::HashMap<usize, Option<LogoMirrorOutcome>> =
+            std::collections::HashMap::new();
         for (idx, group) in batch.iter().enumerate() {
+            // C45-L4：已转存只差写回的组不重新下载+上传，
+            // 直接进成功分类写回。
+            if let Some(new_url) = &group.mirrored_url {
+                finished.insert(idx, Some(LogoMirrorOutcome::Mirrored(new_url.clone())));
+                continue;
+            }
             let cfg = cfg.clone();
             let sem = sem.clone();
             let url = group.url.clone();
@@ -2239,8 +2328,6 @@ impl Worker {
                 (idx, Some(outcome))
             });
         }
-        let mut finished: std::collections::HashMap<usize, Option<LogoMirrorOutcome>> =
-            std::collections::HashMap::new();
         loop {
             let remaining = mirror_deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -2255,6 +2342,9 @@ impl Worker {
                     finished.insert(idx, result);
                 }
                 Ok(Some(Err(e))) => {
+                    // C45-L11：子任务 panic 计入 step_failures，
+                    // 不只剩 join error 日志。
+                    self.step_failures.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!("logo mirror task failed: {e}");
                 }
                 Ok(None) => break,
@@ -2273,11 +2363,44 @@ impl Worker {
                 }
             }
         }
+        // C45-M2：分类前先汇总同 URL 成功结论——同 URL
+        // 不同 attempts 组同批并发时，任一组成功则同 URL
+        // 不登记负缓存（并清已有登记），失败/busy/顺延
+        // 组 id 并入成功写回。旧版失败组在分类段先登记
+        // 负缓存清队，台标明明已转存却 6 小时保持直链。
+        let mut success_url_of: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for (idx, group) in batch.iter().enumerate() {
+            if let Some(Some(LogoMirrorOutcome::Mirrored(new_url))) = finished.get(&idx) {
+                success_url_of
+                    .entry(group.url.clone())
+                    .or_insert_with(|| new_url.clone());
+            }
+        }
+        for url in success_url_of.keys() {
+            self.logo_clear_abandoned(url);
+        }
         // 分类：成功待写回 / 失败计次或放弃 / 顺延回队首。
         let mut successes: Vec<(PendingLogo, String)> = Vec::new();
         let mut requeue_front: Vec<PendingLogo> = Vec::new();
         let mut requeue_back: Vec<PendingLogo> = Vec::new();
         for (idx, group) in batch.into_iter().enumerate() {
+            // 同 URL 已有成功组：本组 id 并入成功写回
+            // （不计次、不登记负缓存、不回队重下）。
+            if let Some(new_url) = success_url_of.get(&group.url) {
+                let new_url = new_url.clone();
+                match successes.iter_mut().find(|(g, _)| g.url == group.url) {
+                    Some((existing, _)) => {
+                        for id in group.ids {
+                            if !existing.ids.contains(&id) {
+                                existing.ids.push(id);
+                            }
+                        }
+                    }
+                    None => successes.push((group, new_url)),
+                }
+                continue;
+            }
             match finished.remove(&idx) {
                 Some(Some(LogoMirrorOutcome::Mirrored(new_url))) => {
                     successes.push((group, new_url))
@@ -2312,7 +2435,9 @@ impl Worker {
         // 失败/busy 组回队尾保留 attempts（同 URL 并发入队
         // 组与本组分开计次，见批内合并注）。
         self.requeue_logos(requeue_back, false);
-        // 写回段：批量条件更新、全程 deadline 内。
+        // 写回段：批量条件更新、全程 deadline 内。同 URL
+        // 成功组已在分类段合并，写回失败封顶登记负缓存
+        // 时无同批成功组被连带（C45-M2 写回段同理）。
         let mut writeback_failed: Vec<PendingLogo> = Vec::new();
         let mut successes = successes.into_iter().peekable();
         while let Some((group, new_url)) = successes.next() {
@@ -2322,10 +2447,13 @@ impl Worker {
             // C44-L2：真失败块计次封顶放弃；未执行块单独
             // 成组不计次、置豁免位回队，不连带放弃（旧版
             // 同组 attempts+1，未尝试 id 一并登记负缓存）。
+            // C45-L4：两路都携带 mirrored_url，下批只
+            // 写回不再重新下载+上传。
             if !wb.failed_ids.is_empty() {
                 let mut g = group.clone();
                 g.ids = wb.failed_ids;
                 g.attempts += 1;
+                g.mirrored_url = Some(new_url.clone());
                 if g.attempts < LOGO_MAX_ATTEMPTS {
                     writeback_failed.push(g);
                 } else {
@@ -2341,12 +2469,19 @@ impl Worker {
                 let mut g = group.clone();
                 g.ids = wb.unattempted_ids;
                 g.writeback_retry = true;
+                g.mirrored_url = Some(new_url.clone());
                 writeback_failed.push(g);
             }
             if let Some(c) = claim.as_deref_mut() {
                 if let Err(e) = c.maybe_heartbeat().await {
-                    // token 已丢：未写回组回队首，向上中止。
-                    let rest: Vec<PendingLogo> = successes.map(|(g, _)| g).collect();
+                    // token 已丢：未写回组回队首，向上中止
+                    // （携带 mirrored_url，下批只写回）。
+                    let rest: Vec<PendingLogo> = successes
+                        .map(|(mut g, url)| {
+                            g.mirrored_url = Some(url);
+                            g
+                        })
+                        .collect();
                     self.requeue_logos(rest, true);
                     self.requeue_logos(writeback_failed, false);
                     return Err(e);
@@ -2370,12 +2505,24 @@ impl Worker {
         let abandoned = self.logo_abandoned_snapshot();
         let groups: Vec<PendingLogo> = groups
             .into_iter()
-            .filter(|g| g.writeback_retry || !abandoned.contains(&g.url))
+            .filter(|g| {
+                g.writeback_retry || g.mirrored_url.is_some() || !abandoned.contains(g.url.as_str())
+            })
             .collect();
         if groups.is_empty() {
             return;
         }
         let mut queue = self.pending_logos.lock().unwrap_or_else(|e| e.into_inner());
+        // C45-L2：队列锁内复查（快照后登记的放弃不回队；
+        // writeback_retry/已转存组豁免同上）。
+        let blocked = self.logo_abandoned_recheck(groups.iter().map(|g| g.url.as_str()));
+        let groups: Vec<PendingLogo> = groups
+            .into_iter()
+            .filter(|g| g.writeback_retry || g.mirrored_url.is_some() || !blocked.contains(&g.url))
+            .collect();
+        if groups.is_empty() {
+            return;
+        }
         let mut total_ids: usize = queue.iter().map(|g| g.ids.len()).sum();
         let mut dropped_groups = 0usize;
         let mut dropped_ids = 0usize;
@@ -2498,7 +2645,11 @@ impl Worker {
                     );
                     return LogoMirrorOutcome::Busy;
                 }
-                tracing::warn!("logo fetch {} failed: {e:#}", redact_url_for_log(logo_url));
+                tracing::warn!(
+                    "logo fetch {} failed: {}",
+                    redact_url_for_log(logo_url),
+                    redact_urls_in_text(&format!("{e:#}"))
+                );
                 return LogoMirrorOutcome::Failed;
             }
         };
@@ -2521,7 +2672,11 @@ impl Worker {
         {
             Ok(url) => LogoMirrorOutcome::Mirrored(url),
             Err(e) => {
-                tracing::warn!("logo upload {} failed: {e:#}", redact_url_for_log(logo_url));
+                tracing::warn!(
+                    "logo upload {} failed: {}",
+                    redact_url_for_log(logo_url),
+                    redact_urls_in_text(&format!("{e:#}"))
+                );
                 LogoMirrorOutcome::Failed
             }
         }
@@ -2589,7 +2744,14 @@ impl Worker {
                 Some(idx) => idx,
                 None => {
                     let match_keys = self.store.list_channel_match_keys().await?;
-                    let idx = Arc::new(EpgChannelIndex::build(&match_keys));
+                    // C45-L10：索引构建移 spawn_blocking——
+                    // 49.5 万 match_keys 逐条 normalize 不再
+                    // 在 async 线程同步跑抢 runtime。
+                    let idx = Arc::new(
+                        tokio::task::spawn_blocking(move || EpgChannelIndex::build(&match_keys))
+                            .await
+                            .map_err(|e| anyhow::anyhow!("epg index build task failed: {e}"))?,
+                    );
                     *self
                         .epg_index_cache
                         .lock()
@@ -2649,6 +2811,7 @@ impl Worker {
         }
         while let Some(joined) = set.join_next().await {
             if let Err(e) = joined {
+                self.step_failures.fetch_add(1, Ordering::Relaxed);
                 tracing::error!("epg sync task failed: {e}");
             }
         }
@@ -2955,14 +3118,16 @@ async fn import_epg_source<E: EpgRepository>(
 ) -> anyhow::Result<EpgImportOutcome> {
     // C42-L11：busy 重试命中字节缓存则免重下载（URL 一致
     // 且 10 分钟内；取出即删，成功/失败都不留陈旧字节）。
-    let cached_raw: Option<Vec<u8>> = {
+    // C45-L10：携带原始拉取时刻，busy 回缓存不刷新
+    // 时间戳（旧版每轮 busy 续命，陈旧字节永不过期）。
+    let cached_raw: Option<(std::time::Instant, Vec<u8>)> = {
         let mut cache = fetch_cache.lock().unwrap_or_else(|e| e.into_inner());
         match cache.remove(&source.id) {
             Some((url, at, bytes))
                 if url == source.url
                     && at.elapsed() < StdDuration::from_secs(EPG_FETCH_CACHE_TTL_SECS) =>
             {
-                Some(bytes)
+                Some((at, bytes))
             }
             _ => None,
         }
@@ -2971,9 +3136,9 @@ async fn import_epg_source<E: EpgRepository>(
     // 之后只验首跳；现每跳重验，失败即跳过该源）。
     // M4 边读边累计上限（20 MB）+ H-7 单源总预算：慢滴流超时
     // 记本源 failed（Ok(false)），不挂住整轮 EPG 同步。
-    let raw =
+    let (raw, raw_fetched_at) =
         match cached_raw {
-            Some(bytes) => bytes,
+            Some((at, bytes)) => (bytes, at),
             None => {
                 let fetched =
                     match fetch_capped(reqwest::Method::GET, &source.url, None, FETCH_MAX_BYTES)
@@ -2990,8 +3155,9 @@ async fn import_epg_source<E: EpgRepository>(
                                 return Ok(EpgImportOutcome::Busy);
                             }
                             tracing::warn!(
-                                "epg fetch {} blocked/failed: {e:#}",
-                                redact_url_for_log(&source.url)
+                                "epg fetch {} blocked/failed: {}",
+                                redact_url_for_log(&source.url),
+                                redact_urls_in_text(&format!("{e:#}"))
                             );
                             return Ok(EpgImportOutcome::Failed);
                         }
@@ -2999,7 +3165,7 @@ async fn import_epg_source<E: EpgRepository>(
                 if !fetched.status.is_success() {
                     return Ok(EpgImportOutcome::Failed);
                 }
-                fetched.bytes
+                (fetched.bytes, std::time::Instant::now())
             }
         };
     // 中6（v0.1.27）：gunzip+XMLTV 解析移 blocking 线程并
@@ -3033,10 +3199,7 @@ async fn import_epg_source<E: EpgRepository>(
                         cache.remove(&oldest);
                     }
                 }
-                cache.insert(
-                    source.id,
-                    (source.url.clone(), std::time::Instant::now(), raw),
-                );
+                cache.insert(source.id, (source.url.clone(), raw_fetched_at, raw));
             }
             return Ok(EpgImportOutcome::Busy);
         }
@@ -3051,8 +3214,9 @@ async fn import_epg_source<E: EpgRepository>(
         Ok(Ok(Ok(d))) => d,
         Ok(Ok(Err(e))) => {
             tracing::warn!(
-                "epg gunzip/parse {} failed: {e:#}",
-                redact_url_for_log(&source.url)
+                "epg gunzip/parse {} failed: {}",
+                redact_url_for_log(&source.url),
+                redact_urls_in_text(&format!("{e:#}"))
             );
             return Ok(EpgImportOutcome::Failed);
         }
@@ -3529,11 +3693,15 @@ async fn fetch_capped_with_budget_kind(
         // C37-M4：identity/空编码不占解析许可、不进 blocking
         // （旧版只要有 Content-Encoding 头就取许可，identity
         // 也排队并可能 busy 误杀整源）。
-        let needs_decompress = content_encoding.as_deref().is_some_and(|enc| {
-            enc.split(',')
-                .map(|t| t.trim())
-                .any(|t| !t.is_empty() && !t.eq_ignore_ascii_case("identity"))
-        });
+        // C45-L12：非 2xx 不解压空体——旧版带
+        // Content-Encoding 的错误页报解压失败掩盖真实
+        // HTTP 状态。
+        let needs_decompress = status.is_success()
+            && content_encoding.as_deref().is_some_and(|enc| {
+                enc.split(',')
+                    .map(|t| t.trim())
+                    .any(|t| !t.is_empty() && !t.eq_ignore_ascii_case("identity"))
+            });
         let bytes = match content_encoding.as_deref() {
             _ if !needs_decompress => raw_bytes,
             None => raw_bytes,
@@ -4882,6 +5050,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn logo_enqueue_no_merge_into_attempted_or_exempt() {
+        // C45-L1：新 id 不并入 attempts>0 / writeback
+        // 豁免组，新建 attempts=0 组独立计次。
+        let (worker, path) = empty_worker().await;
+        worker.requeue_logos(
+            vec![
+                PendingLogo {
+                    url: "http://example.com/a.png".to_string(),
+                    ids: vec![1],
+                    attempts: 2,
+                    writeback_retry: false,
+                    mirrored_url: None,
+                },
+                PendingLogo {
+                    url: "http://example.com/b.png".to_string(),
+                    ids: vec![2],
+                    attempts: 0,
+                    writeback_retry: true,
+                    mirrored_url: Some("https://cdn.example.com/b.png".to_string()),
+                },
+            ],
+            false,
+        );
+        worker.enqueue_logos(vec![
+            ("http://example.com/a.png".to_string(), vec![3]),
+            ("http://example.com/b.png".to_string(), vec![4]),
+        ]);
+        {
+            let queue = worker.pending_logos.lock().unwrap();
+            assert_eq!(queue.len(), 4);
+            assert_eq!(queue[0].ids, vec![1]);
+            assert_eq!(queue[2].ids, vec![3]);
+            assert_eq!(queue[2].attempts, 0);
+            assert_eq!(queue[3].ids, vec![4]);
+            assert!(!queue[3].writeback_retry);
+        }
+        // C45-L3：冷却自适应。
+        assert_eq!(logo_batch_cooldown_secs(0), 5);
+        assert_eq!(logo_batch_cooldown_secs(20), 5);
+        assert_eq!(logo_batch_cooldown_secs(100), 25);
+        assert_eq!(logo_batch_cooldown_secs(200), 50);
+        assert_eq!(logo_batch_cooldown_secs(10_000), 60);
+        // C45-M2：成功清负缓存登记。
+        worker.logo_mark_abandoned("http://example.com/c.png");
+        assert!(worker.logo_is_abandoned("http://example.com/c.png"));
+        worker.logo_clear_abandoned("http://example.com/c.png");
+        assert!(!worker.logo_is_abandoned("http://example.com/c.png"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn logo_abandoned_negative_cache_blocks_requeue() {
         // C42-M1：放弃组负缓存内扫库/入队不再捞回。
         let (worker, path) = empty_worker().await;
@@ -4903,6 +5122,7 @@ mod tests {
                 ids: vec![i as i64],
                 attempts: 0,
                 writeback_retry: false,
+                mirrored_url: None,
             })
             .collect();
         worker.requeue_logos(many, false);
@@ -4961,12 +5181,14 @@ mod tests {
                     ids: vec![3],
                     attempts: 0,
                     writeback_retry: false,
+                    mirrored_url: None,
                 },
                 PendingLogo {
                     url: "http://example.com/poison.png".to_string(),
                     ids: vec![4],
                     attempts: 2,
                     writeback_retry: true,
+                    mirrored_url: None,
                 },
             ],
             false,

@@ -474,14 +474,16 @@ impl Store {
         // B44-M1：锚行锁等待超时/死锁有界重试（旧版无
         // 重试，排队超 lock_timeout 直接 500；事务整批
         // 回滚后重跑不建重复台）。
+        // B45-L10：重试 3→8 次——单次锁等待约 15 秒，
+        // 持锚行大批 upsert 超 45 秒时旧版排队写者
+        // 仍 500；8 次总等待约 120 秒量级。
         let mut last_err = None;
-        for attempt in 0..3 {
+        for attempt in 0..8 {
             match self.create_channel_once(req).await {
                 Ok(v) => return Ok(v),
-                Err(e) if attempt < 2 && is_deadlock_error(&e) => {
+                Err(e) if attempt < 7 && is_deadlock_error(&e) && !is_commit_uncertain(&e) => {
                     last_err = Some(e);
-                    tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)))
-                        .await;
+                    tokio::time::sleep(deadlock_backoff(attempt as u64)).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -553,7 +555,11 @@ impl Store {
         .await;
         match result {
             Ok(ch) => {
-                tx.commit().await?;
+                // B45-L3：commit 错误标不确定不重试，
+                // 防已落库时重跑建重复台。
+                tx.commit()
+                    .await
+                    .map_err(|e| commit_uncertain("create_channel", e))?;
                 Ok(ch)
             }
             Err(e) => {
@@ -698,10 +704,9 @@ impl Store {
         for attempt in 0..3 {
             match self.update_channel_once(id, req).await {
                 Ok(v) => return Ok(v),
-                Err(e) if attempt < 2 && is_deadlock_error(&e) => {
+                Err(e) if attempt < 2 && is_deadlock_error(&e) && !is_commit_uncertain(&e) => {
                     last_err = Some(e);
-                    tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)))
-                        .await;
+                    tokio::time::sleep(deadlock_backoff(attempt as u64)).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -761,7 +766,7 @@ impl Store {
             .fetch_optional(&mut *tx)
             .await?;
             if exists.is_none() {
-                return Ok(false);
+                return Ok::<Option<Channel>, anyhow::Error>(None);
             }
             let sql = format!("UPDATE channel SET {} WHERE id = ?", sets.join(", "));
             let sql = ph(&sql, self.dialect);
@@ -791,15 +796,26 @@ impl Store {
                 q = q.bind(i64::from(v));
             }
             q.bind(epoch(now)).bind(id).execute(&mut *tx).await?;
-            Ok::<bool, anyhow::Error>(true)
+            // B45-L5：事务内回读随提交返回——旧版
+            // 提交后另查，并发删台时成功却误 404。
+            let row = sqlx::query(&ph(
+                &format!("SELECT {CHANNEL_COLS} FROM channel WHERE id = ?"),
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            Ok::<Option<Channel>, anyhow::Error>(Some(row_to_channel(&row)?))
         }
         .await;
         match result {
-            Ok(true) => {
-                tx.commit().await?;
-                self.get_channel(id).await
+            Ok(Some(ch)) => {
+                tx.commit()
+                    .await
+                    .map_err(|e| commit_uncertain("update_channel", e))?;
+                Ok(Some(ch))
             }
-            Ok(false) => {
+            Ok(None) => {
                 let _ = tx.rollback().await;
                 Ok(None)
             }
@@ -828,10 +844,9 @@ impl Store {
                 .await
             {
                 Ok(v) => return Ok(v),
-                Err(e) if attempt < 2 && is_deadlock_error(&e) => {
+                Err(e) if attempt < 2 && is_deadlock_error(&e) && !is_commit_uncertain(&e) => {
                     last_err = Some(e);
-                    tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)))
-                        .await;
+                    tokio::time::sleep(deadlock_backoff(attempt as u64)).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -864,7 +879,7 @@ impl Store {
             .fetch_optional(&mut *tx)
             .await?;
             if exists.is_none() {
-                return Ok::<bool, anyhow::Error>(false);
+                return Ok::<Option<Channel>, anyhow::Error>(None);
             }
             let now = Utc::now();
             let mut sets: Vec<&str> = Vec::new();
@@ -979,15 +994,26 @@ impl Store {
                         .await?;
                 }
             }
-            Ok::<bool, anyhow::Error>(true)
+            // B45-L5：事务内回读随提交返回（同
+            // update_channel）。
+            let row = sqlx::query(&ph(
+                &format!("SELECT {CHANNEL_COLS} FROM channel WHERE id = ?"),
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            Ok::<Option<Channel>, anyhow::Error>(Some(row_to_channel(&row)?))
         }
         .await;
         match result {
-            Ok(true) => {
-                tx.commit().await?;
-                self.get_channel(id).await
+            Ok(Some(ch)) => {
+                tx.commit()
+                    .await
+                    .map_err(|e| commit_uncertain("update_channel", e))?;
+                Ok(Some(ch))
             }
-            Ok(false) => {
+            Ok(None) => {
                 let _ = tx.rollback().await;
                 Ok(None)
             }
@@ -1004,10 +1030,9 @@ impl Store {
         for attempt in 0..3 {
             match self.delete_channel_once(id).await {
                 Ok(v) => return Ok(v),
-                Err(e) if attempt < 2 && is_deadlock_error(&e) => {
+                Err(e) if attempt < 2 && is_deadlock_error(&e) && !is_commit_uncertain(&e) => {
                     last_err = Some(e);
-                    tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)))
-                        .await;
+                    tokio::time::sleep(deadlock_backoff(attempt as u64)).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -1052,7 +1077,9 @@ impl Store {
         .await;
         match result {
             Ok(v) => {
-                tx.commit().await?;
+                tx.commit()
+                    .await
+                    .map_err(|e| commit_uncertain("delete_channel", e))?;
                 Ok(v)
             }
             Err(e) => {
@@ -1119,13 +1146,13 @@ impl Store {
             && req.source_id.is_none()
             && req.q.as_ref().is_none_or(|v| v.trim().is_empty())
         {
-            anyhow::bail!("batch selector required");
+            anyhow::bail!("validation: batch selector required");
         }
         // v0.1.20：ID 列表上限（handler 已 422，这里 store 层兜底）
         // + 分块执行；过滤器选择器服务端单语句执行、不拼 ID。
         if req.channel_ids.len() > MAX_BATCH_CHANNEL_IDS {
             anyhow::bail!(
-                "channel_ids exceeds limit {MAX_BATCH_CHANNEL_IDS}; use group/source/keyword selector"
+                "validation: channel_ids exceeds limit {MAX_BATCH_CHANNEL_IDS}; use group/source/keyword selector"
             );
         }
         // B-L6（v0.1.31 审计）：过滤器选择器按页流式处理
@@ -1191,7 +1218,7 @@ impl Store {
         )
         .await
         .map_err(|_| {
-            anyhow::anyhow!("batch busy: too many concurrent batch operations, retry later")
+            anyhow::anyhow!("{BATCH_BUSY_MARKER}too many concurrent batch operations, retry later")
         })?
         .map_err(|_| anyhow::anyhow!("batch semaphore closed"))?;
         let mut snapshot = self.begin_read_snapshot().await?;
@@ -1250,10 +1277,9 @@ impl Store {
                 .await
             {
                 Ok(n) => return Ok(n),
-                Err(e) if attempt < 2 && is_deadlock_error(&e) => {
+                Err(e) if attempt < 2 && is_deadlock_error(&e) && !is_commit_uncertain(&e) => {
                     last_err = Some(e);
-                    tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)))
-                        .await;
+                    tokio::time::sleep(deadlock_backoff(attempt as u64)).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -1315,7 +1341,9 @@ impl Store {
         .await;
         match result {
             Ok(n) => {
-                tx.commit().await?;
+                tx.commit()
+                    .await
+                    .map_err(|e| commit_uncertain("batch_move_channels", e))?;
                 Ok(n)
             }
             Err(e) => {
@@ -1336,11 +1364,11 @@ impl Store {
             && req.source_id.is_none()
             && req.q.as_ref().is_none_or(|v| v.trim().is_empty())
         {
-            anyhow::bail!("batch selector required");
+            anyhow::bail!("validation: batch selector required");
         }
         if req.channel_ids.len() > MAX_BATCH_CHANNEL_IDS {
             anyhow::bail!(
-                "channel_ids exceeds limit {MAX_BATCH_CHANNEL_IDS}; use group/source/keyword selector"
+                "validation: channel_ids exceeds limit {MAX_BATCH_CHANNEL_IDS}; use group/source/keyword selector"
             );
         }
         // B35-M4：照 batch_move 已修款——过滤器选择器按页
@@ -1364,12 +1392,13 @@ impl Store {
                         .await
                     {
                         Ok(n) => break Ok(n),
-                        Err(e) if attempt < 2 && is_deadlock_error(&e) => {
+                        Err(e)
+                            if attempt < 2
+                                && is_deadlock_error(&e)
+                                && !is_commit_uncertain(&e) =>
+                        {
                             attempt += 1;
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                50 * attempt as u64,
-                            ))
-                            .await;
+                            tokio::time::sleep(deadlock_backoff(attempt as u64)).await;
                         }
                         Err(e) => break Err(e),
                     }
@@ -1415,7 +1444,7 @@ impl Store {
         )
         .await
         .map_err(|_| {
-            anyhow::anyhow!("batch busy: too many concurrent batch operations, retry later")
+            anyhow::anyhow!("{BATCH_BUSY_MARKER}too many concurrent batch operations, retry later")
         })?
         .map_err(|_| anyhow::anyhow!("batch semaphore closed"))?;
         // B37-L9：选择器扫描走只读快照，执行期间移入
@@ -1511,7 +1540,11 @@ impl Store {
         .await;
         match result {
             Ok(n) => {
-                tx.commit().await?;
+                // B45-L3：commit 不确定不重试——重跑
+                // matched 为空会误报未删/少报计数。
+                tx.commit()
+                    .await
+                    .map_err(|e| commit_uncertain("batch_delete_channels", e))?;
                 Ok(n)
             }
             Err(e) => {
@@ -2251,8 +2284,10 @@ impl Store {
         // 已回滚的新行当存量走更新分支永不落库、
         // 计数双计。commit 阶段错误不重试（落库
         // 不确定，重跑 URL 键行可能重复插入）。
+        // B45-L10：同 create_channel，重试 3→8 次
+        // （总锁等待约 120 秒量级，worker 路径）。
         let mut last_err = None;
-        for attempt in 0..3 {
+        for attempt in 0..8 {
             let channels_len = snap.channels.len();
             let mut saved_channels: Vec<(usize, SnapChannel)> = Vec::new();
             let mut saved_endpoints: Vec<(i64, Option<SnapEndpoint>)> = Vec::new();
@@ -2340,15 +2375,12 @@ impl Store {
                             }
                         }
                     }
-                    if attempt < 2
+                    if attempt < 7
                         && is_deadlock_error(&e)
                         && !e.to_string().starts_with("upsert commit uncertain")
                     {
                         last_err = Some(e);
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            50 * (attempt as u64 + 1),
-                        ))
-                        .await;
+                        tokio::time::sleep(deadlock_backoff(attempt as u64)).await;
                         continue;
                     }
                     return Err(e);

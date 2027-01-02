@@ -658,13 +658,16 @@ impl RateLimiter {
     /// 且表已满时，计数落在共享溢出桶，peek 必须能感知
     /// （旧版 is_limited/failure_count 对溢出不可见：失败桶
     /// 被洪泛填满后受害者渐进延迟失效、订阅预记退不回）。
-    /// A44-M2：溢出桶独立衰减——窗口取正常窗口的 1/4
-    /// （下限 5 秒）。旧版溢出桶与正常桶同窗口，填满后
-    /// 单 IP 约 6 次/分钟轮换标识即可把溢出维持在上限、
-    /// 集体锁死所有无自身桶的标识；加速衰减后维持成本
-    /// 约 4 倍，逼近 IP 聚合桶上限。
+    /// A44-M2/A45-L3：溢出桶独立衰减——窗口取正常窗口
+    /// 的 1/8（下限 5 秒）。旧版溢出桶与正常桶同窗口，
+    /// 填满后单 IP 约 6 次/分钟轮换标识即可把溢出维持
+    /// 在上限、集体锁死所有无自身桶的标识；1/4 窗维持
+    /// 成本约 20 次/分钟仍低于单 IP 聚合上限 30/分钟，
+    /// 1/8 窗后 login（5/60 秒）维持需约 40 次/分钟、
+    /// account_fail（60/600 秒）约 48 次/分钟，均超单
+    /// IP 聚合上限，单 IP 维持不住。
     fn overflow_window(window: Duration) -> Duration {
-        (window / 4).max(Duration::from_secs(5)).min(window)
+        (window / 8).max(Duration::from_secs(5)).min(window)
     }
 
     fn effective_locked(
@@ -713,6 +716,15 @@ impl RateLimiter {
         }
     }
 
+    /// A45-L1③：reset 建的零桶保护期——零计数且窗口
+    /// 起点在一个窗口内者不作淘汰 victim（旧版零桶
+    /// effective=0 是最低 victim，新 key 洪泛优先淘汰
+    /// 成功者零桶、豁免被轻易打掉回溢出）。过期桶不
+    /// 在此列，照常回收。
+    fn is_protected_zero(bucket: &Bucket, now: Instant, window: Duration) -> bool {
+        bucket.curr == 0 && bucket.prev == 0 && now.duration_since(bucket.window_start) < window
+    }
+
     /// 在已锁定的表内记一次（已哈希 key）；返回实际落桶的
     /// key（自身或溢出桶），超限返回 None 不记。
     fn record_locked(
@@ -751,7 +763,7 @@ impl RateLimiter {
                 }
                 if b.expired(now, window) {
                     expired.push(k.clone());
-                } else {
+                } else if !Self::is_protected_zero(b, now, window) {
                     let eff = b.effective(now, window);
                     if eff <= evict_cap && victim.as_ref().is_none_or(|(_, ve)| eff < *ve) {
                         victim = Some((k.clone(), eff));
@@ -808,11 +820,27 @@ impl RateLimiter {
         .is_some()
     }
 
-    /// A42-L2：双桶原子记账——先 peek 两桶（任一已满整笔
-    /// 不记），再在双锁内双记，消除 peek-then-record 顺序
-    /// check 时一桶已满仍消耗另一桶的连带消耗。`other` 可
-    /// 与 self 同一限流器（两 key 同表）。锁序按地址定序
-    /// 防死锁。
+    /// A45-L2：回滚一笔刚记的账（check_pair 次记失败
+    /// 时）——扣 curr；桶为本笔新建且回零则删桶，不留
+    /// 受保护零桶占位。
+    fn rollback_locked(inner: &mut RateLimiterInner, bucket_key: &str, existed_before: bool) {
+        if let Some(bucket) = inner.buckets.get_mut(bucket_key) {
+            bucket.curr = bucket.curr.saturating_sub(1);
+            if !existed_before && bucket.curr == 0 && bucket.prev == 0 {
+                inner.buckets.remove(bucket_key);
+            }
+        }
+    }
+
+    /// A42-L2/A45-L2：双桶原子记账——双锁内实记两笔，
+    /// 次记失败回滚首记，整笔不记。旧版先 peek 预测
+    /// 落桶再双记：表满但样本有可淘汰桶时预测双落溢出
+    /// 误拒（实际可经淘汰各建自身桶），len=max-1 双新
+    /// key 时预测各落自身、次记落溢出失败却已消耗首记。
+    /// 实记以 record_locked 的淘汰/溢出判定为准，无预测
+    /// 不一致。`other` 可与 self 同一限流器（两 key 同
+    /// 表，同 key 记两笔与旧顺序 check 语义一致）。锁序
+    /// 按地址定序防死锁。
     pub fn check_pair(&self, key: &str, other: &RateLimiter, other_key: &str) -> bool {
         let now = Instant::now();
         let hashed = Self::bucket_key(key);
@@ -820,43 +848,24 @@ impl RateLimiter {
         if std::ptr::eq(self, other) {
             let mut inner = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
             Self::prune_sample(&mut inner, now, self.window);
-            if Self::effective_locked(&inner, &hashed, now, self.window, self.max_buckets)
-                >= self.limit as f64
-                || Self::effective_locked(&inner, &other_hashed, now, self.window, self.max_buckets)
-                    >= self.limit as f64
-            {
-                return false;
-            }
-            // A44-L1：两 key 落同一桶（同 key，或双双无自身
-            // 桶落溢出）时须预留两笔——旧版 peek 双过、首记
-            // 成功次记失败，返回 false 却已消耗首桶。
-            let target = |inner: &RateLimiterInner, hashed: &str| -> String {
-                if inner.buckets.contains_key(hashed) || inner.buckets.len() < self.max_buckets {
-                    hashed.to_string()
-                } else {
-                    OVERFLOW_BUCKET.to_string()
-                }
-            };
-            if target(&inner, &hashed) == target(&inner, &other_hashed)
-                && Self::effective_locked(&inner, &hashed, now, self.window, self.max_buckets) + 1.0
-                    >= self.limit as f64
-            {
-                return false;
-            }
-            // 同 key 两次记账与旧顺序 check 语义一致（记两笔）。
-            let first = Self::record_locked(
+            let hashed_existed = inner.buckets.contains_key(&hashed);
+            let overflow_existed = inner.buckets.contains_key(OVERFLOW_BUCKET);
+            let Some(first_bucket) = Self::record_locked(
                 &mut inner,
                 &hashed,
                 now,
                 self.window,
                 self.limit,
                 self.max_buckets,
-            )
-            .is_some();
-            if !first {
+            ) else {
                 return false;
-            }
-            return Self::record_locked(
+            };
+            let first_existed = if first_bucket == OVERFLOW_BUCKET {
+                overflow_existed
+            } else {
+                hashed_existed
+            };
+            if Self::record_locked(
                 &mut inner,
                 &other_hashed,
                 now,
@@ -864,7 +873,12 @@ impl RateLimiter {
                 self.limit,
                 self.max_buckets,
             )
-            .is_some();
+            .is_none()
+            {
+                Self::rollback_locked(&mut inner, &first_bucket, first_existed);
+                return false;
+            }
+            return true;
         }
         // 按地址定序加锁。
         let (first, second, swapped) =
@@ -882,31 +896,24 @@ impl RateLimiter {
         };
         Self::prune_sample(self_inner, now, self.window);
         Self::prune_sample(other_inner, now, other.window);
-        if Self::effective_locked(self_inner, &hashed, now, self.window, self.max_buckets)
-            >= self.limit as f64
-            || Self::effective_locked(
-                other_inner,
-                &other_hashed,
-                now,
-                other.window,
-                other.max_buckets,
-            ) >= other.limit as f64
-        {
-            return false;
-        }
-        let a = Self::record_locked(
+        let hashed_existed = self_inner.buckets.contains_key(&hashed);
+        let overflow_existed = self_inner.buckets.contains_key(OVERFLOW_BUCKET);
+        let Some(first_bucket) = Self::record_locked(
             self_inner,
             &hashed,
             now,
             self.window,
             self.limit,
             self.max_buckets,
-        )
-        .is_some();
-        if !a {
+        ) else {
             return false;
-        }
-        Self::record_locked(
+        };
+        let first_existed = if first_bucket == OVERFLOW_BUCKET {
+            overflow_existed
+        } else {
+            hashed_existed
+        };
+        if Self::record_locked(
             other_inner,
             &other_hashed,
             now,
@@ -914,7 +921,12 @@ impl RateLimiter {
             other.limit,
             other.max_buckets,
         )
-        .is_some()
+        .is_none()
+        {
+            Self::rollback_locked(self_inner, &first_bucket, first_existed);
+            return false;
+        }
+        true
     }
 
     /// A42-L3：预记令牌——记下实际落桶（自身/溢出）与窗口
@@ -1033,20 +1045,40 @@ impl RateLimiter {
             return;
         }
         if inner.buckets.len() >= self.max_buckets {
+            // A45-L1①②：victim 搜索接轮转游标（旧版恒扫
+            // 迭代前 1024，前段全高计数时恒无 victim 走
+            // 超限插入）；样本内优先过期桶、其次最低有效
+            // 计数（跳过受保护零桶，见 is_protected_zero）。
             let evict_cap = (self.limit as f64 / 4.0).max(2.0);
-            let victim = inner
-                .buckets
-                .iter()
-                .take(1024)
-                .filter(|(k, b)| {
-                    *k != OVERFLOW_BUCKET
-                        && (b.expired(now, self.window)
-                            || b.effective(now, self.window) <= evict_cap)
-                })
-                .map(|(k, _)| k.clone())
-                .next();
-            if let Some(victim) = victim {
+            let len = inner.buckets.len().max(1);
+            let start = inner.sample_cursor % len;
+            inner.sample_cursor = start.wrapping_add(1024);
+            let mut victim: Option<(String, f64)> = None;
+            for (i, (k, b)) in inner.buckets.iter().enumerate() {
+                if (i + len - start) % len >= 1024 || k == OVERFLOW_BUCKET {
+                    continue;
+                }
+                if b.expired(now, self.window) {
+                    victim = Some((k.clone(), -1.0));
+                    break;
+                }
+                if Self::is_protected_zero(b, now, self.window) {
+                    continue;
+                }
+                let eff = b.effective(now, self.window);
+                if eff <= evict_cap && victim.as_ref().is_none_or(|(_, ve)| eff < *ve) {
+                    victim = Some((k.clone(), eff));
+                }
+            }
+            if let Some((victim, _)) = victim {
                 inner.buckets.remove(&victim);
+            } else if inner.buckets.len() >= self.max_buckets + 1024 {
+                // A45-L1①：超限插入设硬顶——无可淘汰者时
+                // 桶数至多 max+1024，不再无界增长（自助
+                // 注册+逐个登录批量制造零桶也封顶）；本次
+                // 不建豁免桶，成功者仍受溢出桶集体限流，
+                // 抽样清理回收过期桶后恢复。
+                return;
             }
         }
         inner.buckets.insert(hashed, Bucket::new(now));

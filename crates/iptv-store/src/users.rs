@@ -133,7 +133,7 @@ impl Store {
                     .fetch_optional(&mut *tx)
                     .await?;
                     if plan_exists.is_none() {
-                        anyhow::bail!("plan not found: {plan_id}");
+                        anyhow::bail!("validation: plan not found: {plan_id}");
                     }
                 }
                 let insert_sql = "INSERT INTO app_user (username, password_hash, subscription_token, subscription_token_version, display_name, email, email_normalized, phone, plan_id, status, locale, theme, remark, expires_at, points_balance, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
@@ -679,7 +679,7 @@ impl Store {
             0
         };
         if !(-MAX_POINTS_DELTA..=MAX_POINTS_DELTA).contains(&points_delta) {
-            anyhow::bail!("points delta out of range: {points_delta}");
+            anyhow::bail!("validation: points delta out of range: {points_delta}");
         }
         // B44-L4：空串不再假清空——username/display_name/
         // locale/theme 为 NOT NULL 或登录标识，传空明确
@@ -693,7 +693,7 @@ impl Store {
                 .map(iptv_core::normalize_username)
                 .is_none_or(|v| v.is_empty())
         {
-            anyhow::bail!("username must not be empty");
+            anyhow::bail!("validation: username must not be empty");
         }
         for (field, value) in [
             ("display_name", &req.display_name),
@@ -701,7 +701,7 @@ impl Store {
             ("theme", &req.theme),
         ] {
             if value.as_ref().is_some_and(|v| v.trim().is_empty()) {
-                anyhow::bail!("{field} must not be empty");
+                anyhow::bail!("validation: {field} must not be empty");
             }
         }
         let phone = req
@@ -785,20 +785,40 @@ impl Store {
                 return Ok(UpdateUserOutcome::NotFound);
             };
             let cur_email = r_opt_string(&cur_row, "email")?;
-            // B44-L4：解绑/清到期的在飞影响——clear_plan
-            // 真解绑时结束在飞租约（旧套餐并发额度不
-            // 再播到租约过期，新播放按无套餐额度重新
-            // acquire）；clear_expires_at 把已过期用户
-            // 复活时递增凭据版本，过期前签发的旧播放
-            // 地址不随复活重新生效（未过期用户清到期
-            // 不动版本、不误杀在播地址）。
+            // B44-L4/B45-M3：解绑/换套餐/复活的在飞
+            // 影响见下 expires_revive/plan_transition。
             let cur_plan_id = r_opt_i64(&cur_row, "plan_id")?;
             let cur_expires_at = r_opt_i64(&cur_row, "expires_at")?;
-            let clear_plan_transition =
-                req.clear_plan && req.plan_id.is_none() && cur_plan_id.is_some();
-            let clear_expires_revive = req.clear_expires_at
-                && req.expires_at.is_none()
-                && cur_expires_at.is_some_and(|exp| exp <= epoch(Utc::now()));
+            // B45-M3：过渡面收全——
+            // ① 复活判定改为「现值已过期且新状态
+            // 未过期」，含 clear_expires_at 与把
+            // expires_at 延期到未来两路（旧版只认
+            // clear，延期复活不递增凭据版本，过期
+            // 前签发的播放地址随复活重新生效）；
+            // 未过期用户延期/清到期不动版本。
+            // ② 套餐变更（解绑、clear 与 plan_id
+            // 同传值优先、换档）一律结束在飞租约
+            // （旧版只认真解绑，降档后在飞租约按
+            // 旧套餐并发额度播到租约过期）；同套餐
+            // 重设不结束。升档同样结束、按新额度
+            // 重新 acquire，口径统一不比额度大小。
+            let now_epoch = epoch(Utc::now());
+            let cur_expired = cur_expires_at.is_some_and(|exp| exp <= now_epoch);
+            let new_expires_at = if req.expires_at.is_some() {
+                req.expires_at.map(epoch)
+            } else if req.clear_expires_at {
+                None
+            } else {
+                cur_expires_at
+            };
+            let expires_revive = cur_expired
+                && new_expires_at.is_none_or(|exp| exp > now_epoch);
+            let new_plan_id = if req.plan_id.is_some() || req.clear_plan {
+                req.plan_id
+            } else {
+                cur_plan_id
+            };
+            let plan_transition = new_plan_id != cur_plan_id;
             // 存量重复邮箱只有首行保留 email_normalized；
             // 邮箱未变时保留现值，无关编辑不撞唯一索引。
             let email_normalized = match &email {
@@ -824,10 +844,10 @@ impl Store {
                 .fetch_optional(&mut *tx)
                 .await?;
                 if plan_exists.is_none() {
-                    anyhow::bail!("plan not found: {plan_id}");
+                    anyhow::bail!("validation: plan not found: {plan_id}");
                 }
             }
-            if (revoke_needed || clear_expires_revive)
+            if (revoke_needed || expires_revive)
                 && self
                     .has_play_credential_column(tx.conn_mut())
                     .await?
@@ -939,10 +959,10 @@ impl Store {
                 self.revoke_all_portal_sessions_tx(&mut tx, id, None)
                     .await?;
                 self.end_active_playback_leases_tx(&mut tx, id).await?;
-            } else if clear_plan_transition {
-                // B44-L4：只结束租约不吊销门户会话——
-                // 用户仍可登录，新播放按解绑后额度
-                // 重新 acquire。
+            } else if plan_transition {
+                // B44-L4/B45-M3：只结束租约不吊销门户
+                // 会话——用户仍可登录，新播放按变更后
+                // 套餐额度重新 acquire。
                 self.end_active_playback_leases_tx(&mut tx, id).await?;
             }
             // B42-L5：事务内回读更新后行并随提交返回——

@@ -125,21 +125,39 @@ pub struct Metrics {
     pub audit_write_failures: AtomicU64,
 }
 
-/// A44-M1/C44-M4/M5：订阅清单缓存状态。`entry` 为
-/// (加载开始时刻, 清单)；`failed_at` 为最近加载失败时刻
-/// （负缓存窗内不再重试全量加载）；`waiters` 为无 stale
-/// 可回时等单飞加载的请求数（有界）；`generations` 为
-/// 在飞流钉住的清单代数计数（key=Arc 指针，限代数防
-/// 慢读流多代 Arc 同时驻留放大内存）。
+/// A45-M3/C45-L13①：订阅清单缓存条目双时间戳——
+/// `loaded_started` 为加载开始时刻（stale 上限 300 秒
+/// 从此起算，数据陈旧有界），`loaded_at` 为加载完成
+/// 时刻（新鲜窗 15 秒从此起算，慢加载成功至少换来
+/// 一段新鲜窗，不再出生即过期背靠背重载）。
+#[derive(Clone)]
+pub struct SubChannelsEntry {
+    pub loaded_started: std::time::Instant,
+    pub loaded_at: std::time::Instant,
+    pub channels: Arc<Vec<iptv_store::SubscriptionChannel>>,
+}
+
+/// C45-M1：在飞流钉住的一代清单（计数 + 清单本身 +
+/// 加载开始时刻）——代数满时可回已登记的最新代
+/// （stale 上限内）而非 429 全站，见 me.rs。
+pub struct SubGeneration {
+    pub count: usize,
+    pub loaded_started: std::time::Instant,
+    pub channels: Arc<Vec<iptv_store::SubscriptionChannel>>,
+}
+
+/// A44-M1/C44-M4/M5：订阅清单缓存状态。`failed_at` 为
+/// 最近加载失败时刻（负缓存窗内不再重试全量加载）；
+/// `waiters` 为无 stale 可回时等单飞加载的请求数
+/// （有界，RAII 守卫递减）；`generations` 为在飞流
+/// 钉住的清单代（key=Arc 指针，限代数防慢读流多代
+/// Arc 同时驻留放大内存）。
 #[derive(Default)]
 pub struct SubChannelsCache {
-    pub entry: Option<(
-        std::time::Instant,
-        Arc<Vec<iptv_store::SubscriptionChannel>>,
-    )>,
+    pub entry: Option<SubChannelsEntry>,
     pub failed_at: Option<std::time::Instant>,
     pub waiters: usize,
-    pub generations: std::collections::HashMap<usize, usize>,
+    pub generations: std::collections::HashMap<usize, SubGeneration>,
 }
 
 /// A44-M5/L13：known-good 缓存（条目 + owner 二级索引）。
@@ -161,8 +179,14 @@ impl KnownGoodCache {
     ) {
         if let Some((_, old_owner, _)) = self.entries.get(&entry_key) {
             if *old_owner != owner_hash {
-                if let Some(set) = self.by_owner.get_mut(old_owner) {
+                // A45-L5②：换 owner 后旧 owner 空集即删，
+                // 不随标识复用轮次缓慢累积。
+                let old_owner = old_owner.clone();
+                if let Some(set) = self.by_owner.get_mut(&old_owner) {
                     set.remove(&entry_key);
+                    if set.is_empty() {
+                        self.by_owner.remove(&old_owner);
+                    }
                 }
             }
         }
@@ -178,6 +202,31 @@ impl KnownGoodCache {
         if let Some(keys) = self.by_owner.remove(owner_hash) {
             for key in keys {
                 self.entries.remove(&key);
+            }
+        }
+    }
+
+    /// A45-L5①：按账号 id 清全部条目——改名/删号与并发
+    /// 登录竞态下按标识清可能漏掉新标识条目，按 id 清
+    /// 不依赖标识快照；rowid 复用+标识复用时旧条目不
+    /// 再重新生效。条目上限 1 万，线性扫可接受（改名/
+    /// 删号/重置低频）。user/admin id 同空间过清只丢
+    /// 优先通道，不影响鉴权。
+    pub fn forget_account(&mut self, account_id: i64) {
+        let keys: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, (_, _, id))| *id == account_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in keys {
+            if let Some((_, owner, _)) = self.entries.remove(&key) {
+                if let Some(set) = self.by_owner.get_mut(&owner) {
+                    set.remove(&key);
+                    if set.is_empty() {
+                        self.by_owner.remove(&owner);
+                    }
+                }
             }
         }
     }
@@ -214,8 +263,13 @@ impl SubTokenGoodCache {
     pub fn insert(&mut self, token_hash: String, exp: std::time::Instant, user_id: i64) {
         if let Some((_, old_user)) = self.entries.get(&token_hash) {
             if *old_user != user_id {
-                if let Some(set) = self.by_user.get_mut(old_user) {
+                // A45-L5②：换 user 后旧 user 空集即删。
+                let old_user = *old_user;
+                if let Some(set) = self.by_user.get_mut(&old_user) {
                     set.remove(&token_hash);
+                    if set.is_empty() {
+                        self.by_user.remove(&old_user);
+                    }
                 }
             }
         }
@@ -392,7 +446,9 @@ pub struct AppState {
     pub sub_channels_cache: std::sync::Mutex<SubChannelsCache>,
     /// A44-M1：订阅清单单飞加载锁（try_lock 判 leader，
     /// 等待者有界且优先回 stale，不串行重试全量加载）。
-    pub sub_channels_load_lock: tokio::sync::Mutex<()>,
+    /// A45-L11：Arc 化——leader 加载移 spawn 后台任务
+    /// 持 owned guard，请求取消不中断加载。
+    pub sub_channels_load_lock: Arc<tokio::sync::Mutex<()>>,
     /// A44-L13：串行信号量等待者计数（key 哈希 → 等待数）
     /// ——同 key 等待队列有界，洪泛不再无界堆积 handler。
     pub keyed_semaphore_waiters: std::sync::Mutex<std::collections::HashMap<String, usize>>,
@@ -559,7 +615,7 @@ impl AppState {
             login_fail_audit_ip_limiter: Arc::new(iptv_auth::RateLimiter::new(20, 60)),
             sub_global_semaphore: Arc::new(tokio::sync::Semaphore::new(32)),
             sub_channels_cache: std::sync::Mutex::new(SubChannelsCache::default()),
-            sub_channels_load_lock: tokio::sync::Mutex::new(()),
+            sub_channels_load_lock: Arc::new(tokio::sync::Mutex::new(())),
             keyed_semaphore_waiters: std::sync::Mutex::new(std::collections::HashMap::new()),
             admin_action_limiter: Arc::new(iptv_auth::RateLimiter::new(30, 60)),
             admin_revoked_before: std::sync::Mutex::new(std::collections::HashMap::new()),

@@ -146,6 +146,18 @@ impl From<anyhow::Error> for ApiError {
                 "source sync in progress, retry after sync finishes",
             );
         }
+        // B45-L4：batch 过滤器排队超时映射 429——
+        // 旧版落 500，客户端分不清可重试忙碌。
+        if e.chain().any(|c| {
+            let msg = c.to_string();
+            msg.starts_with(iptv_store::BATCH_BUSY_MARKER)
+                || msg.starts_with(iptv_store::SNAPSHOT_BUSY_MARKER)
+        }) {
+            return ApiError::new(
+                ErrorCode::RateLimited,
+                "too many concurrent batch operations, retry later",
+            );
+        }
         // A32-L8：store 层显式校验错误（validation: 前缀）
         // 映射 422，不再混成 500。
         if let Some(msg) = e.to_string().strip_prefix("validation: ") {
@@ -384,52 +396,98 @@ pub fn peer_trusts_forwarded(peer: Option<std::net::SocketAddr>) -> bool {
 ///
 /// 无可用 XFF 时回退 X-Real-IP → 直连对端。不可信对端
 /// 只认对端 IP。
+/// A45-L4：XFF 条目解析与网关 `parse_xff_entry` 同口径
+/// ——纯 IP、`[v6]:port`、`ipv4:port` 都认（部分反代
+/// append 带端口形态，旧版整跳截断丢弃其左侧真实链）。
+fn parse_xff_entry(entry: &str) -> Option<std::net::IpAddr> {
+    let e = entry.trim();
+    if let Ok(ip) = e.parse::<std::net::IpAddr>() {
+        return Some(normalize_ip(ip));
+    }
+    if let Some(rest) = e.strip_prefix('[') {
+        let (host, port) = rest.split_once("]:")?;
+        if port.parse::<u16>().is_ok() {
+            return host.parse::<std::net::IpAddr>().ok().map(normalize_ip);
+        }
+        return None;
+    }
+    if let Some((host, port)) = e.rsplit_once(':') {
+        if port.parse::<u16>().is_ok() {
+            if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+                return Some(std::net::IpAddr::V4(ip));
+            }
+        }
+    }
+    None
+}
+
 pub fn client_ip(headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> Option<String> {
     let peer_ip = peer.map(|p| normalize_ip(p.ip()));
     if !peer_trusts_forwarded(peer) {
         return peer_ip.map(|ip| ip.to_string());
     }
-    let parse = |s: &str| s.trim().parse::<std::net::IpAddr>().ok().map(normalize_ip);
-    let xff_values: Vec<&str> = headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .collect();
-    if !xff_values.is_empty() {
-        let joined = xff_values.join(",");
-        let entries: Vec<&str> = joined.split(',').collect();
-        let start = entries.len().saturating_sub(32);
+    // A45-L4：只从右收集末 32 项（不 join/collect 全量
+    // 超长 XFF）；非 UTF-8 头算非法跳截断（旧版
+    // filter_map 静默丢弃，可跳过截断采信左侧伪造项）。
+    let mut xff_present = false;
+    let mut tail: Vec<Option<&str>> = Vec::new();
+    for value in headers.get_all("x-forwarded-for").iter().rev() {
+        xff_present = true;
+        match value.to_str() {
+            Ok(text) => {
+                for entry in text.split(',').rev() {
+                    if tail.len() >= 32 {
+                        break;
+                    }
+                    tail.push(Some(entry));
+                }
+            }
+            Err(_) => {
+                if tail.len() < 32 {
+                    tail.push(None);
+                }
+            }
+        }
+        if tail.len() >= 32 {
+            break;
+        }
+    }
+    if xff_present {
         let mut chain: Vec<std::net::IpAddr> = Vec::new();
-        for entry in entries[start..].iter().rev() {
-            match parse(entry) {
+        for entry in &tail {
+            match entry.and_then(parse_xff_entry) {
                 Some(ip) => chain.push(ip),
                 None => break,
             }
         }
         chain.reverse();
-        if !chain.is_empty() {
-            if let Some(peer_ip) = peer_ip {
-                chain.push(peer_ip);
-            }
-            for hop in chain.iter().rev() {
-                if !ip_is_trusted_proxy(*hop) {
-                    return Some(hop.to_string());
-                }
-            }
-            // 全链可信：取倒数第二项（对端亲眼看到的上一
-            // 跳），无上一跳用对端/链尾本身。
-            let client = if chain.len() >= 2 {
-                chain[chain.len() - 2]
-            } else {
-                chain[0]
-            };
-            return Some(client.to_string());
+        if chain.is_empty() {
+            // A45-L4：XFF 在场但全非法/空——回对端，不再
+            // 回退采信可伪造的 X-Real-IP（网关同口径：
+            // XFF 在场即以链为准）。
+            return peer_ip.map(|ip| ip.to_string());
         }
+        if let Some(peer_ip) = peer_ip {
+            chain.push(peer_ip);
+        }
+        for hop in chain.iter().rev() {
+            if !ip_is_trusted_proxy(*hop) {
+                return Some(hop.to_string());
+            }
+        }
+        // 全链可信：取倒数第二项（对端亲眼看到的上一
+        // 跳），无上一跳用对端/链尾本身。
+        let client = if chain.len() >= 2 {
+            chain[chain.len() - 2]
+        } else {
+            chain[0]
+        };
+        return Some(client.to_string());
     }
     headers
         .get("x-real-ip")
         .and_then(|v| v.to_str().ok())
-        .and_then(parse)
+        .and_then(parse_xff_entry)
         .map(|ip| ip.to_string())
         .or_else(|| peer_ip.map(|ip| ip.to_string()))
 }
@@ -783,6 +841,18 @@ pub fn forget_login_known_good(state: &AppState, key: &str) {
         .forget_owner(&key_hash);
 }
 
+/// A45-L5①：按账号 id 失效已知好 IP——改名/删号/重置
+/// 时标识快照可能已变（改名后旧标识查不到行），按 id
+/// 直删不依赖快照。用户/管理员 id 同空间可能多清对方
+/// 同 id 条目，只失优先通道不影响鉴权。
+pub fn forget_login_known_good_by_account(state: &AppState, account_id: i64) {
+    state
+        .login_known_good_ips
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .forget_account(account_id);
+}
+
 /// A44-L13：keyed 串行信号量有界等待——同 key 等待者
 /// 上限 64，超限立即 None（调用方回 429）。旧版等待
 /// 队列无界，分布式同标识洪泛堆积 handler 任务/连接。
@@ -977,11 +1047,15 @@ pub fn forget_sub_token_good(state: &AppState, user_id: i64) {
 /// 重新登录签发的 Cookie（iat=cutoff）被判吊销且 12
 /// 小时内恒拒。iat 同步改毫秒（见 sign_admin_cookie）。
 pub fn revoke_admin_sessions(state: &AppState, admin_id: i64) {
-    state
+    // A45-L8：cutoff 单调不回退（时钟回拨时旧 cutoff
+    // 不被更小值覆盖放行已吊销 Cookie）。
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let mut map = state
         .admin_revoked_before
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(admin_id, chrono::Utc::now().timestamp_millis());
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(admin_id).or_insert(now_ms);
+    *entry = (*entry).max(now_ms);
 }
 
 /// v0.1.26（中1）：审计写统一入口——失败打 error 日志 + 指标
@@ -1497,9 +1571,19 @@ impl FromRequestParts<Arc<AppState>> for PortalAuth {
             if cache.len() >= 10_000 {
                 cache.retain(|_, at| at.elapsed() < std::time::Duration::from_secs(60));
             }
-            if cache.len() < 10_000 {
-                cache.insert(hash.to_string(), std::time::Instant::now());
+            // A45-L6：满表且全新鲜时淘汰最旧一条再登记
+            // ——旧版新无效 Cookie 永不进负缓存，每请求
+            // 都打 DB 查会话。
+            if cache.len() >= 10_000 && !cache.contains_key(hash) {
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest);
+                }
             }
+            cache.insert(hash.to_string(), std::time::Instant::now());
         };
         let hash_bytes: [u8; 32] = hex::decode(&hash)
             .unwrap_or_default()
@@ -1525,17 +1609,23 @@ impl FromRequestParts<Arc<AppState>> for PortalAuth {
             return Err(ApiError::new(ErrorCode::SessionExpired, "session expired"));
         }
         if session.user_id <= 0 {
+            // A45-L6：此路也进负缓存+失败桶（旧版漏记，
+            // 同 Cookie 每请求打 DB 且不计失败）。
+            record_auth_failure(state, &hash);
             return Err(ApiError::new(
                 ErrorCode::SessionExpired,
                 "session not bound to user",
             ));
         }
-        let user = state
-            .store
-            .get_user(session.user_id)
-            .await
-            .map_err(ApiError::from)?
-            .ok_or_else(|| ApiError::new(ErrorCode::SessionExpired, "user not found"))?;
+        let user = match state.store.get_user(session.user_id).await {
+            Ok(Some(user)) => user,
+            Ok(None) => {
+                // A45-L6：用户已删也进负缓存+失败桶。
+                record_auth_failure(state, &hash);
+                return Err(ApiError::new(ErrorCode::SessionExpired, "user not found"));
+            }
+            Err(e) => return Err(ApiError::from(e)),
+        };
         // v0.1.18 M2：停用/过期用户的门户会话无效——管理员封号后已登
         // 录会话不再续期、不得再调任何 PortalAuth 接口（播放端另有
         // `ensure_user_can_play` 挡着；此处补门户侧）。
@@ -1583,10 +1673,18 @@ impl FromRequestParts<Arc<AppState>> for PortalAuth {
         // expires-created 明显超过 portal TTL 的才是
         // remember 会话（设置变更后近似判定，误差只影响
         // 上限档位不影响鉴权）。
-        let initial_days = session
+        // A45-L7：initial 向上取整——expires-created 带
+        // 分数天时 floor 使 cap 比现 expires 早近 1 天，
+        // touch 反把会话缩短。
+        let initial_secs = session
             .expires_at
             .signed_duration_since(session.created_at)
-            .num_days();
+            .num_seconds();
+        let initial_days = if initial_secs <= 0 {
+            0
+        } else {
+            (initial_secs + 86_399) / 86_400
+        };
         let effective_cap_days = if initial_days > slide_days.max(1) + 1 {
             cap_days.max(1)
         } else {
@@ -1608,9 +1706,11 @@ impl FromRequestParts<Arc<AppState>> for PortalAuth {
                 ApiError::new(ErrorCode::Internal, "portal_session_ttl_days out of range")
             })?)
         .min(cap)
-        // A35-L10：滑动续期只延长不缩短——记住设备会话
-        // 初始 90 天，旧版首次鉴权就被压到 now+7 天。
-        .max(session.expires_at.min(cap));
+        // A35-L10/A45-L7：滑动续期只延长不缩短——与现
+        // expires 取 max（不再先与 cap 取 min）：管理员
+        // 把 cap 调小到已过时刻时 touch 不写过去时刻，
+        // 会话在原 expires 自然到期、不再续期。
+        .max(session.expires_at);
         // v0.1.17 写放大节流：60 秒内已 touch 过直接跳过，不写库；
         // 滑动续期最多延迟 60 秒，会话有效期（默认 7 天）不受影响。
         if now
@@ -1702,10 +1802,43 @@ impl FromRequestParts<Arc<AppState>> for AdminAuth {
 /// 供吊销表按签发时刻判定；旧格式 admin|exp 验签时
 /// iat 按 exp-12h 近似，升级不踢全部管理员）。
 pub fn sign_admin_cookie(secret: &str, admin_id: i64, exp_epoch: i64) -> String {
+    // A44-L7：iat 记毫秒，与吊销 cutoff 同精度。
+    sign_admin_cookie_at(
+        secret,
+        admin_id,
+        exp_epoch,
+        chrono::Utc::now().timestamp_millis(),
+    )
+}
+
+/// A45-L8：登录签发走此入口——吊销与重新登录落在同一
+/// 毫秒时 iat=cutoff 被判吊销（12 小时恒拒）；iat 取
+/// max(now, cutoff+1) 保证新 Cookie 恒晚于 cutoff，
+/// 旧 Cookie 仍被吊销。+1ms 在验签未来容差内。
+pub fn sign_admin_cookie_for(
+    state: &AppState,
+    secret: &str,
+    admin_id: i64,
+    exp_epoch: i64,
+) -> String {
+    let cutoff = state
+        .admin_revoked_before
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&admin_id)
+        .copied();
+    let iat = match cutoff {
+        Some(c) => chrono::Utc::now()
+            .timestamp_millis()
+            .max(c.saturating_add(1)),
+        None => chrono::Utc::now().timestamp_millis(),
+    };
+    sign_admin_cookie_at(secret, admin_id, exp_epoch, iat)
+}
+
+fn sign_admin_cookie_at(secret: &str, admin_id: i64, exp_epoch: i64, iat: i64) -> String {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
-    // A44-L7：iat 记毫秒，与吊销 cutoff 同精度。
-    let iat = chrono::Utc::now().timestamp_millis();
     let msg = format!("{admin_id}|{iat}|{exp_epoch}");
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac key");
     mac.update(msg.as_bytes());
@@ -2846,6 +2979,25 @@ mod csrf_tests {
         // 正常链：首个不可信跳。
         let h = headers(&[("x-forwarded-for", "9.9.9.9, 1.2.3.4, 127.0.0.2")]);
         assert_eq!(client_ip(&h, Some(loopback)).as_deref(), Some("1.2.3.4"));
+        // A45-L4：ip:port / [v6]:port 跳与网关同口径。
+        let h = headers(&[("x-forwarded-for", "9.9.9.9, 1.2.3.4:5678, 127.0.0.2")]);
+        assert_eq!(client_ip(&h, Some(loopback)).as_deref(), Some("1.2.3.4"));
+        let h = headers(&[("x-forwarded-for", "[2001:db8::1]:5678")]);
+        assert_eq!(
+            client_ip(&h, Some(loopback)).as_deref(),
+            Some("2001:db8::1")
+        );
+        // XFF 在场全非法：回对端，不采信 X-Real-IP。
+        let h = headers(&[("x-forwarded-for", "garbage"), ("x-real-ip", "1.2.3.4")]);
+        assert_eq!(client_ip(&h, Some(loopback)).as_deref(), Some("127.0.0.1"));
+        // 非 UTF-8 XFF 头算非法跳截断：其左侧伪造项不采信。
+        let mut h = HeaderMap::new();
+        h.append("x-forwarded-for", "9.9.9.9".parse().unwrap());
+        h.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
+        );
+        assert_eq!(client_ip(&h, Some(loopback)).as_deref(), Some("127.0.0.1"));
     }
 
     #[test]
@@ -2882,6 +3034,12 @@ mod csrf_tests {
         let tampered = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(format!("{}|extra", String::from_utf8(raw).unwrap()));
         assert!(verify_admin_cookie("test-secret-test-secret-test-secret", &tampered).is_none());
+        // A45-L8：iat=cutoff+1 的新 Cookie 验签 iat 恒
+        // 大于 cutoff（吊销判定 issued_at <= cutoff 不误杀）。
+        let cutoff = chrono::Utc::now().timestamp_millis();
+        let fresh = sign_admin_cookie_at("test-secret-test-secret-test-secret", 7, exp, cutoff + 1);
+        let (_, iat) = verify_admin_cookie("test-secret-test-secret-test-secret", &fresh).unwrap();
+        assert!(iat > cutoff);
     }
 
     #[test]

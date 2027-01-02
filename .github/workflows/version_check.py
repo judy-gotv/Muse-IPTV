@@ -287,7 +287,15 @@ def main(argv):
     check_first_line(errors, "README.md", version)
     check_first_line(errors, ".env.example", version)
     check_first_line(errors, "docs/ACCEPTANCE.md", version)
-    for rel in ("README.md", ".env.example", "docs/ACCEPTANCE.md"):
+    # B45-L14: body scan covers every docs/*.md, not only the
+    # three first-line files; a docs page naming a newer or
+    # "current" version than the workspace used to ship stale.
+    body_files = ["README.md", ".env.example"]
+    docs_dir = os.path.join(ROOT, "docs")
+    if os.path.isdir(docs_dir):
+        body_files += ["docs/" + name for name in sorted(os.listdir(docs_dir))
+                       if name.endswith(".md")]
+    for rel in body_files:
         check_body_versions(errors, rel, version)
     check_tauri(errors, version)
     check_cargo_lock(errors, version)

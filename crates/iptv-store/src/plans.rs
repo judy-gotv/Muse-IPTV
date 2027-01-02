@@ -273,10 +273,7 @@ impl Store {
                     }
                     if attempt < 2 && (unique || is_deadlock_error(&e) || saw_uncertain) {
                         last_err = Some(e);
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            50 * (attempt as u64 + 1),
-                        ))
-                        .await;
+                        tokio::time::sleep(deadlock_backoff(attempt as u64)).await;
                     } else {
                         return Err(e);
                     }
@@ -666,27 +663,66 @@ impl Store {
             if sets.is_empty() {
                 return self.get_group(id).await;
             }
-            let sql = format!("UPDATE channel_group SET {} WHERE id = ?", sets.join(", "));
-            let sql = ph(&sql, self.dialect);
-            let mut q = sqlx::query(&sql);
-            if let Some(v) = req.sort_weight {
-                q = q.bind(i64::from(v));
+            // B45-L5：直写改事务内锁行更新+回读随
+            // 提交返回——旧版直写后另查，并发删组
+            // 时成功却误 404。
+            let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+            let result = async {
+                let exists: Option<i64> = sqlx::query_scalar(&ph(
+                    &format!(
+                        "SELECT id FROM channel_group WHERE id = ?{}",
+                        for_update(self.dialect)
+                    ),
+                    self.dialect,
+                ))
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if exists.is_none() {
+                    return Ok::<Option<ChannelGroup>, anyhow::Error>(None);
+                }
+                let sql = format!("UPDATE channel_group SET {} WHERE id = ?", sets.join(", "));
+                let sql = ph(&sql, self.dialect);
+                let mut q = sqlx::query(&sql);
+                if let Some(v) = req.sort_weight {
+                    q = q.bind(i64::from(v));
+                }
+                if let Some(v) = &req.icon {
+                    q = q.bind(v.clone());
+                }
+                if let Some(v) = req.is_default {
+                    q = q.bind(i64::from(v));
+                }
+                q.bind(id).execute(&mut *tx).await?;
+                let row = sqlx::query(&ph(
+                    &format!("SELECT {GROUP_COLS} FROM channel_group WHERE id = ?"),
+                    self.dialect,
+                ))
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+                Ok::<Option<ChannelGroup>, anyhow::Error>(Some(row_to_group(&row)?))
             }
-            if let Some(v) = &req.icon {
-                q = q.bind(v.clone());
-            }
-            if let Some(v) = req.is_default {
-                q = q.bind(i64::from(v));
-            }
-            q.bind(id).execute(&self.pool).await?;
-            return self.get_group(id).await;
+            .await;
+            return match result {
+                Ok(group) => {
+                    tx.commit()
+                        .await
+                        .map_err(|e| commit_uncertain("update_group", e))?;
+                    Ok(group)
+                }
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    Err(e)
+                }
+            };
         }
         // 改名/设默认：事务内重读旧名 + 更新组行 + 写 pending，
         // 提交后分批级联。B-L2：撞默认唯一/死锁整事务重试。
         let mut last_err = None;
         for attempt in 0..3 {
             match self.update_group_tx(id, req).await {
-                Ok(rename) => {
+                Ok((rename, group)) => {
                     if rename.is_some() {
                         // B32-M6：经 CAS 认领续跑本组 pending
                         // （多进程互斥），不再直跑+无条件清。
@@ -695,7 +731,9 @@ impl Store {
                         let blocks = self.resume_pending_group_renames_locked().await?;
                         check_pending_blocks(&blocks, Some(id), None)?;
                     }
-                    return self.get_group(id).await;
+                    // B45-L5：组行事务内回读随提交返回，
+                    // 级联期间并发删组不再成功误 404。
+                    return Ok(group);
                 }
                 Err(e) => {
                     // B37-L8：pending 阻塞确定未提交，不走
@@ -719,10 +757,7 @@ impl Store {
                     }
                     if attempt < 2 && (is_unique_violation_error(&e) || is_deadlock_error(&e)) {
                         last_err = Some(e);
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            50 * (attempt as u64 + 1),
-                        ))
-                        .await;
+                        tokio::time::sleep(deadlock_backoff(attempt as u64)).await;
                     } else {
                         return Err(e);
                     }
@@ -736,7 +771,7 @@ impl Store {
         &self,
         id: i64,
         req: &UpdateGroupRequest,
-    ) -> anyhow::Result<Option<(String, String)>> {
+    ) -> anyhow::Result<(Option<(String, String)>, Option<ChannelGroup>)> {
         let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
         let result = async {
             // B37-M1/M2：统一锁序锚行 → 组行 → pending
@@ -754,7 +789,9 @@ impl Store {
             .fetch_optional(&mut *tx)
             .await?;
             let Some(current_name) = current_name else {
-                return Ok::<Option<(String, String)>, anyhow::Error>(None);
+                return Ok::<(Option<(String, String)>, Option<ChannelGroup>), anyhow::Error>((
+                    None, None,
+                ));
             };
             if req.is_default == Some(true) {
                 sqlx::query(&ph(
@@ -821,7 +858,15 @@ impl Store {
                 self.write_group_rename_pending_tx(&mut tx, id, old_name, new_name)
                     .await?;
             }
-            Ok(rename)
+            // B45-L5：事务内回读组行随提交返回。
+            let row = sqlx::query(&ph(
+                &format!("SELECT {GROUP_COLS} FROM channel_group WHERE id = ?"),
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            Ok((rename, Some(row_to_group(&row)?)))
         }
         .await;
         match result {

@@ -119,3 +119,4 @@ common-channel-available = 頻道可用
 common-channel-unavailable = 頻道不可用
 common-first-page = « 首頁
 common-last-page = 末頁 »
+common-page-out-of-range = 這一頁超出範圍

@@ -119,3 +119,4 @@ common-channel-available = 채널 사용 가능
 common-channel-unavailable = 채널 사용 불가
 common-first-page = « 처음
 common-last-page = 마지막 »
+common-page-out-of-range = 이 페이지는 범위를 벗어났습니다

@@ -412,6 +412,45 @@ fn csrf_origin_rejected(headers: &HeaderMap, has_session: bool, trust_forwarded:
     }
 }
 
+/// G45-M4/F45-L4：转发头按对端 gating 消毒（纯函数，
+/// 就地改写请求头）——只有 loopback 对端（单端口网关
+/// 同机转发，网关已覆写单值 XFF/XFH/XFP）才采信入站
+/// 转发头；非 loopback 直连暴露时客户端自带的
+/// X-Forwarded-* / X-Real-IP 一律不可信：XFF/X-Real-IP
+/// 改写为直连对端 IP，XFH 回落 Host，XFP 及其余
+/// x-forwarded-* 家族剥除。下游 handler/server fn 的
+/// backend 转发读到的即消毒后值，API 按 IP 限流分桶/
+/// 审计 IP/订阅 URL host 不再可伪造（与 CSRF 侧
+/// trust_forwarded 同口径）。无 ConnectInfo 时同样
+/// 不信任（peer=None：转发头全剥，不写 XFF）。
+fn sanitize_forwarded_headers(headers: &mut HeaderMap, peer: Option<std::net::IpAddr>) {
+    if peer.is_some_and(|ip| ip.is_loopback()) {
+        return;
+    }
+    let host = headers.get(header::HOST).cloned();
+    let names: Vec<header::HeaderName> = headers
+        .keys()
+        .filter(|name| {
+            name.as_str().starts_with("x-forwarded-")
+                || name.as_str() == "x-real-ip"
+                || name.as_str() == "forwarded"
+        })
+        .cloned()
+        .collect();
+    for name in names {
+        headers.remove(&name);
+    }
+    if let Some(ip) = peer {
+        if let Ok(v) = header::HeaderValue::from_str(&ip.to_string()) {
+            headers.insert("x-forwarded-for", v.clone());
+            headers.insert("x-real-ip", v);
+        }
+    }
+    if let Some(host) = host {
+        headers.insert("x-forwarded-host", host);
+    }
+}
+
 /// m14 双提交 Cookie（§13）：浏览器写请求的第一道防线在 SSR 层。
 ///
 /// 浏览器→SSR 的写请求分两类，都过这个中间件：
@@ -430,7 +469,15 @@ fn csrf_origin_rejected(headers: &HeaderMap, has_session: bool, trust_forwarded:
 /// token 交给浏览器，之后的 SSR→API 转发才能带上双提交头；旧会话
 /// （部署前已登录、尚无该 Cookie）也在下一次响应里自动补发，无需重新登录。
 /// 退出时由各 logout handler 清掉该 Cookie（见下）。
-async fn csrf_middleware(req: Request, next: Next) -> Response {
+async fn csrf_middleware(mut req: Request, next: Next) -> Response {
+    // G45-M4：先按对端消毒转发头（非 loopback 不采信
+    // 入站 XFF/XFH/XFP），CSRF 判定与下游 backend
+    // 转发读同一份消毒后请求头。
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    sanitize_forwarded_headers(req.headers_mut(), peer_ip);
     let headers = req.headers().clone();
     // F44-L7：转发头只信任 loopback 对端（单端口网关
     // 同机转发）；无 ConnectInfo 时不信任。
@@ -1463,6 +1510,36 @@ mod tests {
         assert_eq!(safe_redirect("/\t/evil.com", "/me"), "/me");
         assert_eq!(safe_redirect("/me\nSet-Cookie: x", "/me"), "/me");
         assert_eq!(safe_redirect("https://evil.com", "/me"), "/me");
+    }
+
+    #[test]
+    fn g45_forwarded_headers_peer_gating() {
+        // G45-M4：非 loopback 对端伪造 XFF/XFH/XFP
+        // 被改写/剥除；loopback（网关）原样保留；
+        // 无对端信息全剥。
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "example.com:8081".parse().unwrap());
+        h.insert("x-forwarded-for", "1.2.3.4".parse().unwrap());
+        h.insert("x-real-ip", "1.2.3.4".parse().unwrap());
+        h.insert("x-forwarded-host", "evil.example".parse().unwrap());
+        h.insert("x-forwarded-proto", "https".parse().unwrap());
+        sanitize_forwarded_headers(&mut h, Some("203.0.113.7".parse().unwrap()));
+        assert_eq!(h.get("x-forwarded-for").unwrap(), "203.0.113.7");
+        assert_eq!(h.get("x-real-ip").unwrap(), "203.0.113.7");
+        assert_eq!(h.get("x-forwarded-host").unwrap(), "example.com:8081");
+        assert!(h.get("x-forwarded-proto").is_none());
+
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", "198.51.100.9".parse().unwrap());
+        h.insert("x-forwarded-proto", "https".parse().unwrap());
+        sanitize_forwarded_headers(&mut h, Some("127.0.0.1".parse().unwrap()));
+        assert_eq!(h.get("x-forwarded-for").unwrap(), "198.51.100.9");
+        assert_eq!(h.get("x-forwarded-proto").unwrap(), "https");
+
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", "1.2.3.4".parse().unwrap());
+        sanitize_forwarded_headers(&mut h, None);
+        assert!(h.get("x-forwarded-for").is_none());
     }
 
     #[test]

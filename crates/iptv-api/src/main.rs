@@ -55,10 +55,19 @@ async fn main() -> anyhow::Result<()> {
     });
     // 首次启动建超管（仅当库里一个管理员都没有时）。
     if state.store.list_admins().await?.is_empty() {
-        if let (Ok(user), Ok(pass)) = (
+        // v0.1.46 B45-M6：compose 透传未设变量为空串，空 user/pass
+        // 视为未设（走下方 warn），不再 bail 拒启动；非空但不合规
+        // 仍 bail（fail-closed，不建弱口令超管）。
+        let bootstrap = match (
             std::env::var("IPTV_ADMIN_USER"),
             std::env::var("IPTV_ADMIN_PASSWORD"),
         ) {
+            (Ok(user), Ok(pass)) if !user.trim().is_empty() && !pass.is_empty() => {
+                Some((user, pass))
+            }
+            _ => None,
+        };
+        if let Some((user, pass)) = bootstrap {
             // A32-L6：引导管理员与 create_admin 同校验——
             // 用户名规范化 [a-z0-9._-]{3,64}、密码长度口径
             // 一致，不再绕过建出无法登录/影子号。

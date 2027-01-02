@@ -17,8 +17,8 @@ use bytes::Bytes;
 use chrono::Utc;
 use futures_util::{Stream, StreamExt};
 use iptv_core::{
-    decrypt_segment_token, is_sensitive_header, pin_target, redirect_allowed, same_origin,
-    sign_segment_url, verify_segment_url, verify_user_play_url,
+    allow_timeout_fallback, decrypt_segment_token, is_sensitive_header, pin_targets,
+    redirect_allowed, same_origin, sign_segment_url, verify_segment_url, verify_user_play_url,
 };
 use iptv_dto::ErrorCode;
 use iptv_store::{ChargeOutcome, NewAuditLog, PlaybackLease, UserAccount};
@@ -559,15 +559,21 @@ async fn fetch_manifest_rewritten(
     // 回源，防过载烧上游），读体槽（8）拿到响应头后才取。
     let fetch_permit = acquire_manifest_fetch_permit(deadline).await?;
     let (resp, final_url) = fetch_checked(upstream, anchor_origin, src_headers, deadline).await?;
-    // fetch 段结束即释放（读体/改写只占读体槽+改写许可）。
-    drop(fetch_permit);
     if !resp.status().is_success() {
         return Err(ApiError::new(
             ErrorCode::SourceUnavailable,
             "upstream manifest unavailable",
         ));
     }
+    // A45-M2/C45-M4：fetch 许可持有到读体槽取得为止
+    // （两段重叠）——旧版拿到响应头即释放，读体槽满时
+    // 至多 16 路已回源请求持连接等槽 5 秒 429、播放器
+    // 重试再烧一轮 fetch，上游放大至约 3 倍。重叠后等
+    // 槽者占 fetch 许可，新请求在回源前排队/快速失败，
+    // 不再烧上游。槽取得后释放 fetch（读体/改写只占
+    // 读体槽+改写许可）；槽持有者不需 fetch 许可，无死锁。
     let _slot = acquire_manifest_slot(deadline).await?;
+    drop(fetch_permit);
     let encoding = manifest_encoding(&resp);
     let bytes = read_capped(resp, MANIFEST_MAX_BYTES, deadline).await?;
     let permit = acquire_rewrite_permit(deadline).await?;
@@ -629,13 +635,20 @@ async fn acquire_manifest_fetch_permit(
             "upstream fetch timed out",
         ));
     }
-    tokio::time::timeout(
-        remaining.min(Duration::from_secs(2)),
-        manifest_fetch_semaphore().clone().acquire_owned(),
-    )
-    .await
-    .map_err(|_| ApiError::new(ErrorCode::RateLimited, "upstream manifest fetch busy"))?
-    .map_err(|_| ApiError::new(ErrorCode::Internal, "internal error"))
+    // C45-L5：deadline 剩余不足等待上限时，超时是上游
+    // 总预算耗尽而非本地 busy——回 502，切备循环不再
+    // 把真超时当 busy 放弃试备端点。
+    let wait = remaining.min(Duration::from_secs(2));
+    tokio::time::timeout(wait, manifest_fetch_semaphore().clone().acquire_owned())
+        .await
+        .map_err(|_| {
+            if remaining <= Duration::from_secs(2) {
+                ApiError::new(ErrorCode::SourceUnavailable, "upstream fetch timed out")
+            } else {
+                ApiError::new(ErrorCode::RateLimited, "upstream manifest fetch busy")
+            }
+        })?
+        .map_err(|_| ApiError::new(ErrorCode::Internal, "internal error"))
 }
 
 /// C42-M3：嗅探确认清单后取槽的快速失败版——回源已发生，
@@ -673,18 +686,22 @@ async fn acquire_semaphore_bounded(
             "upstream fetch timed out",
         ));
     }
-    tokio::time::timeout(
-        remaining.min(Duration::from_secs(5)),
-        sem.clone().acquire_owned(),
-    )
-    .await
-    .map_err(|_| {
-        // C37-M7：busy 用 RateLimited 与上游故障区分，清单
-        // 切备循环据此快速失败不切备；分片变体路径同样
-        // 回 429 可重试而非 502。
-        ApiError::new(ErrorCode::RateLimited, "upstream manifest rewrite busy")
-    })?
-    .map_err(|_| ApiError::new(ErrorCode::Internal, "internal error"))
+    // C45-L5：同 fetch 许可——deadline 剩余不足 5 秒
+    // 等待上限时超时回 502，不误分类为 busy。
+    let wait = remaining.min(Duration::from_secs(5));
+    tokio::time::timeout(wait, sem.clone().acquire_owned())
+        .await
+        .map_err(|_| {
+            if remaining <= Duration::from_secs(5) {
+                ApiError::new(ErrorCode::SourceUnavailable, "upstream fetch timed out")
+            } else {
+                // C37-M7：busy 用 RateLimited 与上游故障区分，清单
+                // 切备循环据此快速失败不切备；分片变体路径同样
+                // 回 429 可重试而非 502。
+                ApiError::new(ErrorCode::RateLimited, "upstream manifest rewrite busy")
+            }
+        })?
+        .map_err(|_| ApiError::new(ErrorCode::Internal, "internal error"))
 }
 
 /// C-M6/C-L4：解压（gzip/deflate）+ 验 HLS + 改写在
@@ -1004,6 +1021,87 @@ fn decompress_head(bytes: &[u8], encoding: &ManifestEncoding) -> Vec<u8> {
     }
 }
 
+/// A45-L12/C45-L6：编码体嗅探流式判定——解压输出只
+/// 扫描不物化：前导空白/BOM 只计数跳过（上限
+/// SNIFF_PLAIN_CAP 扫描量），收集首个非空白起至多
+/// 8 字节交 sniff_head_decision。旧版每档几何重试
+/// 在 async worker 同步物化至多 1MB 输出（链式 3 层
+/// ×7 档），现单层零大分配；链式中间层仍物化
+/// （封顶 1MB），末层流式。
+fn sniff_encoded_decision(bytes: &[u8], encoding: &ManifestEncoding, eof: bool) -> Option<bool> {
+    use std::io::Read as _;
+    fn stream_decision(mut r: Box<dyn std::io::Read + '_>, eof: bool) -> (Option<bool>, usize) {
+        let mut collected: Vec<u8> = Vec::new();
+        let mut scanned = 0usize;
+        let mut buf = [0u8; 8192];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    scanned += n;
+                    for &b in &buf[..n] {
+                        if collected.is_empty()
+                            && matches!(b, b'\r' | b'\n' | b' ' | b'\t' | 0xef | 0xbb | 0xbf)
+                        {
+                            continue;
+                        }
+                        collected.push(b);
+                        if collected.len() >= 8 {
+                            return (sniff_head_decision(&collected, false), scanned);
+                        }
+                    }
+                    if let Some(d) = sniff_head_decision(&collected, false) {
+                        return (Some(d), scanned);
+                    }
+                    if scanned >= SNIFF_PLAIN_CAP {
+                        // 空白扫描封顶：判定不了，等更多
+                        // 压缩字节/EOF（head 上限兜底）。
+                        return (eof.then_some(false), scanned);
+                    }
+                }
+            }
+        }
+        // 解压流结束/截断：以现有收集判定；收集为空
+        // （全空白或尚无输出）时非 EOF 继续等字节。
+        if collected.is_empty() {
+            return (eof.then_some(false), scanned);
+        }
+        (sniff_head_decision(&collected, eof), scanned)
+    }
+    match encoding {
+        ManifestEncoding::Gzip => {
+            stream_decision(Box::new(flate2::read::MultiGzDecoder::new(bytes)), eof).0
+        }
+        ManifestEncoding::Deflate => {
+            // zlib 包装优先；零输出（raw deflate 形态）
+            // 时回退 raw 流式重试。
+            let (decision, scanned) =
+                stream_decision(Box::new(flate2::read::ZlibDecoder::new(bytes)), eof);
+            if scanned == 0 {
+                stream_decision(Box::new(flate2::read::DeflateDecoder::new(bytes)), eof).0
+            } else {
+                decision
+            }
+        }
+        ManifestEncoding::Chain(chain) => {
+            // 中间层物化（封顶），末层流式判定。
+            let mut cur = bytes.to_vec();
+            let mut iter = chain.iter().rev().peekable();
+            while let Some(enc) = iter.next() {
+                if iter.peek().is_none() {
+                    return sniff_encoded_decision(&cur, enc, eof);
+                }
+                cur = decompress_head(&cur, enc);
+                if cur.is_empty() {
+                    return eof.then_some(false);
+                }
+            }
+            eof.then_some(false)
+        }
+        ManifestEncoding::None | ManifestEncoding::Unsupported => sniff_head_decision(bytes, eof),
+    }
+}
+
 /// C42-L9：Range 是否从 0 开始（bytes=0- / bytes=0-123）——
 /// 只有这类请求能嗅探首部判定清单。
 fn range_starts_at_zero(range: Option<&header::HeaderValue>) -> bool {
@@ -1114,34 +1212,6 @@ where
     }))
 }
 
-/// C42-L8/C44-L7：本跳请求是否可在头超时后换 IP 重发——
-/// 无 query/userinfo、path 无疑似一次性 token 段、且本跳
-/// 实际发送的头全为跨源安全头才允许（旧版按源头全集
-/// 判定，跨源已被剥离的敏感头也禁回退，纯可用性损失；
-/// path 内嵌 token 旧版仍换 IP 重发可被消费）。
-fn allow_timeout_fallback(url: &reqwest::Url, hop_headers: &[(String, String)]) -> bool {
-    let hop_sensitive = hop_headers.iter().any(|(n, _)| {
-        is_sensitive_header(n)
-            || !is_cross_origin_safe_header(n)
-            || n.eq_ignore_ascii_case("referer")
-    });
-    // path 段疑似 token：≥32 字符的字母数字/-/_ 段，或含
-    // '=' 的长段（base64/签名形态）。普通频道路径段远短于此。
-    let path_has_token = url.path_segments().is_some_and(|mut segments| {
-        segments.any(|seg| {
-            seg.len() >= 32
-                && seg
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '=' | '.'))
-        })
-    });
-    !hop_sensitive
-        && !path_has_token
-        && url.query().is_none()
-        && url.username().is_empty()
-        && url.password().is_none()
-}
-
 async fn fetch_checked(
     url: &str,
     anchor_origin: &reqwest::Url,
@@ -1150,12 +1220,6 @@ async fn fetch_checked(
 ) -> Result<(reqwest::Response, String), ApiError> {
     // 中3：源 headers 以锚定 origin（主端点）为准逐跳过滤。
     let origin = anchor_origin.clone();
-    // 低10：Referer 也算降级敏感头（https→http 不明文发出）。
-    let has_sensitive = src_headers.iter().any(|(n, _)| {
-        is_sensitive_header(n)
-            || !is_cross_origin_safe_header(n)
-            || n.eq_ignore_ascii_case("referer")
-    });
     let mut current = url.to_string();
     for _ in 0..=3 {
         // 中4（v0.1.27）：总预算罩住 DNS+等头+重定向段——
@@ -1189,7 +1253,7 @@ async fn fetch_checked(
             &parsed,
             &ips,
             deadline,
-            allow_timeout_fallback(&parsed, &hop_headers),
+            allow_timeout_fallback(&parsed, hop_headers.iter().map(|(n, _)| n.as_str())),
             |client| {
                 let mut req = client
                     .get(&current)
@@ -1216,7 +1280,17 @@ async fn fetch_checked(
             let next = base.join(&loc).map_err(|_| {
                 ApiError::new(iptv_dto::ErrorCode::SourceUnavailable, "bad redirect url")
             })?;
-            if !redirect_allowed(&base, &next, has_sensitive) {
+            if !redirect_allowed(
+                &base,
+                &next,
+                // C45-L7：降级判定按本跳实际发送头（已剥离/
+                // 无效头不误禁）；Referer 也算降级敏感头。
+                hop_headers.iter().any(|(n, _)| {
+                    is_sensitive_header(n)
+                        || !is_cross_origin_safe_header(n)
+                        || n.eq_ignore_ascii_case("referer")
+                }),
+            ) {
                 return Err(ApiError::new(
                     iptv_dto::ErrorCode::SourceUnavailable,
                     "redirect downgrade with credentials refused",
@@ -1679,6 +1753,66 @@ fn is_manifest_response(url: &reqwest::Url, content_type: Option<&str>) -> bool 
             .unwrap_or(false)
 }
 
+/// A45-M2/C45-L5：分片 fetch 是否须先取清单 fetch
+/// 许可（24）——清单后缀目标与无/未知后缀（靠嗅探
+/// 确认、可能是变体清单）目标纳入，慢源嗅探回源
+/// 并发不再只受每用户许可钳制；已知媒体后缀
+/// （.ts/.m4s 等真分片常态）豁免，不把全站分片
+/// 头部并发压到 24。
+fn needs_manifest_fetch_permit(url: &reqwest::Url) -> bool {
+    if is_manifest_response(url, None) {
+        return true;
+    }
+    let path = url.path().to_ascii_lowercase();
+    let last = path.rsplit('/').next().unwrap_or("");
+    match last.rsplit_once('.') {
+        Some((_, ext))
+            if !ext.is_empty()
+                && ext.len() <= 5
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            !matches!(
+                ext,
+                "ts" | "m2ts"
+                    | "mts"
+                    | "m4s"
+                    | "mp4"
+                    | "mov"
+                    | "mkv"
+                    | "webm"
+                    | "aac"
+                    | "mp3"
+                    | "flac"
+                    | "ogg"
+                    | "opus"
+                    | "wav"
+                    | "key"
+                    | "bin"
+                    | "dat"
+                    | "seg"
+                    | "chunk"
+                    | "part"
+                    | "cmfv"
+                    | "cmfa"
+                    | "m4a"
+                    | "m4v"
+                    | "avi"
+                    | "flv"
+                    | "wmv"
+                    | "mpg"
+                    | "mpeg"
+                    | "3gp"
+                    | "jpg"
+                    | "jpeg"
+                    | "png"
+                    | "gif"
+                    | "webp"
+            )
+        }
+        _ => true,
+    }
+}
+
 /// 首个成功分片扣费：事务内锁租约、写凭据、扣余额、标记已扣。
 /// 余额不足整事务回滚，调用方不送分片；审计 actor 为 user:{id}。
 /// A35-L6：本实例是否已确认扣费且审计已落（内存登记）。
@@ -2011,17 +2145,17 @@ pub async fn proxy_segment(
     let deadline = tokio::time::Instant::now() + MANIFEST_TOTAL_BUDGET;
     let has_range = range.is_some();
     let range_zero = range_starts_at_zero(range.as_ref());
-    // C42-M3/C44-M2：目标 URL 已显清单后缀时 fetch 许可
-    // 前置到回源之前（同顶层清单两段槽），读体槽拿到
-    // 响应头后取；无后缀者靠嗅探确认后快速取槽。
-    let fetch_permit = if is_manifest_response(&target, None) {
+    // C42-M3/C44-M2/A45-M2：清单后缀与无/未知后缀
+    // （嗅探候选）目标 fetch 许可前置到回源之前（同
+    // 顶层清单两段槽），许可持有到读体槽取得或嗅探
+    // 判定完成；已知媒体后缀真分片豁免。
+    let mut fetch_permit = if needs_manifest_fetch_permit(&target) {
         Some(acquire_manifest_fetch_permit(deadline).await?)
     } else {
         None
     };
     let (mut resp, final_url) =
         fetch_segment_checked(&upstream_url, target, range, &src_headers, deadline).await?;
-    drop(fetch_permit);
     let mut sniff_slot: Option<tokio::sync::OwnedSemaphorePermit> = None;
     let status = resp.status();
     let raw_content_type = resp
@@ -2043,23 +2177,43 @@ pub async fn proxy_segment(
     let mut prefix: Vec<Bytes> = Vec::new();
     let mut sniffed_manifest: Option<Vec<u8>> = None;
     let manifest_hint = is_manifest_response(&final_url, raw_content_type.as_deref());
-    // C44-M2：hint 确认后取读体槽（fetch 许可已罩回源段）。
+    // C44-M2/A45-M2：hint 确认后取读体槽，fetch 许可
+    // 持有到槽取得（两段重叠防回源放大）；fetch 未被
+    // 许可罩住者（如 .ts 目标回 mpegurl CT）槽等待
+    // 改快速失败，不持连接等满 5 秒再 429 放大重试。
     if manifest_hint && status.is_success() {
-        sniff_slot = Some(acquire_manifest_slot(deadline).await?);
+        sniff_slot = Some(if fetch_permit.is_some() {
+            acquire_manifest_slot(deadline).await?
+        } else {
+            acquire_manifest_slot_fast(deadline).await?
+        });
+        drop(fetch_permit.take());
     }
     let sniff_encoding = manifest_encoding(&resp);
     let sniff_candidate = status.is_success()
         && !manifest_hint
         && (!has_range || range_zero)
         && sniff_encoding != ManifestEncoding::Unsupported;
+    if !sniff_candidate {
+        // 非嗅探候选（透传/非 2xx/Range 非 0 起）：
+        // fetch 许可在响应头后释放，不占清单并发。
+        drop(fetch_permit.take());
+    }
     if sniff_candidate {
         let mut head: Vec<u8> = Vec::new();
         let mut eof = false;
         // C44-M3：编码体逐 chunk 全量重解压是二次方 CPU
         // 放大（1 字节滴流数万次重解压同步烧 async
-        // worker）——head 增量达几何阈值（4KB 起翻倍）
-        // 才重试解压，总解压量 O(n)。
-        let mut next_sniff_at = 0usize;
+        // worker）——head 增量达几何阈值才重试解压，总
+        // 解压量 O(n)。C45-M3：阈值初值 1（首个非空
+        // chunk 必试一次）——旧版初值 0 先对空 head 试
+        // 解压后阈值置 4096，<4KB gzip 清单在慢滴流上
+        // 要等凑满 4KB/EOF/30 秒空闲超时才判定；另加
+        // 时间阈值：距上次试解压 >200ms 且有新字节即
+        // 重试，慢滴流小清单不被几何阈值拖住。
+        let mut next_sniff_at = 1usize;
+        let mut last_sniff_at: Option<tokio::time::Instant> = None;
+        let mut last_sniff_len = 0usize;
         let decision = loop {
             // 无 CE 头但 gzip 魔数开头按 gzip 试解压判定。
             let eff_encoding =
@@ -2069,10 +2223,13 @@ pub async fn proxy_segment(
                     sniff_encoding.clone()
                 };
             if eff_encoding != ManifestEncoding::None {
-                if eof || head.len() >= next_sniff_at {
+                let time_due = head.len() > last_sniff_len
+                    && last_sniff_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(200));
+                if eof || head.len() >= next_sniff_at || time_due {
                     next_sniff_at = (head.len() * 2).max(head.len() + 4096);
-                    let plain_head = decompress_head(&head, &eff_encoding);
-                    if let Some(d) = sniff_head_decision(&plain_head, eof) {
+                    last_sniff_at = Some(tokio::time::Instant::now());
+                    last_sniff_len = head.len();
+                    if let Some(d) = sniff_encoded_decision(&head, &eff_encoding, eof) {
                         break d;
                     }
                 }
@@ -2098,7 +2255,20 @@ pub async fn proxy_segment(
             }
             match tokio::time::timeout(BODY_IDLE_TIMEOUT.min(remaining), resp.chunk()).await {
                 Ok(Ok(Some(chunk))) => {
-                    head.extend_from_slice(&chunk);
+                    // A45-L12：head 入队前截断到判定上限
+                    // +1——单 chunk 超大时 head 不再整块
+                    // 越过 256KB/1024 上限驻留（prefix
+                    // 仍保留完整 chunk 供透传拼接）。
+                    let head_cap: usize = if sniff_encoding == ManifestEncoding::None
+                        && !head.starts_with(&[0x1f, 0x8b])
+                        && !chunk.starts_with(&[0x1f, 0x8b])
+                    {
+                        1025
+                    } else {
+                        256 * 1024 + 1
+                    };
+                    let take = head_cap.saturating_sub(head.len()).min(chunk.len());
+                    head.extend_from_slice(&chunk[..take]);
                     prefix.push(chunk);
                 }
                 Ok(Ok(None)) => eof = true,
@@ -2110,6 +2280,9 @@ pub async fn proxy_segment(
                 }
             }
         };
+        // 嗅探判定完成：fetch 许可释放（确认清单后由
+        // 读体槽快速失败口径接管，见下）。
+        drop(fetch_permit.take());
         if decision {
             // Range 只拿到部分清单：不透传半截/不改写残缺。
             if has_range
@@ -2135,13 +2308,21 @@ pub async fn proxy_segment(
             if sniff_slot.is_none() {
                 sniff_slot = Some(acquire_manifest_slot_fast(deadline).await?);
             }
-            let mut bytes = head;
-            if bytes.len() > MANIFEST_MAX_BYTES {
+            // A45-L12：head 可能被截断到判定上限，确认
+            // 清单后从 prefix 完整 chunk 重组已读字节，
+            // 不丢单 chunk 超上限的中间部分。
+            let prefix_len: usize = prefix.iter().map(|c| c.len()).sum();
+            if prefix_len > MANIFEST_MAX_BYTES {
                 return Err(ApiError::new(
                     ErrorCode::SourceUnavailable,
                     "upstream response too large",
                 ));
             }
+            let mut bytes = Vec::with_capacity(prefix_len);
+            for chunk in prefix.drain(..) {
+                bytes.extend_from_slice(&chunk);
+            }
+            drop(head);
             loop {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
@@ -2383,7 +2564,7 @@ fn pinned_client(url: &reqwest::Url, ip: std::net::IpAddr) -> reqwest::Client {
         // 应用自身的订阅代理（`Subscription.proxyId`），不依赖环境代理。
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none());
-    if let Some((host, addr)) = pin_target(url, ip) {
+    for (host, addr) in pin_targets(url, ip) {
         builder = builder.resolve(&host, addr);
     }
     builder.build().expect("http client")
@@ -2404,11 +2585,6 @@ async fn fetch_segment_checked(
     // 中30：源 headers 以主端点 origin 为准逐跳跨源剥离；
     // 每跳 resolve_checked_ip 公网校验+固定 IP（SSRF 不削弱，
     // 中1 再加自有地址封堵，见 ssrf::resolve_checked_ip）。
-    let has_sensitive = src_headers.iter().any(|(n, _)| {
-        is_sensitive_header(n)
-            || !is_cross_origin_safe_header(n)
-            || n.eq_ignore_ascii_case("referer")
-    });
     let mut current = target;
     for _ in 0..=3 {
         // C32-L1：敏感端口封堵统一在 ssrf::resolve_checked_ip
@@ -2439,7 +2615,7 @@ async fn fetch_segment_checked(
             &current,
             &ips,
             deadline,
-            allow_timeout_fallback(&current, &hop_headers),
+            allow_timeout_fallback(&current, hop_headers.iter().map(|(n, _)| n.as_str())),
             |client| {
                 let mut req = client
                     .get(current.clone())
@@ -2466,7 +2642,15 @@ async fn fetch_segment_checked(
             let next = current.join(&loc).map_err(|_| {
                 ApiError::new(iptv_dto::ErrorCode::SourceUnavailable, "bad redirect url")
             })?;
-            if !redirect_allowed(&current, &next, has_sensitive) {
+            if !redirect_allowed(
+                &current,
+                &next,
+                hop_headers.iter().any(|(n, _)| {
+                    is_sensitive_header(n)
+                        || !is_cross_origin_safe_header(n)
+                        || n.eq_ignore_ascii_case("referer")
+                }),
+            ) {
                 return Err(ApiError::new(
                     iptv_dto::ErrorCode::SourceUnavailable,
                     "redirect downgrade with credentials refused",
@@ -2977,13 +3161,24 @@ mod tests {
         assert_eq!(sniff_head_decision(&head, false), Some(true));
         // C42-L8：带 query/凭证不允许头超时换 IP 重发。
         let plain = reqwest::Url::parse("https://cdn.example.com/seg.ts").unwrap();
-        assert!(allow_timeout_fallback(&plain, &[]));
+        assert!(allow_timeout_fallback(&plain, std::iter::empty()));
         let tokened = reqwest::Url::parse("https://cdn.example.com/seg.ts?token=abc").unwrap();
-        assert!(!allow_timeout_fallback(&tokened, &[]));
+        assert!(!allow_timeout_fallback(&tokened, std::iter::empty()));
         assert!(!allow_timeout_fallback(
             &plain,
-            &[("Authorization".to_string(), "Bearer x".to_string())]
+            std::iter::once("Authorization")
         ));
+        // A45-L13/C45-L7：path token 段形态（percent 编码
+        // base64、短高熵）禁重发；静态段豁免。
+        for url in [
+            "https://cdn.example.com/Ab3%2BxY9kLm2Qp7/seg.ts",
+            "https://cdn.example.com/aB3xY9kLm2Qp7R4s/seg.ts",
+        ] {
+            let u = reqwest::Url::parse(url).unwrap();
+            assert!(!allow_timeout_fallback(&u, std::iter::empty()), "{url}");
+        }
+        let live = reqwest::Url::parse("https://cdn.example.com/live/index.m3u8").unwrap();
+        assert!(allow_timeout_fallback(&live, std::iter::empty()));
     }
 
     #[test]

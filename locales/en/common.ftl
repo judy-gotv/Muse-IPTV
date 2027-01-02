@@ -119,3 +119,4 @@ common-channel-available = Channel available
 common-channel-unavailable = Channel unavailable
 common-first-page = « First
 common-last-page = Last »
+common-page-out-of-range = This page is out of range

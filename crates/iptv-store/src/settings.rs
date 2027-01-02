@@ -234,14 +234,29 @@ impl Store {
             let mut out = Vec::new();
             let mut cursor: Option<String> = None;
             loop {
-                let rows = sqlx::query(&ph(
-                    "SELECT setting_key, setting_value, updated_at FROM system_setting WHERE substr(setting_key, 1, 25) <> '__group_rename_pending__:' AND setting_key <> '__group_rename_mutex__' AND setting_key NOT IN ('default_max_concurrent_sessions', 'default_max_bound_devices', 'single_ip_token_limit', 'ticket_ttl_sec') AND (? IS NULL OR setting_key > ?) ORDER BY setting_key ASC LIMIT 1000",
-                    self.dialect,
-                ))
-                .bind(cursor.clone())
-                .bind(cursor.clone())
-                .fetch_all(&mut **snapshot)
-                .await?;
+                // B45-L6：游标首页面/后续页两形态 SQL
+                // ——旧版 (? IS NULL OR setting_key > ?)
+                // 在 MySQL 预处理计划下可能废主键范围
+                // 扫、每页全表扫 system_setting。
+                let rows = match &cursor {
+                    None => {
+                        sqlx::query(&ph(
+                            "SELECT setting_key, setting_value, updated_at FROM system_setting WHERE substr(setting_key, 1, 25) <> '__group_rename_pending__:' AND setting_key <> '__group_rename_mutex__' AND setting_key NOT IN ('default_max_concurrent_sessions', 'default_max_bound_devices', 'single_ip_token_limit', 'ticket_ttl_sec') ORDER BY setting_key ASC LIMIT 1000",
+                            self.dialect,
+                        ))
+                        .fetch_all(&mut **snapshot)
+                        .await?
+                    }
+                    Some(after) => {
+                        sqlx::query(&ph(
+                            "SELECT setting_key, setting_value, updated_at FROM system_setting WHERE substr(setting_key, 1, 25) <> '__group_rename_pending__:' AND setting_key <> '__group_rename_mutex__' AND setting_key NOT IN ('default_max_concurrent_sessions', 'default_max_bound_devices', 'single_ip_token_limit', 'ticket_ttl_sec') AND setting_key > ? ORDER BY setting_key ASC LIMIT 1000",
+                            self.dialect,
+                        ))
+                        .bind(after.clone())
+                        .fetch_all(&mut **snapshot)
+                        .await?
+                    }
+                };
                 if rows.is_empty() {
                     break;
                 }

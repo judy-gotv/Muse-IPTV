@@ -119,3 +119,4 @@ common-channel-available = チャンネル利用可能
 common-channel-unavailable = チャンネル利用不可
 common-first-page = « 最初
 common-last-page = 最後 »
+common-page-out-of-range = このページは範囲外です

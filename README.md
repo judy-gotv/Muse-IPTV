@@ -1,4 +1,4 @@
-# Muse-IPTV — 全 Rust IPTV 播放平台（v0.1.45）
+# Muse-IPTV — 全 Rust IPTV 播放平台（v0.1.46）
 
 > 基础架构源自开发文档 v1.2（`~/workspace/user/files/IPTV____________Rust.md`）；
 > v0.1.14 的账号、订阅 Token 与积分播放语义以本文件及 `docs/` 为准，
@@ -27,7 +27,12 @@ irm https://raw.githubusercontent.com/judy-gotv/Muse-IPTV/main/install.ps1 | iex
 或从 [Releases](https://github.com/judy-gotv/Muse-IPTV/releases) 下载对应架构包。
 
 升级前脚本自动备份旧二进制/site/.env（Windows 还含计划任务定义）并做
-DB 快照，健康检查失败自动回滚。健康检查默认等 120 秒（大库迁移需要
+DB 快照，健康检查失败自动回滚。备份与本体同盘（只保留最近 2 份真备份，
+含明文密钥的 env.bak 与 DB 快照），盘坏/误删时与本体同失——重要数据请
+另行异地备份（如定期把数据目录与 .env 拷到另一台机器）。
+完整性默认靠同源 SHA256SUMS；装有已登录的 `gh` 时脚本还会做构建溯源
+（attestation）校验，严格校验请先 `gh auth login` 再跑安装脚本，不要加
+`--skip-attestation` / `-SkipAttestation`。健康检查默认等 120 秒（大库迁移需要
 更久时设环境变量 `IPTV_INSTALL_HEALTH_SECS=<秒>` 再跑脚本）。
 `--no-service` / `-NoService` 未做健康检查：不写版本号、不清理旧备份
 与 DB 快照，手动启动验证通过后再自行删除。多个 `--prefix` 共用同一
@@ -64,7 +69,11 @@ docker run -d \
   （网关排空默认 60 秒，Docker 默认 10 秒停机宽限会强杀在途请求；
   compose 已设 `stop_grace_period: 75s`，`docker run` 需自带
   `--stop-timeout 75` 或停机时 `-t 75`）
-- 升级：`docker pull ghcr.io/judy-gotv/muse-iptv:latest` 后 `docker rm -f muse-iptv`，再按上面命令重跑（数据在 volume 里，不丢）。
+- 升级：`docker pull ghcr.io/judy-gotv/muse-iptv:latest` 后先
+  `docker stop -t 75 muse-iptv`（等网关排空，不要 `docker rm -f` 强杀
+  在途请求）再 `docker rm muse-iptv`，按上面命令重跑（数据在 volume
+  里，不丢）。compose 升级同理用 `docker compose stop`（已设 75 秒
+  宽限）后再 `up -d`。数据卷与宿主同盘，重要数据请另行异地备份。
 
 ### 域名反代（只指一个端口）
 
@@ -128,7 +137,7 @@ Caddy `reverse_proxy` 默认即如此）；没有这层可信反代时不要开�
 ### Docker Compose
 
 ```sh
-cp .env.example deploy/.env   # 改 IPTV_ADMIN_PASSWORD（注意：Compose 读 deploy/.env，仓库根 .env 不会被读取）
+cp .env.example deploy/.env   # 取消注释 IPTV_ADMIN_USER/PASSWORD 并设强密码（示例无生效默认口令；注意 Compose 读 deploy/.env，仓库根 .env 不会被读取）
 docker compose -f deploy/docker-compose.yml up -d
 ```
 
@@ -157,7 +166,7 @@ compose 专属变量写在 `deploy/.env`：`IPTV_PORT`（宿主端口，默认
 | `IPTV_CORS_ORIGINS` | 空（只同源） | CORS 允许源，逗号分隔，如 `https://app.example.com`；写请求仍须过 CSRF 双提交/Origin 检查，且永不配 `allow_credentials`（会话 Cookie 只走同源网关） |
 | `IPTV_NAT64_PREFIXES` | 空 | 自定义 NAT64 /96 前缀（逗号分隔），内嵌 IPv4 按私有地址做 SSRF 判定 |
 | `IPTV_ARGON2_CONCURRENCY` | 2 | Argon2 并发许可数（1-8），登录/哈希 CPU 上限 |
-| `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | 空 | 出站代理（拉订阅/EPG/分片/logo）；compose 已透传 |
+| `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`（及小写同名） | 空 | 出站代理（拉订阅/EPG/分片/logo）；compose 大小写都透传，小写未设回落大写 |
 | `RUST_LOG` | `error` | 日志级别（tracing EnvFilter 格式）；排查设 `info`/`debug` |
 | `TZ` | `UTC` | 时区，如 `Asia/Shanghai`，影响日志与 EPG 时间 |
 
@@ -165,7 +174,7 @@ compose 专属变量写在 `deploy/.env`：`IPTV_PORT`（宿主端口，默认
 ## 快速开始（源码）
 
 ```sh
-cp .env.example .env   # 改 IPTV_ADMIN_PASSWORD（各二进制启动时自动读工作目录的 .env）
+cp .env.example .env   # 取消注释 IPTV_ADMIN_USER/PASSWORD 并设强密码（示例无生效默认口令；各二进制启动时自动读工作目录的 .env）
 cargo run -p iptv-api      # 后端，内部 :8080（默认 SQLite ./data/iptv.db）
 cargo run -p iptv-worker   # 同步/探测/清理
 cargo run -p iptv-portal   # 门户，内部 :18081（.env 里 IPTV_PORTAL_ADDR）

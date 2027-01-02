@@ -841,7 +841,7 @@ fn LandingPage() -> impl IntoView {
                 <h1 style="font-size:var(--text-title1);margin-top:0">{t_or("common.app-name", "IPTV Platform")}</h1>
                 <p style="color:var(--c-label-secondary)">{t_or("portal.landing-hint", "Sign in with your username or email and password.")}</p>
                 <FlashNotice/>
-                <form method="post" action="/login">
+                <form method="post" action="/login" data-guard-long="1">
                     <TextField label=t_or("portal.identifier-label", "Username or email") name="identifier" required=true autocomplete="username"/>
                     <TextField label=t_or("portal.password-label", "Password") name="password" input_type="password" required=true autocomplete="current-password"/>
                     <div style="margin-bottom:12px">
@@ -1161,7 +1161,7 @@ fn MePage() -> impl IntoView {
                                 <div class="card">
                                     <h3 style="margin-top:0">{t_or("portal.account-setup-title", "Set up username and password")}</h3>
                                     <p style="color:var(--c-label-secondary)">{t_or("portal.account-setup-hint", "Set a username and password so you can sign in with your account next time.")}</p>
-                                    <form method="post" action="/me/account/setup">
+                                    <form method="post" action="/me/account/setup" data-guard-long="1">
                                         <TextField label=t_or("portal.username-label", "Username") name="username" value=username.clone() required=true autocomplete="username"/>
                                         <TextField label=t_or("portal.password-label", "Password") name="password" input_type="password" required=true autocomplete="new-password"/>
                                         <TextField id="setup-confirm-password" label=t_or("portal.confirm-password", "Confirm password") name="confirm_password" input_type="password" required=true autocomplete="new-password"/>
@@ -1179,7 +1179,7 @@ fn MePage() -> impl IntoView {
                                 {move || copy_failed_url.get().then(|| view! {
                                     <div class="notice notice-error" role="alert" style="margin-top:8px">{t_or("portal.copy-failed", "Copy failed. Please select the text and copy it manually.")}</div>
                                 })}
-                                <form method="post" action="/me/subscription-token" style="margin-top:16px" on:submit=on_save_token_submit>
+                                <form method="post" action="/me/subscription-token" data-guard-long="1" style="margin-top:16px" on:submit=on_save_token_submit>
                                     <TextField label=t_or("portal.subscription-token-label", "Subscription token") name="subscription_token" value=m.subscription_token.clone() required=true autocomplete="off" pattern="[A-Za-z0-9_-]{8,64}"/>
                                     <TextField id="current-password-token-save" label=t_or("portal.current-password", "Current password") name="current_password" input_type="password" autocomplete="current-password"/>
                                     <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -1208,7 +1208,7 @@ fn MePage() -> impl IntoView {
                             </div>
                             <div class="card">
                                 <h3 style="margin-top:0">{t_or("portal.change-password", "Change password")}</h3>
-                                <form method="post" action="/me/password">
+                                <form method="post" action="/me/password" data-guard-long="1">
                                     {m.user.has_password.then(|| view! {
                                         <TextField id="current-password-change" label=t_or("portal.current-password", "Current password") name="current_password" input_type="password" required=true autocomplete="current-password"/>
                                     })}
@@ -1277,9 +1277,12 @@ fn ChannelsPage() -> impl IntoView {
     view! {
         <PortalLayout title=t_or("common.nav-channels", "My Channels") active="channels">
             <form method="get" action="/channels" style="display:flex;gap:8px;margin-bottom:12px">
-                <SearchField value=q().unwrap_or_default() placeholder=t_or("common.search", "Search")/>
+                // F45-L5：闭包响应式重渲染，客户端导航改 q/group
+                // 后输入框与隐藏分组跟随（此前一次性快照，再点
+                // 搜索把旧词/旧分组提交回去覆盖当前筛选）。
+                {move || view! { <SearchField value=q().unwrap_or_default() placeholder=t_or("common.search", "Search")/> }}
                 // F37-L9：搜索提交保留当前分组（组合筛选不互丢）。
-                {group().filter(|g| !g.is_empty()).map(|g| view! {
+                {move || group().filter(|g| !g.is_empty()).map(|g| view! {
                     <input type="hidden" name="group" value=g/>
                 })}
                 <button class="btn btn-tinted" type="submit">{t_or("common.search", "Search")}</button>
@@ -1310,6 +1313,17 @@ fn ChannelsPage() -> impl IntoView {
                     Ok(Some((page, now))) => {
                         if page.items.is_empty() && page.total == 0 {
                             view! { <EmptyState title=t_or("portal.no-channels", "No channels available") icon="▤">{view! { <></> }}</EmptyState> }.into_any()
+                        } else if page.items.is_empty() {
+                            // F45-L5：页码超总页数——空态+回第一页
+                            // （保留搜索/分组筛选）。
+                            let mut first = "/channels?page=1".to_string();
+                            if let Some(qv) = query.get().get("q").filter(|v| !v.is_empty()) {
+                                first.push_str(&format!("&q={}", pct_encode_query(&qv)));
+                            }
+                            if let Some(gv) = query.get().get("group").filter(|v| !v.is_empty()) {
+                                first.push_str(&format!("&group={}", pct_encode_query(&gv)));
+                            }
+                            view! { <EmptyState title=t_or("common.page-out-of-range", "This page is out of range") icon="▤"><p><a class="btn btn-tinted" href=first>{t_or("common.first-page", "« First")}</a></p></EmptyState> }.into_any()
                         } else {
                             let total = page.total;
                             let cur_page = page.page;
@@ -1467,6 +1481,8 @@ fn HistoryPage() -> impl IntoView {
                     Ok(Some(page)) => {
                         if page.items.is_empty() && page.total == 0 {
                             view! { <EmptyState title=t_or("portal.no-history", "No playback history yet") icon="◷">{view! { <></> }}</EmptyState> }.into_any()
+                        } else if page.items.is_empty() {
+                            view! { <EmptyState title=t_or("common.page-out-of-range", "This page is out of range") icon="◷"><p><a class="btn btn-tinted" href="/history?page=1">{t_or("common.first-page", "« First")}</a></p></EmptyState> }.into_any()
                         } else {
                             let total = page.total;
                             let cur_page = page.page;
@@ -1548,7 +1564,7 @@ fn SettingsPage() -> impl IntoView {
                         <div class="card">
                             <h3 style="margin-top:0">{t_or("portal.devices", "Devices")}</h3>
                             <p><a href="/me/devices">{t_or("common.nav-devices", "Devices")}" ›"</a></p>
-                            <form method="post" action="/logout-all" on:submit=confirm_submit(t_or("portal.confirm-logout-all", "Sign out of all devices? Every signed-in device will need to sign in again."))>
+                            <form method="post" action="/logout-all" data-guard-long="1" on:submit=confirm_submit(t_or("portal.confirm-logout-all", "Sign out of all devices? Every signed-in device will need to sign in again."))>
                                 <button class="btn btn-destructive" type="submit">{t_or("portal.logout-all", "Sign out of all devices")}</button>
                             </form>
                         </div>

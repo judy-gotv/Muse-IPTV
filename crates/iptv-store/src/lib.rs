@@ -113,6 +113,11 @@ pub struct Store {
     /// 5 路并发各持快照等第二连接自死锁到 acquire 超时。
     /// 限 2 路（最多占 4 条）留 1 条给其他请求。
     batch_filter_semaphore: tokio::sync::Semaphore,
+    /// B45-L6：只读快照并发上限——快照列表分页全程
+    /// 各占 1 池连接（池上限 5），并发列表叠加
+    /// batch 双连接可把池占满、热路径 acquire 超时；
+    /// 快照限 2 路、排队有界，余 3 连接给热路径。
+    snapshot_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl Store {
@@ -248,6 +253,7 @@ impl Store {
             group_rename_lock: tokio::sync::Mutex::new(()),
             has_play_credential_col: std::sync::atomic::AtomicBool::new(false),
             batch_filter_semaphore: tokio::sync::Semaphore::new(2),
+            snapshot_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
         })
     }
 
@@ -757,6 +763,24 @@ impl Store {
         if self.repair_unique_indexes(conn).await? {
             repaired_any = true;
         }
+        // B45-L7：groups 两路复合索引幂等补建——
+        // list_public_channel_groups 旧版无索引全表
+        // 分组、list_source_groups 只靠 source_id
+        // 收窄后分组；复合索引让分组走索引序。
+        // 全量物化上限仍不截断（反静默截断口径，
+        // 组数与频道同量级时内存峰值残余披露）。
+        for (name, def) in [
+            (
+                "idx_channel_status_vis_group",
+                "channel(status, visibility, group_title)",
+            ),
+            (
+                "idx_channel_source_group",
+                "channel(source_id, group_title)",
+            ),
+        ] {
+            self.create_index_if_missing(conn, name, def).await?;
+        }
         // B32-M2：V13/V14 列缺失补齐（verify 查
         // sync_claim_token/play_credential_version）。
         let v13_missing = (self.table_exists(conn, "playlist_source").await?
@@ -990,12 +1014,17 @@ impl Store {
                     // B44-M3：主索引已正确时清掉上次修复
                     // 残留的临时索引（冗余唯一约束无害但
                     // 长期拖慢写入）。
+                    // B45-L1：tmp 与备用名 tmp2..5 一并
+                    // 清——旧版只清 tmp，备用名残留可
+                    // 累积耗尽临时名致修复永久 bail。
                     if self.dialect == Dialect::MySql {
-                        let tmp = format!("{name}__repair_tmp");
-                        if self.index_exists(conn, &tmp, Some(table)).await? {
-                            let _ = sqlx::query(&format!("DROP INDEX {tmp} ON {table}"))
-                                .execute(&mut **conn)
-                                .await;
+                        for suffix in ["", "2", "3", "4", "5"] {
+                            let tmp = format!("{name}__repair_tmp{suffix}");
+                            if self.index_exists(conn, &tmp, Some(table)).await? {
+                                let _ = sqlx::query(&format!("DROP INDEX {tmp} ON {table}"))
+                                    .execute(&mut **conn)
+                                    .await;
+                            }
                         }
                     }
                     continue;
@@ -1015,13 +1044,31 @@ impl Store {
             // （其唯一约束在位即证明无重复值，无需
             // 再跑去重预检）；主索引缺失也由此恢复，
             // 不再 continue 跳过致唯一永久缺失。
-            let tmp = format!("{name}__repair_tmp");
-            let mut tmp_leftover_wrong = false;
-            if self.dialect == Dialect::MySql && self.index_exists(conn, &tmp, Some(table)).await? {
-                let tmp_ok = self.index_is_unique(conn, &tmp, table).await?
-                    && self.index_columns(conn, &tmp, table).await? == expected
-                    && self.index_shape_ok(conn, &tmp, table, false).await?;
-                if tmp_ok {
+            // B45-L1：入口统一扫描 tmp/tmp2..5——任一
+            // 形状正确者优先 RENAME 顶上（旧版只看
+            // tmp，tmp2 已是正确索引时仍改建 tmp3，
+            // 多次中途被杀可把备用名全部占满后 bail
+            // 永久起不来）；其余残留在主索引正确后
+            // 一并 drop（见下方 build 段与主正确段）。
+            let mut leftover_tmps: Vec<String> = Vec::new();
+            if self.dialect == Dialect::MySql {
+                let mut recoverable: Option<String> = None;
+                for suffix in ["", "2", "3", "4", "5"] {
+                    let candidate = format!("{name}__repair_tmp{suffix}");
+                    if !self.index_exists(conn, &candidate, Some(table)).await? {
+                        continue;
+                    }
+                    let candidate_ok = recoverable.is_none()
+                        && self.index_is_unique(conn, &candidate, table).await?
+                        && self.index_columns(conn, &candidate, table).await? == expected
+                        && self.index_shape_ok(conn, &candidate, table, false).await?;
+                    if candidate_ok {
+                        recoverable = Some(candidate);
+                    } else {
+                        leftover_tmps.push(candidate);
+                    }
+                }
+                if let Some(tmp) = recoverable {
                     repaired = true;
                     tracing::warn!("recovering unique index {name} on {table} from leftover {tmp}");
                     if main_exists {
@@ -1032,12 +1079,13 @@ impl Store {
                     sqlx::query(&format!("ALTER TABLE {table} RENAME INDEX {tmp} TO {name}"))
                         .execute(&mut **conn)
                         .await?;
+                    for leftover in &leftover_tmps {
+                        let _ = sqlx::query(&format!("DROP INDEX {leftover} ON {table}"))
+                            .execute(&mut **conn)
+                            .await;
+                    }
                     continue;
                 }
-                // tmp 形状不对：不先 drop（主索引缺失时
-                // 它可能是唯一一份约束），下面用备用
-                // 临时名建正确索引顶上后再清它。
-                tmp_leftover_wrong = true;
             }
             repaired = true;
             // B35-L2：drop 前先查重复值——MySQL 先 drop 后
@@ -1108,22 +1156,32 @@ impl Store {
                 // 并 RENAME 临时索引顶上：任一时刻至少
                 // 一份唯一约束在位。B44-M3：形状不对的
                 // 残留 tmp 不先 drop，改用备用临时名。
-                let mut build_tmp = tmp.clone();
-                if tmp_leftover_wrong {
-                    let mut picked = None;
-                    for suffix in 2..=5 {
-                        let candidate = format!("{name}__repair_tmp{suffix}");
-                        if !self.index_exists(conn, &candidate, Some(table)).await? {
-                            picked = Some(candidate);
-                            break;
-                        }
+                // B45-L1：build 名取 tmp..tmp5 中第一个
+                // 空闲名；全被形状不对的残留占满时，
+                // 去重预检已在上方通过，drop 最后一个
+                // 残留腾名重建，不再 bail 永久起不来
+                // （主索引若在仍未动，建失败原索引还在）。
+                let mut build_tmp: Option<String> = None;
+                for suffix in ["", "2", "3", "4", "5"] {
+                    let candidate = format!("{name}__repair_tmp{suffix}");
+                    if !leftover_tmps.contains(&candidate) {
+                        build_tmp = Some(candidate);
+                        break;
                     }
-                    build_tmp = picked.ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "唯一索引 {name} 修复临时名均被残留索引占用，请人工清理 {name}__repair_tmp* 后重启"
-                        )
-                    })?;
                 }
+                let build_tmp = match build_tmp {
+                    Some(v) => v,
+                    None => {
+                        let reuse = leftover_tmps
+                            .last()
+                            .cloned()
+                            .unwrap_or_else(|| format!("{name}__repair_tmp"));
+                        sqlx::query(&format!("DROP INDEX {reuse} ON {table}"))
+                            .execute(&mut **conn)
+                            .await?;
+                        reuse
+                    }
+                };
                 sqlx::query(&format!(
                     "CREATE UNIQUE INDEX {build_tmp} ON {table}({})",
                     cols.join(", ")
@@ -1146,10 +1204,15 @@ impl Store {
                 ))
                 .execute(&mut **conn)
                 .await?;
-                if tmp_leftover_wrong {
-                    let _ = sqlx::query(&format!("DROP INDEX {tmp} ON {table}"))
-                        .execute(&mut **conn)
-                        .await;
+                // B45-L1：主索引已顶上，形状不对的残留
+                // 临时索引一并清（build_tmp 已 RENAME
+                // 成主名，跳过同名项）。
+                for leftover in &leftover_tmps {
+                    if leftover != &build_tmp {
+                        let _ = sqlx::query(&format!("DROP INDEX {leftover} ON {table}"))
+                            .execute(&mut **conn)
+                            .await;
+                    }
                 }
                 continue;
             }
@@ -2650,7 +2713,10 @@ impl Store {
         conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
     ) -> anyhow::Result<()> {
         // B44-L3：缺 Token id 游标分页，不全量物化。
-        let mut missing: Vec<i64> = Vec::new();
+        // B45-L8：逐页即回填——旧版每页 extend 进
+        // missing 全量保留，半迁移库 token 全空时
+        // 内存随用户数线性涨；游标按 id 推进，
+        // 回填不影响后续页选取。
         let mut last_missing_id: i64 = i64::MIN;
         loop {
             let page: Vec<i64> = sqlx::query_scalar(&ph(
@@ -2665,40 +2731,41 @@ impl Store {
             }
             last_missing_id = *page.last().unwrap();
             let page_len = page.len();
-            missing.extend(page);
-            if page_len < 1000 {
-                break;
-            }
-        }
-        for user_id in missing {
-            let mut filled = false;
-            for _ in 0..16 {
-                let token = iptv_core::generate_subscription_token();
-                let result = sqlx::query(&ph(
-                    "UPDATE app_user SET subscription_token = ? WHERE id = ? AND (subscription_token IS NULL OR subscription_token = '')",
-                    self.dialect,
-                ))
-                .bind(&token)
-                .bind(user_id)
-                .execute(&mut **conn)
-                .await;
-                match result {
-                    Ok(_) => {
-                        filled = true;
-                        break;
-                    }
-                    Err(e) => {
-                        let err = anyhow::Error::from(e);
-                        if is_unique_violation_error(&err) {
-                            continue;
+            for user_id in page {
+                let mut filled = false;
+                for _ in 0..16 {
+                    let token = iptv_core::generate_subscription_token();
+                    let result = sqlx::query(&ph(
+                        "UPDATE app_user SET subscription_token = ? WHERE id = ? AND (subscription_token IS NULL OR subscription_token = '')",
+                        self.dialect,
+                    ))
+                    .bind(&token)
+                    .bind(user_id)
+                    .execute(&mut **conn)
+                    .await;
+                    match result {
+                        Ok(_) => {
+                            filled = true;
+                            break;
                         }
-                        return Err(err);
+                        Err(e) => {
+                            let err = anyhow::Error::from(e);
+                            if is_unique_violation_error(&err) {
+                                continue;
+                            }
+                            return Err(err);
+                        }
                     }
                 }
+                // 低20：16 次全碰撞不再静默留空 Token。
+                if !filled {
+                    anyhow::bail!(
+                        "subscription token generation collided 16 times for user {user_id}"
+                    );
+                }
             }
-            // 低20：16 次全碰撞不再静默留空 Token。
-            if !filled {
-                anyhow::bail!("subscription token generation collided 16 times for user {user_id}");
+            if page_len < 1000 {
+                break;
             }
         }
 
@@ -2738,9 +2805,27 @@ impl Store {
                     // B44-L3：seen 按 ci fold 键判重
                     // （见 ci_fold_key），desired 值
                     // 本身保持原规范化结果。
+                    // B45-M2：fold 只在 MySQL 用——
+                    // PG/SQLite 唯一索引字节精确，
+                    // é@x 与 e@x、ß@x 与 ss@x 本可
+                    // 合法共存，套 fold 会把后行
+                    // email_normalized 清 NULL 且
+                    // 邮箱未变时永不恢复；非 MySQL
+                    // 按 desired 字节判重（旧口径）。
                     let desired = match normalized {
-                        Some(value) if seen.insert(Self::ci_fold_key(&value)) => Some(value),
-                        _ => None,
+                        Some(value) => {
+                            let seen_key = if self.dialect == Dialect::MySql {
+                                Self::ci_fold_key(&value)
+                            } else {
+                                value.clone()
+                            };
+                            if seen.insert(seen_key) {
+                                Some(value)
+                            } else {
+                                None
+                            }
+                        }
+                        None => None,
                     };
                     let write = if pass == 0 {
                         // 第一趟只清不写。
@@ -3016,11 +3101,29 @@ impl Store {
 pub(crate) struct ConnGuard {
     conn: sqlx::pool::PoolConnection<sqlx::Any>,
     armed: bool,
+    /// B45-L6：快照并发许可随 guard 持有、Drop 释放
+    /// （非快照用途为 None）。
+    _snapshot_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl ConnGuard {
     pub(crate) fn new(conn: sqlx::pool::PoolConnection<sqlx::Any>) -> Self {
-        Self { conn, armed: true }
+        Self {
+            conn,
+            armed: true,
+            _snapshot_permit: None,
+        }
+    }
+
+    pub(crate) fn with_snapshot_permit(
+        conn: sqlx::pool::PoolConnection<sqlx::Any>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Self {
+        Self {
+            conn,
+            armed: true,
+            _snapshot_permit: Some(permit),
+        }
     }
 
     /// 收尾成功、连接状态干净：允许正常回池。
@@ -3390,6 +3493,43 @@ pub fn is_busy_error(e: &anyhow::Error) -> bool {
     is_deadlock_error(e)
 }
 
+/// B45-L2：死锁重试退避加抖动——互降/双删两边同拍
+/// 50/100ms 可连撞耗尽重试；抖动源用系统时间纳秒
+/// 低位（不引 rand 依赖进 store），50~150ms 量级。
+pub(crate) fn deadlock_backoff(attempt: u64) -> std::time::Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    // 乘大奇数打散同毫秒启动的两路抖动相位。
+    let jitter = nanos.wrapping_mul(2_654_435_761) % 100;
+    std::time::Duration::from_millis(50 * (attempt + 1) + jitter)
+}
+
+/// B45-L3：commit 阶段错误包装为不确定标记——语句
+/// 阶段死锁事务确定回滚可重试，commit 阶段错误
+/// 可能已落库，整事务重跑会重复建台/误报未删。
+/// 重试判据须排除本标记（同 upsert/distribute 口径）。
+pub(crate) const COMMIT_UNCERTAIN_MARKER: &str = "commit uncertain: ";
+
+pub(crate) fn commit_uncertain(what: &str, e: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{COMMIT_UNCERTAIN_MARKER}{what} may have been applied, verify before retrying: {e}"
+    )
+}
+
+pub(crate) fn is_commit_uncertain(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|c| c.to_string().starts_with(COMMIT_UNCERTAIN_MARKER))
+}
+
+/// B45-L4：batch 过滤器排队超时 marker，API 层映射
+/// 429（旧版落 500，客户端分不清可重试忙碌与真故障）。
+pub const BATCH_BUSY_MARKER: &str = "batch busy: ";
+
+/// B45-L6：只读快照排队超时 marker，API 层映射 429。
+pub const SNAPSHOT_BUSY_MARKER: &str = "snapshot busy: ";
+
 /// 低25：i64 → i32 钳制（DB 里脏的超范围值不再 `as i32`
 /// 静默截断成负数/小值）。
 pub(crate) fn clamp_i32(v: i64) -> i32 {
@@ -3560,7 +3700,20 @@ impl Store {
     /// `end_read_snapshot`；中途 `?` 返回时 guard Drop 关
     /// 连接回滚，不回池污染。
     pub(crate) async fn begin_read_snapshot(&self) -> anyhow::Result<ConnGuard> {
-        let mut guard = ConnGuard::new(self.pool.acquire().await?);
+        // B45-L6：先取快照许可再取池连接（顺序反了
+        // 排队者也占连接）；60 秒拿不到明确报错重试。
+        let permit = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            self.snapshot_semaphore.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "{SNAPSHOT_BUSY_MARKER}too many concurrent snapshot listings, retry later"
+            )
+        })?
+        .map_err(|_| anyhow::anyhow!("snapshot semaphore closed"))?;
+        let mut guard = ConnGuard::with_snapshot_permit(self.pool.acquire().await?, permit);
         (&mut **guard).execute("BEGIN").await?;
         if self.dialect == Dialect::Postgres {
             (&mut **guard)

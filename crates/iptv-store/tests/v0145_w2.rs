@@ -265,8 +265,10 @@ async fn group_case_variants_not_merged() {
     assert!(!groups.contains(&"News".to_string()));
 }
 
-/// B44-L3：email ci fold 去重——é/e、Ä/ä 变体在
-/// repair/finish 后只保留首行 email_normalized。
+/// B44-L3/B45-M2：email ci fold 只在 MySQL 去重；
+/// SQLite 唯一索引字节精确，é/e、Ä/ä 变体在
+/// repair/finish 后全部保留 email_normalized
+/// （旧版三方言套 fold 清掉后行、邮箱登录失效）。
 #[tokio::test]
 async fn email_ci_fold_dedup_on_repair() {
     let fx = setup().await;
@@ -306,10 +308,10 @@ async fn email_ci_fold_dedup_on_repair() {
             .await
             .unwrap();
     assert_eq!(kept.len(), 4);
-    assert!(kept[0].is_some(), "首行保留");
-    assert!(kept[1].is_none(), "é/e 变体后行清 NULL");
-    assert!(kept[2].is_some(), "Ä 首行保留");
-    assert!(kept[3].is_none(), "Ä/ä 变体后行清 NULL");
+    assert!(
+        kept.iter().all(|v| v.is_some()),
+        "SQLite 字节精确：fold 变体全部保留，实际 {kept:?}"
+    );
 }
 
 /// B44-L10/L5：admin 普通更新/删除与末位超管护栏；

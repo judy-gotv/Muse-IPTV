@@ -567,8 +567,31 @@ impl Store {
     }
 
     pub async fn distribute_points(&self, amount: i64) -> anyhow::Result<u64> {
+        self.distribute_points_inner(amount, None).await
+    }
+
+    /// B45-M4：生产路径版——分发 + `points.distribute`
+    /// 审计同一事务。旧版 API 层自带一份分发 SQL，
+    /// B42-L1/L2 与 B44-L2 的修复（NULL 自愈、总数
+    /// 核对、commit 不确定、死锁重试）只进了本
+    /// store 版、生产未走；现 API 改调本方法删重复
+    /// SQL。`audit` 为 (actor, actor_role, ip_address)，
+    /// after_json 与旧 API 版同形 {amount, distributed_to}。
+    pub async fn distribute_points_with_audit(
+        &self,
+        amount: i64,
+        audit: (String, Option<String>, Option<String>),
+    ) -> anyhow::Result<u64> {
+        self.distribute_points_inner(amount, Some(audit)).await
+    }
+
+    async fn distribute_points_inner(
+        &self,
+        amount: i64,
+        audit: Option<(String, Option<String>, Option<String>)>,
+    ) -> anyhow::Result<u64> {
         if !(1..=MAX_POINTS_DELTA).contains(&amount) {
-            anyhow::bail!("distribute amount out of range: {amount}");
+            anyhow::bail!("validation: distribute amount out of range: {amount}");
         }
         let balance_cap = i64::MAX - amount;
         // B42-L1/L2：检查+分发同事务全有全无——旧版
@@ -611,6 +634,24 @@ impl Store {
                         "distribute raced: {n} of {total} users updated, rolled back"
                     );
                 }
+                // B45-M4：审计与分发同事务——审计写失败
+                // 整批回滚（fail-closed），重试时审计
+                // 随事务重写不重复（回滚已撤销）。
+                if let Some((actor, actor_role, ip)) = &audit {
+                    sqlx::query(&ph(
+                        "INSERT INTO audit_log (actor, actor_role, action, object_type, object_id, before_json, after_json, ip_address, created_at) VALUES (?, ?, 'points.distribute', 'user', 'all', NULL, ?, ?, ?)",
+                        self.dialect,
+                    ))
+                    .bind(actor)
+                    .bind(actor_role)
+                    .bind(
+                        serde_json::json!({ "amount": amount, "distributed_to": n }).to_string(),
+                    )
+                    .bind(ip)
+                    .bind(epoch(Utc::now()))
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 Ok::<u64, anyhow::Error>(n)
             }
             .await;
@@ -633,8 +674,7 @@ impl Store {
                     let raced = e.to_string().contains("distribute raced");
                     if (raced || is_deadlock_error(&e)) && attempt < 3 {
                         attempt += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(50 * attempt as u64))
-                            .await;
+                        tokio::time::sleep(deadlock_backoff(attempt as u64)).await;
                         continue;
                     }
                     return Err(e);

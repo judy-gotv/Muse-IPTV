@@ -59,10 +59,22 @@
 //! - `GATEWAY_MAX_UPLOAD_REQUESTS`（默认 `32`）：上传子池上限
 //! - `GATEWAY_MAX_PRIORITY_REQUESTS`（默认 `128`）：后台/
 //!   播放/改密优先池上限（G44-M3/M4：未鉴权 auth 与
-//!   后台 server fn 移出，general 洪泛不饿死后台/播放）
+//!   后台 server fn 移出，general 洪泛不饿死后台/播放；
+//!   G45-M1/M5：池内未鉴权可达入口——后台登录、播放
+//!   start、退出、改密/补设/订阅 Token/设备下线表单——
+//!   合计至多占池一半，后台 UI/心跳/admin·me API 写
+//!   始终留有另一半）
 //! - `GATEWAY_MAX_AUTH_REQUESTS`（默认 `64`）：未鉴权
 //!   登录/注册/API auth 独立池（G44-M3，慢速占用只
-//!   饿死登录本身，不连带后台）
+//!   饿死登录本身，不连带后台；G45-L13：门户登录/
+//!   注册仅 POST 入此池，GET 页面走 general）
+//! - `GATEWAY_MAX_HEALTHZ_REQUESTS`（默认 `32`）：
+//!   /healthz 独立池上限（G45-L12；其中 1/4 预留本机
+//!   直连探针）
+//! - 数值型 `GATEWAY_*` 环境变量口径（G45-L6）：空串/
+//!   纯空白视为未设（compose `${VAR:-}` 透传不刷
+//!   warning）；`0`/非法值不关池，警告后回落默认值——
+//!   关池/封池不是受支持的运营形态
 //! - `GATEWAY_RATE_<POOL>_PER_SEC`（POOL=GENERAL/P/
 //!   STATIC/UPLOAD/PRIORITY/AUTH/HEALTHZ/METRICS/
 //!   SERVERFN）：per-IP 令牌桶速率（G44-L9，共享出口
@@ -629,6 +641,17 @@ fn response_cache_control(
             upstream_max.min(60)
         ));
     }
+    // G45-L9：带 Cookie 请求的上游 public/max-age
+    // 响应一律降 private（API 个性化响应误标 public
+    // 不进共享缓存，不靠上游自律）；改写分支会补
+    // Vary: Cookie。
+    if has_cookie && upstream_cacheable {
+        let upstream_max = upstream_cc.and_then(cache_control_max_age).unwrap_or(3600);
+        return Some(format!(
+            "private, max-age={}, must-revalidate",
+            upstream_max.min(3600)
+        ));
+    }
     if upstream_cc.is_none() {
         return cache_control_for(status, path, has_set_cookie).map(|v| v.to_string());
     }
@@ -806,6 +829,11 @@ struct Gate {
     static_permits: Arc<tokio::sync::Semaphore>,
     upload_permits: Arc<tokio::sync::Semaphore>,
     priority_permits: Arc<tokio::sync::Semaphore>,
+    /// G45-M1：优先池内未鉴权可达入口子配额（池总量
+    /// 1/2，叠加在 priority permit 之外另取）：后台
+    /// 登录/播放 start/退出/改密等慢速 trickle 至多
+    /// 占池一半，后台 UI/心跳始终留有另一半。
+    priority_unauth_permits: Arc<tokio::sync::Semaphore>,
     /// G42-M2：/metrics 独立小池、门户 server fn 独立池，
     /// general 慢速洪泛不再饿死 API 登录/server fn/metrics。
     metrics_permits: Arc<tokio::sync::Semaphore>,
@@ -814,6 +842,11 @@ struct Gate {
     /// Prometheus 抓取仍有 permit（比照 healthz 预留）。
     metrics_reserve_permits: Arc<tokio::sync::Semaphore>,
     serverfn_permits: Arc<tokio::sync::Semaphore>,
+    /// G45-M2：serverfn 池内后台预留（总量 1/4，从
+    /// 普通 serverfn 池切出）：/api/a/* 与旧版带管理员
+    /// Cookie 的 /api/<fn> 先取预留、满了再取普通池，
+    /// 未鉴权 /api/p/* 填满普通池也饿不死后台 fn。
+    serverfn_admin_reserve_permits: Arc<tokio::sync::Semaphore>,
     /// G44-M3：未鉴权 auth 独立池。
     auth_permits: Arc<tokio::sync::Semaphore>,
     /// G44-L9：各池 per-IP 速率（env 可调）。
@@ -829,6 +862,9 @@ struct Gate {
     /// G37-L3：healthz 缓存填充单飞（填充中标记 + 通知），
     /// 并发未命中不一起穿透打 DB。
     healthz_filling: Arc<(std::sync::Mutex<bool>, tokio::sync::Notify)>,
+    /// G45-L2：healthz 单飞等待者计数（上限见 proxy），
+    /// 等待期间不占 per-IP/池配额的任务放大有界。
+    healthz_waiters: Arc<std::sync::atomic::AtomicUsize>,
     /// per-IP 并发上限按池分别计数（general/p/healthz 互不
     /// 抵消：同一 IP 的 /p 长流占满不再拒同 IP 登录/healthz，
     /// healthz 独立小额）。
@@ -1054,7 +1090,10 @@ fn pool_kind_for(method: &Method, path: Option<&str>) -> PoolKind {
             || p.starts_with("/api/v1/auth/")
             || p == "/api/v1/admin/auth"
             || p.starts_with("/api/v1/admin/auth/")
-            || matches!(p, "/login" | "/register") =>
+            // G45-L13：门户登录/注册仅 POST 入 Auth 池，
+            // GET 页面走 general，慢读页面不再占满 Auth
+            // 饿死 POST 登录。
+            || (*method == Method::POST && matches!(p, "/login" | "/register")) =>
         {
             PoolKind::Auth
         }
@@ -1065,10 +1104,30 @@ fn pool_kind_for(method: &Method, path: Option<&str>) -> PoolKind {
             || p.starts_with("/admin/")
             || p == "/api/v1/playback"
             || p.starts_with("/api/v1/playback/")
+            // G45-M5：关键路径补齐——portal 改密/补设/
+            // 订阅 Token/设备下线表单、/api/v1/admin/*
+            //（auth 已在上分支入 Auth 池）、/api/v1/me/*
+            // 写方法入优先池，general 洪泛不再饿死用户
+            // 实际走的改密入口与直调 admin/me API。
             || matches!(
                 p,
-                "/logout" | "/logout-all" | "/api/v1/me/password" | "/api/v1/me/account/setup"
-            ) =>
+                "/logout"
+                    | "/logout-all"
+                    | "/me/password"
+                    | "/me/account/setup"
+                    | "/me/subscription-token"
+                    | "/me/subscription-token/reset"
+                    | "/api/v1/me/password"
+                    | "/api/v1/me/account/setup"
+            )
+            || is_me_device_kick_path(p)
+            || p == "/api/v1/admin"
+            || p.starts_with("/api/v1/admin/")
+            || ((p == "/api/v1/me" || p.starts_with("/api/v1/me/"))
+                && matches!(
+                    *method,
+                    Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+                )) =>
         {
             PoolKind::Priority
         }
@@ -1084,6 +1143,63 @@ fn pool_kind_for(method: &Method, path: Option<&str>) -> PoolKind {
         }
         _ => PoolKind::General,
     }
+}
+
+/// portal 设备下线表单路径 `/me/devices/{id}/kick`
+///（纯函数，G45-M5）。
+fn is_me_device_kick_path(p: &str) -> bool {
+    let mut parts = p.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(""), Some("me"), Some("devices"), Some(id), Some("kick"), None) if !id.is_empty()
+    )
+}
+
+/// 优先池内未鉴权可达入口（纯函数，G45-M1）：这些
+/// 路径无会话也可达（登录/start/退出/改密补设等），
+/// 慢速 trickle 合计至多占优先池一半（子配额信号量
+/// 在 proxy 叠加取得）；后台 UI/心跳/admin·me API
+/// 不在此列。`path` 须为归一结果，尾斜杠先归一。
+fn priority_unauth_entrance(path: &str) -> bool {
+    let p = if path.len() > 1 {
+        path.trim_end_matches('/')
+    } else {
+        path
+    };
+    matches!(
+        p,
+        "/admin/login"
+            | "/admin/logout"
+            | "/api/v1/playback/start"
+            | "/logout"
+            | "/logout-all"
+            | "/me/password"
+            | "/me/account/setup"
+            | "/me/subscription-token"
+            | "/me/subscription-token/reset"
+            | "/api/v1/me/password"
+            | "/api/v1/me/account/setup"
+    ) || is_me_device_kick_path(p)
+}
+
+/// 后台 server fn 判定（纯函数，G45-M2）：新版
+/// /api/a/* 前缀即身份；旧版无前缀 /api/<fn> 按
+/// 管理员 Cookie（与 route_for 同口径，伪造 Cookie
+/// 也只能进预留池、不能反过来饿死门户普通池）。
+fn is_admin_serverfn(path: &str, has_admin_cookie: bool) -> bool {
+    let p = if path.len() > 1 {
+        path.trim_end_matches('/')
+    } else {
+        path
+    };
+    p == "/api/a"
+        || p.starts_with("/api/a/")
+        || (has_admin_cookie
+            && p.starts_with("/api/")
+            && p != "/api/v1"
+            && !p.starts_with("/api/v1/")
+            && p != "/api/p"
+            && !p.starts_with("/api/p/"))
 }
 
 /// 锁中毒恢复（G-L11）：计数/守卫类锁中毒时取内部数据
@@ -1192,13 +1308,16 @@ impl WarnedPeers {
 /// IPv4-mapped 先归一。
 fn aggregate_ip(ip: IpAddr) -> IpAddr {
     match normalize_ip(ip) {
+        // G45-L10：回环 v4 整个 127/8 一份配额（与连接
+        // 侧 aggregate_conn_ip 同口径），本机进程轮换
+        // 127.0.0.2… 不再绕过请求 per-IP/速率。
+        IpAddr::V4(v4) if v4.is_loopback() => IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 0)),
         IpAddr::V6(v6) => {
-            // G-L5：链路本地 fe80::/10 全体共享同一 /64
-            // 前缀，按 /64 聚合会让同链路所有主机共用一份
-            // 配额；链路本地与回环按完整地址计。
-            if v6.is_unicast_link_local() || v6.is_loopback() {
-                return IpAddr::V6(v6);
+            if v6.is_loopback() {
+                return IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
             }
+            // G45-L10：fe80 请求侧与连接侧同口径按 /64
+            // 聚合（此前按完整地址计可轮换绕过）。
             let masked = u128::from(v6) & (u128::MAX << 64);
             IpAddr::V6(std::net::Ipv6Addr::from(masked))
         }
@@ -1353,41 +1472,91 @@ fn acquire_per_ip(gate: &Arc<Gate>, ip: IpAddr, pool: PoolKind) -> Option<PerIpG
     })
 }
 
-/// G44-M2：令牌桶表硬上限 + 摊还清理 + 共享溢出桶。
-/// 此前表超 8192 后每请求持全局锁全表 retain 且新 IP
-/// 照常入表无界增长，令牌桶本身成为 DoS 面。现清理
-/// 至多每分钟一次；表满 16384 时新 IP 走按池共享的
-/// 溢出桶（集体限速，不再入表）。
+/// G44-M2/G45-M3：令牌桶表硬上限 + 摊还清理 + 表满
+/// 淘汰。旧实现表满后新 IP 走按池共享溢出桶，攻击者
+/// 填满表并抽干溢出桶即可让一切新 IP 全体 429（老
+/// IP 不受影响的隐蔽锁死）。现表满时从插入序最旧的
+/// 一批（至多 64 个）里淘汰最久未活动者给新 IP 入
+/// 表——被淘汰桶多半已回满令牌（与新桶等价），即便
+/// 淘汰到活跃桶也只是让其下次以满桶重入（多给一次
+/// 突发），不形成锁死；溢出桶只作淘汰无候选时的
+/// 兜底。淘汰扫描有界 64，不持锁全表扫。
 struct RateTable {
     map: std::collections::HashMap<(IpAddr, PoolKind), RateBucket>,
     overflow: std::collections::HashMap<PoolKind, RateBucket>,
+    /// 插入序（淘汰候选来源）；清理后可能含已删键，
+    /// 淘汰时跳过，超长时在清理步重建。
+    order: std::collections::VecDeque<(IpAddr, PoolKind)>,
     last_cleanup: std::time::Instant,
+    cap: usize,
 }
 
 impl RateTable {
     fn new() -> Self {
+        Self::with_cap(16_384)
+    }
+
+    fn with_cap(cap: usize) -> Self {
         Self {
             map: std::collections::HashMap::new(),
             overflow: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
             last_cleanup: std::time::Instant::now(),
+            cap: cap.max(1),
         }
     }
 
+    /// 表满时淘汰一个条目腾位（G45-M3）：采样插入序
+    /// 最旧至多 64 个仍在表内的键，淘汰其中最久未
+    /// 活动者；其余采样键轮转到队尾。返回是否腾出。
+    fn evict_one(&mut self) -> bool {
+        let mut sampled: Vec<(IpAddr, PoolKind)> = Vec::new();
+        while sampled.len() < 64 {
+            match self.order.pop_front() {
+                Some(key) if self.map.contains_key(&key) => sampled.push(key),
+                Some(_) => continue,
+                None => break,
+            }
+        }
+        let Some(victim) = sampled
+            .iter()
+            .min_by_key(|key| self.map.get(*key).map(|b| b.last))
+            .copied()
+        else {
+            return false;
+        };
+        for key in sampled {
+            if key != victim {
+                self.order.push_back(key);
+            }
+        }
+        self.map.remove(&victim);
+        true
+    }
+
     fn allow(&mut self, ip: IpAddr, pool: PoolKind, rate: f64, now: std::time::Instant) -> bool {
-        const CAP: usize = 16_384;
         if self.map.len() > 8192 && now.duration_since(self.last_cleanup) > Duration::from_secs(60)
         {
             self.last_cleanup = now;
             self.map
                 .retain(|_, b| now.duration_since(b.last) < Duration::from_secs(600));
+            if self.order.len() > self.cap.saturating_mul(2) {
+                let map = &self.map;
+                self.order.retain(|key| map.contains_key(key));
+            }
         }
         let key = (aggregate_ip(ip), pool);
-        if !self.map.contains_key(&key) && self.map.len() >= CAP {
+        if !self.map.contains_key(&key) && self.map.len() >= self.cap && !self.evict_one() {
+            // 淘汰无候选（表内键与插入序脱节的极端
+            // 形态）才走共享溢出桶兜底。
             let bucket = self.overflow.entry(pool).or_insert(RateBucket {
                 tokens: rate * 2.0,
                 last: now,
             });
             return rate_bucket_allow(bucket, rate, now);
+        }
+        if !self.map.contains_key(&key) {
+            self.order.push_back(key);
         }
         let bucket = self.map.entry(key).or_insert(RateBucket {
             tokens: rate * 2.0,
@@ -1416,7 +1585,7 @@ fn rate_allow(gate: &Arc<Gate>, ip: IpAddr, pool: PoolKind) -> bool {
 /// G42-L3：`extendable`（chunked 无 CL 响应）墙钟到时
 /// 若传输速率达标（≥8KB/s 且近期有进展）动态延长，
 /// 合法长 chunked 响应不被下限墙钟截断；绝对上限
-/// 4×wall_clock 封顶，慢滴仍有界。
+/// 1.5×wall_clock 封顶（G45-L5），慢滴仍有界。
 /// G44-M1：近 120 秒窗口传输速率（字节/秒，纯函数）。
 /// 采样不足两个或窗口内无进展返回 0——前载后停滞的流
 /// 累计平均再高也不续期。
@@ -1442,7 +1611,7 @@ fn recent_rate(
 
 fn hold_permits_stream<S>(
     stream: S,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    permit: Vec<tokio::sync::OwnedSemaphorePermit>,
     ip_guard: Option<PerIpGuard>,
     wall_clock: Duration,
     external_abort: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -1488,7 +1657,9 @@ where
         let external_abort = external_abort.clone();
         AbortOnDrop(tokio::spawn(async move {
             let start = std::time::Instant::now();
-            let absolute_cap = start + wall_clock * 4;
+            // G45-L5：延长绝对上限收紧到 1.5×墙钟（旧
+            // 4×使慢读 permit 持有放大四倍）。
+            let absolute_cap = start + wall_clock + wall_clock / 2;
             let mut deadline = start + wall_clock;
             loop {
                 let now = std::time::Instant::now();
@@ -1503,7 +1674,9 @@ where
                             recent_rate(&prog.2, now)
                         };
                         let last = lock_recover(&progress).1;
-                        if recent >= 8192.0 && now.duration_since(last) < Duration::from_secs(180) {
+                        // G45-L5：续期要求最近 30 秒内有
+                        // 进展，陈旧突发不再续期。
+                        if recent >= 8192.0 && now.duration_since(last) < Duration::from_secs(30) {
                             deadline = (now + wall_clock / 2).min(absolute_cap);
                             continue;
                         }
@@ -1523,8 +1696,10 @@ where
                 // 有外部 abort 要盯时 500ms 轮询；否则睡到
                 // 墙钟（小响应看门狗开销即一次长睡任务，
                 // G42-L11 记录口径，M1 主动释放依赖它）。
+                // G45-L15：外部 abort 轮询放宽到 2 秒
+                //（僵尸释放延迟可接受），高并发唤醒减 4 倍。
                 let wait = if external_abort.is_some() {
-                    Duration::from_millis(500).min(deadline - now)
+                    Duration::from_secs(2).min(deadline - now)
                 } else {
                     deadline - now
                 };
@@ -2104,6 +2279,25 @@ fn sanitize_location(text: &str) -> Option<String> {
     if cleaned.starts_with('\\') {
         return Some(cleaned.replace('\\', "/"));
     }
+    // G45-L8：scheme 白名单——javascript:/data: 等
+    // 非 http(s) scheme 一律改站内根，不原样透传。
+    if let Some(colon) = cleaned.find(':') {
+        let scheme = &cleaned[..colon];
+        let scheme_like = !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            && scheme
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic());
+        if scheme_like
+            && !scheme.eq_ignore_ascii_case("http")
+            && !scheme.eq_ignore_ascii_case("https")
+        {
+            return Some("/".to_string());
+        }
+    }
     None
 }
 
@@ -2113,10 +2307,13 @@ fn sanitize_location(text: &str) -> Option<String> {
 fn sanitize_refresh(text: &str) -> Option<String> {
     let (delay, rest) = text.split_once(';')?;
     let rest = rest.trim();
-    let url = rest
-        .strip_prefix("url=")
-        .or_else(|| rest.strip_prefix("URL="))
-        .or_else(|| rest.strip_prefix("Url="))?;
+    // G45-L8：按 HTML Refresh 规范宽容解析——url 与
+    // = 之间可有空白、大小写不限；无 url= 时整段
+    // 即 URL（`0; //evil` 形态同样消毒）。
+    let url = match rest.split_once('=') {
+        Some((name, value)) if name.trim().eq_ignore_ascii_case("url") => value,
+        _ => rest,
+    };
     let url = url.trim().trim_matches(['"', '\'']);
     let clean = sanitize_location(url)?;
     Some(format!("{}; url={clean}", delay.trim()))
@@ -2135,7 +2332,7 @@ fn upstream_response(
     https: bool,
     has_authorization: bool,
     has_cookie: bool,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    permit: Vec<tokio::sync::OwnedSemaphorePermit>,
     ip_guard: Option<PerIpGuard>,
     upstream_base: &str,
     external_abort: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -2330,9 +2527,9 @@ fn upstream_response(
         };
         total.saturating_sub(send_elapsed).max(floor.min(total))
     };
-    let (idle, wall_clock) = if path == "/healthz" {
-        // G42-L1：healthz 响应墙钟/idle 收紧（带 query/
-        // POST 慢读不占 healthz 池到通用墙钟）。
+    let (idle, wall_clock) = if path == "/healthz" || path == "/metrics" {
+        // G42-L1/G45-L4：healthz/metrics 响应墙钟/idle
+        // 收紧到秒级（慢读不占小池到通用墙钟）。
         (Duration::from_secs(10), Duration::from_secs(30))
     } else if is_p {
         (
@@ -2360,7 +2557,10 @@ fn upstream_response(
     // total 交看门狗独占——此前同一 total 双写，内层
     // 先到时截断，延长实际不生效而 permit 反被占满
     // 4×墙钟。非 extendable 仍双写（poll 驱动兜底）。
-    let extendable = content_length.is_none() && path != "/healthz";
+    // G45-L5：上传响应不 extendable（6 小时墙钟不再
+    // 被速率延长放大）；healthz/metrics 同样不延长。
+    let extendable =
+        content_length.is_none() && !upload && path != "/healthz" && path != "/metrics";
     let bounded = bounded_stream(
         stream,
         idle,
@@ -3015,6 +3215,23 @@ async fn proxy(
         gate.trust_xff,
         &gate.trusted_proxies,
     );
+    // G45-L7：可信反代缺 XFF 时 client_ip=反代 IP
+    // 全体共享 per-IP/速率——与缺 XFP 对称限频警告，
+    // 不再无声无息。
+    if trust_forwarded && incoming_xff.as_deref().is_none_or(|v| v.trim().is_empty()) {
+        let should_warn = {
+            let mut state = lock_recover(&gate.warned_peers);
+            state.should_warn(aggregate_ip(peer.ip()), std::time::Instant::now())
+        };
+        if should_warn {
+            tracing::warn!(
+                "gateway: trusted proxy {peer} sent no X-Forwarded-For; \
+                 client IP falls back to the proxy IP and all users share \
+                 per-IP limits. Configure the proxy to overwrite \
+                 X-Forwarded-For with the real client IP."
+            );
+        }
+    }
     let normalized = req
         .extensions()
         .get::<NormalizedPath>()
@@ -3099,32 +3316,71 @@ async fn proxy(
                 out
             })
         };
+        // G45-L2：等待者全局上限——等待不占 per-IP/池
+        // 配额，超限直接回 stale/busy 不再挂等待循环。
+        struct WaiterGuard(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for WaiterGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let mut _waiter_guard: Option<WaiterGuard> = None;
         for _ in 0..3 {
             if let Some(out) = replay(Duration::from_secs(1)) {
                 return out;
             }
+            // G45-L2：HEAD 命中 stale（≤10 秒）直接回放
+            // 不回源——HEAD 永不填缓存，旧实现每次穿透
+            // 上游查 DB。
+            if method == Method::HEAD {
+                if let Some(out) = replay(Duration::from_secs(10)) {
+                    return out;
+                }
+            }
             let notified = gate.healthz_filling.1.notified();
             tokio::pin!(notified);
             let _ = notified.as_mut().enable();
-            let filling = *lock_recover(&gate.healthz_filling.0);
-            if !filling {
-                if method == Method::GET {
-                    *lock_recover(&gate.healthz_filling.0) = true;
-                    _filling_guard = Some(FillingGuard {
-                        state: gate.healthz_filling.clone(),
-                    });
+            // G45-L1：单次持锁内完成读-判-置原子抢占
+            //（旧实现两次取锁，并发未命中可多路穿透，
+            // 且 Drop 清位会误清另一填充者标记）。
+            // HEAD 无 stale 时同样抢占单飞（不填缓存，
+            // 但并发 HEAD 不一起穿透）。
+            let claimed = {
+                let mut filling = lock_recover(&gate.healthz_filling.0);
+                if *filling {
+                    false
+                } else {
+                    *filling = true;
+                    true
                 }
+            };
+            if claimed {
+                _filling_guard = Some(FillingGuard {
+                    state: gate.healthz_filling.clone(),
+                });
                 break;
             }
             if let Some(out) = replay(Duration::from_secs(10)) {
                 return out;
+            }
+            if _waiter_guard.is_none() {
+                if gate
+                    .healthz_waiters
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    >= 64
+                {
+                    gate.healthz_waiters
+                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    return gateway_busy(https);
+                }
+                _waiter_guard = Some(WaiterGuard(gate.healthz_waiters.clone()));
             }
             let _ = tokio::time::timeout(Duration::from_secs(10), notified).await;
             if let Some(out) = replay(Duration::from_secs(10)) {
                 return out;
             }
         }
-        if method == Method::GET && _filling_guard.is_none() {
+        if _filling_guard.is_none() {
             // 三轮仍有人填充且无 stale 可回放：回 busy
             // 让探针退避，不穿透打上游。
             if let Some(out) = replay(Duration::from_secs(10)) {
@@ -3136,6 +3392,13 @@ async fn proxy(
     let Some(ip_guard) = acquire_per_ip(&gate, client_ip, pool_kind) else {
         return gateway_busy(https);
     };
+    // G45-M2：后台 server fn 先取预留、满了再取普通
+    // serverfn 池；门户 fn 只取普通池（总量已切出
+    // 预留 1/4），填满普通池饿不死后台。
+    let admin_serverfn = pool_kind == PoolKind::ServerFn
+        && normalized
+            .as_deref()
+            .is_some_and(|path| is_admin_serverfn(path, has_admin_cookie(req.headers())));
     let pool = match pool_kind {
         // G-M3：本机直连探针走预留子池（口径见
         // healthz_reserve_eligible；信任开关与名单三处
@@ -3172,10 +3435,33 @@ async fn proxy(
         PoolKind::Auth => &gate.auth_permits,
         PoolKind::General => &gate.general_permits,
     };
-    let permit = match pool.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => return gateway_busy(https),
-    };
+    let mut permits: Vec<tokio::sync::OwnedSemaphorePermit> = Vec::new();
+    if admin_serverfn {
+        if let Ok(permit) = gate
+            .serverfn_admin_reserve_permits
+            .clone()
+            .try_acquire_owned()
+        {
+            permits.push(permit);
+        }
+    }
+    if permits.is_empty() {
+        match pool.clone().try_acquire_owned() {
+            Ok(permit) => permits.push(permit),
+            Err(_) => return gateway_busy(https),
+        }
+    }
+    // G45-M1：优先池未鉴权入口叠加子配额（至多池
+    // 一半），trickle 填满子配额只拒同类入口，后台
+    // UI/心跳仍有另一半池可用。
+    if pool_kind == PoolKind::Priority
+        && normalized.as_deref().is_some_and(priority_unauth_entrance)
+    {
+        match gate.priority_unauth_permits.clone().try_acquire_owned() {
+            Ok(permit) => permits.push(permit),
+            Err(_) => return gateway_busy(https),
+        }
+    }
     // G37-L8：OPTIONS * 是服务器级询问，网关直接回 Allow，
     // 不再归一为 /* 转发门户。
     if method == Method::OPTIONS && uri.path() == "*" {
@@ -3204,6 +3490,19 @@ async fn proxy(
             https,
         );
     };
+    // G45-L14：query 含 #/控制字符早拒——原样拼接后
+    // reqwest 会把 # 后段当 fragment 截断，网关判定
+    // 与上游实际收到 query 不一致。
+    if uri
+        .query()
+        .is_some_and(|q| q.bytes().any(|b| b == b'#' || b < 0x20 || b == 0x7f))
+    {
+        return gateway_response(
+            StatusCode::BAD_REQUEST,
+            "gateway: invalid query rejected",
+            https,
+        );
+    }
     let path = normalized.as_str();
     if path == "/favicon.ico" {
         if !matches!(method, Method::GET | Method::HEAD) {
@@ -3384,8 +3683,18 @@ async fn proxy(
     // API 的 CSRF 中间件拿它与 Origin 比对：reqwest 已把 Host 写成上游
     // 内网地址，不写这个头，所有带会话 Cookie 的写请求都会 403（B6）。
     if let Some(host) = incoming_host {
-        if let Ok(v) = HeaderValue::from_str(&host) {
-            out = out.header("x-forwarded-host", v);
+        // G45-L14：Host 字符集校验——含空白/@/斜杠等
+        // 非 host 字符不写 XFH（上游 CSRF/订阅 URL
+        // 不被畸形 host 污染）。
+        let host_ok = !host.is_empty()
+            && host.len() <= 255
+            && host.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']' | b'_')
+            });
+        if host_ok {
+            if let Ok(v) = HeaderValue::from_str(&host) {
+                out = out.header("x-forwarded-host", v);
+            }
         }
     }
     // X-Forwarded-Proto：入口已判定（可信对端声明 https 才写 https，
@@ -3456,6 +3765,11 @@ async fn proxy(
         || normalized.starts_with("/api/p/")
         || normalized == "/admin"
         || normalized.starts_with("/admin/")
+        // G45-L11：portal 登录/注册/改密等写表单并入
+        // 120 秒档（argon2 排队期合法登录不先被网关
+        // 504，与后台登录口径一致）。
+        || matches!(normalized.as_str(), "/login" | "/register")
+        || normalized.starts_with("/me/")
         || (normalized.starts_with("/api/v1/") && !matches!(method, Method::GET | Method::HEAD))
     {
         Duration::from_secs(120)
@@ -3545,10 +3859,14 @@ async fn proxy(
                     .headers()
                     .iter()
                     .filter(|(name, _)| {
+                        // G45-L3：CORS/Vary 头不进单条目
+                        // 缓存回放（跨 Origin/Host 不串头）。
                         !is_hop_by_hop(name.as_str())
                             && *name != header::SET_COOKIE
                             && *name != header::CONTENT_LENGTH
                             && *name != header::CACHE_CONTROL
+                            && *name != header::VARY
+                            && !name.as_str().starts_with("access-control-")
                     })
                     .map(|(n, v)| (n.clone(), v.clone()))
                     .collect();
@@ -3608,7 +3926,7 @@ async fn proxy(
                     );
                     let held = hold_permits_stream(
                         bounded,
-                        Some(permit),
+                        permits,
                         Some(ip_guard),
                         Duration::from_secs(30),
                         parts
@@ -3654,7 +3972,7 @@ async fn proxy(
                 https,
                 parts.headers.contains_key(header::AUTHORIZATION),
                 parts.headers.contains_key(header::COOKIE),
-                Some(permit),
+                permits,
                 Some(ip_guard),
                 gate.base(target),
                 parts
@@ -3706,14 +4024,22 @@ fn parse_env_usize(var: &str, default: usize) -> usize {
 
 fn parse_env_usize_capped(var: &str, default: usize, max: usize) -> usize {
     match std::env::var(var) {
+        // G45-L6：空串/纯空白视为未设（compose 以
+        // `${VAR:-}` 透传，未设变量不再各刷一条
+        // invalid warn 淹没真误配）。
+        Ok(v) if v.trim().is_empty() => default,
         Ok(v) => match v.trim().parse::<usize>() {
             Ok(n) if n > 0 && n <= max => n,
             Ok(n) if n > max => {
                 tracing::warn!("gateway: {var}={n} exceeds max {max}, clamping");
                 max
             }
+            // G45-L6：0 不关池（明确语义，见文件头），
+            // 与非法值同口径警告回落默认。
             _ => {
-                tracing::warn!("gateway: ignoring invalid {var}={v:?}, using {default}");
+                tracing::warn!(
+                    "gateway: ignoring invalid {var}={v:?} (0 does not disable the pool), using {default}"
+                );
                 default
             }
         },
@@ -3769,7 +4095,7 @@ async fn main() {
         static_: parse_env_usize_capped("GATEWAY_MAX_STATIC_REQUESTS", 128, 8192),
         upload: parse_env_usize_capped("GATEWAY_MAX_UPLOAD_REQUESTS", 32, 8192),
         priority: parse_env_usize_capped("GATEWAY_MAX_PRIORITY_REQUESTS", 128, 8192),
-        healthz: 32,
+        healthz: parse_env_usize_capped("GATEWAY_MAX_HEALTHZ_REQUESTS", 32, 8192),
         metrics: parse_env_usize_capped("GATEWAY_MAX_METRICS_REQUESTS", 16, 8192),
         serverfn: parse_env_usize_capped("GATEWAY_MAX_SERVERFN_REQUESTS", 128, 8192),
         auth: parse_env_usize_capped("GATEWAY_MAX_AUTH_REQUESTS", 64, 8192),
@@ -3783,11 +4109,10 @@ async fn main() {
         .and_then(|text| parse_nofile_soft(&text))
         // G44-L3：非 Linux 读不到时按保守默认 1024 钳制，
         // 不再只警告不钳制（EMFILE 形态保留）。
-        .or(if cfg!(target_os = "linux") {
-            None
-        } else {
-            Some(1024)
-        });
+        // G45-L12：Linux /proc 不可读同样按保守值
+        // 1024 钳制（旧实现只警告不钳制，/proc 受限
+        // 容器先撞 EMFILE）。
+        .or(Some(1024));
     match soft_nofile {
         Some(soft) => {
             let (conn, pools) = clamp_fd_budget(soft, max_connections, pool_totals);
@@ -3860,6 +4185,11 @@ async fn main() {
         static_permits: Arc::new(tokio::sync::Semaphore::new(pool_totals.static_)),
         upload_permits: Arc::new(tokio::sync::Semaphore::new(pool_totals.upload)),
         priority_permits: Arc::new(tokio::sync::Semaphore::new(pool_totals.priority)),
+        // G45-M1：未鉴权入口子配额 = 优先池一半（池
+        // 总量 1 时为 1，不比池本身更严）。
+        priority_unauth_permits: Arc::new(tokio::sync::Semaphore::new(
+            (pool_totals.priority / 2).max(1).min(pool_totals.priority),
+        )),
         // G44-L2/L3：metrics/healthz 子池分配合计不超
         // 总量（总量 1 时预留 0、普通池 1；总量>=2 时
         // 预留至少 1）。
@@ -3870,7 +4200,20 @@ async fn main() {
         metrics_reserve_permits: Arc::new(tokio::sync::Semaphore::new(
             (pool_totals.metrics / 4).min(pool_totals.metrics.saturating_sub(1)),
         )),
-        serverfn_permits: Arc::new(tokio::sync::Semaphore::new(pool_totals.serverfn)),
+        // G45-M2：serverfn 总量切出 1/4 作后台预留
+        //（总量 1 时预留 0、普通池 1；总量>=2 预留
+        // 至少 1），普通+预留合计不超总量。
+        serverfn_permits: Arc::new(tokio::sync::Semaphore::new(
+            pool_totals.serverfn
+                - (pool_totals.serverfn / 4)
+                    .max(1)
+                    .min(pool_totals.serverfn.saturating_sub(1)),
+        )),
+        serverfn_admin_reserve_permits: Arc::new(tokio::sync::Semaphore::new(
+            (pool_totals.serverfn / 4)
+                .max(1)
+                .min(pool_totals.serverfn.saturating_sub(1)),
+        )),
         auth_permits: Arc::new(tokio::sync::Semaphore::new(pool_totals.auth)),
         rate_limits: RateLimits {
             general: parse_env_usize_capped("GATEWAY_RATE_GENERAL_PER_SEC", 50, 100_000) as f64,
@@ -3892,6 +4235,7 @@ async fn main() {
         )),
         healthz_cache: Arc::new(std::sync::Mutex::new(None)),
         healthz_filling: Arc::new((std::sync::Mutex::new(false), tokio::sync::Notify::new())),
+        healthz_waiters: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         per_ip: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         // G37-L10：默认 64（general 池 384 的 1/6，少数源
         // 填不满）；共享出口部署可调高（启动警告明示）。
@@ -5453,10 +5797,13 @@ mod tests {
 
     #[test]
     fn aggregate_link_local_not_shared() {
-        // G-L5：fe80::/10 按完整地址计，不共享 /64 配额。
+        // G45-L10：fe80 请求侧与连接侧同口径按 /64
+        // 聚合（同 /64 共享、异 /64 不共享）。
         let a: IpAddr = "fe80::1".parse().unwrap();
         let b: IpAddr = "fe80::2".parse().unwrap();
-        assert_ne!(aggregate_ip(a), aggregate_ip(b));
+        assert_eq!(aggregate_ip(a), aggregate_ip(b));
+        let e: IpAddr = "fe80:0:0:1::1".parse().unwrap();
+        assert_ne!(aggregate_ip(a), aggregate_ip(e));
         let c: IpAddr = "2001:db8:1:2::1".parse().unwrap();
         let d: IpAddr = "2001:db8:1:2::99".parse().unwrap();
         assert_eq!(aggregate_ip(c), aggregate_ip(d));
@@ -5718,7 +6065,14 @@ mod tests {
             let _keep = &flag;
             std::future::pending::<Option<(Result<Bytes, std::io::Error>, DropFlag)>>().await
         });
-        let held = hold_permits_stream(stream, None, None, Duration::from_millis(50), None, false);
+        let held = hold_permits_stream(
+            stream,
+            Vec::new(),
+            None,
+            Duration::from_millis(50),
+            None,
+            false,
+        );
         // 不 poll held，只等看门狗。
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
@@ -5758,7 +6112,15 @@ mod tests {
             pool_kind_for(&Method::GET, Some("/healthz/")),
             PoolKind::Healthz
         );
-        assert_eq!(pool_kind_for(&Method::GET, Some("/login/")), PoolKind::Auth);
+        // G45-L13：GET 登录页走 general，仅 POST 入 Auth。
+        assert_eq!(
+            pool_kind_for(&Method::GET, Some("/login/")),
+            PoolKind::General
+        );
+        assert_eq!(
+            pool_kind_for(&Method::POST, Some("/login/")),
+            PoolKind::Auth
+        );
         assert_eq!(pool_kind_for(&Method::GET, Some("/sub")), PoolKind::Static);
         assert_eq!(
             pool_kind_for(&Method::OPTIONS, Some("/*")),
@@ -5912,7 +6274,8 @@ mod tests {
             ("/admin/users", PoolKind::Priority),
             ("/api/old_fn_hash", PoolKind::ServerFn),
             ("/api/v1/channels", PoolKind::General),
-            ("/api/v1/me", PoolKind::General),
+            // G45-M5：me 写方法入优先（本表全 POST）。
+            ("/api/v1/me", PoolKind::Priority),
         ] {
             assert_eq!(pool_kind_for(&Method::POST, Some(path)), want, "{path}");
         }
@@ -5994,7 +6357,8 @@ mod tests {
 
     #[test]
     fn g44_rate_table_cap_and_recent_rate() {
-        // G44-M2：表满后新 IP 走溢出桶不入表。
+        // G45-M3：表满后新 IP 淘汰最旧条目入表（不再
+        // 落共享溢出桶被抽干锁死），表长仍封顶。
         let now = std::time::Instant::now();
         let mut table = RateTable::new();
         for i in 0..16_384u32 {
@@ -6005,6 +6369,8 @@ mod tests {
         let extra: IpAddr = "203.0.113.9".parse().unwrap();
         assert!(table.allow(extra, PoolKind::General, 50.0, now));
         assert_eq!(table.map.len(), 16_384);
+        assert!(table.map.contains_key(&(extra, PoolKind::General)));
+        assert!(table.overflow.is_empty());
         // G44-M1：前载后停滞近期速率 0；稳定传输达标。
         let mut samples = std::collections::VecDeque::new();
         samples.push_back((now - Duration::from_secs(300), 0));
@@ -6022,7 +6388,7 @@ mod tests {
         // idle、墙钟看门狗按近期速率延长——持续出流
         // 超过初始墙钟不被截断，流完正常结束。
         let stream = futures_util::stream::unfold(0u32, |n| async move {
-            if n >= 30 {
+            if n >= 25 {
                 return None;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -6032,10 +6398,134 @@ mod tests {
             ))
         });
         let bounded = bounded_stream(stream, Duration::from_secs(5), None);
-        let held = hold_permits_stream(bounded, None, None, Duration::from_millis(200), None, true);
+        let held = hold_permits_stream(
+            bounded,
+            Vec::new(),
+            None,
+            // G45-L5：绝对上限 1.5x 墙钟（600ms），流总长约 500ms。
+            Duration::from_millis(400),
+            None,
+            true,
+        );
         let items: Vec<_> = held.collect().await;
-        assert_eq!(items.len(), 30);
+        assert_eq!(items.len(), 25);
         assert!(items.iter().all(|i| i.is_ok()));
+    }
+
+    #[test]
+    fn g45_pool_and_subquota_classification() {
+        // G45-M5：portal 表单/admin·me API 写入优先；
+        // me GET 仍 general；admin auth 仍 Auth。
+        for (method, path, want) in [
+            (Method::POST, "/me/password", PoolKind::Priority),
+            (Method::POST, "/me/account/setup", PoolKind::Priority),
+            (Method::POST, "/me/subscription-token", PoolKind::Priority),
+            (
+                Method::POST,
+                "/me/subscription-token/reset",
+                PoolKind::Priority,
+            ),
+            (Method::POST, "/me/devices/42/kick", PoolKind::Priority),
+            (Method::POST, "/api/v1/admin/users", PoolKind::Priority),
+            (Method::GET, "/api/v1/admin/users", PoolKind::Priority),
+            (Method::POST, "/api/v1/admin/auth/login", PoolKind::Auth),
+            (
+                Method::POST,
+                "/api/v1/me/devices/42/kick",
+                PoolKind::Priority,
+            ),
+            (Method::PUT, "/api/v1/me", PoolKind::Priority),
+            (Method::GET, "/api/v1/me", PoolKind::General),
+            (Method::GET, "/register", PoolKind::General),
+            (Method::POST, "/register", PoolKind::Auth),
+        ] {
+            assert_eq!(pool_kind_for(&method, Some(path)), want, "{method} {path}");
+        }
+        // G45-M1：未鉴权入口子配额分类（心跳/后台 UI
+        // 不在内）。
+        for path in [
+            "/admin/login",
+            "/api/v1/playback/start",
+            "/logout",
+            "/me/password",
+            "/api/v1/me/account/setup",
+            "/me/devices/42/kick",
+        ] {
+            assert!(priority_unauth_entrance(path), "{path}");
+        }
+        for path in [
+            "/admin/users",
+            "/api/v1/playback/heartbeat",
+            "/api/v1/playback/stop",
+            "/api/v1/admin/users",
+        ] {
+            assert!(!priority_unauth_entrance(path), "{path}");
+        }
+        // G45-M2：后台 server fn 分类。
+        assert!(is_admin_serverfn("/api/a/admin_users1", false));
+        assert!(is_admin_serverfn("/api/old_fn_hash", true));
+        assert!(!is_admin_serverfn("/api/old_fn_hash", false));
+        assert!(!is_admin_serverfn("/api/p/api_me1", true));
+        assert!(!is_admin_serverfn("/api/v1/me", true));
+    }
+
+    #[test]
+    fn g45_rate_table_eviction_and_aggregate() {
+        // G45-M3：小表满后新 IP 入表、被抽干的旧桶
+        // 不锁死新 IP；连续新 IP 轮换不溢出。
+        let now = std::time::Instant::now();
+        let mut table = RateTable::with_cap(4);
+        for i in 0..4u8 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, i));
+            assert!(table.allow(ip, PoolKind::Auth, 1.0, now));
+        }
+        // 抽干表内桶（突发 2 已用 1，再用 1 后拒绝）。
+        let first = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0));
+        assert!(table.allow(first, PoolKind::Auth, 1.0, now));
+        assert!(!table.allow(first, PoolKind::Auth, 1.0, now));
+        let extra: IpAddr = "203.0.113.9".parse().unwrap();
+        assert!(table.allow(extra, PoolKind::Auth, 1.0, now));
+        assert!(table.map.contains_key(&(extra, PoolKind::Auth)));
+        assert_eq!(table.map.len(), 4);
+        assert!(table.overflow.is_empty());
+        // G45-L10：回环 127/8 与 fe80 /64 聚合。
+        assert_eq!(
+            aggregate_ip("127.0.0.2".parse().unwrap()),
+            aggregate_ip("127.0.0.1".parse().unwrap())
+        );
+        assert_eq!(
+            aggregate_ip("fe80::1".parse().unwrap()),
+            aggregate_ip("fe80::2".parse().unwrap())
+        );
+        // G45-L8：Refresh 空白/无 url= 与 scheme 白名单。
+        assert_eq!(
+            sanitize_refresh("0; url = //evil.example/x").as_deref(),
+            Some("0; url=/x")
+        );
+        assert_eq!(
+            sanitize_refresh("0; //evil.example/x").as_deref(),
+            Some("0; url=/x")
+        );
+        assert_eq!(
+            sanitize_location("javascript:alert(1)").as_deref(),
+            Some("/")
+        );
+        assert_eq!(sanitize_location("https://example.com/x"), None);
+        assert_eq!(sanitize_location("/me"), None);
+        // G45-L9：带 Cookie 的 API public 降 private。
+        assert_eq!(
+            response_cache_control(
+                Upstream::Api,
+                StatusCode::OK,
+                "/api/v1/me",
+                Some("public, max-age=300"),
+                false,
+                false,
+                true
+            )
+            .as_deref(),
+            Some("private, max-age=300, must-revalidate")
+        );
     }
 
     #[tokio::test]
@@ -6048,7 +6538,7 @@ mod tests {
         let stream = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
         let held = hold_permits_stream(
             stream,
-            Some(permit),
+            vec![permit],
             None,
             Duration::from_secs(3600),
             Some(abort.clone()),
@@ -6056,7 +6546,7 @@ mod tests {
         );
         assert_eq!(sem.available_permits(), 0);
         abort.store(true, std::sync::atomic::Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(900)).await;
+        tokio::time::sleep(Duration::from_millis(2400)).await;
         assert_eq!(sem.available_permits(), 1);
         drop(held);
     }

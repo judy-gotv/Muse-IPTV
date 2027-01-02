@@ -126,6 +126,7 @@ admin-upload-task-lines = 已读行
 admin-upload-task-channels = 已解析频道
 admin-upload-task-imported = 已入库
 admin-upload-task-errors = 行错误
+admin-upload-task-still-processing = 仍在处理中——耗时比平时长。请保持本页打开，或稍后到「订阅源」页查看结果。
 admin-upload-task-noscript = 未启用 JavaScript：本页每 5 秒自动刷新；最终结果见「订阅源」页。
 admin-onetime-error-backend-unreachable = 后端无法连接
 admin-onetime-error-login-failed = 登录失败

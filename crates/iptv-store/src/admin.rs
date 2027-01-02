@@ -59,26 +59,72 @@ impl Store {
         totp_required: bool,
     ) -> anyhow::Result<AdminUser> {
         let now = Utc::now();
-        let id = insert_id!(
-            self,
-            "INSERT INTO admin_user (username, password_hash, role, totp_secret, totp_enabled, totp_required, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            username,
-            password_hash,
-            admin_role_str(&role),
-            None::<String>,
-            0i64,
-            i64::from(totp_required),
-            epoch(now),
-            epoch(now)
-        )?;
-        let row = sqlx::query(&ph(
-            &format!("SELECT {ADMIN_COLS} FROM admin_user WHERE id = ?"),
-            self.dialect,
-        ))
-        .bind(id)
-        .fetch_one(&self.pool)
-        .await?;
-        row_to_admin(&row)
+        // B45-L5：插入 + 回读同事务随提交返回——旧版
+        // 插入后另查，并发删除时 fetch_one 报错 500
+        // 诱发重试撞唯一冲突。
+        let mut tx = WriteTx::begin(&self.pool, self.dialect).await?;
+        let result = async {
+            let id: i64 = match self.dialect {
+                Dialect::Postgres => {
+                    sqlx::query_scalar(&ph(
+                        "INSERT INTO admin_user (username, password_hash, role, totp_secret, totp_enabled, totp_required, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                        self.dialect,
+                    ))
+                    .bind(username)
+                    .bind(password_hash)
+                    .bind(admin_role_str(&role))
+                    .bind(None::<String>)
+                    .bind(0i64)
+                    .bind(i64::from(totp_required))
+                    .bind(epoch(now))
+                    .bind(epoch(now))
+                    .fetch_one(&mut *tx)
+                    .await?
+                }
+                _ => {
+                    sqlx::query(
+                        "INSERT INTO admin_user (username, password_hash, role, totp_secret, totp_enabled, totp_required, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(username)
+                    .bind(password_hash)
+                    .bind(admin_role_str(&role))
+                    .bind(None::<String>)
+                    .bind(0i64)
+                    .bind(i64::from(totp_required))
+                    .bind(epoch(now))
+                    .bind(epoch(now))
+                    .execute(&mut *tx)
+                    .await?;
+                    let last_sql = if self.dialect == Dialect::MySql {
+                        "SELECT LAST_INSERT_ID()"
+                    } else {
+                        "SELECT last_insert_rowid()"
+                    };
+                    sqlx::query_scalar(last_sql).fetch_one(&mut *tx).await?
+                }
+            };
+            let row = sqlx::query(&ph(
+                &format!("SELECT {ADMIN_COLS} FROM admin_user WHERE id = ?"),
+                self.dialect,
+            ))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            row_to_admin(&row)
+        }
+        .await;
+        match result {
+            Ok(admin) => {
+                tx.commit()
+                    .await
+                    .map_err(|e| commit_uncertain("create_admin", e))?;
+                Ok(admin)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     /// 返回 (管理员, 密码哈希, TOTP 密钥)：登录校验需要哈希与密钥，
@@ -211,10 +257,9 @@ impl Store {
         for attempt in 0..3 {
             match self.update_admin_once(id, &role, totp_required).await {
                 Ok(v) => return Ok(v),
-                Err(e) if attempt < 2 && is_deadlock_error(&e) => {
+                Err(e) if attempt < 2 && is_deadlock_error(&e) && !is_commit_uncertain(&e) => {
                     last_err = Some(e);
-                    tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)))
-                        .await;
+                    tokio::time::sleep(deadlock_backoff(attempt as u64)).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -296,7 +341,9 @@ impl Store {
         .await;
         match result {
             Ok(v) => {
-                tx.commit().await?;
+                tx.commit()
+                    .await
+                    .map_err(|e| commit_uncertain("admin update/delete", e))?;
                 Ok(v)
             }
             Err(e) => {
@@ -315,10 +362,9 @@ impl Store {
         for attempt in 0..3 {
             match self.delete_admin_once(id).await {
                 Ok(v) => return Ok(v),
-                Err(e) if attempt < 2 && is_deadlock_error(&e) => {
+                Err(e) if attempt < 2 && is_deadlock_error(&e) && !is_commit_uncertain(&e) => {
                     last_err = Some(e);
-                    tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)))
-                        .await;
+                    tokio::time::sleep(deadlock_backoff(attempt as u64)).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -370,7 +416,9 @@ impl Store {
         .await;
         match result {
             Ok(v) => {
-                tx.commit().await?;
+                tx.commit()
+                    .await
+                    .map_err(|e| commit_uncertain("admin update/delete", e))?;
                 Ok(v)
             }
             Err(e) => {

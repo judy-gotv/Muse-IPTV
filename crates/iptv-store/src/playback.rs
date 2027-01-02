@@ -1169,22 +1169,36 @@ impl Store {
         let cutoff = epoch(retention_cutoff);
         // B42-L13：单轮清理时长预算 120 秒——积压百万
         // 行时不再单轮长占，预算耗尽返回已清计数，
-        // 下一轮续清（各表按序，前表积压先排空）。
+        // 下一轮续清。
         // B44-L8：120 秒预算按表分子预算（累积
         // 截止点）——旧版前表积压每轮吃满预算，
         // 后表长期不清可无限期饿死；前表提前清完
         // 时剩余预算顺延给后表（截止点只增不减）。
+        // B45-M1：子预算非工作守恒——只有靠前表
+        // 积压时每轮只删约 17 秒、后表无积压的
+        // 剩余预算不回流，每日一轮下积压永不追平。
+        // 改两趟制：第一趟按子预算保证每表份额，
+        // 第二趟把剩余总预算按原顺序再分给第一趟
+        // 未排空（drained=false）的表，总时长仍
+        // 不超过 120 秒（单批 DELETE 本身不可中断，
+        // 与旧版同口径）。
         let budget_start = std::time::Instant::now();
         let table_deadline =
             |idx: u32| budget_start + std::time::Duration::from_secs(120 * u64::from(idx + 1) / 7);
-        let deadline = table_deadline(0);
+        let total_deadline = budget_start + std::time::Duration::from_secs(120);
         // 中16：前四表同样分批删（id IN (SELECT id ... LIMIT
         // 1000) 循环）——旧版无界单条 DELETE 长持写锁；keep
         // 保留集不再拼 NOT IN 全量绑定（见 delete_old_sync_logs）。
-        let point_charges = self
-            .delete_batched_where("point_charge", "created_at < ?", &[cutoff], deadline)
+        // 每项 (已删, 是否排空)；第二趟只续未排空项。
+        let mut point_charges = self
+            .delete_batched_where(
+                "point_charge",
+                "created_at < ?",
+                &[cutoff],
+                table_deadline(0),
+            )
             .await?;
-        let playback_leases = self
+        let mut playback_leases = self
             .delete_batched_where(
                 "playback_lease",
                 "status <> 'active' AND last_activity_at < ?",
@@ -1192,7 +1206,7 @@ impl Store {
                 table_deadline(1),
             )
             .await?;
-        let playback_sessions = self
+        let mut playback_sessions = self
             .delete_batched_where(
                 "playback_session",
                 // 中4（v0.1.27）：COALESCE 条件无索引可用，改
@@ -1202,7 +1216,7 @@ impl Store {
                 table_deadline(2),
             )
             .await?;
-        let portal_sessions = self
+        let mut portal_sessions = self
             .delete_batched_where(
                 "portal_session",
                 "expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)",
@@ -1212,23 +1226,90 @@ impl Store {
             .await?;
         // 低21：EPG 节目过期清理（此前只增不删）——stop_at 过
         // 保留期（30 天，远超节目单窗口）分批删。
-        let epg_programs = self
+        let mut epg_programs = self
             .delete_batched_where("epg_program", "stop_at < ?", &[cutoff], table_deadline(4))
             .await?;
-        let playback_events = self
+        let mut playback_events = self
             .delete_old_playback_events(log_cutoff, table_deadline(5))
             .await?;
-        let sync_logs = self
+        let mut sync_logs = self
             .delete_old_sync_logs(log_cutoff, table_deadline(6))
             .await?;
+        // B45-M1 第二趟：剩余总预算回流未排空表（原顺序）。
+        // 后表已在第一趟拿到份额，此处靠前表吃满剩余
+        // 不再饿死后表；全部排空或预算已耗尽时整段跳过。
+        if std::time::Instant::now() < total_deadline {
+            if !point_charges.1 {
+                let (n, drained) = self
+                    .delete_batched_where(
+                        "point_charge",
+                        "created_at < ?",
+                        &[cutoff],
+                        total_deadline,
+                    )
+                    .await?;
+                point_charges = (point_charges.0 + n, drained);
+            }
+            if !playback_leases.1 && std::time::Instant::now() < total_deadline {
+                let (n, drained) = self
+                    .delete_batched_where(
+                        "playback_lease",
+                        "status <> 'active' AND last_activity_at < ?",
+                        &[cutoff],
+                        total_deadline,
+                    )
+                    .await?;
+                playback_leases = (playback_leases.0 + n, drained);
+            }
+            if !playback_sessions.1 && std::time::Instant::now() < total_deadline {
+                let (n, drained) = self
+                    .delete_batched_where(
+                        "playback_session",
+                        "status <> 'active' AND (ended_at < ? OR (ended_at IS NULL AND started_at < ?))",
+                        &[cutoff, cutoff],
+                        total_deadline,
+                    )
+                    .await?;
+                playback_sessions = (playback_sessions.0 + n, drained);
+            }
+            if !portal_sessions.1 && std::time::Instant::now() < total_deadline {
+                let (n, drained) = self
+                    .delete_batched_where(
+                        "portal_session",
+                        "expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)",
+                        &[cutoff, cutoff],
+                        total_deadline,
+                    )
+                    .await?;
+                portal_sessions = (portal_sessions.0 + n, drained);
+            }
+            if !epg_programs.1 && std::time::Instant::now() < total_deadline {
+                let (n, drained) = self
+                    .delete_batched_where("epg_program", "stop_at < ?", &[cutoff], total_deadline)
+                    .await?;
+                epg_programs = (epg_programs.0 + n, drained);
+            }
+            if !playback_events.1 && std::time::Instant::now() < total_deadline {
+                let (n, drained) = self
+                    .delete_old_playback_events(log_cutoff, total_deadline)
+                    .await?;
+                playback_events = (playback_events.0 + n, drained);
+            }
+            if !sync_logs.1 && std::time::Instant::now() < total_deadline {
+                let (n, drained) = self
+                    .delete_old_sync_logs(log_cutoff, total_deadline)
+                    .await?;
+                sync_logs = (sync_logs.0 + n, drained);
+            }
+        }
         Ok(CleanupOutcome {
-            point_charges,
-            playback_leases,
-            playback_sessions,
-            portal_sessions,
-            playback_events,
-            sync_logs,
-            epg_programs,
+            point_charges: point_charges.0,
+            playback_leases: playback_leases.0,
+            playback_sessions: playback_sessions.0,
+            portal_sessions: portal_sessions.0,
+            playback_events: playback_events.0,
+            sync_logs: sync_logs.0,
+            epg_programs: epg_programs.0,
         })
     }
 
@@ -1243,12 +1324,15 @@ impl Store {
         cond: &str,
         binds: &[i64],
         deadline: std::time::Instant,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<(u64, bool)> {
+        // B45-M1：返回 (已删, 是否排空)——末批不足
+        // 1000 才算排空；预算耗尽停手时可能仍有
+        // 积压，第二趟据此回流剩余总预算。
         let mut total: u64 = 0;
         loop {
             if std::time::Instant::now() >= deadline {
                 tracing::warn!("cleanup budget exceeded deleting {table}, {total} rows so far");
-                return Ok(total);
+                return Ok((total, false));
             }
             let sql = format!(
                 "DELETE FROM {table} WHERE id IN (SELECT id FROM (SELECT id FROM {table} WHERE {cond} LIMIT 1000) AS batch_ids)"
@@ -1258,7 +1342,7 @@ impl Store {
             let n = self.execute_delete_batched(&sql, binds).await?;
             total += n;
             if n < 1000 {
-                return Ok(total);
+                return Ok((total, true));
             }
         }
     }
@@ -1293,7 +1377,7 @@ impl Store {
         &self,
         cutoff: DateTime<Utc>,
         deadline: std::time::Instant,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<(u64, bool)> {
         self.delete_old_rows_batched(
             "playback_event",
             "created_at",
@@ -1313,7 +1397,7 @@ impl Store {
         &self,
         cutoff: DateTime<Utc>,
         deadline: std::time::Instant,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<(u64, bool)> {
         let cutoff_e = epoch(cutoff);
         let source_ids: Vec<i64> =
             sqlx::query_scalar("SELECT DISTINCT source_id FROM sync_log ORDER BY source_id ASC")
@@ -1323,7 +1407,7 @@ impl Store {
         for source_id in source_ids {
             if std::time::Instant::now() >= deadline {
                 tracing::warn!("cleanup budget exceeded deleting sync_log, {total} rows so far");
-                return Ok(total);
+                return Ok((total, false));
             }
             let keep: Vec<i64> = sqlx::query_scalar(&ph(
                 "SELECT id FROM sync_log WHERE source_id = ? ORDER BY started_at DESC, id DESC LIMIT ?",
@@ -1352,7 +1436,7 @@ impl Store {
                     tracing::warn!(
                         "cleanup budget exceeded deleting sync_log, {total} rows so far"
                     );
-                    return Ok(total);
+                    return Ok((total, false));
                 }
                 let sql = format!(
                     "DELETE FROM sync_log WHERE id IN (SELECT id FROM (SELECT id FROM sync_log WHERE {cond} LIMIT 1000) AS batch_ids)"
@@ -1364,7 +1448,7 @@ impl Store {
                 }
             }
         }
-        Ok(total)
+        Ok((total, true))
     }
 
     /// 分批删（中16）：`{time_col} < cutoff` 的行按
@@ -1383,7 +1467,7 @@ impl Store {
         cutoff: i64,
         keep: Option<&[i64]>,
         deadline: std::time::Instant,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<(u64, bool)> {
         let keep = keep.filter(|k| !k.is_empty());
         if let Some(keep) = keep {
             if keep.len() > 5000 {
@@ -1401,7 +1485,7 @@ impl Store {
         loop {
             if std::time::Instant::now() >= deadline {
                 tracing::warn!("cleanup budget exceeded deleting {table}, {total} rows so far");
-                return Ok(total);
+                return Ok((total, false));
             }
             let mut cond = format!("{time_col} < ?");
             let mut binds: Vec<i64> = vec![cutoff];
@@ -1424,7 +1508,7 @@ impl Store {
             let n = self.execute_delete_batched(&sql, &binds).await?;
             total += n;
             if n < 1000 {
-                return Ok(total);
+                return Ok((total, true));
             }
         }
     }

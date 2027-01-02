@@ -26,7 +26,7 @@
 //!   的路径不走环境代理。
 // 作者: Passwd Word
 
-use crate::ssrf::{pin_target, redirect_allowed};
+use crate::ssrf::{allow_timeout_fallback, pin_targets, redirect_allowed};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
@@ -579,7 +579,11 @@ async fn fetch_logo_checked(
                     }
                 }
                 Err(_) => {
-                    if i + 1 < ips.len() {
+                    // C45-L7：头超时换 IP 重发走共享判定——
+                    // 带 query/userinfo/path token 的台标 URL
+                    // 不重发（旧版无条件换 IP，可消费一次性
+                    // token）；连接类错误回退不受此限。
+                    if i + 1 < ips.len() && allow_timeout_fallback(&parsed, std::iter::empty()) {
                         last_err = Some(anyhow::anyhow!("logo fetch header timed out"));
                         continue;
                     }
@@ -658,7 +662,7 @@ fn pinned_client(url: &reqwest::Url, ip: std::net::IpAddr) -> reqwest::Client {
         // 请求走 CONNECT 隧道、DNS 由代理做，`resolve` 的固定值失效。
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none());
-    if let Some((host, addr)) = pin_target(url, ip) {
+    for (host, addr) in pin_targets(url, ip) {
         builder = builder.resolve(&host, addr);
     }
     builder.build().expect("http client")

@@ -1302,7 +1302,7 @@ fn LoginPage() -> impl IntoView {
             <div class="card glass" style="max-width:480px;margin:0 auto">
                 <h1 style="font-size:var(--text-title1);margin-top:0">{t_or("admin.login-title", "Admin sign in")}</h1>
                 <OpNotice/>
-                <form method="post" action="/admin/login">
+                <form method="post" action="/admin/login" data-guard-long="1">
                     <TextField label=t_or("admin.username", "Username") name="username" required=true autocomplete="username"/>
                     <TextField label=t_or("admin.password", "Password") name="password" input_type="password" required=true autocomplete="current-password"/>
                     <TextField label=t_or("admin.totp", "TOTP code (if enabled)") name="totp_code" input_type="text" autocomplete="one-time-code"/>
@@ -1754,11 +1754,17 @@ fn ChannelEditForm(
                     let endpoint_total = list.len();
                     view! {
                         <form method="post" action=format!("/admin/channels/{cid}/update")>
+                            // F45-M2：初始值快照，服务端 diff 提交。
+                            <input type="hidden" name="orig_name" value=ch_name.clone()/>
+                            <input type="hidden" name="orig_group_title" value=ch_group.clone()/>
+                            <input type="hidden" name="orig_play_url" value=play.clone()/>
+                            <input type="hidden" name="orig_backup_url" value=backup.clone()/>
+                            <input type="hidden" name="orig_status" value=if is_active { "active" } else { "disabled" }/>
                             <div class="form-grid">
                                 <div class="field"><label for=format!("ch-name-{cid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("ch-name-{cid}") name="name" value=ch_name.clone()/></div>
                                 {let ch_group = ch_group.clone(); move || { let current = dom_select_value(&format!("group-select-{cid}")).unwrap_or_else(|| ch_group.clone()); view! { <GroupSelect groups=groups.get().and_then(|r| r.ok()).flatten().unwrap_or_default() id=format!("group-select-{cid}") current=current/> } }}
-                                <div class="field"><label for=format!("ch-play-{cid}")>{t_or("common.play-url", "Play URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("ch-play-{cid}") name="play_url" value=play/></div>
-                                <div class="field"><label for=format!("ch-backup-{cid}")>{t_or("common.backup-url", "Backup URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("ch-backup-{cid}") name="backup_url" value=backup/></div>
+                                <div class="field"><label for=format!("ch-play-{cid}")>{t_or("common.play-url", "Play URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("ch-play-{cid}") name="play_url" value=play.clone()/></div>
+                                <div class="field"><label for=format!("ch-backup-{cid}")>{t_or("common.backup-url", "Backup URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("ch-backup-{cid}") name="backup_url" value=backup.clone()/></div>
                                 <div class="field"><label for=format!("ch-status-{cid}")>{t_or("common.status", "Status")}</label>
                                     <select id=format!("ch-status-{cid}") name="status" class="textfield">
                                         <option value="active" selected=is_active>{t_or("common.status-active", "Active")}</option>
@@ -1886,7 +1892,10 @@ fn UsersPage() -> impl IntoView {
         <AdminLayout title=t_or("admin.users", "Users") active="users">
             <OpNotice/>
             <form method="get" action="/admin/users" style="display:flex;gap:8px;margin-bottom:12px">
-                <SearchField value=q().unwrap_or_default() placeholder=t_or("common.search", "Search")/>
+                // F45-L5：闭包响应式重渲染，客户端导航改 q 后
+                // 输入框跟随（此前一次性快照，再点搜索把旧词
+                // 提交回去覆盖当前筛选）。
+                {move || view! { <SearchField value=q().unwrap_or_default() placeholder=t_or("common.search", "Search")/> }}
                 <button class="btn btn-tinted" type="submit">{t_or("common.search", "Search")}</button>
             </form>
             {move || can_write.get().then(|| view! {
@@ -1952,6 +1961,11 @@ fn UsersPage() -> impl IntoView {
                         let page_size = paged.page_size;
                         if paged.items.is_empty() && total == 0 {
                             view! { <EmptyState title=t_or("admin.no-users", "No users") icon="☺">{view! { <></> }}</EmptyState> }.into_any()
+                        } else if paged.items.is_empty() {
+                            // F45-L5：页码超总页数——空态+回第一页
+                            // （保留搜索词），不再空表+「999 / N」。
+                            let first = format!("/admin/users?page=1{}", q().filter(|v| !v.is_empty()).map(|v| format!("&q={}", pct_encode(&v))).unwrap_or_default());
+                            view! { <EmptyState title=t_or("common.page-out-of-range", "This page is out of range") icon="☺"><p><a class="btn btn-tinted" href=first>{t_or("common.first-page", "« First")}</a></p></EmptyState> }.into_any()
                         } else {
                             view! {
                                 <div class="table-wrap">
@@ -2000,7 +2014,7 @@ fn UsersPage() -> impl IntoView {
                                                                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
                                                                     <details>
                                                                         <summary>{t_or("admin.edit-user", "Edit user")}</summary>
-                                                                        <form method="post" action=format!("/admin/users/{uid}/update") on:submit=expires_submit_handler>
+                                                                        <form method="post" action=format!("/admin/users/{uid}/update") data-guard-long="1" on:submit=expires_submit_handler>
                                                                             // F44-M3：初始值快照，服务端 diff 提交。
                                                                             <input type="hidden" name="orig_username" value=username.clone()/>
                                                                             <input type="hidden" name="orig_display_name" value=display_name.clone()/>
@@ -2192,7 +2206,7 @@ fn ChannelsPage() -> impl IntoView {
         <AdminLayout title=t_or("admin.channels", "Channels") active="channels">
             <OpNotice/>
             <form method="get" action="/admin/channels" style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
-                <SearchField value=q().unwrap_or_default() placeholder=t_or("common.search", "Search")/>
+                {move || view! { <SearchField value=q().unwrap_or_default() placeholder=t_or("common.search", "Search")/> }}
                 <Suspense fallback=LoadingSkeleton>
                     {move || groups.get().map(|res| match res {
                         Ok(Some(list)) => {
@@ -2349,6 +2363,9 @@ fn ChannelsPage() -> impl IntoView {
                         let page_ids: Vec<i64> = paged.items.iter().map(|c| c.id).collect();
                         if paged.items.is_empty() && total == 0 {
                             view! { <EmptyState title=t_or("admin.no-channels", "No channels") icon="▤">{view! { <></> }}</EmptyState> }.into_any()
+                        } else if paged.items.is_empty() {
+                            let first = format!("/admin/channels?page=1{}", extra_query());
+                            view! { <EmptyState title=t_or("common.page-out-of-range", "This page is out of range") icon="▤"><p><a class="btn btn-tinted" href=first>{t_or("common.first-page", "« First")}</a></p></EmptyState> }.into_any()
                         } else {
                             // N-F2：批量删除确认按 scope 显示将删台数——
                             // filtered 删当前筛选全部台（total），ids 只删
@@ -2534,6 +2551,9 @@ fn ChannelsPage() -> impl IntoView {
                                                                         // 播放链接留空=不改，见端点提示）。
                                                                         <noscript>
                                                                             <form method="post" action=format!("/admin/channels/{cid}/update")>
+                                                                                <input type="hidden" name="orig_name" value=ch_name_ns.clone()/>
+                                                                                <input type="hidden" name="orig_group_title" value=ch_group_ns.clone()/>
+                                                                                <input type="hidden" name="orig_status" value=if ch_status_ns.clone() == ChannelStatus::Active { "active" } else { "disabled" }/>
                                                                                 <div class="form-grid">
                                                                                     <div class="field"><label for=format!("ch-name-noscript-{cid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("ch-name-noscript-{cid}") name="name" value=ch_name_ns.clone()/></div>
                                                                                     {let ch_group_ns = ch_group_ns.clone(); move || { let current = dom_select_value(&format!("group-select-noscript-{cid}")).unwrap_or_else(|| ch_group_ns.clone()); view! { <GroupSelect groups=groups.get().and_then(|r| r.ok()).flatten().unwrap_or_default() id=format!("group-select-noscript-{cid}") current=current/> } }}
@@ -2699,6 +2719,11 @@ fn SourcesPage() -> impl IntoView {
                                                                         <summary>{t_or("admin.edit-source", "Edit source")}</summary>
                                                                         <form method="post" action=format!("/admin/sources/{sid}/update")>
                                                                             <input type="hidden" name="orig_url" value=src_url.clone()/>
+                                                                            <input type="hidden" name="orig_name" value=src_name.clone()/>
+                                                                            <input type="hidden" name="orig_sync_interval_sec" value=s.sync_interval_sec.to_string()/>
+                                                                            <input type="hidden" name="orig_epg_url" value=src_epg_url.clone()/>
+                                                                            <input type="hidden" name="orig_on_missing" value=if format!("{:?}", src_on_missing) == "Delete" { "delete" } else { "disable" }/>
+                                                                            <input type="hidden" name="orig_enabled" value=if src_enabled { "true" } else { "false" }/>
                                                                             <div class="form-grid">
                                                                                 <div class="field"><label for=format!("src-name-{sid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("src-name-{sid}") name="name" value=src_name.clone()/></div>
                                                                                 <div class="field"><label for=format!("src-url-{sid}")>{t_or("common.url", "URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("src-url-{sid}") name="url" value=src_url.clone() required=!src_url.is_empty()/></div>
@@ -2774,6 +2799,10 @@ fn SourcesPage() -> impl IntoView {
                         let cur_page = paged.page;
                         let page_size = paged.page_size;
                         let extra = source_id().map(|id| format!("&source={id}")).unwrap_or_default();
+                        if paged.items.is_empty() && total > 0 {
+                            let first = format!("/admin/sources?page=1{extra}");
+                            return view! { <EmptyState title=t_or("common.page-out-of-range", "This page is out of range") icon="≣"><p><a class="btn btn-tinted" href=first>{t_or("common.first-page", "« First")}</a></p></EmptyState> }.into_any();
+                        }
                         view! {
                         <div class="card">
                             <h3 style="margin-top:0">{t_or("admin.sync-logs", "Sync logs")}</h3>
@@ -2916,6 +2945,10 @@ fn GroupsPage() -> impl IntoView {
                                                                     <details>
                                                                         <summary>{t_or("admin.edit-group", "Edit group")}</summary>
                                                                         <form method="post" action=format!("/admin/groups/{gid}/update") on:submit=move |ev| on_group_update.run(ev)>
+                                                                            <input type="hidden" name="orig_name" value=grp_name.clone()/>
+                                                                            <input type="hidden" name="orig_sort_weight" value=g.sort_weight.to_string()/>
+                                                                            <input type="hidden" name="orig_icon" value=grp_icon.clone()/>
+                                                                            <input type="hidden" name="orig_is_default" value=if grp_default { "true" } else { "false" }/>
                                                                             <div class="form-grid">
                                                                                 <div class="field"><label for=format!("grp-name-{gid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("grp-name-{gid}") name="name" value=grp_name.clone()/></div>
                                                                                 <div class="field"><label for=format!("grp-sort-{gid}")>{t_or("common.sort-weight", "Sort weight")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("grp-sort-{gid}") name="sort_weight" type="number" value=g.sort_weight.to_string()/></div>
@@ -3100,6 +3133,8 @@ fn EpgPage() -> impl IntoView {
                                                                     <details>
                                                                         <summary>{t_or("admin.edit-epg-source", "Edit EPG source")}</summary>
                                                                         <form method="post" action=format!("/admin/epg/sources/{eid}/update")>
+                                                                            <input type="hidden" name="orig_name" value=epg_name.clone()/>
+                                                                            <input type="hidden" name="orig_url" value=epg_url.clone()/>
                                                                             <div class="form-grid">
                                                                                 <div class="field"><label for=format!("epg-name-{eid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("epg-name-{eid}") name="name" value=epg_name.clone()/></div>
                                                                                 <div class="field"><label for=format!("epg-url-{eid}")>{t_or("common.url", "URL")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("epg-url-{eid}") name="url" value=epg_url.clone()/></div>
@@ -3159,6 +3194,8 @@ fn SessionsPage() -> impl IntoView {
                         let page_size = paged.page_size;
                         if paged.items.is_empty() && total == 0 {
                             view! { <EmptyState title=t_or("admin.no-sessions", "No active sessions") icon="◉">{view! { <></> }}</EmptyState> }.into_any()
+                        } else if paged.items.is_empty() {
+                            view! { <EmptyState title=t_or("common.page-out-of-range", "This page is out of range") icon="◉"><p><a class="btn btn-tinted" href="/admin/sessions?page=1">{t_or("common.first-page", "« First")}</a></p></EmptyState> }.into_any()
                         } else {
                             view! {
                                 <div class="table-wrap">
@@ -3254,6 +3291,10 @@ fn PlansPage() -> impl IntoView {
                                                                     <details>
                                                                         <summary>{t_or("admin.edit-plan", "Edit plan")}</summary>
                                                                         <form method="post" action=format!("/admin/plans/{pid}/update")>
+                                                                            <input type="hidden" name="orig_name" value=plan_name.clone()/>
+                                                                            <input type="hidden" name="orig_duration_days" value=p.duration_days.to_string()/>
+                                                                            <input type="hidden" name="orig_price_cents" value=p.price_cents.to_string()/>
+                                                                            <input type="hidden" name="orig_currency" value=plan_currency.clone()/>
                                                                             <div class="form-grid">
                                                                                 <div class="field"><label for=format!("plan-name-{pid}")>{t_or("common.name", "Name")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("plan-name-{pid}") name="name" value=plan_name.clone()/></div>
                                                                                 <div class="field"><label for=format!("plan-duration-{pid}")>{t_or("common.duration-days", "Duration (days)")}</label><input autocapitalize="off" spellcheck="false" class="textfield" id=format!("plan-duration-{pid}") name="duration_days" type="number" value=p.duration_days.to_string()/></div>
@@ -3372,7 +3413,9 @@ fn AdminsPage() -> impl IntoView {
                                                         <td>
                                                             {let admin_name = admin_name.clone(); let reset_totp_msg = reset_totp_msg.clone(); let delete_admin_msg = delete_admin_msg.clone(); move || is_super.get().then(|| view! {
                                                                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-                                                                    <form method="post" action=format!("/admin/admins/{id}/update") style="display:inline-flex;gap:6px;align-items:center" on:submit=confirm_submit(t_args_or("admin.confirm-admin-role-change", &[("name", admin_name.clone())], format!("Change role / TOTP requirement for admin {}?", admin_name.clone())))>
+                                                                    <form method="post" action=format!("/admin/admins/{id}/update") data-guard-long="1" style="display:inline-flex;gap:6px;align-items:center" on:submit=confirm_submit(t_args_or("admin.confirm-admin-role-change", &[("name", admin_name.clone())], format!("Change role / TOTP requirement for admin {}?", admin_name.clone())))>
+                                                                        <input type="hidden" name="orig_role" value=if is_super_admin { "super_admin" } else if is_operator { "operator" } else if is_support { "support" } else { "readonly" }/>
+                                                                        <input type="hidden" name="orig_totp_required" value=if required { "true" } else { "false" }/>
                                                                         <select name="role" class="textfield" aria-label=t_or("common.role", "Role")>
                                                                             <option value="super_admin" selected=is_super_admin>{t_or("common.role-super-admin", "Super admin")}</option>
                                                                             <option value="operator" selected=is_operator>{t_or("common.role-operator", "Operator")}</option>
@@ -3453,6 +3496,9 @@ fn AuditPage() -> impl IntoView {
                                 }
                                 if paged.items.is_empty() && total == 0 {
                                     view! { <EmptyState title=t_or("admin.no-audit", "No audit records") icon="≣">{view! { <></> }}</EmptyState> }.into_any()
+                                } else if paged.items.is_empty() {
+                                    let first = format!("/admin/audit?page=1{extra}");
+                                    view! { <EmptyState title=t_or("common.page-out-of-range", "This page is out of range") icon="≣"><p><a class="btn btn-tinted" href=first>{t_or("common.first-page", "« First")}</a></p></EmptyState> }.into_any()
                                 } else {
                                     view! {
                                         <div class="table-wrap">

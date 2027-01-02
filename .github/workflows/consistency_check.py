@@ -20,7 +20,12 @@ fake them):
   through as ${VAR...} interpolation (a hardcoded value does
   not count, B44-L11), documented includes backtick-quoted
   variable names in prose, and every compose interpolation
-  variable is documented (B44-L12);
+  variable is documented (B44-L12). B45-M4: only the iptv
+  service's own `environment:` block counts (map, list and
+  flow forms), and the value must be exactly one ${VAR...}
+  interpolation of that same variable -- a same-named key in
+  labels/another service, ${OTHER:-} under this key, or the
+  interpolation hiding in a trailing comment no longer passes;
 - every environment variable the Rust code reads (plus known
   framework variables: RUST_LOG, proxy vars, TZ) is documented
   in .env.example and reaches the container through compose,
@@ -79,8 +84,15 @@ ENV_CALL_RE = re.compile(
 
 
 def code_env_vars(root):
+    # B45-L14: scan every .rs under crates/ and xtask/ (build.rs,
+    # tests and helper modules included), not only */src/**; a
+    # variable read from build.rs or a test helper used to escape
+    # the documentation gate. Lowercase proxy names are the
+    # B45-L5 item (needs .env.example/compose, not this script).
     found = set()
-    for path in sorted((root / "crates").glob("*/src/**/*.rs")):
+    paths = sorted((root / "crates").rglob("*.rs"))
+    paths += sorted((root / "xtask").rglob("*.rs"))
+    for path in paths:
         text = path.read_text(encoding="utf-8", errors="replace")
         found.update(ENV_CALL_RE.findall(text))
     return found
@@ -94,13 +106,205 @@ def documented_vars(env_example):
     return documented
 
 
+def _strip_yaml_comment(value):
+    """Drop a trailing # comment outside quotes (B45-M4).
+
+    `FOO: "" # ${FOO}` used to pass as passthrough because the
+    interpolation sat in the comment. A # only starts a comment
+    when preceded by whitespace (or at value start) and outside
+    single/double quotes.
+    """
+    quote = None
+    i = 0
+    while i < len(value):
+        ch = value[i]
+        if quote:
+            if ch == quote:
+                if quote == "'" and value[i + 1:i + 2] == "'":
+                    i += 1
+                else:
+                    quote = None
+            elif quote == '"' and ch == "\\":
+                i += 1
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#" and (i == 0 or value[i - 1] in " \t"):
+            return value[:i].rstrip()
+        i += 1
+    return value.strip()
+
+
+def _unquote_yaml(value):
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
+def _split_flow_items(inner):
+    """Split a flow mapping/sequence body on top-level commas."""
+    items, depth, quote, cur = [], 0, None, []
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if quote:
+            cur.append(ch)
+            if ch == quote:
+                quote = None
+            elif quote == '"' and ch == "\\" and i + 1 < len(inner):
+                cur.append(inner[i + 1])
+                i += 1
+        elif ch in "\"'":
+            quote = ch
+            cur.append(ch)
+        elif ch in "[{(":
+            depth += 1
+            cur.append(ch)
+        elif ch in "]})":
+            depth -= 1
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            items.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
 def compose_env_values(compose):
+    """Environment map of the iptv service only (B45-M4).
+
+    The old scan took the first `KEY:` line at any indent
+    anywhere in the file, so a same-named key under `labels:`
+    or another service satisfied the gate while the container
+    never received the variable. Now only
+    services.iptv.environment counts, in map, list
+    (`- KEY=${KEY}` / bare `- KEY`) and flow
+    (`environment: {KEY: "${KEY:-}"}` / `[KEY]`) forms.
+    Anything this parser cannot see fails closed downstream
+    (every documented variable reports as swallowed) instead
+    of passing on a lookalike key.
+    """
+    lines = compose.splitlines()
+    # Locate services: -> iptv: -> environment: by indentation,
+    # so any consistent indent width works.
+    services_indent = None
+    service_indent = None
+    in_iptv = False
+    iptv_key_indent = None
+    env_indent = None
+    env_inline = None
+    env_start = None
+    for idx, line in enumerate(lines):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        ind = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        if services_indent is None:
+            if stripped == "services:":
+                services_indent = ind
+            continue
+        if ind <= services_indent:
+            break
+        if service_indent is None:
+            service_indent = ind
+        if ind == service_indent:
+            in_iptv = stripped == "iptv:"
+            iptv_key_indent = None
+            continue
+        if not in_iptv:
+            continue
+        if iptv_key_indent is None:
+            iptv_key_indent = ind
+        if ind == iptv_key_indent:
+            m = re.match(r"environment:\s*(.*)$", stripped)
+            if m:
+                env_indent = ind
+                env_inline = _strip_yaml_comment(m.group(1))
+                env_start = idx
+                break
     values = {}
-    for line in compose.splitlines():
-        m = re.match(r"\s+([A-Z][A-Z0-9_]+):\s*(.*)$", line)
+    if env_indent is None:
+        return values
+    if env_inline:
+        inner = env_inline
+        if inner.startswith("{") and inner.endswith("}"):
+            for item in _split_flow_items(inner[1:-1]):
+                m = re.match(r"([A-Za-z][A-Za-z0-9_]*)\s*:\s*(.*)$", item)
+                if m and m.group(1) not in values:
+                    values[m.group(1)] = _strip_yaml_comment(m.group(2))
+        elif inner.startswith("[") and inner.endswith("]"):
+            for item in _split_flow_items(inner[1:-1]):
+                _add_list_env(values, item)
+        # An anchor/alias (`environment: *shared`) is not
+        # resolved here: values stays empty and the gate fails
+        # closed rather than trusting an unseen block.
+        return values
+    for line in lines[env_start + 1:]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        ind = len(line) - len(line.lstrip(" "))
+        if ind <= env_indent:
+            break
+        stripped = line.strip()
+        if stripped.startswith("- "):
+            _add_list_env(values, stripped[2:])
+            continue
+        m = re.match(r"([A-Za-z][A-Za-z0-9_]*)\s*:\s*(.*)$", stripped)
         if m and m.group(1) not in values:
-            values[m.group(1)] = m.group(2)
+            values[m.group(1)] = _strip_yaml_comment(m.group(2))
     return values
+
+
+def _add_list_env(values, item):
+    item = _strip_yaml_comment(item.strip())
+    m = re.match(r"([A-Za-z][A-Za-z0-9_]*)(?:=(.*))?$", _unquote_yaml(item))
+    if not m or m.group(1) in values:
+        return
+    # Bare `- KEY` passes the host value through by name.
+    values[m.group(1)] = m.group(2) if m.group(2) is not None \
+        else "${" + m.group(1) + "}"
+
+
+def is_passthrough(var, value):
+    """True iff value is exactly one ${VAR...} interpolation.
+
+    B45-M4: `${FOO_BAR:-}` under key FOO, a comment-carried
+    `${FOO}`, or `prefix-${FOO}` transforms/swallows the
+    user's value and must not pass. Nested defaults such as
+    ${PORTAL_BASE_URL:-http://127.0.0.1:${IPTV_PORT:-8081}}
+    are one interpolation (brace-balanced to the end).
+    """
+    value = _unquote_yaml(_strip_yaml_comment(value or ""))
+    if value == "$" + var:
+        return True
+    if not value.startswith("${"):
+        return False
+    depth = 0
+    end = None
+    i = 0
+    while i < len(value):
+        if value.startswith("${", i):
+            depth += 1
+            i += 2
+            continue
+        if value[i] == "}":
+            depth -= 1
+            if depth == 0:
+                end = i
+                break
+        i += 1
+    if end != len(value) - 1:
+        return False
+    inner = value[2:end]
+    if not inner.startswith(var):
+        return False
+    rest = inner[len(var):]
+    return rest == "" or rest[0] in ":?+-#%/^,@!"
 
 
 def passthrough_errors(documented, compose, pinned):
@@ -108,7 +312,9 @@ def passthrough_errors(documented, compose, pinned):
 
     B44-L11: key presence alone used to pass, so a hardcoded
     `API_TRUSTED_PROXIES: ""` satisfied the gate while still
-    swallowing the user's value.
+    swallowing the user's value. B45-M4 closes the three
+    fake-passthrough shapes (wrong variable, comment-carried
+    interpolation, same-named key outside environment).
     """
     values = compose_env_values(compose)
     errors = []
@@ -116,20 +322,46 @@ def passthrough_errors(documented, compose, pinned):
         if var not in values:
             errors.append(
                 "deploy/docker-compose.yml swallows .env.example variable " + var)
-        elif "${" + var not in values[var]:
+        elif not is_passthrough(var, values[var]):
             errors.append(
-                "deploy/docker-compose.yml hardcodes %s instead of "
-                "passing ${%s...} through" % (var, var))
+                "deploy/docker-compose.yml does not pass ${%s...} "
+                "through for %s (value: %s)"
+                % (var, var, values[var][:80]))
     return errors
 
 
 def create_release_with_blocks(release_text):
-    """Return the `with:` blocks of both softprops create steps."""
+    """Return (header, with-block) for both softprops create steps.
+
+    B45-L14: comparing only the `with:` block let the retry
+    step's `if:`/`uses:`/continue-on-error drift from the first
+    step (e.g. a retry that no longer fires on failure, or a
+    different action SHA) without the gate noticing. The header
+    is every step key except name/id (those differ by design).
+    """
     blocks = []
     lines = release_text.splitlines()
     i = 0
     while i < len(lines):
         if "softprops/action-gh-release@" in lines[i]:
+            uses_indent = len(lines[i]) - len(lines[i].lstrip(" "))
+            # Walk back to this step's dash to collect its header.
+            header = []
+            j = i - 1
+            while j >= 0:
+                ln = lines[j]
+                if re.match(r"^\s*-\s+", ln) and \
+                        len(ln) - len(ln.lstrip(" ")) < uses_indent:
+                    m = re.match(r"^\s*-\s+(.*)$", ln)
+                    header.append(m.group(1).strip())
+                    break
+                if ln.strip():
+                    header.append(ln.strip())
+                j -= 1
+            header.reverse()
+            header = [h for h in header
+                      if not h.startswith(("name:", "id:"))]
+            header.append(lines[i].strip())
             # Find this step's `with:` at step-key indent.
             j = i + 1
             while j < len(lines):
@@ -147,7 +379,8 @@ def create_release_with_blocks(release_text):
                     # Comment lines (key level, column 0 after
                     # dedent) may differ; parameters/body may not.
                     body = [ln for ln in body if not ln.startswith("#")]
-                    blocks.append("\n".join(body).rstrip())
+                    blocks.append(("\n".join(header),
+                                   "\n".join(body).rstrip()))
                     i = k
                     break
                 if re.match(r"^\s*-\s+(name|uses|run):", lines[j]):
@@ -160,29 +393,81 @@ def create_release_with_blocks(release_text):
     return blocks
 
 
+def _compose_sample(env_block, extra=""):
+    return ("services:\n  iptv:\n    image: x\n" + extra
+            + "    environment:\n" + env_block)
+
+
 def self_test(bad):
     # Hardcoded compose value must not pass as passthrough.
     errs = passthrough_errors(
-        {"FOO_BAR"}, "      FOO_BAR: \"\"\n", set())
+        {"FOO_BAR"}, _compose_sample('      FOO_BAR: ""\n'), set())
     if not errs:
         bad.append("consistency self-test: hardcoded compose value passed")
     errs = passthrough_errors(
-        {"FOO_BAR"}, "      FOO_BAR: ${FOO_BAR:-}\n", set())
+        {"FOO_BAR"}, _compose_sample("      FOO_BAR: ${FOO_BAR:-}\n"), set())
     if errs:
         bad.append("consistency self-test: real passthrough flagged: " + repr(errs))
+    # B45-M4 fake passthrough 1: a different (prefix) variable.
+    errs = passthrough_errors(
+        {"FOO"}, _compose_sample("      FOO: ${FOO_BAR:-}\n"), set())
+    if not errs:
+        bad.append("consistency self-test: ${FOO_BAR} passed for FOO")
+    # B45-M4 fake passthrough 2: interpolation in a comment.
+    errs = passthrough_errors(
+        {"FOO"}, _compose_sample('      FOO: "" # ${FOO}\n'), set())
+    if not errs:
+        bad.append("consistency self-test: comment ${FOO} passed for FOO")
+    # B45-M4 fake passthrough 3: same-named key under labels /
+    # another service, environment itself hardcodes the value.
+    sample = ("services:\n  other:\n    environment:\n"
+              "      FOO: ${FOO:-}\n"
+              "  iptv:\n    labels:\n      FOO: ${FOO:-}\n"
+              "    environment:\n      FOO: \"\"\n")
+    if not passthrough_errors({"FOO"}, sample, set()):
+        bad.append("consistency self-test: labels/other-service FOO passed")
+    # List form (previously a false red) and bare-name form.
+    errs = passthrough_errors(
+        {"FOO", "BAR"},
+        _compose_sample("      - FOO=${FOO:-}\n      - BAR\n"), set())
+    if errs:
+        bad.append("consistency self-test: list environment flagged: " + repr(errs))
+    # Flow map/list forms.
+    errs = passthrough_errors(
+        {"FOO"}, "services:\n  iptv:\n    environment: {FOO: \"${FOO:-}\"}\n",
+        set())
+    if errs:
+        bad.append("consistency self-test: flow map flagged: " + repr(errs))
+    errs = passthrough_errors(
+        {"FOO"}, "services:\n  iptv:\n    environment: [FOO]\n", set())
+    if errs:
+        bad.append("consistency self-test: flow list flagged: " + repr(errs))
+    # Nested-default passthrough (PORTAL_BASE_URL shape) passes;
+    # a transformed value does not.
+    if not is_passthrough(
+            "PORTAL_BASE_URL",
+            "${PORTAL_BASE_URL:-http://127.0.0.1:${IPTV_PORT:-8081}}"):
+        bad.append("consistency self-test: nested default rejected")
+    if is_passthrough("FOO", "prefix-${FOO}"):
+        bad.append("consistency self-test: transformed value passed")
     # env call extraction.
     if ENV_CALL_RE.findall('env::var("IPTV_NAT64_PREFIXES")') != ["IPTV_NAT64_PREFIXES"]:
         bad.append("consistency self-test: env::var extraction broken")
-    # create-release with-block comparison.
+    # create-release parity: with-block and header both compared.
     sample = (
-        "      - uses: softprops/action-gh-release@abc\n"
+        "      - name: a\n        id: a\n"
+        "        uses: softprops/action-gh-release@abc\n"
         "        with:\n          body: hi\n"
-        "      - uses: softprops/action-gh-release@abc\n"
-        "        with:\n          body: bye\n"
+        "      - name: b\n        id: b\n"
+        "        if: steps.a.outcome == 'failure'\n"
+        "        uses: softprops/action-gh-release@abc\n"
+        "        with:\n          body: hi\n"
     )
     blocks = create_release_with_blocks(sample)
-    if len(blocks) != 2 or blocks[0] == blocks[1]:
-        bad.append("consistency self-test: create-release blocks not distinguished")
+    if len(blocks) != 2 or blocks[0][1] != blocks[1][1] \
+            or blocks[0][0] == blocks[1][0]:
+        bad.append("consistency self-test: create-release header drift "
+                   "not distinguished: " + repr(blocks))
 
 
 def yaml_dup_check(root, bad):
@@ -338,9 +623,25 @@ def main():
     blocks = create_release_with_blocks(rel)
     if len(blocks) != 2:
         bad.append("release.yml softprops create steps != 2: %d" % len(blocks))
-    elif blocks[0] != blocks[1]:
-        bad.append("release.yml create-release retry with: block drifted "
-                   "from the first create step")
+    else:
+        def header_no_if(block):
+            return "\n".join(
+                ln for ln in block[0].splitlines()
+                if not ln.startswith("if:"))
+        if (header_no_if(blocks[0]), blocks[0][1]) != \
+                (header_no_if(blocks[1]), blocks[1][1]):
+            bad.append("release.yml create-release retry step drifted "
+                       "from the first create step (uses/continue-on-"
+                       "error or with:)")
+        if any(ln.startswith("if:")
+               for ln in blocks[0][0].splitlines()):
+            bad.append("release.yml first create-release step gained "
+                       "an if: condition")
+        retry_ifs = [ln for ln in blocks[1][0].splitlines()
+                     if ln.startswith("if:")]
+        if retry_ifs != ["if: steps.create_release.outcome == 'failure'"]:
+            bad.append("release.yml create-release retry if: drifted: "
+                       + repr(retry_ifs))
 
     wf_files = sorted((root / ".github/workflows").glob("*.yml"))
     wf_files += sorted((root / ".github/workflows").glob("*.yaml"))
@@ -376,7 +677,10 @@ def main():
             bad.append("deploy/docker-compose.yml missing " + var)
     # B44-L12: compose interpolation variables must be
     # documented, or deploy/.env users never learn they exist.
-    for var in sorted(set(re.findall(r"\$\{([A-Z][A-Z0-9_]+)", compose))):
+    compose_code = "\n".join(
+        ln for ln in compose.splitlines()
+        if not ln.lstrip().startswith("#"))
+    for var in sorted(set(re.findall(r"\$\{([A-Z][A-Z0-9_]+)", compose_code))):
         if var not in documented:
             bad.append("compose interpolation variable " + var
                        + " is not documented in .env.example")

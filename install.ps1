@@ -23,6 +23,7 @@
 #   -Purge               必须与 -Uninstall 同用：连 .env 与数据一并删除
 #                        （单独使用直接报错，不会误当安装/升级跑）
 #   -Yes                 跳过 -Uninstall -Purge 的交互确认（自动化用）
+#   -LockWaitSec N       另一个 install.ps1 在跑时等待秒数（默认 0 立即退出）
 #
 # 行为：
 #   全新安装：交互式问端口 / 账号 / 密码（明文显示，核对后确认），再下载安装。
@@ -45,12 +46,15 @@ param(
   [switch]$SkipDbSnapshot,
   [switch]$Uninstall,
   [switch]$Purge,
-  [switch]$Yes
+  [switch]$Yes,
+  [int]$LockWaitSec = 0
 )
 $ErrorActionPreference = "Stop"
 # B-L7: PS 5.1 defaults may negotiate TLS 1.0; GitHub requires 1.2+.
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $script:DbKeep = $false
+$script:PathAdded = $false
+$script:FirewallRuleCreated = $false
 $script:DbBackupPath = ""
 $script:VersionExplicit = [bool]$Version
 # L1: -Purge alone used to be silently ignored and the script
@@ -89,32 +93,104 @@ if (-not $InstallDir) {
 # there or rewrites its ACL. Protect-InstallDirAcl on C:\ or
 # C:\Windows would re-own a system directory; a relative path
 # would land wherever the caller's cwd happens to be.
+# B45-M9: also refuse UNC paths (SYSTEM tasks executing from a
+# network share), shallow depth-1 dirs (C:\foo, C:\Users), and
+# junction/symlink paths whose resolved target is protected --
+# GetFullPath alone does not resolve reparse points, so the old
+# guard judged the link path, not the target. An existing
+# install (strong markers) at a shallow path keeps working.
+function Resolve-ReparsePath($Path) {
+  $current = $Path
+  for ($hop = 0; $hop -lt 8; $hop++) {
+    $root = [System.IO.Path]::GetPathRoot($current)
+    $parts = @($current.Substring($root.Length).Trim('\') -split '\\' | Where-Object { $_ })
+    $walk = $root.TrimEnd('\')
+    $changed = $false
+    for ($i = 0; $i -lt $parts.Count; $i++) {
+      $walk = "$walk\$($parts[$i])"
+      $item = Get-Item $walk -Force -ErrorAction SilentlyContinue
+      if ($item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        $target = @($item.Target)[0]
+        if (-not $target) { return $current }
+        if (-not [System.IO.Path]::IsPathRooted($target)) {
+          $target = [System.IO.Path]::GetFullPath((Join-Path (Split-Path $walk -Parent) $target))
+        }
+        $rest = @($parts[($i + 1)..($parts.Count - 1)]) | Where-Object { $_ }
+        $current = $target.TrimEnd('\')
+        if ($rest.Count -gt 0) { $current = $current + '\' + ($rest -join '\') }
+        $changed = $true
+        break
+      }
+    }
+    if (-not $changed) { return $current }
+  }
+  return $current
+}
+function Test-StrongInstallMarkers($Dir) {
+  # B45-M9: at least two of .env / version.txt / gateway exe,
+  # plus content that looks like Muse-IPTV (a stray .env in a
+  # project directory no longer qualifies).
+  $score = 0
+  if (Test-Path (Join-Path $Dir ".env")) { $score++ }
+  if (Test-Path (Join-Path $Dir "version.txt")) { $score++ }
+  if (Test-Path (Join-Path $Dir "iptv-gateway.exe")) { $score++ }
+  if ($score -lt 2) { return $false }
+  $verFile = Join-Path $Dir "version.txt"
+  if (Test-Path $verFile) {
+    $v = (Get-Content $verFile -TotalCount 1 -Encoding UTF8 -ErrorAction SilentlyContinue)
+    if ($v -and $v.Trim() -match '^v\d+\.\d+\.\d+') { return $true }
+  }
+  $envFile = Join-Path $Dir ".env"
+  if (Test-Path $envFile) {
+    $raw = Get-Content $envFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+    if ($raw -and $raw -match '(?m)^\s*(IPTV_ADMIN_USER|GATEWAY_BIND_ADDR|DATABASE_URL)\s*=') { return $true }
+  }
+  return $false
+}
 if (-not $Uninstall) {
   if ($InstallDir -match '%') {
     throw "InstallDir must not contain % (unexpanded environment variable?): $InstallDir"
+  }
+  if ($InstallDir -match '^\\\\') {
+    throw "InstallDir must not be a UNC/network path (scheduled tasks run as SYSTEM from local disk only): $InstallDir"
   }
   if (-not [System.IO.Path]::IsPathRooted($InstallDir) -or $InstallDir -match '^[A-Za-z]:[^\\]') {
     throw "InstallDir must be an absolute path (for example C:\\Program Files\\Muse-IPTV): $InstallDir"
   }
   $fullInstallDir = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
-  $installRoot = [System.IO.Path]::GetPathRoot($fullInstallDir).TrimEnd('\')
-  $belowRoot = @($fullInstallDir.Substring($installRoot.Length).Trim('\') -split '\\' | Where-Object { $_ })
-  if ($belowRoot.Count -lt 1) {
-    throw "InstallDir must not be a drive root: $InstallDir"
+  # Judge the resolved target, not a junction pointing at it.
+  $resolvedInstallDir = Resolve-ReparsePath $fullInstallDir
+  if ($resolvedInstallDir -match '^\\\\') {
+    throw "InstallDir resolves through a junction to a UNC/network path, refusing: $InstallDir -> $resolvedInstallDir"
   }
-  $protectedExact = @(
-    $installRoot, $env:USERPROFILE, $env:ProgramFiles,
-    ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA, $env:APPDATA,
-    $env:SystemRoot, $env:ProgramData, $env:PUBLIC
-  ) | Where-Object { $_ } | ForEach-Object { [System.IO.Path]::GetFullPath($_).TrimEnd('\') }
-  if ($protectedExact -contains $fullInstallDir) {
-    throw "InstallDir is a system/profile directory, refusing to install into it: $InstallDir"
-  }
-  if ($env:SystemRoot) {
-    $sysRootFull = [System.IO.Path]::GetFullPath($env:SystemRoot).TrimEnd('\')
-    if ($fullInstallDir.StartsWith($sysRootFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
-      throw "InstallDir is inside the Windows directory, refusing: $InstallDir"
+  foreach ($candidate in @($fullInstallDir, $resolvedInstallDir)) {
+    $installRoot = [System.IO.Path]::GetPathRoot($candidate).TrimEnd('\')
+    $belowRoot = @($candidate.Substring($installRoot.Length).Trim('\') -split '\\' | Where-Object { $_ })
+    if ($belowRoot.Count -lt 1) {
+      throw "InstallDir must not be a drive root: $InstallDir"
     }
+    if ($belowRoot.Count -lt 2 -and -not (Test-StrongInstallMarkers $candidate)) {
+      throw "InstallDir is too shallow (depth 1 under the drive root, e.g. C:\\foo or C:\\Users); use a dedicated subdirectory such as C:\\Program Files\\Muse-IPTV: $InstallDir"
+    }
+    $protectedExact = @(
+      $installRoot, $env:USERPROFILE, $env:ProgramFiles,
+      ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA, $env:APPDATA,
+      $env:SystemRoot, $env:ProgramData, $env:PUBLIC,
+      (Join-Path $installRoot "Users")
+    ) | Where-Object { $_ } | ForEach-Object { [System.IO.Path]::GetFullPath($_).TrimEnd('\') }
+    if ($protectedExact -contains $candidate) {
+      throw "InstallDir is a system/profile directory, refusing to install into it: $InstallDir"
+    }
+    if ($env:SystemRoot) {
+      $sysRootFull = [System.IO.Path]::GetFullPath($env:SystemRoot).TrimEnd('\')
+      if ($candidate.StartsWith($sysRootFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "InstallDir is inside the Windows directory, refusing: $InstallDir"
+      }
+    }
+  }
+  if ($resolvedInstallDir -ine $fullInstallDir) {
+    Write-Host "注意：InstallDir 经 junction/符号链解析为 $resolvedInstallDir，按解析后路径判定与安装。"
+    $fullInstallDir = $resolvedInstallDir
   }
   $InstallDir = $fullInstallDir
 }
@@ -124,9 +200,18 @@ $__isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsI
 if (-not $__isAdmin) { throw "请用管理员身份运行 PowerShell 再执行本脚本（右键 PowerShell → 以管理员身份运行）。" }
 # B-M9: serialize concurrent installs with a named mutex (released
 # by the OS if this process dies, so no stale-lock cleanup needed).
-$script:InstallMutex = New-Object System.Threading.Mutex($false, "Global\MuseIPTVInstall")
+# B45-L17: mutex name carries an InstallDir hash (a fixed name
+# could be pre-created by a local user to block every install;
+# different install dirs no longer block each other), and
+# -LockWaitSec waits instead of failing immediately.
+$mutexKey = ([System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')).ToLowerInvariant()
+$sha = [System.Security.Cryptography.SHA256]::Create()
+try { $mutexHash = (-join ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($mutexKey)) | ForEach-Object { "{0:x2}" -f $_ })).Substring(0, 16) }
+finally { $sha.Dispose() }
+$script:InstallMutex = New-Object System.Threading.Mutex($false, "Global\MuseIPTVInstall-$mutexHash")
 try {
-  if (-not $script:InstallMutex.WaitOne(0)) { throw "另一个 install.ps1 正在运行，请等它完成后再重试。" }
+  $waitMs = [Math]::Max(0, $LockWaitSec) * 1000
+  if (-not $script:InstallMutex.WaitOne($waitMs)) { throw "另一个 install.ps1 正在运行（同一安装目录 $InstallDir），请等它完成后再重试，或加 -LockWaitSec <秒> 自动等待。" }
 } catch [System.Threading.AbandonedMutexException] {
   # Previous holder died; mutex ownership transferred to us.
 }
@@ -292,6 +377,16 @@ function Test-ValidCredential($V) {
   # charset is accepted (aligned with install.sh).
   return ($V -match '^[A-Za-z0-9._@%+=:,/-]+$')
 }
+function Test-ValidAdminUser($V) {
+  # B45-M7: align with the API bootstrap validation (lowercase
+  # [a-z0-9._-] 3-64); Admin/@-forms were accepted here and
+  # then refused at first boot, leaving no login.
+  return ($V -cmatch '^[a-z0-9._-]{3,64}$')
+}
+function Test-ValidAdminPassword($V) {
+  # B45-M7: API requires 8-1024 chars on top of the charset.
+  return ((Test-ValidCredential $V) -and $V.Length -ge 8 -and $V.Length -le 1024)
+}
 function Split-Version($V) {
   $s = $V -replace '^v', ''
   $pre = ""
@@ -385,7 +480,16 @@ function Test-InstallProcessesRunning {
   }
   return $false
 }
-function Wait-ProcessesExit($TimeoutSec = 30) {
+function Test-AnyMuseProcessesRunning {
+  # B45-M10: snapshot trio copies must refuse when a same-name
+  # process from ANOTHER install path may share the DB;
+  # Test-InstallProcessesRunning only matches this InstallDir.
+  foreach ($name in @("iptv-api", "iptv-worker", "iptv-portal", "iptv-admin", "iptv-gateway")) {
+    if (Get-Process -Name $name -ErrorAction SilentlyContinue) { return $true }
+  }
+  return $false
+}
+function Wait-ProcessesExit($TimeoutSec = 75) {
   # B-M11: poll until the five binaries really exited (a fixed
   # sleep let the old process pass the health check / lock files).
   for ($i = 0; $i -lt $TimeoutSec; $i++) {
@@ -467,6 +571,7 @@ function Update-FirewallRule($Port) {
     }
     New-NetFirewallRule -DisplayName "Muse-IPTV Gateway $Port" -Direction Inbound `
       -Protocol TCP -LocalPort $Port -Action Allow | Out-Null
+    $script:FirewallRuleCreated = $true
   } catch {
     Write-Host "warning: firewall rule creation failed (port $Port); LAN access may not work, allow it manually."
   }
@@ -552,12 +657,27 @@ function Get-InternalPort($Key, $Default) {
   if ($v -match ':([0-9]+)$' -and (Test-ValidPort $Matches[1])) { return $Matches[1] }
   return $Default
 }
+function Get-ProbeHost($Key) {
+  # B45-M8: probe the configured bind host (wildcard -> loopback).
+  # A gateway/portal/admin bound to a specific LAN IP is
+  # unreachable on 127.0.0.1; probing loopback judged every
+  # such upgrade unhealthy and rolled it back.
+  $hostPart = Get-BindHost (Get-EnvValue $EnvFile $Key)
+  if ($hostPart -in @("", "0.0.0.0", "[::]", "::")) { return "127.0.0.1" }
+  return $hostPart
+}
 function Test-Health($Port, $ExpectedVersion = "") {
   # B-M8: three routes, 3s per request, gateway body must report
   # status ok and (when given) exactly the expected version, so an
   # old process or foreign service cannot pass; portal/admin "ok".
+  # B45-M8: probe hosts follow bind addresses (wildcard ->
+  # loopback). B45-L9: wall-clock deadline, not iteration count
+  # (3 requests x 3s + sleep stretched 120s to ~20 minutes).
   $portalPort = Get-InternalPort "IPTV_PORTAL_ADDR" "18081"
   $adminPort = Get-InternalPort "IPTV_ADMIN_ADDR" "18082"
+  $gwHost = Get-ProbeHost "GATEWAY_BIND_ADDR"
+  $portalHost = Get-ProbeHost "IPTV_PORTAL_ADDR"
+  $adminHost = Get-ProbeHost "IPTV_ADMIN_ADDR"
   $expect = $ExpectedVersion -replace '^v', ''
   # L3: require two consecutive full passes; one instantaneous
   # pass can catch a crash-looping worker in its active moment.
@@ -568,46 +688,56 @@ function Test-Health($Port, $ExpectedVersion = "") {
   if ($env:IPTV_INSTALL_HEALTH_SECS -match '^\d+$') {
     $healthMax = [Math]::Max(15, [Math]::Min(1800, [int]$env:IPTV_INSTALL_HEALTH_SECS))
   }
-  for ($i = 0; $i -lt $healthMax; $i++) {
-    try {
-      $gw = Invoke-RestMethod "http://127.0.0.1:$Port/healthz" -TimeoutSec 3
-      if ($gw.status -ne "ok") { throw "gateway status $($gw.status)" }
-      if ($expect -and $gw.version -ne $expect) { throw "gateway version $($gw.version) != $expect" }
-      $pb = (Invoke-WebRequest "http://127.0.0.1:$portalPort/healthz" -TimeoutSec 3 -UseBasicParsing).Content.Trim()
-      $ab = (Invoke-WebRequest "http://127.0.0.1:$adminPort/healthz" -TimeoutSec 3 -UseBasicParsing).Content.Trim()
-      if ($pb -ne "ok" -or $ab -ne "ok") { throw "portal/admin health not ok" }
-      # M10: worker has no HTTP port and was invisible here; a
-      # cleanly-exited worker passed install health with all
-      # background jobs dead. Require its task/process alive
-      # (skipped for -NoService manual installs).
-      if (-not $NoService) {
-        $workerTask = Get-ScheduledTask -TaskName "Muse-IPTV Worker" -ErrorAction SilentlyContinue
-        if ($null -ne $workerTask -and $workerTask.State -ne "Running") {
-          throw "worker task state $($workerTask.State)"
+  $deadline = (Get-Date).AddSeconds($healthMax)
+  $nextNote = 15
+  # A LAN-IP probe must not route through a system proxy.
+  $savedProxy = [System.Net.WebRequest]::DefaultWebProxy
+  [System.Net.WebRequest]::DefaultWebProxy = $null
+  try {
+    while ((Get-Date) -lt $deadline) {
+      try {
+        $gw = Invoke-RestMethod "http://${gwHost}:$Port/healthz" -TimeoutSec 3
+        if ($gw.status -ne "ok") { throw "gateway status $($gw.status)" }
+        if ($expect -and $gw.version -ne $expect) { throw "gateway version $($gw.version) != $expect" }
+        $pb = (Invoke-WebRequest "http://${portalHost}:$portalPort/healthz" -TimeoutSec 3 -UseBasicParsing).Content.Trim()
+        $ab = (Invoke-WebRequest "http://${adminHost}:$adminPort/healthz" -TimeoutSec 3 -UseBasicParsing).Content.Trim()
+        if ($pb -ne "ok" -or $ab -ne "ok") { throw "portal/admin health not ok" }
+        # M10: worker has no HTTP port and was invisible here; a
+        # cleanly-exited worker passed install health with all
+        # background jobs dead. Require its task/process alive
+        # (skipped for -NoService manual installs).
+        if (-not $NoService) {
+          $workerTask = Get-ScheduledTask -TaskName "Muse-IPTV Worker" -ErrorAction SilentlyContinue
+          if ($null -ne $workerTask -and $workerTask.State -ne "Running") {
+            throw "worker task state $($workerTask.State)"
+          }
+          if (-not (Get-Process -Name "iptv-worker" -ErrorAction SilentlyContinue)) {
+            throw "worker process not running"
+          }
         }
-        if (-not (Get-Process -Name "iptv-worker" -ErrorAction SilentlyContinue)) {
-          throw "worker process not running"
+        $passes += 1
+        if ($passes -ge 2) {
+          Write-Host "健康检查通过：网关 ${gwHost}:$Port$(if ($expect) { "（版本 $expect）" }) + 门户 ${portalHost}:$portalPort + 后台 ${adminHost}:$adminPort + worker 运行中（连续两次）"
+          return $true
         }
+      } catch {
+        $passes = 0
       }
-      $passes += 1
-      if ($passes -ge 2) {
-        Write-Host "健康检查通过：网关 :$Port$(if ($expect) { "（版本 $expect）" }) + 门户 :$portalPort + 后台 :$adminPort + worker 运行中（连续两次）"
-        return $true
-      }
-      Start-Sleep -Seconds 1
-    } catch {
-      $passes = 0
-      if ((($i + 1) % 15) -eq 0 -and ($i + 1) -lt $healthMax) {
+      $elapsed = [int]($healthMax - ($deadline - (Get-Date)).TotalSeconds)
+      if ($elapsed -ge $nextNote -and (Get-Date) -lt $deadline) {
+        $nextNote += 15
         if (Test-InstallProcessesRunning) {
-          Write-Host "health check: still waiting ($($i + 1)s/${healthMax}s); processes running, DB migration may still be in progress..."
+          Write-Host "health check: still waiting (${elapsed}s/${healthMax}s); processes running, DB migration may still be in progress..."
         } else {
-          Write-Host "health check: still waiting ($($i + 1)s/${healthMax}s); no Muse-IPTV process detected..."
+          Write-Host "health check: still waiting (${elapsed}s/${healthMax}s); no Muse-IPTV process detected..."
         }
       }
-      Start-Sleep -Seconds 1
+      if ((Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
     }
+  } finally {
+    [System.Net.WebRequest]::DefaultWebProxy = $savedProxy
   }
-  Write-Host "health check failed after ${healthMax}s (port $Port$(if ($expect) { ", expected version $expect" }); portal/admin direct probes and worker must also pass). For a longer migration rerun with IPTV_INSTALL_HEALTH_SECS set. Check scheduled tasks Muse-IPTV Gateway / Muse-IPTV Worker."
+  Write-Host "health check failed after ${healthMax}s (gateway ${gwHost}:$Port$(if ($expect) { ", expected version $expect" }); portal/admin direct probes and worker must also pass). For a longer migration rerun with IPTV_INSTALL_HEALTH_SECS set. Check scheduled tasks Muse-IPTV Gateway / Muse-IPTV Worker."
   return $false
 }
 function Restart-Tasks {
@@ -886,8 +1016,10 @@ function Snapshot-Db($DestDir, $DbPathOverride = "") {
     if (-not $usedSqliteBackup) {
       # A trio copy under a live writer can tear, and the torn
       # copy would be trusted as the rollback snapshot: refuse.
-      if (Test-InstallProcessesRunning) {
-        throw "Muse-IPTV processes are running and no sqlite3 online backup is available; a file-copy snapshot could tear. Stop the services/tasks or install sqlite3, then rerun (nothing overwritten yet)."
+      # B45-M10: any same-name process counts, not just this
+      # InstallDir -- another install may share this DB.
+      if (Test-AnyMuseProcessesRunning) {
+        throw "Muse-IPTV processes are running (this or another install path) and no sqlite3 online backup is available; a file-copy snapshot could tear. Stop all Muse-IPTV processes/tasks or install sqlite3, then rerun (nothing overwritten yet)."
       }
       Copy-Item $db $snapFile -Force
       foreach ($sfx in @("-wal", "-shm")) {
@@ -1279,6 +1411,23 @@ function Invoke-FirstInstallCleanup {
   Remove-TreeNoReparse (Join-Path $InstallDir "site")
   Remove-Item $EnvFile -Force -ErrorAction SilentlyContinue
   Remove-Item $VersionFile -Force -ErrorAction SilentlyContinue
+  # B45-L12: undo this run's PATH/firewall additions too --
+  # cleanup used to leave both pointing at a deleted install.
+  if ($script:PathAdded) {
+    $curPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    if ($curPath) {
+      $keptPath = @($curPath -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ine $InstallDir.TrimEnd('\') })
+      [Environment]::SetEnvironmentVariable("Path", ($keptPath -join ';'), "User")
+      Write-Host "已移除本次加入用户 PATH 的 $InstallDir 条目。"
+    }
+    $script:PathAdded = $false
+  }
+  if ($script:FirewallRuleCreated) {
+    Get-NetFirewallRule -DisplayName "Muse-IPTV Gateway*" -ErrorAction SilentlyContinue |
+      Remove-NetFirewallRule -ErrorAction SilentlyContinue
+    Write-Host "已移除本次创建的防火墙规则。"
+    $script:FirewallRuleCreated = $false
+  }
   if (-not $fiStopConfirmed -and ($script:DbBackupPath -or $script:DbSnapshotDir)) {
     # B37-M4: never restore the DB under a live process.
     Write-Host "警告：进程未确认退出，已跳过数据库自动恢复。旧库备份/快照保留：$($script:DbBackupPath)$($script:DbSnapshotDir)，请停掉全部 Muse-IPTV 进程后手动恢复到 $(Join-Path $InstallDir 'data\iptv.db')。"
@@ -1352,8 +1501,8 @@ if (-not $installed -and (Test-Path $VersionFile) -and (Test-Path (Join-Path $In
 if ($Port -and -not (Test-ValidPort $Port)) { throw "端口无效：$Port（须为 1-65535）" }
 if ($Port) { $Port = [string][int]$Port }
 if ($Version -and -not (Test-ValidVersion $Version)) { throw "版本无效：$Version（须形如 vX.Y.Z）" }
-if ($AdminUser -and -not (Test-ValidCredential $AdminUser)) { Release-InstallMutex; throw "管理员账号只能含字母数字与 -_.@%+=:,/（空格与 shell 元字符会破坏 .env）" }
-if ($AdminPassword -and -not (Test-ValidCredential $AdminPassword)) { throw "管理员密码只能含字母数字与 -_.@%+=:,/（空格与 shell 元字符会破坏 .env），请换一个密码" }
+if ($AdminUser -and -not (Test-ValidAdminUser $AdminUser)) { Release-InstallMutex; throw "管理员账号须为小写字母数字与 -_. 组成、3-64 位（与 API 引导校验一致，大写/@ 等会被拒绝建号）" }
+if ($AdminPassword -and -not (Test-ValidAdminPassword $AdminPassword)) { throw "管理员密码须为 8-1024 位、只能含字母数字与 -_.@%+=:,/（空格与 shell 元字符会破坏 .env），请换一个密码" }
 if ($InstallDir -match "[\r\n]") { throw "安装目录不能含换行" }
 # B42-L12: InstallDir is spliced into .env (DATABASE_URL
 # unquoted, LEPTOS_SITE_ROOT quoted) and the user PATH;
@@ -1370,18 +1519,31 @@ if ($Uninstall) {
   # actually looks like a Muse-IPTV install (marker captured
   # before anything is removed) and is not a root/home/system
   # directory a mistyped -InstallDir could point at.
-  $hasMarker = (Test-Path $EnvFile) -or (Test-Path $VersionFile) -or
-    (Test-Path (Join-Path $InstallDir "iptv-gateway.exe"))
+  # B45-M9: strong markers only (>=2 of .env/version.txt/exe
+  # plus Muse-IPTV-looking content); any directory with a stray
+  # .env used to qualify for whole-tree deletion.
+  $hasMarker = Test-StrongInstallMarkers $InstallDir
   if ($Purge) {
+    if ($InstallDir -match '^\\\\') {
+      Release-InstallMutex; throw "拒绝 purge：$InstallDir 是 UNC/网络路径，未删除任何东西。"
+    }
     $fullDir = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+    $resolvedDir = Resolve-ReparsePath $fullDir
     $protectedDirs = @(
       [System.IO.Path]::GetPathRoot($fullDir).TrimEnd('\'),
       $env:USERPROFILE, $env:ProgramFiles, ${env:ProgramFiles(x86)},
-      $env:LOCALAPPDATA, $env:APPDATA, $env:SystemRoot
+      $env:LOCALAPPDATA, $env:APPDATA, $env:SystemRoot, $env:ProgramData,
+      $env:PUBLIC, (Join-Path ([System.IO.Path]::GetPathRoot($fullDir).TrimEnd('\')) "Users")
     ) | Where-Object { $_ } | ForEach-Object { [System.IO.Path]::GetFullPath($_).TrimEnd('\') }
-    if (-not $hasMarker -or $protectedDirs -contains $fullDir) {
-      Release-InstallMutex; throw "拒绝 purge：$InstallDir 不是 Muse-IPTV 安装目录（无 .env/version.txt/iptv-gateway.exe 标记，或为系统/主目录），未删除任何东西。"
+    $inWindows = $false
+    if ($env:SystemRoot) {
+      $sysRootFull = [System.IO.Path]::GetFullPath($env:SystemRoot).TrimEnd('\')
+      $inWindows = $resolvedDir.StartsWith($sysRootFull + '\', [System.StringComparison]::OrdinalIgnoreCase)
     }
+    if (-not $hasMarker -or $protectedDirs -contains $fullDir -or $protectedDirs -contains $resolvedDir -or $inWindows) {
+      Release-InstallMutex; throw "拒绝 purge：$InstallDir 不是 Muse-IPTV 安装目录（强标记不足：需 .env/version.txt/iptv-gateway.exe 至少两项且内容像 Muse-IPTV；或为系统/主目录），未删除任何东西。"
+    }
+    Write-Host "purge 将删除整个目录（含配置、数据与旧备份）：$fullDir"
   }
   foreach ($t in $TaskNames) {
     Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue | Out-Null
@@ -1514,7 +1676,19 @@ if ($installed -and $Version -eq $installedVersion -and -not $Reinstall) {
   # B44-L24: version equality does not prove payload integrity.
   $missingPayload = @()
   foreach ($b in @("iptv-api.exe", "iptv-worker.exe", "iptv-portal.exe", "iptv-admin.exe", "iptv-gateway.exe")) {
-    if (-not (Test-Path (Join-Path $InstallDir $b))) { $missingPayload += $b }
+    $exePath = Join-Path $InstallDir $b
+    if (-not (Test-Path $exePath)) { $missingPayload += $b; continue }
+    # B45-L11: existence alone let a replaced/truncated exe
+    # report "already latest"; spot-check MZ magic and size
+    # (binaries have no --version flag to query).
+    $exeItem = Get-Item $exePath -ErrorAction SilentlyContinue
+    $magicOk = $false
+    try {
+      $fs = [System.IO.File]::OpenRead($exePath)
+      try { $magicOk = ($fs.ReadByte() -eq 0x4D -and $fs.ReadByte() -eq 0x5A) } finally { $fs.Dispose() }
+    } catch { $magicOk = $false }
+    if (-not $magicOk) { $missingPayload += "$b(bad-magic)" }
+    elseif ($exeItem -and $exeItem.Length -lt 1048576) { $missingPayload += "$b(truncated?)" }
   }
   foreach ($f in @("iptv-portal.js", "iptv-portal.wasm", "iptv-admin.js", "iptv-admin.wasm")) {
     if (-not (Test-Path (Join-Path $InstallDir "site\pkg\$f"))) { $missingPayload += "site\pkg\$f" }
@@ -1569,6 +1743,12 @@ if ($installed -and -not $AllowDowngrade) {
   }
 }
 
+# B45-L20: allowed downgrade does not auto-restore the DB
+# snapshot; health pass does not prove schema compatibility.
+if ($installed -and $AllowDowngrade -and $installedVersion -and (Test-ValidVersion $installedVersion) -and (Test-VersionLess $Version $installedVersion)) {
+  Write-Host "警告：这是降级（$installedVersion -> $Version）。升级前 DB 快照会留在 .bak-* 备份目录里，但降级成功后不会自动恢复（保留新版期间写入的数据）；健康检查通过也不证明旧版与新 schema 完全兼容。若运行异常，请停任务后手动把快照 iptv.db（及 -wal/-shm）拷回数据库路径。"
+}
+
 # --- 确定本次安装的端口 / 账号 / 密码 ---
 if ($installed) {
   if ($AdminUser -or $AdminPassword) {
@@ -1612,8 +1792,8 @@ if ($installed) {
   }
   Write-Host ""
   Write-Host "---------- 安装信息确认（明文显示，请核对） ----------"
-  if (-not (Test-ValidCredential $adminUserFinal)) { Release-InstallMutex; throw "管理员账号只能含字母数字与 -_.@%+=:,/（空格与 shell 元字符会破坏 .env）" }
-  if (-not (Test-ValidCredential $adminPassFinal)) { Release-InstallMutex; throw "管理员密码只能含字母数字与 -_.@%+=:,/（空格与 shell 元字符会破坏 .env），请重新运行换一个密码" }
+  if (-not (Test-ValidAdminUser $adminUserFinal)) { Release-InstallMutex; throw "管理员账号须为小写字母数字与 -_. 组成、3-64 位（与 API 引导校验一致，大写/@ 等会被拒绝建号）" }
+  if (-not (Test-ValidAdminPassword $adminPassFinal)) { Release-InstallMutex; throw "管理员密码须为 8-1024 位、只能含字母数字与 -_.@%+=:,/（空格与 shell 元字符会破坏 .env），请重新运行换一个密码" }
   Write-Host "端口：$Port"
   Write-Host "管理员账号：$adminUserFinal"
   if ($script:DbKeep) {
@@ -1627,6 +1807,19 @@ if ($installed) {
   Write-Host "安装 Muse-IPTV $Version（windows/x86_64）"
 }
 
+# B45-L11: disk-space precheck (download + extract + backup +
+# snapshot); unknown free space only warns.
+try {
+  $driveRoot = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($InstallDir))
+  $drive = New-Object System.IO.DriveInfo($driveRoot)
+  if ($drive.IsReady -and $drive.AvailableFreeSpace -lt 300MB) {
+    Release-InstallMutex
+    throw "安装目录所在磁盘剩余空间不足（$([Math]::Round($drive.AvailableFreeSpace / 1MB))MB < 300MB），下载/解包/备份/快照可能中途失败，已中止（未做修改）。请清理磁盘后重跑。"
+  }
+} catch {
+  if ($_.Exception.Message -match '剩余空间不足') { throw }
+  Write-Host "警告：无法确认安装目录所在磁盘剩余空间，继续安装（建议至少预留 300MB）。"
+}
 $File = "muse-iptv-$Version-windows-x86_64.zip"
 $Url = "https://github.com/$Repo/releases/download/$Version/$File"
 # B-M7: random temp dir (predictable $env:TEMP\muse-iptv-install
@@ -1911,7 +2104,9 @@ if (-not $installed -and $script:ExistingDbAction -eq "backup") {
       foreach ($t in $TaskNames) {
         Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue | Out-Null
       }
-      if (-not (Wait-ProcessesExit 30)) {
+      # B45-L10: 75s like every other stop budget (gateway
+      # drain alone defaults to 60s).
+      if (-not (Wait-ProcessesExit 75)) {
         throw "停止任务后进程未退出，放弃改名旧数据库（旧库未动）。"
       }
     }
@@ -1941,6 +2136,7 @@ $pathEntries = @()
 if ($userPath) { $pathEntries = @($userPath -split ';' | Where-Object { $_ }) }
 if (-not ($pathEntries | Where-Object { $_.TrimEnd('\') -ieq $InstallDir.TrimEnd('\') })) {
   [Environment]::SetEnvironmentVariable("Path", (($pathEntries + $InstallDir) -join ';'), "User")
+  $script:PathAdded = $true
   Write-Host "已把 $InstallDir 加入用户 PATH（新开终端生效）"
 }
 # M2: second tighten once .env exists, -NoService included.

@@ -463,12 +463,15 @@ async fn self_addresses() -> Vec<IpAddr> {
                 // 调用方不排队。C44-L6：完整表 idle 超 600
                 // 秒时例外——idle 期新增的本机公网 IP 不在
                 // 旧表内，立即 SWR 返回会让首请求清单
-                // hairpin 到新 IP。此时等后台刷新完成
-                // （有界 6 秒）再返回新表；刷新超时/失败
-                // 仍回旧表不 502。
+                // hairpin 到新 IP。此时等后台刷新完成再
+                // 返回新表；刷新超时/失败仍回旧表不 502。
+                // A45-L14/C45-L8：等待压到 4 秒——proxy 以
+                // 5 秒包 resolve_checked_ips，旧版等 6 秒
+                // 时刷新耗时 5-6 秒的首请求被外层取消回
+                // 502（既没等到新表也没回旧表）。
                 spawn_self_refresh();
                 if idle_long {
-                    let _ = tokio::time::timeout(StdDuration::from_secs(6), notified).await;
+                    let _ = tokio::time::timeout(StdDuration::from_secs(4), notified).await;
                     let refreshed = SELF_CACHE
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -1158,6 +1161,240 @@ pub fn pin_target(url: &url::Url, ip: IpAddr) -> Option<(String, SocketAddr)> {
     }
     let port = url.port_or_known_default().unwrap_or(443);
     Some((host, SocketAddr::new(ip, port)))
+}
+
+/// C45 尾点域名：host 带尾点（`example.com.`）时
+/// reqwest 实际查询名与覆盖键是否一致未经实测——
+/// 带点/去点两键都登记，任一查询形态都命中固定 IP，
+/// 不回落真实 DNS 留重绑定窗口。调用方逐项
+/// `ClientBuilder::resolve`。
+pub fn pin_targets(url: &url::Url, ip: IpAddr) -> Vec<(String, SocketAddr)> {
+    let Some((host, addr)) = pin_target(url, ip) else {
+        return Vec::new();
+    };
+    let trimmed = host.trim_end_matches('.').to_string();
+    if trimmed.is_empty() || trimmed == host {
+        vec![(host, addr)]
+    } else {
+        vec![(host, addr), (trimmed, addr)]
+    }
+}
+
+/// A45-L13/C45-L7：path 段是否疑似一次性 token。
+/// 段先 percent-decode 再判形态（`%2B`/`%2F`/`%3D`
+/// 编码形态旧版漏检）；含 `=`、base64 字符（`+`/`~`/
+/// `:`）、或字母数字混合高熵短段（≥16 字符且字符
+/// 种类 ≥10、含数字与字母）都算 token。已知静态段
+/// （live/index/playlist 等）与纯数字段豁免，普通
+/// 频道路径不误禁回退（误禁代价只是头超时不换 IP）。
+fn path_segment_looks_like_token(seg: &str) -> bool {
+    // percent-decode（非法 % 原样保留）。
+    let bytes = seg.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                decoded.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let seg = String::from_utf8_lossy(&decoded);
+    // 剥已知静态扩展名后判 stem（`a1b2….ts` 的 stem）。
+    let stem = match seg.rsplit_once('.') {
+        Some((stem, ext))
+            if matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "ts" | "m2ts"
+                    | "mts"
+                    | "m4s"
+                    | "mp4"
+                    | "mov"
+                    | "mkv"
+                    | "webm"
+                    | "aac"
+                    | "mp3"
+                    | "flac"
+                    | "ogg"
+                    | "opus"
+                    | "wav"
+                    | "m3u8"
+                    | "m3u"
+                    | "mpd"
+                    | "key"
+                    | "bin"
+                    | "dat"
+                    | "seg"
+                    | "chunk"
+                    | "part"
+                    | "cmfv"
+                    | "cmfa"
+                    | "html"
+                    | "php"
+                    | "asp"
+                    | "aspx"
+                    | "jsp"
+                    | "json"
+                    | "xml"
+                    | "txt"
+            ) =>
+        {
+            stem
+        }
+        _ => &seg,
+    };
+    let lower = stem.to_ascii_lowercase();
+    if stem.is_empty()
+        || stem.bytes().all(|b| b.is_ascii_digit())
+        || matches!(
+            lower.as_str(),
+            "live"
+                | "hls"
+                | "stream"
+                | "streams"
+                | "index"
+                | "playlist"
+                | "manifest"
+                | "chunklist"
+                | "media"
+                | "video"
+                | "audio"
+                | "segment"
+                | "segments"
+                | "seg"
+                | "file"
+                | "files"
+                | "play"
+                | "channel"
+                | "channels"
+                | "tv"
+                | "vod"
+                | "dash"
+                | "master"
+                | "variant"
+                | "quality"
+                | "hd"
+                | "sd"
+                | "fhd"
+                | "uhd"
+                | "4k"
+                | "1080p"
+                | "720p"
+                | "480p"
+                | "360p"
+                | "default"
+                | "main"
+                | "sub"
+                | "source"
+                | "output"
+                | "input"
+                | "cdn"
+                | "edge"
+        )
+    {
+        return false;
+    }
+    if stem.contains('=') {
+        return true;
+    }
+    // base64 原生字符（+ / ~ :）出现在长段里。
+    if stem.len() >= 12 && stem.bytes().any(|b| matches!(b, b'+' | b'~' | b':')) {
+        return true;
+    }
+    if stem.len() < 16 {
+        return false;
+    }
+    let has_digit = stem.bytes().any(|b| b.is_ascii_digit());
+    let has_alpha = stem.bytes().any(|b| b.is_ascii_alphabetic());
+    if !has_digit || !has_alpha {
+        // 纯字母长段（频道名连写）不算；纯数字已豁免。
+        // 例外：≥32 字符字母数字/-/_ 段旧口径保留。
+        return stem.len() >= 32
+            && stem
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    }
+    let distinct: std::collections::HashSet<u8> = stem.bytes().collect();
+    distinct.len() >= 10
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'~'))
+}
+
+/// A45-L13/C45-L7：本跳请求是否可在头超时后换 IP
+/// 重发（三处共用：proxy/worker/logo 下载）——无
+/// query/userinfo、path 无疑似一次性 token 段、且本
+/// 跳实际发送的头全为跨源安全头才允许。头超时后
+/// 请求可能已达上游，带凭证重发可消费一次性 token；
+/// 连接类错误（请求未发出）回退不受此限。
+pub fn allow_timeout_fallback<'a>(
+    url: &url::Url,
+    hop_header_names: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    let hop_sensitive = hop_header_names.into_iter().any(|n| {
+        is_sensitive_header(n)
+            || !is_cross_origin_safe_header(n)
+            || n.eq_ignore_ascii_case("referer")
+    });
+    let path_has_token = url
+        .path_segments()
+        .map(|segments| segments.into_iter().any(path_segment_looks_like_token))
+        .unwrap_or(false);
+    !hop_sensitive
+        && !path_has_token
+        && url.query().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+/// C45-L12：错误文本里所有 http(s) URL 脱敏（剥
+/// userinfo/query/fragment，路径截 80 字符）——
+/// reqwest 错误常带重定向后完整 URL（含 query
+/// token），只 replace 源 URL 原文挡不住。URL 以
+/// 空白/引号/括号为界，尾随标点不吞。
+pub fn redact_urls_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let http = rest.find("http://");
+        let https = rest.find("https://");
+        let start = match (http, https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
+            })
+            .unwrap_or(tail.len());
+        let (mut url, _) = tail.split_at(end);
+        // 尾随句读标点不属于 URL。
+        while url.len() > 8 && url.ends_with(['.', ',', ';', ':']) {
+            url = &url[..url.len() - 1];
+        }
+        let suffix = &tail[url.len()..end];
+        out.push_str(&redact_url_for_log(url));
+        out.push_str(suffix);
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]

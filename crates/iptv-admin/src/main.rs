@@ -491,6 +491,45 @@ fn csrf_origin_rejected(headers: &HeaderMap, has_session: bool, trust_forwarded:
     }
 }
 
+/// G45-M4/F45-L4：转发头按对端 gating 消毒（纯函数，
+/// 就地改写请求头）——只有 loopback 对端（单端口网关
+/// 同机转发，网关已覆写单值 XFF/XFH/XFP）才采信入站
+/// 转发头；非 loopback 直连暴露时客户端自带的
+/// X-Forwarded-* / X-Real-IP 一律不可信：XFF/X-Real-IP
+/// 改写为直连对端 IP，XFH 回落 Host，XFP 及其余
+/// x-forwarded-* 家族剥除。下游 handler/server fn 的
+/// backend 转发读到的即消毒后值，API 按 IP 限流分桶/
+/// 审计 IP/订阅 URL host 不再可伪造（与 CSRF 侧
+/// trust_forwarded 同口径）。无 ConnectInfo 时同样
+/// 不信任（peer=None：转发头全剥，不写 XFF）。
+fn sanitize_forwarded_headers(headers: &mut HeaderMap, peer: Option<std::net::IpAddr>) {
+    if peer.is_some_and(|ip| ip.is_loopback()) {
+        return;
+    }
+    let host = headers.get(header::HOST).cloned();
+    let names: Vec<header::HeaderName> = headers
+        .keys()
+        .filter(|name| {
+            name.as_str().starts_with("x-forwarded-")
+                || name.as_str() == "x-real-ip"
+                || name.as_str() == "forwarded"
+        })
+        .cloned()
+        .collect();
+    for name in names {
+        headers.remove(&name);
+    }
+    if let Some(ip) = peer {
+        if let Ok(v) = header::HeaderValue::from_str(&ip.to_string()) {
+            headers.insert("x-forwarded-for", v.clone());
+            headers.insert("x-real-ip", v);
+        }
+    }
+    if let Some(host) = host {
+        headers.insert("x-forwarded-host", host);
+    }
+}
+
 /// m14 双提交 Cookie（§13）：与门户 `main.rs` 的 `csrf_middleware` 同款，
 /// 差别只在会话 Cookie 名（`iptv_admin_sid`）；`iptv_csrf` 与门户共用
 /// 同名同有效期（90 天，API 双提交契约），一端登出清掉后另一端
@@ -498,7 +537,15 @@ fn csrf_origin_rejected(headers: &HeaderMap, has_session: bool, trust_forwarded:
 /// 出自定义头，故走 Origin 比对 + `Sec-Fetch-Site: cross-site` 直接拒；
 /// 带 `X-CSRF-Token` 头的请求走双提交比对；响应时给有会话无 token 的
 /// 浏览器补发 token（旧会话无需重新登录）。退出时 `logout` 清掉该 Cookie。
-async fn csrf_middleware(req: Request, next: Next) -> Response {
+async fn csrf_middleware(mut req: Request, next: Next) -> Response {
+    // G45-M4：先按对端消毒转发头（非 loopback 不采信
+    // 入站 XFF/XFH/XFP），CSRF 判定与下游 backend
+    // 转发读同一份消毒后请求头。
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    sanitize_forwarded_headers(req.headers_mut(), peer_ip);
     let headers = req.headers().clone();
     // F44-L7：转发头只信任 loopback 对端（单端口网关
     // 同机转发）；无 ConnectInfo 时不信任。
@@ -755,6 +802,21 @@ fn clearable_str(s: &Option<String>) -> Option<String> {
     s.as_ref().map(|v| v.trim().to_string())
 }
 
+/// F45-M2：行内编辑 diff 提交判定（与用户编辑 F44-M3 同款）——
+/// 表单带 hidden orig_* 初始值快照时，只把与快照不同的字段
+/// 发给 API（缺失 = 不改），陈旧页保存不再把他人刚改的字段
+/// 覆盖回旧快照。无快照（旧缓存页）回落全字段绝对值提交。
+/// `has_snapshot` 由各表单的新增 orig 哨兵字段判定。
+fn field_changed(cur: &Option<String>, orig: &Option<String>, has_snapshot: bool) -> bool {
+    !has_snapshot || cur.as_deref().unwrap_or("").trim() != orig.as_deref().unwrap_or("").trim()
+}
+
+/// F45-M2：checkbox/Toggle 字段 diff——orig 快照为 "true"/"false"，
+/// 当前值由字段在场且为 "true" 判定（未勾选不提交）。
+fn bool_field_changed(cur: bool, orig: &Option<String>, has_snapshot: bool) -> bool {
+    !has_snapshot || cur != (orig.as_deref().map(str::trim) == Some("true"))
+}
+
 /// F37-L5：可选数值字段严格解析——空/缺失 = 不改（None），
 /// 非空但解析失败 = Err，调用方报错不提交（此前一律
 /// `.parse().ok()` 把非法输入当不改、flash 已保存假成功）。
@@ -975,6 +1037,25 @@ fn localize_backend_error(locale: &str, msg: &str) -> String {
     }
 }
 
+/// F45-L6：手写敏感页统一响应头——no-store 防 TOTP 密钥/
+/// Token 页进浏览器缓存/bfcache（退出后后退仍可见），
+/// Referrer-Policy same-origin 防 design.css 请求带完整
+/// Referer（进度页 URL 含 task_id）。单端口网关对带
+/// Cookie 请求已补 no-store，此为 SSR 直连/外层反代兜底；
+/// 各页 head 另带 referrer meta 双保险。
+fn no_store_html(body: String) -> (HeaderMap, Html<String>) {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("same-origin"),
+    );
+    (headers, Html(body))
+}
+
 /// N1：错误页（message + 返回链接，文案走 FTL；`back_key` 如
 /// `common.back`，`back_href` 为返回路径）。
 fn error_page(
@@ -983,12 +1064,12 @@ fn error_page(
     back_href: &str,
     back_key: &str,
     back_fallback: &str,
-) -> Html<String> {
+) -> (HeaderMap, Html<String>) {
     let back = t_or(locale, back_key, back_fallback);
     // 全部字段转义：msg 含后端 detail（文件名/源 URL 回显），
     // 未转义直拼是管理员同源会话下的反射 XSS。
-    Html(format!(
-        "<!DOCTYPE html><html lang=\"{}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><link rel=\"stylesheet\" href=\"/design.css\"></head><body><div class=\"page\"><div class=\"card\"><p>{}</p><p><a class=\"btn btn-filled\" href=\"{}\">{}</a></p></div></div></body></html>",
+    no_store_html(format!(
+        "<!DOCTYPE html><html lang=\"{}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"referrer\" content=\"same-origin\"><link rel=\"stylesheet\" href=\"/design.css\"></head><body><div class=\"page\"><div class=\"card\"><p>{}</p><p><a class=\"btn btn-filled\" href=\"{}\">{}</a></p></div></div></body></html>",
         html_escape(locale),
         html_escape(msg),
         html_escape(back_href),
@@ -1004,7 +1085,7 @@ fn onetime_page(
     qr_png: Option<&str>,
     back: (&str, &str),
     locale: &str,
-) -> Html<String> {
+) -> (HeaderMap, Html<String>) {
     // N1：警告语与二维码 alt 文案走 FTL（标题/行标签/返回链接由调用方
     // 在传参前翻好）。
     let warning = t_or(
@@ -1017,7 +1098,7 @@ fn onetime_page(
     // subscription_token_page 同口径，防存储/属性破出 XSS。
     let title = html_escape(title);
     let mut body = format!(
-        "<!DOCTYPE html><html lang=\"{}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><link rel=\"stylesheet\" href=\"/design.css\"><title>{title}</title></head><body><div class=\"page\"><div class=\"card\"><h1>{title}</h1><p style=\"color:var(--c-destructive)\">{}</p>",
+        "<!DOCTYPE html><html lang=\"{}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"referrer\" content=\"same-origin\"><link rel=\"stylesheet\" href=\"/design.css\"><title>{title}</title></head><body><div class=\"page\"><div class=\"card\"><h1>{title}</h1><p style=\"color:var(--c-destructive)\">{}</p>",
         html_escape(locale),
         html_escape(&warning),
     );
@@ -1040,7 +1121,7 @@ fn onetime_page(
         html_escape(back.0),
         html_escape(back.1)
     ));
-    Html(body)
+    no_store_html(body)
 }
 
 fn html_escape(s: &str) -> String {
@@ -1066,12 +1147,12 @@ fn subscription_token_page(
     rows: &[(String, String)],
     back: (&str, &str),
     locale: &str,
-) -> Html<String> {
+) -> (HeaderMap, Html<String>) {
     let title = html_escape(title);
     // F-M1 纵深：locale 同样转义（调用方已规范化）。
     let locale = html_escape(locale);
     let mut body = format!(
-        "<!DOCTYPE html><html lang=\"{locale}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><link rel=\"stylesheet\" href=\"/design.css\"><title>{title}</title></head><body><div class=\"page\"><div class=\"card\"><h1>{title}</h1>"
+        "<!DOCTYPE html><html lang=\"{locale}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"referrer\" content=\"same-origin\"><link rel=\"stylesheet\" href=\"/design.css\"><title>{title}</title></head><body><div class=\"page\"><div class=\"card\"><h1>{title}</h1>"
     );
     for (k, v) in rows {
         body.push_str(&format!(
@@ -1085,7 +1166,7 @@ fn subscription_token_page(
         html_escape(back.0),
         html_escape(back.1)
     ));
-    Html(body)
+    no_store_html(body)
 }
 
 // ---------------------------------------------------------------------------
@@ -1476,7 +1557,10 @@ async fn reset_user_password(
     ok_redirect("/admin/users", &r, &headers)
 }
 
-async fn view_user_subscription_token(headers: HeaderMap, Path(id): Path<i64>) -> Html<String> {
+async fn view_user_subscription_token(
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> (HeaderMap, Html<String>) {
     let locale = locale_from_headers(&headers);
     let r = backend_json(
         reqwest::Method::GET,
@@ -1612,6 +1696,13 @@ struct SourceUpdateForm {
     epg_url: Option<String>,
     on_missing: Option<String>,
     enabled: Option<String>,
+    // F45-M2：其余字段初始值快照，diff 提交（orig_name
+    // 为快照哨兵：旧表单只有 orig_url，按无快照回落）。
+    orig_name: Option<String>,
+    orig_sync_interval_sec: Option<String>,
+    orig_epg_url: Option<String>,
+    orig_on_missing: Option<String>,
+    orig_enabled: Option<String>,
 }
 
 async fn update_source(
@@ -1627,15 +1718,38 @@ async fn update_source(
     {
         return ok_redirect("/admin/sources", &form_parse_error(), &headers);
     }
-    let body = serde_json::json!({
-        "name": opt_str(&f.name),
-        "url": opt_str(&f.url),
-        "sync_interval_sec": sync_interval_sec,
-        // F37-L5：epg_url 可清空。
-        "epg_url": clearable_str(&f.epg_url),
-        "on_missing": opt_str(&f.on_missing),
-        "enabled": f.enabled.as_deref() == Some("true"),
-    });
+    // F45-M2：diff 提交——未改字段不进 body，陈旧页只改
+    // 一项不再把他人刚停用的源重新启用/覆盖 URL 等。
+    let has_snapshot = f.orig_name.is_some();
+    let mut body = serde_json::Map::new();
+    if field_changed(&f.name, &f.orig_name, has_snapshot) {
+        if let Some(v) = opt_str(&f.name) {
+            body.insert("name".into(), v.into());
+        }
+    }
+    if field_changed(&f.url, &f.orig_url, has_snapshot) {
+        if let Some(v) = opt_str(&f.url) {
+            body.insert("url".into(), v.into());
+        }
+    }
+    let orig_sync_interval_sec = parse_opt_i64(&f.orig_sync_interval_sec).unwrap_or(None);
+    if !has_snapshot || sync_interval_sec != orig_sync_interval_sec {
+        body.insert("sync_interval_sec".into(), sync_interval_sec.into());
+    }
+    if field_changed(&f.epg_url, &f.orig_epg_url, has_snapshot) {
+        // F37-L5：epg_url 可清空（空串原样送达）。
+        body.insert("epg_url".into(), clearable_str(&f.epg_url).into());
+    }
+    if field_changed(&f.on_missing, &f.orig_on_missing, has_snapshot) {
+        if let Some(v) = opt_str(&f.on_missing) {
+            body.insert("on_missing".into(), v.into());
+        }
+    }
+    let enabled = f.enabled.as_deref() == Some("true");
+    if bool_field_changed(enabled, &f.orig_enabled, has_snapshot) {
+        body.insert("enabled".into(), enabled.into());
+    }
+    let body = serde_json::Value::Object(body);
     let r = backend_json(
         reqwest::Method::PATCH,
         &format!("/api/v1/admin/sources/{id}"),
@@ -1691,6 +1805,14 @@ struct ChannelUpdateForm {
     play_url: Option<String>,
     backup_url: Option<String>,
     status: Option<String>,
+    // F45-M2：初始值快照，diff 提交（orig_name 为哨兵；
+    // noscript 表单无 play/backup 字段与快照，两者皆缺失
+    // 判未改不发送）。
+    orig_name: Option<String>,
+    orig_group_title: Option<String>,
+    orig_play_url: Option<String>,
+    orig_backup_url: Option<String>,
+    orig_status: Option<String>,
 }
 
 async fn update_channel(
@@ -1698,13 +1820,39 @@ async fn update_channel(
     Path(id): Path<i64>,
     Form(f): Form<ChannelUpdateForm>,
 ) -> (HeaderMap, Redirect) {
-    let body = serde_json::json!({
-        "name": opt_str(&f.name),
-        "group_title": f.group_title.as_ref().map(|v| v.trim().to_string()),
-        "play_url": opt_str(&f.play_url),
-        "backup_url": f.backup_url.as_ref().map(|v| v.trim().to_string()),
-        "status": opt_str(&f.status),
-    });
+    // F45-M2：diff 提交——陈旧页只改一项不再覆盖他人刚改
+    // 的分组/状态/端点。group_title/backup_url 清空语义
+    // 保留（与快照不同且为空串时原样发送）。
+    let has_snapshot = f.orig_name.is_some();
+    let mut body = serde_json::Map::new();
+    if field_changed(&f.name, &f.orig_name, has_snapshot) {
+        if let Some(v) = opt_str(&f.name) {
+            body.insert("name".into(), v.into());
+        }
+    }
+    if field_changed(&f.group_title, &f.orig_group_title, has_snapshot) {
+        body.insert(
+            "group_title".into(),
+            f.group_title.as_ref().map(|v| v.trim().to_string()).into(),
+        );
+    }
+    if field_changed(&f.play_url, &f.orig_play_url, has_snapshot) {
+        if let Some(v) = opt_str(&f.play_url) {
+            body.insert("play_url".into(), v.into());
+        }
+    }
+    if field_changed(&f.backup_url, &f.orig_backup_url, has_snapshot) {
+        body.insert(
+            "backup_url".into(),
+            f.backup_url.as_ref().map(|v| v.trim().to_string()).into(),
+        );
+    }
+    if field_changed(&f.status, &f.orig_status, has_snapshot) {
+        if let Some(v) = opt_str(&f.status) {
+            body.insert("status".into(), v.into());
+        }
+    }
+    let body = serde_json::Value::Object(body);
     let r = backend_json(
         reqwest::Method::PATCH,
         &format!("/api/v1/admin/channels/{id}"),
@@ -1930,7 +2078,7 @@ struct PasteForm {
     content: String,
 }
 
-async fn paste_m3u(headers: HeaderMap, Form(f): Form<PasteForm>) -> Html<String> {
+async fn paste_m3u(headers: HeaderMap, Form(f): Form<PasteForm>) -> (HeaderMap, Html<String>) {
     let body = serde_json::json!({
         "name": opt_str(&f.name),
         "content": f.content,
@@ -1962,7 +2110,7 @@ async fn paste_m3u(headers: HeaderMap, Form(f): Form<PasteForm>) -> Html<String>
 /// 过期/非超管直接错误页，body 一字节不读不缓冲——旧实现先把
 /// 任意大 body 全量缓冲进内存、转发时才由 API 鉴权，未登录
 /// 攻击者无 Origin 即可打爆内存。API 不可达同样先失败。
-async fn verify_admin_session(headers: &HeaderMap) -> Result<(), Html<String>> {
+async fn verify_admin_session(headers: &HeaderMap) -> Result<(), (HeaderMap, Html<String>)> {
     let locale = locale_from_headers(headers);
     let session_error = |locale: &str| {
         let msg = t_or(
@@ -2102,7 +2250,7 @@ fn remove_temp_upload(path: &Option<std::path::PathBuf>) {
 /// 字段同样报错，不再转发空文件。
 /// N2-G1：先验 admin 会话再读 body（见 verify_admin_session），
 /// 逐 chunk 读带 60 秒空闲超时，未知字段丢弃不缓冲。
-async fn upload_m3u(headers: HeaderMap, mut multipart: Multipart) -> Html<String> {
+async fn upload_m3u(headers: HeaderMap, mut multipart: Multipart) -> (HeaderMap, Html<String>) {
     if let Err(page) = verify_admin_session(&headers).await {
         return page;
     }
@@ -2273,7 +2421,7 @@ async fn upload_m3u(headers: HeaderMap, mut multipart: Multipart) -> Html<String
 /// `env` 为后端信封：文件上传（M16）与粘贴导入（m18，N8 起异步）均
 /// 为异步 `{ data: { task_id } }`，走进度页分支；同步
 /// `{ data: M3uImportReport }` 分支仅作兼容保留（现无调用方返回该形）。
-fn m3u_report_page(headers: &HeaderMap, env: &serde_json::Value) -> Html<String> {
+fn m3u_report_page(headers: &HeaderMap, env: &serde_json::Value) -> (HeaderMap, Html<String>) {
     let d = env.get("data").cloned().unwrap_or(serde_json::Value::Null);
     // M16/N8：上传与粘贴均走异步任务（data 含 task_id）→ 进度页；
     // 同步 M3uImportReport 形仅作兼容保留。
@@ -2311,8 +2459,11 @@ fn m3u_report_page(headers: &HeaderMap, env: &serde_json::Value) -> Html<String>
         format!("parsed {parsed} · imported {imported} · line errors {errors}"),
     );
     let back = t_or(&locale, "admin.onetime-back-sources", "Back to Sources");
-    Html(format!(
-        "<!DOCTYPE html><html lang=\"{}\"><head><link rel=\"stylesheet\" href=\"/design.css\"></head><body><div class=\"page\"><div class=\"card\"><h1>{}</h1><p>{}</p><p><a class=\"btn btn-filled\" href=\"/admin/sources\">{}</a></p></div></div></body></html>",
+    // F45-L6：同步报告分支补 charset/viewport/referrer
+    // （此前 head 只有 stylesheet，中文靠浏览器猜编码、
+    // 手机端不缩放）。
+    no_store_html(format!(
+        "<!DOCTYPE html><html lang=\"{}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"referrer\" content=\"same-origin\"><link rel=\"stylesheet\" href=\"/design.css\"></head><body><div class=\"page\"><div class=\"card\"><h1>{}</h1><p>{}</p><p><a class=\"btn btn-filled\" href=\"/admin/sources\">{}</a></p></div></div></body></html>",
         html_escape(&locale),
         html_escape(&title),
         html_escape(&report),
@@ -2322,7 +2473,7 @@ fn m3u_report_page(headers: &HeaderMap, env: &serde_json::Value) -> Html<String>
 
 /// M16：异步上传进度页（任务 id 已定；数字由 JS 轮询
 /// GET /admin/upload-tasks/{id} 后拼接片段 key 展示）。
-fn upload_progress_page(headers: &HeaderMap, task_id: &str) -> Html<String> {
+fn upload_progress_page(headers: &HeaderMap, task_id: &str) -> (HeaderMap, Html<String>) {
     upload_progress_page_n(headers, task_id, 0, None)
 }
 
@@ -2345,7 +2496,7 @@ fn upload_progress_page_n(
     task_id: &str,
     refresh_count: u32,
     terminal: Option<UploadTerminal>,
-) -> Html<String> {
+) -> (HeaderMap, Html<String>) {
     // N1：上传进度页（标题/文案/返回链接走 FTL；数字由 JS 轮询
     // GET /admin/upload-tasks/{id} 后拼接片段 key 展示，见下）。
     let locale = locale_from_headers(headers);
@@ -2394,6 +2545,14 @@ fn upload_progress_page_n(
             t_or(&locale, "admin.upload-task-errors", "line errors"),
         ),
         (
+            "still",
+            t_or(
+                &locale,
+                "admin.upload-task-still-processing",
+                "Still processing — this is taking longer than usual. Keep this page open or check the Sources page later.",
+            ),
+        ),
+        (
             "noscript",
             t_or(
                 &locale,
@@ -2412,13 +2571,12 @@ fn upload_progress_page_n(
         labels_json.push_str(&serde_json::to_string(v).unwrap_or_default());
     }
     labels_json.push('}');
-    // F42-L2：终态文案与进度服务端直出（noscript 可见）；
-    // 刷满上限仍无终态按 Unknown 失败态渲染。
-    let terminal = match terminal {
-        Some(t) => Some(t),
-        None if refresh_count >= 120 => Some(UploadTerminal::Unknown),
-        None => None,
-    };
+    // F42-L2：终态文案与进度服务端直出（noscript 可见）。
+    // F45-L7：刷满 120 次仍无终态不再按 Unknown 失败渲染
+    // ——长任务可能仍在跑/已成功，报失败会诱发重复上传；
+    // 改「仍在处理」文案，JS 继续 poll，noscript 降频
+    // 继续刷新（见下 refresh_url）。
+    let capped = terminal.is_none() && refresh_count >= 120;
     let (status_text, pct) = match &terminal {
         Some(UploadTerminal::Done(d)) => {
             let num = |k: &str| d.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
@@ -2443,6 +2601,7 @@ fn upload_progress_page_n(
             100,
         ),
         Some(UploadTerminal::Unknown) => (labels[3].1.clone(), 100),
+        None if capped => (labels[8].1.clone(), 50),
         None => (labels[0].1.clone(), 5),
     };
     let terminal = terminal.is_some();
@@ -2450,14 +2609,18 @@ fn upload_progress_page_n(
     // F-L10：轮询串行化——上一次完成才排下一次（setTimeout
     // 链），慢响应不再重叠乱序覆盖新进度；无 JS 时 noscript
     // meta refresh 每 5 秒整页刷新并明示结果去向。
-    const PROGRESS_PAGE: &str = r##"<!DOCTYPE html><html lang="__LOCALE__"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><noscript><meta http-equiv="refresh" content="__REFRESH_SECS__;url=__REFRESH_URL__"></noscript><link rel="stylesheet" href="/design.css"><title>__TITLE__</title></head><body><div class="page"><div class="card"><h1>__TITLE__</h1><div id="upload-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="__PCT__" style="border:1px solid #888;border-radius:6px;overflow:hidden"><div id="upload-bar" style="width:__PCT__%;height:12px;background:#2f7cf6"></div></div><p id="upload-status">__STATUS_TEXT__</p><noscript><p>__NOSCRIPT__</p></noscript><p><a class="btn btn-filled" href="/admin/sources">__BACK__</a></p></div></div><script>const TASK_ID = __TASK_ID_JSON__; const L = __LABELS_JSON__; const bar = document.getElementById('upload-bar'); const prog = document.getElementById('upload-progress'); const statusEl = document.getElementById('upload-status'); function setPct(pct) { bar.style.width = pct + '%'; prog.setAttribute('aria-valuenow', String(pct)); } let stopped = __STOPPED__; function fmt(p) { return p.total_lines + ' ' + L.lines + ' · ' + p.channels_parsed + ' ' + L.channels + ' · ' + p.channels_imported + ' ' + L.imported + ' · ' + p.error_count + ' ' + L.errors; } async function poll() { if (stopped) { return; } let res; try { res = await fetch('/admin/upload-tasks/' + encodeURIComponent(TASK_ID)); } catch (e) { setTimeout(poll, 1000); return; } let env; try { env = await res.json(); } catch (e) { setTimeout(poll, 1000); return; } const p = env && env.data; if (!p) { statusEl.textContent = L.failed + ': ' + (env && env.message ? env.message : ''); stopped = true; return; } if (p.status === 'done') { setPct(100); statusEl.textContent = L.done + ' — ' + fmt(p); stopped = true; return; } if (p.status === 'failed') { setPct(100); statusEl.textContent = L.failed + ': ' + (p.error || ''); stopped = true; return; } if (p.status === 'running') { setPct(Math.min(90, 10 + Math.floor(p.total_lines / 2000))); statusEl.textContent = L.running + ' ' + fmt(p); } else { setPct(5); statusEl.textContent = L.queued; } setTimeout(poll, 1000); } poll();</script></body></html>"##;
+    const PROGRESS_PAGE: &str = r##"<!DOCTYPE html><html lang="__LOCALE__"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="same-origin"><noscript><meta http-equiv="refresh" content="__REFRESH_SECS__;url=__REFRESH_URL__"></noscript><link rel="stylesheet" href="/design.css"><title>__TITLE__</title></head><body><div class="page"><div class="card"><h1>__TITLE__</h1><div id="upload-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="__PCT__" style="border:1px solid #888;border-radius:6px;overflow:hidden"><div id="upload-bar" style="width:__PCT__%;height:12px;background:#2f7cf6"></div></div><p id="upload-status">__STATUS_TEXT__</p><noscript><p>__NOSCRIPT__</p></noscript><p><a class="btn btn-filled" href="/admin/sources">__BACK__</a></p></div></div><script>const TASK_ID = __TASK_ID_JSON__; const L = __LABELS_JSON__; const bar = document.getElementById('upload-bar'); const prog = document.getElementById('upload-progress'); const statusEl = document.getElementById('upload-status'); function setPct(pct) { bar.style.width = pct + '%'; prog.setAttribute('aria-valuenow', String(pct)); } let stopped = __STOPPED__; function fmt(p) { return p.total_lines + ' ' + L.lines + ' · ' + p.channels_parsed + ' ' + L.channels + ' · ' + p.channels_imported + ' ' + L.imported + ' · ' + p.error_count + ' ' + L.errors; } let transientFails = 0; function retryOrFail(msg) { transientFails += 1; if (transientFails > 10) { statusEl.textContent = L.failed + ': ' + msg; stopped = true; return; } setTimeout(poll, 1000); } async function poll() { if (stopped) { return; } let res; const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 10000); try { res = await fetch('/admin/upload-tasks/' + encodeURIComponent(TASK_ID), { signal: ctl.signal }); } catch (e) { clearTimeout(timer); retryOrFail(''); return; } clearTimeout(timer); let env; try { env = await res.json(); } catch (e) { retryOrFail(''); return; } const p = env && env.data; if (!p || !res.ok) { retryOrFail(env && env.message ? env.message : ''); return; } transientFails = 0; if (p.status === 'done') { setPct(100); statusEl.textContent = L.done + ' — ' + fmt(p); stopped = true; return; } if (p.status === 'failed') { setPct(100); statusEl.textContent = L.failed + ': ' + (p.error || ''); stopped = true; return; } if (p.status === 'running') { setPct(Math.min(90, 10 + Math.floor(p.total_lines / 2000))); statusEl.textContent = L.running + ' ' + fmt(p); } else { setPct(5); statusEl.textContent = L.queued; } setTimeout(poll, 1000); } poll();</script></body></html>"##;
     // F-L4：单次扫描替换——链式 replace 会把文案内容里字面
     // 出现的占位符二次替换成 JSON 文本。替换值不再被扫描。
-    let refresh_url = if terminal || refresh_count >= 120 {
-        // 终态/超上限：refresh 指向源列表且间隔拉长到
-        // 一天，实际等于停刷（meta refresh 无法条件省略，
-        // 模板固定带 noscript 标签）。
+    let refresh_url = if terminal {
+        // 终态：refresh 指向源列表且间隔拉长到一天，实际
+        // 等于停刷（meta refresh 无法条件省略，模板固定
+        // 带 noscript 标签）。
         "/admin/sources".to_string()
+    } else if capped {
+        // F45-L7：超上限未终态——noscript 降频继续刷本页
+        // （计数封顶 120），终态到达即渲染结果。
+        format!("/admin/upload-progress/{}?n=120", pct_encode(task_id))
     } else {
         format!(
             "/admin/upload-progress/{}?n={}",
@@ -2476,7 +2639,7 @@ fn upload_progress_page_n(
             json_for_script(&serde_json::to_string(task_id).unwrap_or_default()),
         ),
         ("__LABELS_JSON__", json_for_script(&labels_json)),
-        ("__NOSCRIPT__", html_escape(&labels[8].1)),
+        ("__NOSCRIPT__", html_escape(&labels[9].1)),
         ("__REFRESH_URL__", html_escape(&refresh_url)),
         // F44-L11：服务端已直出终态时 JS 不再 poll，
         // 瞬时失败不把终态文案改写成 failed。
@@ -2490,8 +2653,10 @@ fn upload_progress_page_n(
         ),
         (
             "__REFRESH_SECS__",
-            if terminal || refresh_count >= 120 {
+            if terminal {
                 "86400".to_string()
+            } else if capped {
+                "30".to_string()
             } else {
                 "5".to_string()
             },
@@ -2521,7 +2686,7 @@ fn upload_progress_page_n(
             }
         }
     }
-    Html(out)
+    no_store_html(out)
 }
 
 /// GET /admin/upload-progress/{id}?n=（F37-L7）：无 JS 进度
@@ -2531,7 +2696,7 @@ async fn upload_progress_get(
     headers: HeaderMap,
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> Html<String> {
+) -> (HeaderMap, Html<String>) {
     let n: u32 = q.get("n").and_then(|v| v.parse().ok()).unwrap_or(0);
     // id 白名单同 upload_task_status（直拼上游 URL 防穿越）。
     let valid = !id.is_empty()
@@ -2648,6 +2813,11 @@ struct GroupUpdateForm {
     sort_weight: Option<String>,
     icon: Option<String>,
     is_default: Option<String>,
+    // F45-M2：初始值快照，diff 提交（orig_name 为哨兵）。
+    orig_name: Option<String>,
+    orig_sort_weight: Option<String>,
+    orig_icon: Option<String>,
+    orig_is_default: Option<String>,
 }
 
 async fn update_group(
@@ -2658,13 +2828,28 @@ async fn update_group(
     let Ok(sort_weight) = parse_opt_i32(&f.sort_weight) else {
         return ok_redirect("/admin/groups", &form_parse_error(), &headers);
     };
-    let body = serde_json::json!({
-        "name": opt_str(&f.name),
-        "sort_weight": sort_weight,
-        // F37-L5：icon 可清空。
-        "icon": clearable_str(&f.icon),
-        "is_default": f.is_default.as_deref() == Some("true"),
-    });
+    // F45-M2：diff 提交——陈旧页保存不再把他人刚设的默认
+    // 分组/排序覆盖回旧快照。
+    let has_snapshot = f.orig_name.is_some();
+    let mut body = serde_json::Map::new();
+    if field_changed(&f.name, &f.orig_name, has_snapshot) {
+        if let Some(v) = opt_str(&f.name) {
+            body.insert("name".into(), v.into());
+        }
+    }
+    let orig_sort_weight = parse_opt_i32(&f.orig_sort_weight).unwrap_or(None);
+    if !has_snapshot || sort_weight != orig_sort_weight {
+        body.insert("sort_weight".into(), sort_weight.into());
+    }
+    if field_changed(&f.icon, &f.orig_icon, has_snapshot) {
+        // F37-L5：icon 可清空（空串原样送达）。
+        body.insert("icon".into(), clearable_str(&f.icon).into());
+    }
+    let is_default = f.is_default.as_deref() == Some("true");
+    if bool_field_changed(is_default, &f.orig_is_default, has_snapshot) {
+        body.insert("is_default".into(), is_default.into());
+    }
+    let body = serde_json::Value::Object(body);
     let r = backend_json(
         reqwest::Method::PATCH,
         &format!("/api/v1/admin/groups/{id}"),
@@ -2697,6 +2882,9 @@ async fn delete_group(headers: HeaderMap, Path(id): Path<i64>) -> (HeaderMap, Re
 struct EpgSourceUpdateForm {
     name: Option<String>,
     url: Option<String>,
+    // F45-M2：初始值快照，diff 提交（orig_name 为哨兵）。
+    orig_name: Option<String>,
+    orig_url: Option<String>,
 }
 
 async fn update_epg_source(
@@ -2704,10 +2892,20 @@ async fn update_epg_source(
     Path(id): Path<i64>,
     Form(f): Form<EpgSourceUpdateForm>,
 ) -> (HeaderMap, Redirect) {
-    let body = serde_json::json!({
-        "name": opt_str(&f.name),
-        "url": opt_str(&f.url),
-    });
+    // F45-M2：diff 提交——陈旧页只改一项不覆盖另一项。
+    let has_snapshot = f.orig_name.is_some();
+    let mut body = serde_json::Map::new();
+    if field_changed(&f.name, &f.orig_name, has_snapshot) {
+        if let Some(v) = opt_str(&f.name) {
+            body.insert("name".into(), v.into());
+        }
+    }
+    if field_changed(&f.url, &f.orig_url, has_snapshot) {
+        if let Some(v) = opt_str(&f.url) {
+            body.insert("url".into(), v.into());
+        }
+    }
+    let body = serde_json::Value::Object(body);
     let r = backend_json(
         reqwest::Method::PATCH,
         &format!("/api/v1/admin/epg/sources/{id}"),
@@ -2986,6 +3184,11 @@ async fn create_admin(headers: HeaderMap, Form(f): Form<AdminForm>) -> Response 
 struct AdminUpdateForm {
     role: String,
     totp_required: Option<String>,
+    // F45-M2：初始值快照，diff 提交（orig_role 为哨兵）——
+    // 安全字段：陈旧页只改一项不再把他人刚降级的角色/
+    // 刚开启的 TOTP 要求覆盖回旧快照。
+    orig_role: Option<String>,
+    orig_totp_required: Option<String>,
 }
 
 async fn update_admin(
@@ -2993,10 +3196,16 @@ async fn update_admin(
     Path(id): Path<i64>,
     Form(f): Form<AdminUpdateForm>,
 ) -> (HeaderMap, Redirect) {
-    let body = serde_json::json!({
-        "role": f.role,
-        "totp_required": f.totp_required.as_deref() == Some("true"),
-    });
+    let has_snapshot = f.orig_role.is_some();
+    let mut body = serde_json::Map::new();
+    if field_changed(&Some(f.role.clone()), &f.orig_role, has_snapshot) {
+        body.insert("role".into(), f.role.clone().into());
+    }
+    let totp_required = f.totp_required.as_deref() == Some("true");
+    if bool_field_changed(totp_required, &f.orig_totp_required, has_snapshot) {
+        body.insert("totp_required".into(), totp_required.into());
+    }
+    let body = serde_json::Value::Object(body);
     let r = backend_json(
         reqwest::Method::PATCH,
         &format!("/api/v1/admin/admins/{id}"),
@@ -3024,7 +3233,7 @@ async fn delete_admin(headers: HeaderMap, Path(id): Path<i64>) -> (HeaderMap, Re
     ok_redirect("/admin/admins", &r, &headers)
 }
 
-async fn reset_admin_totp(headers: HeaderMap, Path(id): Path<i64>) -> Html<String> {
+async fn reset_admin_totp(headers: HeaderMap, Path(id): Path<i64>) -> (HeaderMap, Html<String>) {
     let r = backend_json(
         reqwest::Method::POST,
         &format!("/api/v1/admin/admins/{id}/reset-totp"),
@@ -3094,6 +3303,14 @@ struct PlanUpdateForm {
     duration_days: Option<String>,
     price_cents: Option<String>,
     currency: Option<String>,
+    // F45-L3：currency 原样在场值——p.opt 会把空串过滤为
+    // None，使「在场清空报错」检查成死代码；原样保留再判。
+    currency_raw: Option<String>,
+    // F45-M2：初始值快照，diff 提交（orig_name 为哨兵）。
+    orig_name: Option<String>,
+    orig_duration_days: Option<String>,
+    orig_price_cents: Option<String>,
+    orig_currency: Option<String>,
 }
 
 impl PlanUpdateForm {
@@ -3103,6 +3320,11 @@ impl PlanUpdateForm {
             duration_days: p.opt("duration_days"),
             price_cents: p.opt("price_cents"),
             currency: p.opt("currency"),
+            currency_raw: p.one("currency").map(|v| v.to_string()),
+            orig_name: p.one("orig_name").map(|v| v.to_string()),
+            orig_duration_days: p.one("orig_duration_days").map(|v| v.to_string()),
+            orig_price_cents: p.one("orig_price_cents").map(|v| v.to_string()),
+            orig_currency: p.one("orig_currency").map(|v| v.to_string()),
         }
     }
 }
@@ -3119,16 +3341,37 @@ async fn update_plan(
     ) else {
         return ok_redirect("/admin/plans", &form_parse_error(), &headers);
     };
-    // F44-L2：currency 在场但清空明确报错，不假成功。
-    if f.currency.as_deref().is_some_and(|v| v.trim().is_empty()) {
+    // F44-L2/F45-L3：currency 在场但清空明确报错，不假
+    // 成功（判原样在场值，p.opt 过滤后的 currency 永不为空）。
+    if f.currency_raw
+        .as_deref()
+        .is_some_and(|v| v.trim().is_empty())
+    {
         return ok_redirect("/admin/plans", &form_parse_error(), &headers);
     }
-    let body = serde_json::json!({
-        "name": opt_str(&f.name),
-        "duration_days": duration_days,
-        "price_cents": price_cents,
-        "currency": opt_str(&f.currency),
-    });
+    // F45-M2：diff 提交——陈旧页只改一项不再覆盖他人刚改
+    // 的价格/时长/币种。
+    let has_snapshot = f.orig_name.is_some();
+    let mut body = serde_json::Map::new();
+    if field_changed(&f.name, &f.orig_name, has_snapshot) {
+        if let Some(v) = opt_str(&f.name) {
+            body.insert("name".into(), v.into());
+        }
+    }
+    let orig_duration_days = parse_opt_i32(&f.orig_duration_days).unwrap_or(None);
+    if !has_snapshot || duration_days != orig_duration_days {
+        body.insert("duration_days".into(), duration_days.into());
+    }
+    let orig_price_cents = parse_opt_i64(&f.orig_price_cents).unwrap_or(None);
+    if !has_snapshot || price_cents != orig_price_cents {
+        body.insert("price_cents".into(), price_cents.into());
+    }
+    if field_changed(&f.currency, &f.orig_currency, has_snapshot) {
+        if let Some(v) = opt_str(&f.currency) {
+            body.insert("currency".into(), v.into());
+        }
+    }
+    let body = serde_json::Value::Object(body);
     let r = backend_json(
         reqwest::Method::PATCH,
         &format!("/api/v1/admin/plans/{id}"),
@@ -3400,7 +3643,7 @@ mod tests {
         .into_bytes();
         for sid in [None, Some("bad")] {
             let multipart = multipart_from(body.clone(), boundary).await;
-            let Html(html) = upload_m3u(upload_headers(sid), multipart).await;
+            let (_, Html(html)) = upload_m3u(upload_headers(sid), multipart).await;
             assert!(
                 html.contains("Session expired") || html.contains("sign in"),
                 "sid={sid:?} 应先鉴权拒绝: {html}"
@@ -3434,7 +3677,7 @@ mod tests {
         body.resize(body.len() + 3 * 1024 * 1024, b'x');
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         let multipart = multipart_from(body, boundary).await;
-        let Html(html) = upload_m3u(upload_headers(Some("good")), multipart).await;
+        let (_, Html(html)) = upload_m3u(upload_headers(Some("good")), multipart).await;
         std::env::remove_var("IPTV_API_BASE");
         assert!(
             *received.lock().unwrap() > 3 * 1024 * 1024,
@@ -3456,7 +3699,7 @@ mod tests {
         )
         .into_bytes();
         let multipart = multipart_from(body, boundary).await;
-        let Html(html) = upload_m3u(upload_headers(Some("good")), multipart).await;
+        let (_, Html(html)) = upload_m3u(upload_headers(Some("good")), multipart).await;
         std::env::remove_var("IPTV_API_BASE");
         assert!(html.contains("Failed to read upload"), "{html}");
     }
@@ -3485,6 +3728,36 @@ mod tests {
         assert_eq!(safe_redirect("/\t/evil.com", "/me"), "/me");
         assert_eq!(safe_redirect("/me\nSet-Cookie: x", "/me"), "/me");
         assert_eq!(safe_redirect("https://evil.com", "/me"), "/me");
+    }
+
+    #[test]
+    fn g45_forwarded_headers_peer_gating() {
+        // G45-M4：非 loopback 对端伪造 XFF/XFH/XFP
+        // 被改写/剥除；loopback（网关）原样保留；
+        // 无对端信息全剥。
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "example.com:8081".parse().unwrap());
+        h.insert("x-forwarded-for", "1.2.3.4".parse().unwrap());
+        h.insert("x-real-ip", "1.2.3.4".parse().unwrap());
+        h.insert("x-forwarded-host", "evil.example".parse().unwrap());
+        h.insert("x-forwarded-proto", "https".parse().unwrap());
+        sanitize_forwarded_headers(&mut h, Some("203.0.113.7".parse().unwrap()));
+        assert_eq!(h.get("x-forwarded-for").unwrap(), "203.0.113.7");
+        assert_eq!(h.get("x-real-ip").unwrap(), "203.0.113.7");
+        assert_eq!(h.get("x-forwarded-host").unwrap(), "example.com:8081");
+        assert!(h.get("x-forwarded-proto").is_none());
+
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", "198.51.100.9".parse().unwrap());
+        h.insert("x-forwarded-proto", "https".parse().unwrap());
+        sanitize_forwarded_headers(&mut h, Some("127.0.0.1".parse().unwrap()));
+        assert_eq!(h.get("x-forwarded-for").unwrap(), "198.51.100.9");
+        assert_eq!(h.get("x-forwarded-proto").unwrap(), "https");
+
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", "1.2.3.4".parse().unwrap());
+        sanitize_forwarded_headers(&mut h, None);
+        assert!(h.get("x-forwarded-for").is_none());
     }
 
     #[test]
@@ -3545,5 +3818,46 @@ mod tests {
             cookie_value("a=1; iptv_csrf=abc", "iptv_csrf").as_deref(),
             Some("abc")
         );
+    }
+
+    /// F45-M2：diff 判定——有快照只认真变化（trim 后比），
+    /// 无快照一律视为变化（旧表单全字段回落）；bool 快照
+    /// "true"/"false" 与 checkbox 在场口径一致。
+    #[test]
+    fn diff_field_changed_rules() {
+        let v = |s: &str| Some(s.to_string());
+        assert!(!field_changed(&v("a"), &v("a"), true));
+        assert!(!field_changed(&v(" a "), &v("a"), true));
+        assert!(field_changed(&v("b"), &v("a"), true));
+        assert!(field_changed(&v(""), &v("a"), true));
+        assert!(!field_changed(&None, &v(""), true));
+        assert!(field_changed(&v("a"), &v("a"), false));
+        assert!(!bool_field_changed(true, &v("true"), true));
+        assert!(!bool_field_changed(false, &v("false"), true));
+        assert!(bool_field_changed(false, &v("true"), true));
+        assert!(bool_field_changed(true, &v("false"), true));
+        assert!(bool_field_changed(false, &v("false"), false));
+    }
+
+    /// F45-L3：plan currency 在场空串须原样保留供报错判定
+    /// （p.opt 过滤后为 None，检查曾为死代码）。
+    #[test]
+    fn plan_currency_raw_preserves_empty() {
+        let f = PlanUpdateForm::from_pairs(&FormPairs::parse(
+            "name=x&currency=&orig_name=x&orig_currency=USD",
+        ));
+        assert_eq!(f.currency, None);
+        assert_eq!(f.currency_raw.as_deref(), Some(""));
+        assert_eq!(f.orig_currency.as_deref(), Some("USD"));
+        let f = PlanUpdateForm::from_pairs(&FormPairs::parse("name=x"));
+        assert_eq!(f.currency_raw, None);
+    }
+
+    /// F45-L6：手写敏感页响应带 no-store + Referrer-Policy。
+    #[test]
+    fn no_store_html_headers() {
+        let (headers, _) = no_store_html("<p>x</p>".to_string());
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::REFERRER_POLICY], "same-origin");
     }
 }

@@ -373,6 +373,12 @@ jobs:
     permissions:
       contents: read
       packages: write
+    # B45-L3: manifest creates (main and tag builds of the same
+    # SHA both publish :sha-*) and promote-latest retags are
+    # serialized in one group; build legs still run parallel.
+    concurrency:
+      group: docker-latest-manifest
+      cancel-in-progress: false
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     needs: [build-amd64, build-arm64]
@@ -439,6 +445,7 @@ jobs:
             [ "$t" = "ghcr.io/judy-gotv/muse-iptv:latest" ] && want_latest=1
           done
           drop_latest=0
+          drop_reason=""
           if [ "$want_latest" = "1" ] && [ "$REF_TYPE" = "tag" ]; then
             current=""
             attempt=1
@@ -468,6 +475,7 @@ jobs:
             if [ "$current" = "__lookup_failed__" ]; then
               echo "::warning::could not read GitHub latest; publishing version/sha tags without moving docker latest"
               drop_latest=1
+              drop_reason="lookup_failed"
             elif [ -n "$current" ]; then
               verdict="$(python3 - "$REF_NAME" "$current" <<'PY'
           import re, sys
@@ -486,6 +494,7 @@ jobs:
               if [ "$verdict" != "ok" ]; then
                 echo "::warning::$REF_NAME vs GitHub latest $current: $verdict; not moving docker latest"
                 drop_latest=1
+                drop_reason="gh_$verdict"
               fi
             fi
             # Current docker latest's own version label.
@@ -510,6 +519,7 @@ jobs:
                 if [ "$verdict" != "ok" ]; then
                   echo "::warning::$REF_NAME vs docker latest $docker_version: $verdict; not moving docker latest backwards"
                   drop_latest=1
+                  drop_reason="docker_$verdict"
                 fi
               elif grep -qiE 'manifest unknown|not found|NAME_UNKNOWN' docker-pull-latest.txt; then
                 echo "no docker latest image yet; this build establishes it"
@@ -517,6 +527,7 @@ jobs:
                 echo "::warning::could not pull current docker latest to compare; not moving it"
                 cat docker-pull-latest.txt
                 drop_latest=1
+                drop_reason="pull_failed"
               fi
             fi
             if [ "$drop_latest" = "1" ]; then
@@ -532,6 +543,7 @@ jobs:
             [ "$t" = "ghcr.io/judy-gotv/muse-iptv:latest" ] && latest_moved=1
           done
           echo "latest_moved=$latest_moved" >> "$GITHUB_OUTPUT"
+          echo "drop_reason=$drop_reason" >> "$GITHUB_OUTPUT"
           echo "manifest tags: ${tags[*]}"
           args=()
           for t in "${tags[@]}"; do
@@ -540,20 +552,40 @@ jobs:
           # B42-L3: imagetools create retries; a multi-tag
           # create is not atomic, so on final failure name the
           # tags that may already have moved.
+          manifest_ok=0
           attempt=1
           while [ "$attempt" -le 3 ]; do
             if timeout 300 docker buildx imagetools create "${args[@]}" \
                 "ghcr.io/judy-gotv/muse-iptv@$AMD64_DIGEST" \
                 "ghcr.io/judy-gotv/muse-iptv@$ARM64_DIGEST"; then
               echo "manifest created for: ${tags[*]}"
-              exit 0
+              manifest_ok=1
+              break
             fi
             echo "imagetools create attempt $attempt failed; retrying"
             [ "$attempt" -lt 3 ] && sleep $((attempt * 10))
             attempt=$((attempt + 1))
           done
-          echo "::error::imagetools create failed after retries; some of these tags may already point at the new manifest while others do not: ${tags[*]}"
-          exit 1
+          if [ "$manifest_ok" != "1" ]; then
+            echo "::error::imagetools create failed after retries; some of these tags may already point at the new manifest while others do not: ${tags[*]}"
+            exit 1
+          fi
+          if [ "$drop_latest" = "1" ]; then
+            echo "docker latest NOT moved by $REF_NAME (reason: $drop_reason); version/sha tags published" >> "$GITHUB_STEP_SUMMARY"
+            # B45-M13: a dropped latest used to leave the run
+            # green with only a warning. The one non-error case
+            # is gh_downgrade: GitHub latest is genuinely newer
+            # than this tag, so keeping docker latest where it
+            # is is correct (the verify step still checks it
+            # points at the GitHub-latest image). Every other
+            # reason means latest lags or diverges -- red run,
+            # recover with promote-latest.
+            if [ "$drop_reason" != "gh_downgrade" ]; then
+              echo "::error::docker latest was not moved to $REF_NAME ($drop_reason); version/sha tags are published, run promote-latest for $REF_NAME to attach latest"
+              exit 1
+            fi
+            echo "::warning::docker latest kept at the newer GitHub latest; $REF_NAME version/sha tags published"
+          fi
       # B37-L6: verify the published manifest really carries
       # both architectures and the pushed image pulls + runs.
       # B42-M6 latest semantics: latest moves only on stable
@@ -593,40 +625,141 @@ jobs:
               echo "::error::docker latest digest != $REF_NAME digest after create (racing tag?)"
               exit 1
             fi
-            # B44-M5/M17 cross-tag race: if GitHub latest is
-            # already a NEWER tag than this build, this create
-            # may have pulled docker latest back after the
-            # newer build moved it. Re-attach docker latest
-            # to the GitHub-latest image when it exists.
-            if [ "$REF_TYPE" = "tag" ]; then
-              gh_latest="$(timeout 120 gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>/dev/null || true)"
-              if [ -n "$gh_latest" ] && [ "$gh_latest" != "$REF_NAME" ]; then
+          else
+            echo "docker latest not moved by this build (main/prerelease/downgrade guard)"
+          fi
+          # B45-M13: stable-tag latest reconciliation, fail-
+          # closed. The old re-check swallowed lookup failures
+          # (|| true), treated an unparseable GitHub latest as
+          # ok, and re-attached docker latest to an unverified
+          # image. Now: lookup retries and aborts on failure,
+          # unparseable aborts, and any re-attach verifies the
+          # source manifest (both arches), its version label,
+          # and the resulting latest digest.
+          case "$REF_NAME" in
+            *-*|main)
+              echo "prerelease/branch build; latest reconciliation skipped"
+              ;;
+            v[0-9]*.[0-9]*.[0-9]*)
+              if [ "$REF_TYPE" = "tag" ]; then
+                gh_latest=""
+                latest_ok=0
+                attempt=1
+                while [ "$attempt" -le 5 ]; do
+                  if gh_latest="$(timeout 120 gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>verify-latest-error.txt)"; then
+                    latest_ok=1
+                    break
+                  fi
+                  if grep -qiE 'HTTP 404' verify-latest-error.txt; then
+                    if timeout 120 gh api "repos/$GH_REPO" --jq '.full_name' > /dev/null 2>verify-repo-error.txt; then
+                      gh_latest=""
+                      latest_ok=1
+                    else
+                      cat verify-repo-error.txt
+                    fi
+                    break
+                  fi
+                  if grep -qiE 'HTTP 401|HTTP 403' verify-latest-error.txt; then
+                    break
+                  fi
+                  echo "gh api releases/latest (verify) attempt $attempt failed; retrying"
+                  cat verify-latest-error.txt
+                  [ "$attempt" -lt 5 ] && sleep $((attempt * 10))
+                  attempt=$((attempt + 1))
+                done
+                if [ "$latest_ok" != "1" ]; then
+                  echo "::error::could not read GitHub latest to verify docker latest; verify manually"
+                  cat verify-latest-error.txt
+                  exit 1
+                fi
+                echo "GitHub latest: ${gh_latest:-none}; this build: $REF_NAME; latest_moved=$LATEST_MOVED"
                 verdict="$(python3 - "$REF_NAME" "$gh_latest" <<'PY'
           import re, sys
           def parse(tag):
               m = re.match(r"^v(\d+)\.(\d+)\.(\d+)$", tag or "")
               return tuple(int(x) for x in m.groups()) if m else None
           new, cur = parse(sys.argv[1]), parse(sys.argv[2])
-          print("behind" if (new is not None and cur is not None and new < cur) else "ok")
+          if not sys.argv[2]:
+              print("none")
+          elif cur is None or new is None:
+              print("unparseable")
+          elif cur > new:
+              print("behind")
+          elif cur < new:
+              print("ahead")
+          else:
+              print("same")
           PY
                 )"
-                if [ "$verdict" = "behind" ]; then
-                  echo "::warning::GitHub latest is $gh_latest, newer than $REF_NAME; re-attaching docker latest to $gh_latest"
-                  if timeout 300 docker buildx imagetools create \
-                      -t "ghcr.io/judy-gotv/muse-iptv:latest" \
-                      "ghcr.io/judy-gotv/muse-iptv:$gh_latest"; then
-                    echo "docker latest re-attached to $gh_latest"
-                  else
-                    echo "::error::could not re-attach docker latest to $gh_latest; it may point at older $REF_NAME -- run promote-latest for $gh_latest"
+                case "$verdict" in
+                  unparseable)
+                    echo "::error::GitHub latest $gh_latest does not parse as vX.Y.Z; verify latest manually"
                     exit 1
-                  fi
-                fi
+                    ;;
+                  same)
+                    if [ "$LATEST_MOVED" != "1" ]; then
+                      timeout 300 docker buildx imagetools inspect "ghcr.io/judy-gotv/muse-iptv:latest" > /tmp/manifest-latest.txt
+                      latest_digest="$(awk '/^Digest:/ { print $2; exit }' /tmp/manifest-latest.txt)"
+                      if [ "$latest_digest" != "$ref_digest" ]; then
+                        echo "::error::GitHub latest is $REF_NAME but docker latest digest $latest_digest != $ref_digest (lagging); run promote-latest for $REF_NAME"
+                        exit 1
+                      fi
+                      echo "docker latest already at $REF_NAME"
+                    fi
+                    ;;
+                  behind)
+                    # Docker latest must point at the GitHub-
+                    # latest image; re-attach (verified) if this
+                    # build or an earlier lag left it elsewhere.
+                    timeout 300 docker buildx imagetools inspect "ghcr.io/judy-gotv/muse-iptv:$gh_latest" > /tmp/manifest-gh-latest.txt
+                    grep -q "linux/amd64" /tmp/manifest-gh-latest.txt && grep -q "linux/arm64" /tmp/manifest-gh-latest.txt || { echo "::error::GitHub-latest image $gh_latest missing an architecture; run promote-latest for $gh_latest"; exit 1; }
+                    gh_digest="$(awk '/^Digest:/ { print $2; exit }' /tmp/manifest-gh-latest.txt)"
+                    timeout 300 docker buildx imagetools inspect "ghcr.io/judy-gotv/muse-iptv:latest" > /tmp/manifest-latest.txt
+                    latest_digest="$(awk '/^Digest:/ { print $2; exit }' /tmp/manifest-latest.txt)"
+                    if [ "$latest_digest" != "$gh_digest" ]; then
+                      echo "::warning::docker latest digest $latest_digest != GitHub-latest $gh_latest digest $gh_digest; re-attaching docker latest to $gh_latest"
+                      timeout 600 docker pull "ghcr.io/judy-gotv/muse-iptv:$gh_latest"
+                      gh_label="$(docker image inspect "ghcr.io/judy-gotv/muse-iptv:$gh_latest" --format '{{ index .Config.Labels "org.opencontainers.image.version" }}')"
+                      if [ "$gh_label" != "${gh_latest#v}" ]; then
+                        echo "::error::GitHub-latest image version label $gh_label != ${gh_latest#v}; refusing to re-attach, run promote-latest for $gh_latest"
+                        exit 1
+                      fi
+                      timeout 300 docker buildx imagetools create -t "ghcr.io/judy-gotv/muse-iptv:latest" "ghcr.io/judy-gotv/muse-iptv:$gh_latest"
+                      timeout 300 docker buildx imagetools inspect "ghcr.io/judy-gotv/muse-iptv:latest" > /tmp/manifest-latest.txt
+                      latest_digest="$(awk '/^Digest:/ { print $2; exit }' /tmp/manifest-latest.txt)"
+                      [ "$latest_digest" = "$gh_digest" ] || { echo "::error::docker latest digest != $gh_latest digest after re-attach; run promote-latest for $gh_latest"; exit 1; }
+                      echo "docker latest re-attached to $gh_latest and verified"
+                    else
+                      echo "docker latest already at GitHub latest $gh_latest"
+                    fi
+                    ;;
+                  ahead)
+                    echo "::warning::GitHub latest $gh_latest lags this build $REF_NAME (make_latest degradation window); docker latest follows the tag, promote-latest can attach GitHub latest"
+                    echo "GitHub latest lags docker tag $REF_NAME" >> "$GITHUB_STEP_SUMMARY"
+                    ;;
+                  none)
+                    echo "::warning::no GitHub latest release yet; docker latest semantics unverifiable against it"
+                    ;;
+                esac
               fi
-            fi
-          else
-            echo "docker latest not moved by this build (main/prerelease/downgrade guard); digest check skipped"
-          fi
+              ;;
+          esac
           timeout 600 docker pull "$ref"
+          # B45-L19: verify the pushed image's own labels, not
+          # only that it runs.
+          amd64_version_label="$(docker image inspect "$ref" --format '{{ index .Config.Labels "org.opencontainers.image.version" }}')"
+          amd64_revision_label="$(docker image inspect "$ref" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')"
+          echo "pushed amd64 labels: version=$amd64_version_label revision=$amd64_revision_label"
+          [ "$amd64_revision_label" = "$SHA" ] || { echo "::error::pushed image revision label $amd64_revision_label != $SHA"; exit 1; }
+          case "$REF_NAME" in
+            *-*|main)
+              ;;
+            v[0-9]*.[0-9]*.[0-9]*)
+              if [ "$REF_TYPE" = "tag" ]; then
+                [ "$amd64_version_label" = "${REF_NAME#v}" ] || { echo "::error::pushed image version label $amd64_version_label != ${REF_NAME#v}"; exit 1; }
+              fi
+              ;;
+          esac
           docker run -d --name muse-iptv-pull-smoke --read-only --cap-drop ALL \
             --security-opt no-new-privileges:true --tmpfs /tmp:size=1g \
             --pids-limit 512 -p 127.0.0.1:8081:8081 "$ref"
@@ -642,4 +775,13 @@ jobs:
           docker logs muse-iptv-pull-smoke || true
           docker rm -f muse-iptv-pull-smoke || true
           [ "$ok" = "1" ] || { echo "::error::pushed image pull-smoke failed"; exit 1; }
+          # B45-L19: arm64 variant label check (after the amd64
+          # smoke, since the platform pull replaces the local
+          # tag's architecture).
+          timeout 600 docker pull --platform linux/arm64 "$ref"
+          arm64_version_label="$(docker image inspect "$ref" --format '{{ index .Config.Labels "org.opencontainers.image.version" }}')"
+          arm64_revision_label="$(docker image inspect "$ref" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')"
+          echo "pushed arm64 labels: version=$arm64_version_label revision=$arm64_revision_label"
+          [ "$arm64_revision_label" = "$SHA" ] || { echo "::error::pushed arm64 image revision label $arm64_revision_label != $SHA"; exit 1; }
+          [ "$arm64_version_label" = "$amd64_version_label" ] || { echo "::error::pushed arm64 version label $arm64_version_label != amd64 $amd64_version_label"; exit 1; }
           echo "manifest + pull smoke ok"

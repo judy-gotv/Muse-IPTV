@@ -277,76 +277,33 @@ fn ph(sql: &str, dialect: iptv_store::Dialect) -> String {
     out
 }
 
-/// 中1：批量分发积分 + 审计同事务（同上 fail-closed）。
-/// 低8（v0.1.27）：手工 BEGIN 改走 store WriteTx（SQLite
-/// BUSY 总预算）；低4：分发 UPDATE 带余额 cap，任一用户
-/// 余额近 i64::MAX 时整批拒绝（与 store distribute 同口径）。
+/// 中1：批量分发积分 + 审计同事务（fail-closed）。
+/// B45-M4：改调 store audited 变体，删 API 层重复
+/// 分发 SQL——旧版 NULL 余额静默跳过、无总数核对、
+/// commit 失败通用 500 诱发重试双发、语句死锁无
+/// 重试；store 版含 COALESCE 自愈、总数核对、
+/// commit 不确定明确报错与死锁重试。审计失败
+/// 计数保留：任一错误都可能含审计写失败。
 async fn distribute_points_with_audit(
     state: &Arc<AppState>,
     admin: &AdminAuth,
     amount: i64,
     ip: Option<&str>,
 ) -> Result<u64, ApiError> {
-    let dialect = state.store.dialect();
-    let mut tx = iptv_store::WriteTx::begin(state.store.pool(), dialect)
+    match state
+        .store
+        .distribute_points_with_audit(
+            amount,
+            (
+                admin.username.clone(),
+                Some(format!("{:?}", admin.role)),
+                ip.map(|v| v.to_string()),
+            ),
+        )
         .await
-        .map_err(ApiError::from)?;
-    let result = async {
-        let balance_cap = i64::MAX - amount;
-        let over: i64 = sqlx::query_scalar(&ph(
-            "SELECT COUNT(*) FROM app_user WHERE points_balance > ?",
-            dialect,
-        ))
-        .bind(balance_cap)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(anyhow::Error::from)?;
-        if over > 0 {
-            anyhow::bail!("distribute refused: {over} user(s) balance near i64 max");
-        }
-        let n = sqlx::query(&ph(
-            "UPDATE app_user SET points_balance = points_balance + ?, updated_at = ? WHERE points_balance <= ?",
-            dialect,
-        ))
-        .bind(amount)
-        .bind(Utc::now().timestamp())
-        .bind(balance_cap)
-        .execute(&mut *tx)
-        .await
-        .map_err(anyhow::Error::from)?
-        .rows_affected();
-        sqlx::query(&ph(
-            "INSERT INTO audit_log (actor, actor_role, action, object_type, object_id, before_json, after_json, ip_address, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            dialect,
-        ))
-        .bind(&admin.username)
-        .bind(format!("{:?}", admin.role))
-        .bind("points.distribute")
-        .bind("user")
-        .bind("all")
-        .bind(Option::<String>::None)
-        .bind(serde_json::json!({ "amount": amount, "distributed_to": n }).to_string())
-        .bind(ip.map(|v| v.to_string()))
-        .bind(Utc::now().timestamp())
-        .execute(&mut *tx)
-        .await
-        .map_err(anyhow::Error::from)?;
-        Ok::<u64, anyhow::Error>(n)
-    }
-    .await;
-    match result {
-        Ok(n) => {
-            if let Err(e) = tx.commit().await {
-                state
-                    .metrics
-                    .audit_write_failures
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Err(ApiError::from(e));
-            }
-            Ok(n)
-        }
+    {
+        Ok(n) => Ok(n),
         Err(e) => {
-            let _ = tx.rollback().await;
             state
                 .metrics
                 .audit_write_failures
@@ -679,7 +636,13 @@ pub async fn login(
         }
     }
     let exp = Utc::now() + Duration::hours(12);
-    let cookie = crate::sign_admin_cookie(&state.config.admin_secret, admin.id, exp.timestamp());
+    // A45-L8：iat 恒晚于吊销 cutoff，同毫秒重登不被误吊销。
+    let cookie = crate::sign_admin_cookie_for(
+        &state,
+        &state.config.admin_secret,
+        admin.id,
+        exp.timestamp(),
+    );
     // A42-M1：known-good 登记与失败桶/复合桶清零只在提交
     // 用户名与存储用户名逐字一致时做（旧版无条件登记，
     // 变体账号登录可投毒受害者 fold 桶）。
@@ -1067,6 +1030,8 @@ pub async fn update_user(
             (&before.email, &user.email),
         ] {
             if old != new {
+                // A45-L5①：按 id 直删，不依赖标识快照。
+                crate::forget_login_known_good_by_account(&state, id);
                 if let Some(old) = old {
                     crate::forget_login_known_good(
                         &state,
@@ -1114,6 +1079,7 @@ pub async fn delete_user(
         return Err(ApiError::new(ErrorCode::NotFound, "user not found"));
     }
     crate::forget_sub_token_good(&state, id);
+    crate::forget_login_known_good_by_account(&state, id);
     // A44-M5：删用户失效其标识 known-good。
     if let Some(before) = &before {
         for ident in [&before.username, &before.email].into_iter().flatten() {
@@ -1214,7 +1180,9 @@ pub async fn reset_user_password(
     if !updated {
         return Err(ApiError::new(ErrorCode::NotFound, "user not found"));
     }
-    // A35-L1/A42-M1：重置后失效该用户已知好 IP（精确键）。
+    // A35-L1/A42-M1/A45-L5①：重置后失效该用户已知好
+    // IP（按 id 直删 + 精确键）。
+    crate::forget_login_known_good_by_account(&state, id);
     for ident in [&target_user.username, &target_user.email]
         .into_iter()
         .flatten()
@@ -3756,6 +3724,7 @@ pub async fn delete_admin(
         }
     }
     crate::revoke_admin_sessions(&state, id);
+    crate::forget_login_known_good_by_account(&state, id);
     // A44-M5：删管理员失效其标识 known-good。
     crate::forget_login_known_good(
         &state,

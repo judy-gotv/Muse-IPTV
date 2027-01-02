@@ -31,34 +31,88 @@ pub fn normalize_play_url(raw: &str) -> String {
 }
 
 /// 剥离追踪查询参数，保留其余参数与原顺序。
+/// C45-L14：fragment 先切分（`?a=1#frag` 的 fragment
+/// 不随 query 处理、追踪参数在 fragment 后不误剥）；
+/// 键先 percent-decode 再比对（`utm%5Fsource` 形态
+/// 不再漏剥）。
 pub fn strip_tracking_params(url: &str) -> String {
-    let Some((base, query)) = url.split_once('?') else {
+    let (before_frag, fragment) = match url.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (url, None),
+    };
+    let Some((base, query)) = before_frag.split_once('?') else {
         return url.to_string();
     };
     let kept: Vec<&str> = query
         .split('&')
         .filter(|pair| {
             let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
-            !TRACKING_PARAMS.contains(&key)
+            !TRACKING_PARAMS.contains(&percent_decode_key(key).as_str())
         })
         .collect();
-    if kept.is_empty() {
+    let mut out = if kept.is_empty() {
         base.to_string()
     } else {
         format!("{}?{}", base, kept.join("&"))
+    };
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
     }
+    out
+}
+
+/// 查询键 percent-decode（非法 % 原样保留，`+` 按
+/// 空格——键名含空格的追踪参数不存在，解码后不命中
+/// 黑名单即保留原样）。
+fn percent_decode_key(key: &str) -> String {
+    let bytes = key.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = |b: u8| -> Option<u8> {
+                    match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    out.push(h * 16 + l);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// §7.3：`content_hash = sha256(tvg_id|url|name|group)`。
+/// C45-L14：字段改长度前缀编码（u64 BE 长度+字节）——
+/// 旧版 `|` 拼接，字段含 `|` 时可构造碰撞（tvg_id/
+/// name/group 均上游可控），upsert 变更判定被绕。
+/// 注意：哈希值整体变化，升级后首轮同步全部频道
+/// 判为变更走一遍更新（幂等），此后恢复增量。
 pub fn content_hash(tvg_id: &str, url: &str, name: &str, group: &str) -> String {
     let mut h = Sha256::new();
-    h.update(tvg_id.as_bytes());
-    h.update(b"|");
-    h.update(normalize_play_url(url).as_bytes());
-    h.update(b"|");
-    h.update(name.trim().as_bytes());
-    h.update(b"|");
-    h.update(group.trim().as_bytes());
+    for field in [tvg_id, &normalize_play_url(url), name.trim(), group.trim()] {
+        h.update((field.len() as u64).to_be_bytes());
+        h.update(field.as_bytes());
+    }
     hex::encode(h.finalize())
 }
 

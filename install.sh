@@ -25,6 +25,8 @@
 #                       （单独使用直接报错，不会误当安装/升级跑）
 #   --yes               跳过 --uninstall --purge 的交互确认（自动化用；
 #                       只影响 purge 确认，不影响其他交互）
+#   --lock-wait SECS    另一个 install.sh 在跑时等待秒数（默认 0 立即退出；
+#                       也可用环境变量 IPTV_INSTALL_LOCK_WAIT_SECS）
 #   -h / --help         显示本帮助
 #
 # 行为：
@@ -51,6 +53,7 @@ SKIP_DB_SNAPSHOT=0
 UNINSTALL=0
 PURGE=0
 ASSUME_YES=0
+LOCK_WAIT="${IPTV_INSTALL_LOCK_WAIT_SECS:-0}"
 # M3: whether the target version was explicitly requested
 # (--version / VERSION env) vs resolved from latest.
 VERSION_EXPLICIT=0
@@ -80,6 +83,7 @@ while [ $# -gt 0 ]; do
     --uninstall) UNINSTALL=1; shift ;;
     --purge) PURGE=1; shift ;;
     --yes) ASSUME_YES=1; shift ;;
+    --lock-wait) [ $# -ge 2 ] || { echo "错误：--lock-wait 缺少参数值"; exit 1; }; LOCK_WAIT="$2"; shift 2 ;;
     -h|--help)
       # B-L9: embedded help text -- `curl | sh -s -- --help`
       # has no script file for sed to read ($0 is "sh").
@@ -107,6 +111,7 @@ Muse-IPTV 一键安装脚本（Linux / macOS）
   --purge             必须与 --uninstall 同用：连 .env 与数据一并删除
                       （单独使用直接报错，不会误当安装/升级跑）
   --yes               跳过 --uninstall --purge 的交互确认（自动化用）
+  --lock-wait SECS    另一个 install.sh 在跑时等待秒数（默认 0 立即退出）
   -h / --help         显示本帮助
 行为：
   全新安装：交互式问端口 / 账号 / 密码（明文显示，核对后确认），再下载安装。
@@ -171,6 +176,24 @@ case "$PREFIX" in *"
 # unit files; quote/dollar/backtick/backslash would parse
 # differently across systemd/dotenvy/sh source.
 case "$PREFIX" in *'"'*|*"'"*|*'$'*|*'`'*|*'\'*|*'%'*|*'#'*) echo "install prefix must not contain quotes, $, backtick, backslash, % or #: $PREFIX"; exit 1 ;; esac
+# B45-L11: refuse system roots as PREFIX (--prefix / installed
+# into /bin, --prefix /usr into /usr/bin, polluting system dirs
+# and making purge/backup siblings land in system paths). An
+# existing install already living there keeps working (binary
+# present); only fresh installs into a system root are refused.
+_prefix_norm="$PREFIX"
+while [ "${#_prefix_norm}" -gt 1 ]; do case "$_prefix_norm" in */) _prefix_norm="${_prefix_norm%/}" ;; *) break ;; esac; done
+case "$_prefix_norm" in
+  /|/usr|/etc|/bin|/sbin|/lib|/lib64|/var|/boot|/dev|/proc|/sys|/root|/home|/Users|/System|/Library)
+    if [ ! -e "$_prefix_norm/bin/iptv-gateway" ]; then
+      echo "错误：--prefix $_prefix_norm 是系统目录，拒绝把二进制装进 $_prefix_norm/bin。请用 /usr/local 或自有目录（如 /opt/muse-iptv）。"
+      exit 1
+    fi
+    ;;
+esac
+case "/$_prefix_norm/" in */../*) echo "错误：--prefix 不能含 .. 段：$PREFIX"; exit 1 ;; esac
+PREFIX="$_prefix_norm"
+case "$LOCK_WAIT" in ''|*[!0-9]*) echo "错误：--lock-wait 须为非负整数秒：$LOCK_WAIT"; exit 1 ;; esac
 valid_credential() {
   # L4: .env is read by systemd EnvironmentFile, dotenvy and (in
   # the manual-start instructions) sourced by sh -- three parsers.
@@ -182,8 +205,20 @@ valid_credential() {
     *) return 0 ;;
   esac
 }
-if [ -n "$REQ_ADMIN_USER" ]; then valid_credential "$REQ_ADMIN_USER" || { echo "管理员账号只能含字母数字与 -_.@%+=:,/（空格与 shell 元字符会破坏 .env）"; exit 1; }; fi
-if [ -n "$REQ_ADMIN_PASS" ]; then valid_credential "$REQ_ADMIN_PASS" || { echo "管理员密码只能含字母数字与 -_.@%+=:,/（空格与 shell 元字符会破坏 .env），请换一个密码"; exit 1; }; fi
+# B45-M7: align with the API bootstrap validation (username
+# lowercase [a-z0-9._-] 3-64, password 8-1024 chars). The old
+# charset-only check accepted Admin / 6-char passwords that the
+# API then refused, leaving an install nobody could log into.
+valid_admin_user() {
+  case "$1" in ''|*[!a-z0-9._-]*) return 1 ;; esac
+  [ "${#1}" -ge 3 ] && [ "${#1}" -le 64 ]
+}
+valid_admin_pass() {
+  valid_credential "$1" || return 1
+  [ "${#1}" -ge 8 ] && [ "${#1}" -le 1024 ]
+}
+if [ -n "$REQ_ADMIN_USER" ]; then valid_admin_user "$REQ_ADMIN_USER" || { echo "管理员账号须为小写字母数字与 -_. 组成、3-64 位（与 API 引导校验一致，大写/@ 等会被拒绝建号）"; exit 1; }; fi
+if [ -n "$REQ_ADMIN_PASS" ]; then valid_admin_pass "$REQ_ADMIN_PASS" || { echo "管理员密码须为 8-1024 位、只能含字母数字与 -_.@%+=:,/（空格与 shell 元字符会破坏 .env），请换一个密码"; exit 1; }; fi
 # B-M9 version compare: ver_lt A B (both vX.Y.Z) -> 0 if A < B.
 ver_lt() {
   # L6: prerelease of the same triple sorts below the release
@@ -601,6 +636,21 @@ bind_host_of() { # bind_host_of 地址 -> 主机部分（无/非法则 0.0.0.0�
 gateway_bind_host() { # current GATEWAY_BIND_ADDR host from .env
   bind_host_of "$(env_val "$CONF_DIR/.env" GATEWAY_BIND_ADDR 2>/dev/null)"
 }
+probe_host_of() { # probe_host_of 地址 -> 健康探针主机（B45-M8）
+  # A service bound to a specific non-loopback address (LAN IP
+  # reverse-proxy deployment; bind host is preserved across
+  # upgrade) is unreachable on 127.0.0.1 -- probing loopback
+  # judged every such upgrade unhealthy and rolled it back.
+  # Wildcard binds still probe loopback (healthcheck.sh twin).
+  _ph="$(bind_host_of "$1")"
+  case "$_ph" in
+    ''|0.0.0.0|'[::]'|::) echo "127.0.0.1" ;;
+    *) echo "$_ph" ;;
+  esac
+}
+internal_health_host() { # internal_health_host KEY -> 探针主机
+  probe_host_of "$(env_val "$CONF_DIR/.env" "$1" 2>/dev/null)"
+}
 # --- M9: pre-upgrade DB snapshot ---
 # Rollback used to restore binaries/site/.env/units but never the
 # database: a new version that migrated (or corrupted) the schema
@@ -859,8 +909,14 @@ snapshot_db() { # snapshot_db 目标目录 [DB路径]；失败返回 1（调用�
     # refuse while processes run instead of warning and copying.
     binaries_running
     _br_rc=$?
+    # B45-M10: also refuse when a same-name process from another
+    # install path is running -- it may share this DB.
+    if [ "$_br_rc" = "1" ]; then
+      any_binaries_running
+      _br_rc=$?
+    fi
     if [ "$_br_rc" != "1" ]; then
-      echo "error: Muse-IPTV processes are running (or cannot be confirmed stopped) and no sqlite3 .backup is available; a file-copy snapshot could tear. Stop the services or install sqlite3, then rerun (nothing overwritten yet)." >&2
+      echo "error: Muse-IPTV processes are running (this or another install path, or cannot be confirmed stopped) and no sqlite3 .backup is available; a file-copy snapshot could tear. Stop all Muse-IPTV processes or install sqlite3, then rerun (nothing overwritten yet)." >&2
       _snap_fail; return 1
     fi
     # B37-M5: cp -L dereferences -- cp -a on a symlinked DB
@@ -948,12 +1004,17 @@ restore_db_snapshot() { # 把快照拷回原位（不消费快照，可反复恢
   return 0
 }
 check_health() { # check_health [期望版本 vX.Y.Z]：三路健康检查
-  #（网关 /healthz + 直连门户/后台 /healthz），重试约 15 秒。
+  #（网关 /healthz + 直连门户/后台 /healthz）。
   # B-M8: every request has --max-time 3 (a hung socket must not
   # hang the installer), gateway body must say status ok and, when
   # an expected version is given, report exactly that version (an
   # old process or a foreign service on the port must not pass);
   # portal/admin body must be exactly ok.
+  # B45-M8: probe hosts follow the configured bind addresses
+  # (wildcard -> loopback); --noproxy keeps a LAN-IP probe from
+  # being routed through an environment proxy.
+  # B45-L9: the window is a wall-clock deadline, not an iteration
+  # count (3 curls x 3s + sleep per round stretched 120s to ~20m).
   _expect="${1:-}"
   _expect="${_expect#v}"
   # B44-M18: a large-DB first-boot migration can run well past
@@ -964,20 +1025,28 @@ check_health() { # check_health [期望版本 vX.Y.Z]：三路健康检查
   case "$_health_max" in ''|*[!0-9]*) _health_max=120 ;; esac
   if [ "$_health_max" -lt 15 ]; then _health_max=15; fi
   if [ "$_health_max" -gt 1800 ]; then _health_max=1800; fi
-  _i=0
+  _gw_host="$(probe_host_of "$(env_val "$CONF_DIR/.env" GATEWAY_BIND_ADDR 2>/dev/null)")"
+  _portal_host="$(internal_health_host IPTV_PORTAL_ADDR)"
+  _admin_host="$(internal_health_host IPTV_ADMIN_ADDR)"
+  _pp="$(internal_health_port IPTV_PORTAL_ADDR 18081)"
+  _ap="$(internal_health_port IPTV_ADMIN_ADDR 18082)"
+  _deadline=$(( $(date +%s) + _health_max ))
+  _next_note=15
   # L3: one instantaneous pass can catch a crash-looping worker
   # in its active moment; require two consecutive full passes.
   _passes=0
-  while [ "$_i" -lt "$_health_max" ]; do
+  while [ "$(date +%s)" -lt "$_deadline" ]; do
     _full=0
-    _body="$(curl -fsS --connect-timeout 2 --max-time 3 "http://127.0.0.1:$PORT/healthz" 2>/dev/null || true)"
+    _remain=$(( _deadline - $(date +%s) ))
+    _curl_max=3
+    [ "$_remain" -lt 3 ] && _curl_max="$_remain"
+    [ "$_curl_max" -lt 1 ] && _curl_max=1
+    _body="$(curl -fsS --noproxy '*' --connect-timeout 2 --max-time "$_curl_max" "http://$_gw_host:$PORT/healthz" 2>/dev/null || true)"
     case "$_body" in
       *'"status":"ok"'*)
         if [ -z "$_expect" ] || case "$_body" in *'"version":"'"$_expect"'"'*) true ;; *) false ;; esac; then
-          _pp="$(internal_health_port IPTV_PORTAL_ADDR 18081)"
-          _ap="$(internal_health_port IPTV_ADMIN_ADDR 18082)"
-          _pb="$(curl -fsS --connect-timeout 2 --max-time 3 "http://127.0.0.1:$_pp/healthz" 2>/dev/null || true)"
-          _ab="$(curl -fsS --connect-timeout 2 --max-time 3 "http://127.0.0.1:$_ap/healthz" 2>/dev/null || true)"
+          _pb="$(curl -fsS --noproxy '*' --connect-timeout 2 --max-time "$_curl_max" "http://$_portal_host:$_pp/healthz" 2>/dev/null || true)"
+          _ab="$(curl -fsS --noproxy '*' --connect-timeout 2 --max-time "$_curl_max" "http://$_admin_host:$_ap/healthz" 2>/dev/null || true)"
           if [ "$_pb" = "ok" ] && [ "$_ab" = "ok" ]; then
             # M10: worker has no HTTP port and was invisible to
             # this check -- a cleanly-exited worker (Restart=
@@ -991,7 +1060,7 @@ check_health() { # check_health [期望版本 vX.Y.Z]：三路健康检查
               _full=1
               _passes=$((_passes + 1))
               if [ "$_passes" -ge 2 ]; then
-                echo "健康检查通过：网关 http://127.0.0.1:$PORT/healthz${_expect:+（版本 $_expect）} + 门户 :$_pp + 后台 :$_ap + worker 任务运行中（连续两次）"
+                echo "健康检查通过：网关 http://$_gw_host:$PORT/healthz${_expect:+（版本 $_expect）} + 门户 $_portal_host:$_pp + 后台 $_admin_host:$_ap + worker 任务运行中（连续两次）"
                 return 0
               fi
             else
@@ -1005,20 +1074,21 @@ check_health() { # check_health [期望版本 vX.Y.Z]：三路健康检查
     # confirming second pass or failed a sub-check (which reset
     # _passes above); gateway-level failure resets here.
     [ "$_full" = "1" ] || _passes=0
-    _i=$((_i + 1))
-    if [ $((_i % 15)) -eq 0 ] && [ "$_i" -lt "$_health_max" ]; then
+    _elapsed=$(( _health_max - (_deadline - $(date +%s)) ))
+    if [ "$_elapsed" -ge "$_next_note" ] && [ "$(date +%s)" -lt "$_deadline" ]; then
+      _next_note=$((_next_note + 15))
       binaries_running; _br_rc=$?
       if [ "$_br_rc" = "0" ]; then
-        echo "health check: still waiting (${_i}s/${_health_max}s); processes are running, DB migration may still be in progress..."
+        echo "health check: still waiting (${_elapsed}s/${_health_max}s); processes are running, DB migration may still be in progress..."
       elif [ "$_br_rc" = "1" ]; then
-        echo "health check: still waiting (${_i}s/${_health_max}s); no Muse-IPTV process detected, services may be restarting..."
+        echo "health check: still waiting (${_elapsed}s/${_health_max}s); no Muse-IPTV process detected, services may be restarting..."
       else
-        echo "health check: still waiting (${_i}s/${_health_max}s)..."
+        echo "health check: still waiting (${_elapsed}s/${_health_max}s)..."
       fi
     fi
-    sleep 1
+    [ "$(date +%s)" -lt "$_deadline" ] && sleep 1
   done
-  echo "health check failed after ${_health_max}s (port $PORT${_expect:+, expected version $_expect}; portal/admin direct probes and worker must also pass). If a large DB migration needs longer, rerun with IPTV_INSTALL_HEALTH_SECS=<seconds>. Check: systemctl status muse-iptv-gateway muse-iptv-worker --no-pager"
+  echo "health check failed after ${_health_max}s (gateway $_gw_host:$PORT${_expect:+, expected version $_expect}; portal/admin direct probes and worker must also pass). If a large DB migration needs longer, rerun with IPTV_INSTALL_HEALTH_SECS=<seconds>. Check: systemctl status muse-iptv-gateway muse-iptv-worker --no-pager"
   return 1
 }
 restart_services() { # restart_services [期望版本]：重启五个服务并健康检查
@@ -1031,6 +1101,38 @@ restart_services() { # restart_services [期望版本]：重启五个服务并�
     echo "未检测到 systemd，请手动重启五个服务生效。"
     return 0
   fi
+}
+any_binaries_running() { # -> 0 any same-name process, 1 none, 2 cannot tell
+  # B45-M10: snapshot trio copies must also refuse when a
+  # Muse-IPTV process from ANOTHER install path may be writing
+  # the same DB; binaries_running only matches this install.
+  # Conservative: any iptv-* process counts (install sqlite3
+  # for an online .backup, or stop the other install).
+  if [ -d /proc ]; then
+    for _exe in /proc/[0-9]*/exe; do
+      [ -e "$_exe" ] || continue
+      _target="$(readlink "$_exe" 2>/dev/null || true)"
+      _target="${_target% (deleted)}"
+      case "$_target" in
+        */iptv-api|*/iptv-worker|*/iptv-portal|*/iptv-admin|*/iptv-gateway) return 0 ;;
+      esac
+      if [ -z "$_target" ]; then
+        _comm="$(cat "${_exe%/exe}/comm" 2>/dev/null || true)"
+        case "$_comm" in
+          iptv-api|iptv-worker|iptv-portal|iptv-admin|iptv-gateway) return 0 ;;
+        esac
+      fi
+    done
+    return 1
+  fi
+  if command -v pgrep >/dev/null 2>&1 || command -v pidof >/dev/null 2>&1; then
+    for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
+      if command -v pgrep >/dev/null 2>&1 && pgrep -x "$_b" >/dev/null 2>&1; then return 0; fi
+      if command -v pidof >/dev/null 2>&1 && pidof "$_b" >/dev/null 2>&1; then return 0; fi
+    done
+    return 1
+  fi
+  return 2
 }
 binaries_running() { # -> 0 running, 1 not running, 2 cannot tell
   # B42-M10: match THIS install's processes, not any same-name
@@ -1286,6 +1388,17 @@ rollback_upgrade() { # rollback_upgrade 原因：逐个文件还原备份、清�
       done
       if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload 2>/dev/null || sudo systemctl daemon-reload 2>/dev/null || true
+        # B45-L12: restore recorded enable state (best effort;
+        # units deleted above have nothing to enable).
+        if [ -f "$BACKUP_DIR/units/enabled.txt" ]; then
+          while read -r _eu _estate; do
+            [ -f "$_unit_dir/$_eu.service" ] || continue
+            case "$_estate" in
+              enabled|enabled-runtime) systemctl enable "$_eu" >/dev/null 2>&1 || sudo systemctl enable "$_eu" >/dev/null 2>&1 || true ;;
+              *) systemctl disable "$_eu" >/dev/null 2>&1 || sudo systemctl disable "$_eu" >/dev/null 2>&1 || true ;;
+            esac
+          done < "$BACKUP_DIR/units/enabled.txt"
+        fi
       fi
     fi
     # M9: restore the pre-upgrade DB snapshot so the old binary
@@ -1689,6 +1802,7 @@ proc_start_stamp() { # proc_start_stamp pid -> start time + comm
   ps -o lstart=,comm= -p "$1" 2>/dev/null | sed 's/^ *//;s/ *$//'
 }
 _lock_attempt=0
+_lock_deadline=$(( $(date +%s) + LOCK_WAIT ))
 while ! lock_try_mkdir; do
   if [ ! -e "$LOCK_DIR" ]; then
     echo "错误：无法在 $CONF_DIR 创建安装锁（权限不足且 sudo 不可用）。请用 root/sudo 重跑，或改用用户目录安装；不再回退到 /tmp 锁（与 root 安装互不串行且可被预置占用）。"
@@ -1745,7 +1859,16 @@ while ! lock_try_mkdir; do
       exit 1
     fi
   fi
-  echo "错误：另一个 install.sh 正在运行（锁 $LOCK_DIR，pid ${_lock_pid:-未知}）。确认没有安装在跑后，可删除该目录重试：rm -rf $LOCK_DIR（root 锁需 sudo）"
+  # B45-L17: optional wait for automation (--lock-wait SECS);
+  # stale-lock handling above still runs on every retry.
+  if [ "$(date +%s)" -lt "$_lock_deadline" ]; then
+    if [ "$_lock_attempt" = "1" ]; then
+      echo "另一个 install.sh 正在运行（pid ${_lock_pid:-未知}），等待其完成（--lock-wait ${LOCK_WAIT}s）…"
+    fi
+    sleep 2
+    continue
+  fi
+  echo "错误：另一个 install.sh 正在运行（锁 $LOCK_DIR，pid ${_lock_pid:-未知}）。等它完成后再重试，或加 --lock-wait <秒> 自动等待；确认没有安装在跑后，可删除该目录重试：rm -rf $LOCK_DIR（root 锁需 sudo）"
   exit 1
 done
 LOCK_HELD=1
@@ -1937,6 +2060,19 @@ if [ "$INSTALLED" = "1" ] && [ "$VERSION" = "$INSTALLED_VERSION" ] && [ "$REINST
   _missing=""
   for _b in iptv-api iptv-worker iptv-portal iptv-admin iptv-gateway; do
     [ -x "$PREFIX/bin/$_b" ] || _missing="$_missing $_b"
+    # B45-L11: existence+exec bit let a replaced/truncated binary
+    # report "already latest". Spot-check size and ELF/Mach-O
+    # magic (binaries have no --version flag to query).
+    if [ -x "$PREFIX/bin/$_b" ]; then
+      _sz="$(stat -c %s "$PREFIX/bin/$_b" 2>/dev/null || stat -f %z "$PREFIX/bin/$_b" 2>/dev/null || echo 0)"
+      _magic="$(head -c 4 "$PREFIX/bin/$_b" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+      case "$_magic" in
+        7f454c46|feedface|feedfacf|cefaedfe|cffaedfe|cafebabe|bebafeca) ;;
+        *) _missing="$_missing $_b(bad-magic)" ;;
+      esac
+      case "$_sz" in ''|*[!0-9]*) _sz=0 ;; esac
+      [ "$_sz" -ge 1048576 ] || _missing="$_missing $_b(truncated?)"
+    fi
   done
   for _f in iptv-portal.js iptv-portal.wasm iptv-admin.js iptv-admin.wasm; do
     [ -f "$PREFIX/bin/site/pkg/$_f" ] || _missing="$_missing site/pkg/$_f"
@@ -2000,6 +2136,14 @@ if [ "$INSTALLED" = "1" ] && [ "$ALLOW_DOWNGRADE" = "0" ]; then
     echo "确认要降级时加 --allow-downgrade（升级前会自动做 DB 快照，见备份目录 db-snapshot）。"
     exit 1
   fi
+fi
+
+# B45-L20: an allowed downgrade does NOT auto-restore the DB
+# snapshot (new-version data would be lost); a passing health
+# check does not prove the old binary is schema-compatible.
+# Say so explicitly before proceeding.
+if [ "$INSTALLED" = "1" ] && [ "$ALLOW_DOWNGRADE" = "1" ] && [ -n "$INSTALLED_VERSION" ] && valid_version "$INSTALLED_VERSION" && ver_lt "$VERSION" "$INSTALLED_VERSION"; then
+  echo "警告：这是降级（$INSTALLED_VERSION -> $VERSION）。升级前 DB 快照会留在备份目录 db-snapshot 里，但降级成功后不会自动恢复（保留新版期间写入的数据）；健康检查通过也不证明旧版与新 schema 完全兼容。若运行异常，请停服后手动把快照 iptv.db（及 -wal/-shm）拷回数据库路径。"
 fi
 
 # L5: install/upgrade is decided (downgrade check passed);
@@ -2066,8 +2210,8 @@ else
     ADMIN_PASS="$ASK_VAL"
     [ -z "$ADMIN_PASS" ] && ADMIN_PASS="$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   fi
-  valid_credential "$ADMIN_USER" || { echo "管理员账号只能含字母数字与 -_.@%+=:,/（空格与 shell 元字符会破坏 .env）"; exit 1; }
-  valid_credential "$ADMIN_PASS" || { echo "管理员密码只能含字母数字与 -_.@%+=:,/（空格与 shell 元字符会破坏 .env），请重新运行换一个密码"; exit 1; }
+  valid_admin_user "$ADMIN_USER" || { echo "管理员账号须为小写字母数字与 -_. 组成、3-64 位（与 API 引导校验一致，大写/@ 等会被拒绝建号）"; exit 1; }
+  valid_admin_pass "$ADMIN_PASS" || { echo "管理员密码须为 8-1024 位、只能含字母数字与 -_.@%+=:,/（空格与 shell 元字符会破坏 .env），请重新运行换一个密码"; exit 1; }
   if [ "$HAVE_TTY" = "1" ]; then
     echo ""
     echo "---------- 安装信息确认（明文显示，请核对） ----------"
@@ -2084,6 +2228,22 @@ else
   echo "安装 Muse-IPTV $VERSION（$OS_ID/$ARCH_ID）"
 fi
 
+# B45-L11: disk-space precheck (download + extract + backup +
+# snapshot needs several package volumes; running out mid-copy
+# relied on rollback). Unknown df output only warns.
+_disk_need_kb=307200
+for _disk_dir in "$PREFIX" "${TMPDIR:-/tmp}"; do
+  _disk_probe="$_disk_dir"
+  while [ ! -d "$_disk_probe" ] && [ "$_disk_probe" != "/" ]; do _disk_probe="$(dirname "$_disk_probe")"; done
+  _avail_kb="$(df -Pk "$_disk_probe" 2>/dev/null | awk 'NR==2 {print $4}')"
+  case "$_avail_kb" in
+    ''|*[!0-9]*) echo "警告：无法确认 $_disk_probe 所在文件系统剩余空间，继续安装（建议至少预留 300MB）。" ;;
+    *) if [ "$_avail_kb" -lt "$_disk_need_kb" ]; then
+         echo "错误：$_disk_probe 所在文件系统剩余空间不足（$((_avail_kb / 1024))MB < 300MB），下载/解包/备份/快照可能中途失败，已中止（未做修改）。请清理磁盘后重跑。"
+         exit 1
+       fi ;;
+  esac
+done
 TMP="$(mktemp -d)"
 # EXIT/INT/TERM trap 已在函数区统一安装（install_exit_trap：
 # 清理 $TMP + 武装时自动回滚），此处不再覆盖。
@@ -2325,6 +2485,16 @@ if [ "$INSTALLED" = "1" ]; then
       cp -a "/etc/systemd/system/$_u.service" "$BACKUP_DIR/units/" 2>/dev/null || sudo cp -a "/etc/systemd/system/$_u.service" "$BACKUP_DIR/units/" || rollback_upgrade "备份 unit $_u.service 失败"
     fi
   done
+  # B45-L12: record enable state too -- restoring unit files
+  # alone left a previously-disabled service enabled (or the
+  # reverse) after rollback.
+  if command -v systemctl >/dev/null 2>&1; then
+    : > "$BACKUP_DIR/units/enabled.txt" 2>/dev/null || sudo sh -c ": > '$BACKUP_DIR/units/enabled.txt'" 2>/dev/null || true
+    for _u in muse-iptv muse-iptv-worker muse-iptv-portal muse-iptv-admin muse-iptv-gateway; do
+      _en="$(systemctl is-enabled "$_u" 2>/dev/null || echo disabled)"
+      printf '%s %s\n' "$_u" "$_en" >> "$BACKUP_DIR/units/enabled.txt" 2>/dev/null || printf '%s %s\n' "$_u" "$_en" | sudo tee -a "$BACKUP_DIR/units/enabled.txt" >/dev/null 2>&1 || true
+    done
+  fi
   # M9: DB snapshot before any overwrite (services stopped
   # above on the systemd path); failure aborts the upgrade with
   # the old version restarted, never upgrades unsnapshotted.

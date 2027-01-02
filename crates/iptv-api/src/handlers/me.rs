@@ -318,6 +318,8 @@ fn forget_known_good_for_account(state: &Arc<AppState>, account: &UserAccount) {
             &crate::known_good_exact_key("user", &ident.to_ascii_lowercase()),
         );
     }
+    // A45-L5①：再按账号 id 清（竞态下新标识条目不漏）。
+    crate::forget_login_known_good_by_account(state, account.user.id);
 }
 
 /// POST /api/v1/me/account/setup：存量已登录用户补设用户名/密码。
@@ -740,11 +742,116 @@ impl Drop for SubGenerationGuard {
             .sub_channels_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = cache.generations.get_mut(&self.generation) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
+        if let Some(gen) = cache.generations.get_mut(&self.generation) {
+            gen.count = gen.count.saturating_sub(1);
+            if gen.count == 0 {
                 cache.generations.remove(&self.generation);
             }
+        }
+    }
+}
+
+/// A45-M1/C45-M5：订阅单飞等待者计数 RAII 守卫——
+/// 等待期间客户端断开/handler future 被 drop 时 Drop
+/// 递减，旧版递减在 await 之后，64 次取消即泄漏到
+/// 上限、冷加载并发恒 429。
+struct SubWaiterGuard {
+    state: Arc<AppState>,
+}
+
+impl Drop for SubWaiterGuard {
+    fn drop(&mut self) {
+        let mut cache = self
+            .state
+            .sub_channels_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.waiters = cache.waiters.saturating_sub(1);
+    }
+}
+
+/// C45-M1/A45-L9：登记本流要钉住的清单代，返回实际
+/// 下发的清单（可能是已登记的 stale 代）与守卫。
+/// - 本代已登记或登记代数 <4：直接登记本代；
+/// - 代数满且本代未登记：回已登记代中加载开始最新
+///   且未超 stale 上限（300 秒）的一代下发，不再
+///   429 全站（4 条慢读流即可触发的修复引入问题）；
+/// - 已登记代全部超 stale 上限：放行当前代（驻留
+///   短暂超 4 代；此后新请求回这一代 stale 直到它
+///   也超限，逃逸至多每 300 秒一代、流 600 秒断，
+///   驻留有界约 7 代，不随 TTL 无界累积）。
+///
+/// 调用方须在配额记账前调用（代数判定不烧预算）。
+fn reserve_sub_generation(
+    state: &Arc<AppState>,
+    channels: Arc<Vec<iptv_store::SubscriptionChannel>>,
+    loaded_started: std::time::Instant,
+) -> (
+    Arc<Vec<iptv_store::SubscriptionChannel>>,
+    SubGenerationGuard,
+) {
+    const STALE_MAX: std::time::Duration = std::time::Duration::from_secs(300);
+    let generation = Arc::as_ptr(&channels) as usize;
+    let mut cache = state
+        .sub_channels_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.generations.contains_key(&generation) || cache.generations.len() < 4 {
+        let gen =
+            cache
+                .generations
+                .entry(generation)
+                .or_insert_with(|| crate::state::SubGeneration {
+                    count: 0,
+                    loaded_started,
+                    channels: channels.clone(),
+                });
+        gen.count += 1;
+        return (
+            channels,
+            SubGenerationGuard {
+                state: state.clone(),
+                generation,
+            },
+        );
+    }
+    // 代数满：挑已登记代中最新且 stale 上限内的一代。
+    let fallback = cache
+        .generations
+        .iter()
+        .filter(|(_, g)| g.loaded_started.elapsed() < STALE_MAX)
+        .max_by_key(|(_, g)| g.loaded_started)
+        .map(|(k, g)| (*k, g.channels.clone()));
+    match fallback {
+        Some((gen_key, stale_channels)) => {
+            if let Some(gen) = cache.generations.get_mut(&gen_key) {
+                gen.count += 1;
+            }
+            (
+                stale_channels,
+                SubGenerationGuard {
+                    state: state.clone(),
+                    generation: gen_key,
+                },
+            )
+        }
+        None => {
+            // 全部已登记代超 stale 上限：放行当前代。
+            cache.generations.insert(
+                generation,
+                crate::state::SubGeneration {
+                    count: 1,
+                    loaded_started,
+                    channels: channels.clone(),
+                },
+            );
+            (
+                channels,
+                SubGenerationGuard {
+                    state: state.clone(),
+                    generation,
+                },
+            )
         }
     }
 }
@@ -757,47 +864,69 @@ impl Drop for SubGenerationGuard {
 ///   串行重试全量加载压 DB；
 /// - 无 stale 可回的等待者有界（64）且等满 25 秒回 429，
 ///   醒来先复查缓存/负缓存，不无条件变新 leader；
-/// - stale 上限 5 分钟，超限丢弃（常驻内存有界，A44-L11）；
-/// - loaded_at 以加载开始时刻打点（数据陈旧上限不含
-///   加载耗时，A44-L11）。
+/// - stale 上限 5 分钟从加载开始起算，超限丢弃；回
+///   stale 前复查年龄（C45-L13③，加载耗时不再把
+///   319 秒陈旧清单下发）；
+/// - A45-M3：新鲜窗从加载完成起算（双时间戳），慢
+///   加载成功不再出生即过期背靠背重载；
+/// - A45-L11：leader 加载移 spawn 后台任务与请求
+///   解耦，leader 客户端断开不取消加载、不留无负
+///   缓存的立即重载窗口。
+///
+/// 返回 (清单, 加载开始时刻) 供代数登记判 stale 年龄。
 async fn load_subscription_channels(
     state: &Arc<AppState>,
-) -> Result<Arc<Vec<iptv_store::SubscriptionChannel>>, ApiError> {
+) -> Result<
+    (
+        Arc<Vec<iptv_store::SubscriptionChannel>>,
+        std::time::Instant,
+    ),
+    ApiError,
+> {
     use std::time::{Duration, Instant};
     const FRESH: Duration = Duration::from_secs(15);
     const STALE_MAX: Duration = Duration::from_secs(300);
     const NEGATIVE: Duration = Duration::from_secs(5);
+    type Loaded = (
+        Arc<Vec<iptv_store::SubscriptionChannel>>,
+        std::time::Instant,
+    );
     // 快路径：新鲜/负缓存/stale 判定只持状态锁一瞬。
-    let stale = {
+    // stale 回值前复查年龄，超限条目丢弃不下发。
+    let stale: Option<Loaded> = {
         let mut cache = state
             .sub_channels_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((loaded_at, channels)) = &cache.entry {
-            if loaded_at.elapsed() < FRESH {
-                return Ok(channels.clone());
+        if let Some(entry) = &cache.entry {
+            if entry.loaded_at.elapsed() < FRESH {
+                return Ok((entry.channels.clone(), entry.loaded_started));
             }
-            if loaded_at.elapsed() >= STALE_MAX {
+            if entry.loaded_started.elapsed() >= STALE_MAX {
                 cache.entry = None;
             }
         }
         if cache.failed_at.is_some_and(|at| at.elapsed() < NEGATIVE) {
             match &cache.entry {
-                Some((_, channels)) => return Ok(channels.clone()),
+                Some(entry) => return Ok((entry.channels.clone(), entry.loaded_started)),
                 None => return Err(ApiError::new(ErrorCode::RateLimited, "too many requests")),
             }
         }
-        cache.entry.as_ref().map(|(_, c)| c.clone())
+        cache
+            .entry
+            .as_ref()
+            .map(|e| (e.channels.clone(), e.loaded_started))
     };
     // 单飞：抢到加载锁者为 leader；抢不到且有 stale 立即回。
-    let _load_guard = match state.sub_channels_load_lock.try_lock() {
+    let load_guard = match state.sub_channels_load_lock.clone().try_lock_owned() {
         Ok(guard) => guard,
         Err(_) => {
             if let Some(stale) = stale {
                 return Ok(stale);
             }
             // 无 stale：有界等待 leader 完成，醒来复查。
-            {
+            // A45-M1：计数 RAII 守卫，等待中取消不泄漏。
+            let _waiter = {
                 let mut cache = state
                     .sub_channels_cache
                     .lock()
@@ -806,19 +935,23 @@ async fn load_subscription_channels(
                     return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
                 }
                 cache.waiters += 1;
-            }
-            let waited =
-                tokio::time::timeout(Duration::from_secs(25), state.sub_channels_load_lock.lock())
-                    .await;
+                SubWaiterGuard {
+                    state: state.clone(),
+                }
+            };
+            let waited = tokio::time::timeout(
+                Duration::from_secs(25),
+                state.sub_channels_load_lock.clone().lock_owned(),
+            )
+            .await;
             {
-                let mut cache = state
+                let cache = state
                     .sub_channels_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                cache.waiters = cache.waiters.saturating_sub(1);
-                if let Some((loaded_at, channels)) = &cache.entry {
-                    if loaded_at.elapsed() < FRESH {
-                        return Ok(channels.clone());
+                if let Some(entry) = &cache.entry {
+                    if entry.loaded_at.elapsed() < FRESH {
+                        return Ok((entry.channels.clone(), entry.loaded_started));
                     }
                 }
                 if cache.failed_at.is_some_and(|at| at.elapsed() < NEGATIVE) {
@@ -831,65 +964,94 @@ async fn load_subscription_channels(
             }
         }
     };
-    // leader：复查（等待期间可能已被上一 leader 填充）。
-    {
-        let cache = state
-            .sub_channels_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some((loaded_at, channels)) = &cache.entry {
-            if loaded_at.elapsed() < FRESH {
-                return Ok(channels.clone());
-            }
-        }
-        if cache.failed_at.is_some_and(|at| at.elapsed() < NEGATIVE) {
-            match &cache.entry {
-                Some((_, channels)) => return Ok(channels.clone()),
-                None => return Err(ApiError::new(ErrorCode::RateLimited, "too many requests")),
-            }
-        }
-    }
-    let load_started = Instant::now();
-    let loaded = tokio::time::timeout(
-        Duration::from_secs(20),
-        state.store.list_subscription_channels(),
-    )
-    .await;
-    match loaded {
-        Ok(Ok(channels)) => {
-            let channels = Arc::new(channels);
-            let mut cache = state
+    // leader：加载移 spawn 后台任务持锁执行（A45-L11），
+    // 本请求只等 JoinHandle；请求被取消时加载照常完成
+    // 写回缓存/负缓存，等待者醒来复查命中。
+    let task_state = state.clone();
+    let task = tokio::spawn(async move {
+        let _load_guard = load_guard;
+        // 复查（等待期间可能已被上一 leader 填充）。
+        {
+            let mut cache = task_state
                 .sub_channels_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cache.entry = Some((load_started, channels.clone()));
-            cache.failed_at = None;
-            Ok(channels)
-        }
-        Ok(Err(e)) => {
-            let mut cache = state
-                .sub_channels_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            cache.failed_at = Some(Instant::now());
-            // stale-if-error：旧清单继续服务，负缓存窗内
-            // 不再重试全量加载。
-            match &cache.entry {
-                Some((_, channels)) => Ok(channels.clone()),
-                None => Err(ApiError::from(e)),
+            if let Some(entry) = &cache.entry {
+                if entry.loaded_at.elapsed() < FRESH {
+                    return Ok((entry.channels.clone(), entry.loaded_started));
+                }
+                if entry.loaded_started.elapsed() >= STALE_MAX {
+                    cache.entry = None;
+                }
+            }
+            if cache.failed_at.is_some_and(|at| at.elapsed() < NEGATIVE) {
+                match &cache.entry {
+                    Some(entry) => return Ok((entry.channels.clone(), entry.loaded_started)),
+                    None => return Err(ApiError::new(ErrorCode::RateLimited, "too many requests")),
+                }
             }
         }
-        Err(_) => {
-            let mut cache = state
-                .sub_channels_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            cache.failed_at = Some(Instant::now());
-            match &cache.entry {
-                Some((_, channels)) => Ok(channels.clone()),
-                None => Err(ApiError::new(ErrorCode::RateLimited, "too many requests")),
+        let load_started = Instant::now();
+        let loaded = tokio::time::timeout(
+            Duration::from_secs(20),
+            task_state.store.list_subscription_channels(),
+        )
+        .await;
+        match loaded {
+            Ok(Ok(channels)) => {
+                let channels = Arc::new(channels);
+                let mut cache = task_state
+                    .sub_channels_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache.entry = Some(crate::state::SubChannelsEntry {
+                    loaded_started: load_started,
+                    loaded_at: Instant::now(),
+                    channels: channels.clone(),
+                });
+                cache.failed_at = None;
+                Ok((channels, load_started))
+            }
+            Ok(Err(e)) => {
+                let mut cache = task_state
+                    .sub_channels_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache.failed_at = Some(Instant::now());
+                // stale-if-error：旧清单继续服务（复查
+                // stale 年龄，超限丢弃回原错误），负缓存
+                // 窗内不再重试全量加载。
+                match &cache.entry {
+                    Some(entry) if entry.loaded_started.elapsed() < STALE_MAX => {
+                        Ok((entry.channels.clone(), entry.loaded_started))
+                    }
+                    _ => {
+                        cache.entry = None;
+                        Err(ApiError::from(e))
+                    }
+                }
+            }
+            Err(_) => {
+                let mut cache = task_state
+                    .sub_channels_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache.failed_at = Some(Instant::now());
+                match &cache.entry {
+                    Some(entry) if entry.loaded_started.elapsed() < STALE_MAX => {
+                        Ok((entry.channels.clone(), entry.loaded_started))
+                    }
+                    _ => {
+                        cache.entry = None;
+                        Err(ApiError::new(ErrorCode::RateLimited, "too many requests"))
+                    }
+                }
             }
         }
+    });
+    match task.await {
+        Ok(result) => result,
+        Err(_) => Err(ApiError::new(ErrorCode::Internal, "internal error")),
     }
 }
 
@@ -1012,7 +1174,12 @@ pub async fn subscription_m3u(
     // A42-M3/A44-M1：清单单飞加载（负缓存+stale，见
     // load_subscription_channels）；等待/加载期间不占
     // 每用户与全局许可（旧版等待者持用户许可等锁 30 秒）。
-    let channels = load_subscription_channels(&state).await?;
+    let (channels, loaded_started) = load_subscription_channels(&state).await?;
+    // C45-M1/A45-L9：代数登记在许可与配额记账之前——
+    // 代数满回已登记 stale 代下发不再 429 全站，判定
+    // 本身也不烧 30 次/分钟预算。许可/配额被拒时守卫
+    // Drop 注销登记。
+    let (channels, generation_guard) = reserve_sub_generation(&state, channels, loaded_started);
     // A35-M3/A37-M3/A42-M3：每用户并发 2 + 全局并发 32，
     // 许可移入流式响应体持有到下载结束/断开。
     let sub_sem = AppState::keyed_semaphore_with_permits(
@@ -1032,23 +1199,6 @@ pub async fn subscription_m3u(
         &state.sub_user_limiter,
         &format!("sub-user:{}", account.user.id),
     )?;
-    // C44-M5：在飞代数上限 4——新代清单且已有 4 代被慢读
-    // 流钉住时 429，不再多代百 MB 清单同时驻留。
-    let generation = Arc::as_ptr(&channels) as usize;
-    {
-        let mut cache = state
-            .sub_channels_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if !cache.generations.contains_key(&generation) && cache.generations.len() >= 4 {
-            return Err(ApiError::new(ErrorCode::RateLimited, "too many requests"));
-        }
-        *cache.generations.entry(generation).or_insert(0) += 1;
-    }
-    let generation_guard = SubGenerationGuard {
-        state: state.clone(),
-        generation,
-    };
     {
         let mut cache = state
             .sub_token_good_cache
@@ -1110,16 +1260,19 @@ pub async fn subscription_m3u(
         stream_deadline: std::time::Instant::now() + std::time::Duration::from_secs(600),
     };
     let stream = futures_util::stream::unfold(stream_state, |mut st| async move {
+        // C44-M5/A45-L10：慢读超总时长上限断流——deadline
+        // 判定在 header 首块之前（流被延迟 poll 时不先发
+        // 一块再断）。版本复核间隔 10 秒为既有口径：
+        // 账号刚在 handler 内验过，首块不重复查库。
+        if std::time::Instant::now() >= st.stream_deadline {
+            return None;
+        }
         if !st.header_sent {
             st.header_sent = true;
             return Some((
                 Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(b"#EXTM3U\n")),
                 st,
             ));
-        }
-        // C44-M5：慢读超总时长上限断流。
-        if std::time::Instant::now() >= st.stream_deadline {
-            return None;
         }
         // A42-L4/A44-M4：下载中途 Token 重置/停用/删号/
         // 改密轮换时终止流——每 10 秒复核版本与账号状态，
